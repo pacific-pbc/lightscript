@@ -63,27 +63,36 @@ pub struct Grants:
   fs_write_under: List<str> = []
 
 // `proc.Handle`, one process held by its pidfd,
-// which `proc.attach(pid, identity: i)` and `proc.attach(p)` give
-// (carried/proc_read.lsc). Until the process is reaped its pid cannot
-// name another process, since the kernel keeps a pid that is not reaped;
-// once it is, the pid may name another, but the pidfd still names only
-// the first, and its fdinfo `Pid:` reads -1. `identity` is the
-// process's own, "linux:<boot id>:<pidfs inode>", the same for the life
-// of the boot and never another process's.
+// which `proc.attach(pid, identity: i)`, `proc.attach(p)` and
+// `proc.attach(s)` give (carried/proc_read.lsc). Until the process is
+// reaped its pid cannot name another process, since the kernel keeps a
+// pid that is not reaped; once it is, the pid may name another, but the
+// pidfd still names only the first, and its fdinfo `Pid:` reads -1.
+// `identity` is the process's own, "linux:<boot id>:<pidfs inode>", the
+// same for the life of the boot and never another process's; null only
+// from `proc.attach(s)` on a Linux with no pidfs (6.5 to 6.8), whose
+// pidfd still names the one process but gives no identity to name it by
+// later. On macOS the handle holds a kqueue with a watch on its process's
+// exit in place of a pidfd, and `identity` is "macos:<boot session
+// UUID>:<unique id>:<start s.µs>", the kernel's per-boot count of that
+// process's fork and its start time, set once at fork (runtime/io.lsc,
+// `macIdentity`); a read through it is `NotFoundError`
+// from the exit on, a zombie included.
 //
-// `held` is the pidfd as a `Stream`: its first read gave `identity`, and
+// `held` is the pidfd (on macOS, the kqueue) as a `Stream`: its first read gave `identity` (for
+// a `proc.attach(s)` handle, the pid, a line feed, then `identity`), and
 // each read after waits until the process ends, then gives the end. Its
 // writes fail, and `proc.start` refuses it as a child's standard stream.
 pub struct Handle:
   pid: int
-  identity: str
+  identity: str | null
   held: Stream
 
   // `null` once the process has ended, or `TimedOutError` past
   // `timeout_ms` milliseconds while it runs on, or the read's error. It
   // reaps nothing: a process this program did not start is its own
   // parent's to reap, and a child's is still `p.wait()`'s.
-  fn wait(self, timeout_ms: int) -> null | IoError:
+  fn wait(self, timeout_ms: int) waits -> null | IoError:
     got <= self.held.read(max: 1, timeout_ms: timeout_ms)
     if got is IoError: return got
     null
@@ -245,6 +254,7 @@ fn capabilityNames() -> List<str>:
     "dom.status"
     "dom.notify"
     "dom.html"
+    "dom.rtc"
     "storage"
     "storage.local"
     "storage.session"
@@ -259,26 +269,19 @@ pub fn sandboxWarnings[proc](grants: Grants) -> List<str>:
   support = proc.sandboxSupport()
   system = support / 65536
   mut warnings: List<str> = []
-  // macOS with Seatbelt on (bit 9):
-  // the profile applies unless the program runs inside another sandbox or
-  // sandbox-exec is missing, which only the start finds out. Only
-  // `best_effort` then runs the child unconfined; without it such a start
-  // is refused, so no warning.
-  if system == 2 and (support / 512) % 2 == 1:
+  // macOS: the Seatbelt profile applies unless the program runs inside
+  // another sandbox or sandbox-exec is missing, which only the start finds
+  // out. Only `best_effort` then runs the child unconfined; without it
+  // such a start is refused, so no warning.
+  if system == 2:
     if not grants.best_effort: return warnings
     now warnings.push(
       "on macos, a start inside another sandbox, or where /usr/bin/sandbox-exec is missing, can't apply its Seatbelt profile: there the program runs with the language's checks alone"
     )
     return warnings
-  // macOS with Seatbelt off (the kill switch), or node.
+  // Node.
   if system != 1:
-    shown = (
-      if system == 2:
-        "on macos the OS sandbox is off (`LSC_CONFINE_MACOS=refuse`)"
-      else:
-        "node has no OS sandbox"
-    )
-    now warnings.push(shown + ": the program runs with the language's checks alone")
+    now warnings.push("node has no OS sandbox: the program runs with the language's checks alone")
     return warnings
   abi = support % 256
   if abi == 0:
@@ -317,7 +320,8 @@ pub fn grantsBits(grants: Grants) -> int:
 // `grants` as the runtime's start takes them: `grantsBits`, in decimal, then for each
 // path of `fs_read_under` a NUL byte, `r` and the path, and for each of
 // `fs_write_under` a NUL byte, `w` and the path, the (path, read or write)
-// pairs runtime/sandbox.lsc makes its rules from (`confinePaths`). A path
+// pairs runtime/sandbox.lsc makes its rules from (runtime/sandbox.lsc,
+// `landlockPrepare`). A path
 // that holds a NUL byte goes as the empty path, which the start refuses,
 // so no path can add a pair of its own. The linker passes each `confine:`
 // through it.
@@ -342,3 +346,52 @@ pub struct Pty:
 pub fn ptyBits(pty: Pty | null) -> int:
   if size := pty: return size.rows * 65536 + size.cols
   0
+
+// Explicit child descriptors. Direction is the CHILD's: .read means
+// p.writer(fd), .write means p.reader(fd). No parent descriptor is inherited.
+// Strict kernel containment stays boolean; `.tracked` explicitly opts into
+// Darwin's tracked backend (and the same strict cgroups on Linux).
+pub type Contain = bool | .tracked
+
+pub type PipeDirection = .read | .write
+
+pub struct Pipe:
+  fd: int
+  direction: PipeDirection
+
+pub struct PipeReader:
+  held: Stream
+
+  fn read(self, max: int, timeout_ms: int = -1) waits -> Bytes | null | IoError:
+    got <= self.held.read(max: max, timeout_ms: timeout_ms)
+    got
+
+  fn close(mut self):
+    now self.held.close()
+
+pub struct PipeWriter:
+  held: Stream
+
+  fn write(self, bytes: Bytes, timeout_ms: int = -1) waits -> null | IoError:
+    got <= self.held.write(bytes, timeout_ms: timeout_ms)
+    got
+
+  fn close(mut self):
+    now self.held.close()
+
+pub fn pipeBits(pipes: List<Pipe>) -> List<int>:
+  mut packed: List<int> = []
+  for pipe in pipes:
+    now packed.push(pipe.fd)
+    now packed.push(if pipe.direction == .read: 0 else: 1)
+  packed
+
+pub fn pipeReader(p: Process, fd: int) -> PipeReader | IoError:
+  held = p.osPipeReader(fd)
+  if held is IoError: return held
+  PipeReader(held: held)
+
+pub fn pipeWriter(p: Process, fd: int) -> PipeWriter | IoError:
+  held = p.osPipeWriter(fd)
+  if held is IoError: return held
+  PipeWriter(held: held)

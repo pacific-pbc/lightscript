@@ -1,0 +1,1240 @@
+// The resident checker's edit classifier and invalidation planner: given a
+// workspace of modules (each file's body-free `FileHeader`, the module's
+// `ModuleHeaderIndex`, its exported `.lsci` signature digest and its arena
+// in a `SymTable`) and a batch of file edits, it says which files must be
+// checked again and why, and brings the workspace up to the edits.
+//
+// No global state: everything lives in the `DaemonWorkspace` the caller
+// holds and passes in.
+//
+// The bodies the module's `.lsci` carries are those of its exported
+// generic, `@inline`, block-taking and `Seq` functions and of every such
+// function their bodies reach, private ones included
+// (`computeModuleLsciDigests`' template and inline entries;
+// `daemonLsciCarried` gives the same set, or more, from the planner's
+// facts).
+//
+// The paths, from cheapest to dearest (`DaemonPlan.path`):
+// - `fast_body_only`: every edited file's `FileHeader` digest and import
+//   list are unchanged and no generic, `@inline`, block-taking or `Seq`
+//   function's body changed: only the edited files.
+// - `fast_private_sig`: the module's exported `.lsci` digest is unchanged,
+//   no carried body changed, but a private header, an import list of a
+//   file declaring no exported name, or a private generic, `@inline`,
+//   block-taking or `Seq` body the `.lsci` does not carry changed. The
+//   changed declarations grow by the declarations whose own non-body parts
+//   (signature, defaults, field types, alias target, constant value), or
+//   whole body for a generic, `@inline`, block-taking or `Seq` function,
+//   name one of them, until none is added. When that set holds an exported
+//   declaration or a carried function (a `pub fn` returning a private
+//   struct, a private alias in a `pub` signature), the change reaches the
+//   `.lsci` and takes `fast_exported_sig`. Otherwise the files that
+//   declare or mention any of them, bodies included, are dirty, within the
+//   edited directory only. When that set reaches a declaration whose uses
+//   need not name it (a struct, error, enum, interface, service, scope or
+//   unit, whose fields, cases and methods are used through values, and a
+//   struct method, which interface conformance reads), every file of the
+//   directory is dirty instead, and still no other module.
+// - `fast_exported_sig`: the exported `.lsci` digest changed, a carried
+//   body did, the import list of a file that declares exported names did,
+//   or the private closure above reached the `.lsci`: every file of the
+//   edited directory and each file of another module that imports it.
+// - `slow_path`, with `slow_path_reason`: a `package.lsc` edit
+//   (`package_file`), a new or deleted file or module
+//   (`new_or_deleted_file`), a file that does not parse (`syntax_error`) or
+//   more edited files than `DaemonLimits.max_changed_files`
+//   (`too_many_changed_files`). The workspace is left as it was and every
+//   file is dirty: the caller rebuilds it whole.
+//
+// On a fast path the edited modules' files, headers, indexes and digests
+// are replaced; each edited module whose headers or import lists changed
+// gets a new arena (`SymTable.replaceModule`), so its `deps` and
+// `SymTable.importersOf` follow its imports; and each module importing it
+// an arena rebuilt from its unchanged headers (`SymTable.refreshModule`),
+// so no arena of the table is stale after a plan.
+//
+// Shadow parity (`DaemonLimits.shadow`, off unless asked): after a fast
+// plan, the workspace is built again cold from its files and compared with
+// the one the plan brought up to date, symbol by symbol; and a cold oracle
+// that knows nothing of the planner's closure names the files that must be
+// dirty: each edited file, each file of a module that mentions a symbol
+// whose resolved arena text changed, and each file importing a module
+// whose exported view changed (its exported symbols' texts with the texts
+// of the module's own symbols they name, transitively). Each difference is
+// a line of `DaemonPlan.shadow_diffs`, apart from symbol mismatches past
+// the fifth of a module, which one line counts; `shadow_differences`
+// counts them all.
+
+// ---- Paths and reasons ----
+
+fn daemonPathBodyOnly() -> str:
+  "fast_body_only"
+
+fn daemonPathPrivateSig() -> str:
+  "fast_private_sig"
+
+fn daemonPathExportedSig() -> str:
+  "fast_exported_sig"
+
+fn daemonPathSlow() -> str:
+  "slow_path"
+
+fn daemonSlowPackageFile() -> str:
+  "package_file"
+
+fn daemonSlowNewOrDeleted() -> str:
+  "new_or_deleted_file"
+
+fn daemonSlowSyntaxError() -> str:
+  "syntax_error"
+
+fn daemonSlowTooMany() -> str:
+  "too_many_changed_files"
+
+// ---- The workspace ----
+
+// What one file's parse tells the planner beyond its header.
+struct DaemonFileFacts:
+  // Every name the file's syntax holds, bodies included: each node's text
+  // and each part of a dotted one, the names of its imports, type
+  // parameters and capabilities, and each constant use the parser folded
+  // to its value.
+  mentions: Map<str, bool>
+  // By declaration name (a function, a struct's method `S.m`, a struct,
+  // interface, alias, constant or service): the names its non-body parts
+  // hold (its signature and parameter defaults; a struct's or service's
+  // fields, their types and defaults; an alias's target; a constant's type
+  // and value; an interface's or service's method signatures).
+  decl_edges: Map<str, List<str>>
+  // By function name, service methods included: the digest of its body
+  // (`lsciCanonicalBodyDigest`).
+  body_digests: Map<str, str>
+  // By function name, for each generic, `@inline`, block-taking or `Seq`
+  // function (`lsciHasBodyEntry`), service methods included: the names its
+  // body holds.
+  body_names: Map<str, List<str>> = Map<str, List<str>>()
+
+struct DaemonFile:
+  path: str
+  header: FileHeader
+  facts: DaemonFileFacts
+
+struct DaemonModule:
+  // The module's path, as its importers name it (`SymTable`'s path).
+  path: str
+  // Its id in the workspace `SymTable`.
+  id: int
+  // Sorted by path.
+  files: List<DaemonFile>
+  index: ModuleHeaderIndex
+  // `computeLsciSigDigest(index)`.
+  lsci_digest: str
+
+struct DaemonWorkspace:
+  modules: List<DaemonModule>
+  table: SymTable
+  names: NameTable
+  types: TypeArena
+
+struct DaemonLimits:
+  // More edited files than this in one batch take the slow path.
+  max_changed_files: int = 32
+  // After a fast plan, build the workspace again cold and compare (see
+  // the file's head): `DaemonPlan.shadow_diffs`. Costs a cold index of
+  // the whole workspace per plan.
+  shadow: bool = false
+
+// One edit: `module`'s file `file_path` now holds `new_source`, or is gone.
+struct DaemonEdit:
+  module: str
+  file_path: str
+  new_source: str
+  deleted: bool = false
+
+// What to check again after a batch of edits, ready for the per-file check
+// and `lsc daemon`'s report.
+struct DaemonPlan:
+  path: str
+  // "" on a fast path.
+  slow_path_reason: str
+  // The files to check again, sorted.
+  dirty_files: List<str>
+  // The modules with a dirty file, the edited ones included, sorted.
+  dirty_modules: List<str>
+  files_rechecked: int
+  modules_rechecked: int
+  // The declarations whose header changed, sorted, and those the
+  // private-signature closure added.
+  changed_decls: List<str>
+  closure_decls: List<str>
+  // Whether the private path fell back to the whole directory.
+  whole_dir_fallback: bool
+  // The modules whose arenas were rebuilt (replaced, then refreshed).
+  reindexed_modules: List<str>
+  // One line on why: the first file that did not parse, the declaration
+  // that forced the fallback, the exported body that changed.
+  detail: str
+  // Whether the shadow parity check ran (`DaemonLimits.shadow`, fast paths
+  // only), its lines (`DaemonShadow.lines`) and how many differences it
+  // found, those its lines only count included: 0 is parity.
+  shadow_checked: bool = false
+  shadow_diffs: List<str> = []
+  shadow_differences: int = 0
+
+error struct DaemonError:
+  message: str
+
+// ---- Facts of one parsed file ----
+
+fn ddAddName(mut out: Map<str, bool>, text: str):
+  if text == "": return
+  now out[text] = true
+  if text.contains("."):
+    for part in text.split("."):
+      if part != "": now out[part] = true
+
+// Every name `ast` holds (`DaemonFileFacts.mentions`).
+fn ddMentions(ast: Program) -> Map<str, bool>:
+  mut out = Map<str, bool>()
+  for node in ast.nodes:
+    ddAddName(mut out, node.text)
+  for id in ast.names.keys():
+    for text in ast.names.get(id) ?: []:
+      ddAddName(mut out, text)
+  for id in ast.more.keys():
+    for text in ast.more.get(id) ?: []:
+      ddAddName(mut out, text)
+  for id in ast.const_uses.keys():
+    ddAddName(mut out, ast.const_uses.get(id) ?: "")
+  out
+
+// The names in the subtree at `root`, defaults included, leaving out each
+// `fn` node's body (its last kid when that is a `block`, parser.lsc's `fn`;
+// an interface method has none).
+fn ddSubtreeNames(ast: Program, root: int) -> List<str>:
+  mut found = Map<str, bool>()
+  mut seen = Map<int, bool>()
+  mut stack = [root]
+  while stack.length() > 0:
+    id = now stack.pop() ?: break
+    if id < 0 or seen.has(id): continue
+    now seen[id] = true
+    node = ast.nodes.get(id) ?: continue
+    ddAddName(mut found, node.text)
+    for text in ast.names.get(id) ?: []:
+      ddAddName(mut found, text)
+    if use := ast.const_uses.get(id): ddAddName(mut found, use)
+    if def_id := ast.defaults.get(id): now stack.push(def_id)
+    count = node.kids.length()
+    let last = count
+    if node.kind == "fn" and count > 0:
+      body = ast.nodes.get(node.kids.get(count.sub(1, saturate)) ?: -1)
+      if (body?.kind) == "block": now last = count.sub(1, saturate)
+    let i = 0
+    while i < last:
+      now stack.push(node.kids.get(i) ?: -1)
+      now i = i.add(1, saturate)
+  found.keys().sorted()
+
+fn ddDeclEdges(ast: Program) -> Map<str, List<str>>:
+  mut out = Map<str, List<str>>()
+  for ids in [ast.functions, ast.structs, ast.interfaces, ast.aliases, ast.consts, ast.services]:
+    for id in ids:
+      node = ast.nodes.get(id) ?: continue
+      names = ddSubtreeNames(ast, id)
+      if prev := out.get(node.text):
+        mut merged = prev
+        for n in names:
+          if not merged.contains(n): now merged.push(n)
+        now out[node.text] = merged.sorted()
+      else:
+        now out[node.text] = names
+  out
+
+// The `fn` nodes of `ast` that have bodies: each top-level function and
+// struct method (`ast.functions`) and each service's method (a `fn` kid of
+// its service node, not in `ast.functions`), as `computeModuleLsciDigests`
+// walks them.
+fn ddFnIds(ast: Program) -> List<int>:
+  mut out: List<int> = []
+  for id in ast.functions:
+    now out.push(id)
+  for svid in ast.services:
+    svnode = ast.nodes.get(svid) ?: continue
+    for kid_id in svnode.kids:
+      if ((ast.nodes.get(kid_id)?.kind) ?: "") == "fn": now out.push(kid_id)
+  out
+
+fn ddBodyDigests(ast: Program) -> Map<str, str>:
+  mut out = Map<str, str>()
+  for id in ddFnIds(ast):
+    node = ast.nodes.get(id) ?: continue
+    digest = lsciCanonicalBodyDigest(ast, lsciFnBodyId(ast, id))
+    prev = out.get(node.text) ?: ""
+    now out[node.text] = if prev == "": digest else: prev + "+" + digest
+  out
+
+// The body names of each function of `ast` that `header` gives a `.lsci`
+// body entry (`DaemonFileFacts.body_names`).
+fn ddBodyNames(ast: Program, header: FileHeader) -> Map<str, List<str>>:
+  mut carried = Map<str, bool>()
+  for f in header.functions:
+    if lsciHasBodyEntry(f): now carried[f.name] = true
+  for svc in header.services:
+    for m in svc.methods:
+      if lsciHasBodyEntry(m): now carried[m.name] = true
+  mut out = Map<str, List<str>>()
+  if carried.length() == 0: return out
+  for id in ddFnIds(ast):
+    node = ast.nodes.get(id) ?: continue
+    if not carried.has(node.text): continue
+    names = ddSubtreeNames(ast, lsciFnBodyId(ast, id))
+    if prev := out.get(node.text):
+      mut merged = prev
+      for n in names:
+        if not merged.contains(n): now merged.push(n)
+      now out[node.text] = merged.sorted()
+    else:
+      now out[node.text] = names
+  out
+
+fn daemonFileFacts(ast: Program, header: FileHeader) -> DaemonFileFacts:
+  DaemonFileFacts(
+    mentions: ddMentions(ast)
+    decl_edges: ddDeclEdges(ast)
+    body_digests: ddBodyDigests(ast)
+    body_names: ddBodyNames(ast, header)
+  )
+
+// `source` parsed, or the parser's diagnostic.
+fn daemonParse(source: str) -> Program | Diagnostic:
+  tokens = lex(source)
+  if tokens is Diagnostic: return tokens
+  parse(tokens)
+
+// The `DaemonFile` of `path` holding `source`, or why it does not parse.
+fn daemonFileOf(path: str, source: str) -> DaemonFile | DaemonError:
+  ast = daemonParse(source)
+  if ast is Diagnostic:
+    return DaemonError(message: f'${path}:${ast.line}:${ast.col}: ${ast.message}')
+  header = extractFileHeader(path, ast)
+  DaemonFile(path: path, header: header, facts: daemonFileFacts(ast, header))
+
+// A module of `files` (any order), not yet in a table (`id` -1).
+fn daemonModuleOf(path: str, files: List<DaemonFile>) -> DaemonModule:
+  ordered = files.sortedBy(f => f.path)
+  index = buildModuleHeaderIndex([for f in ordered: f.header])
+  DaemonModule(
+    path: path
+    id: -1
+    files: ordered
+    index: index
+    lsci_digest: computeLsciSigDigest(index)
+  )
+
+// The workspace of `modules`: each added to a new `SymTable` first (so an
+// import of one indexed later is recorded), then indexed in the order
+// given, then the stale ones indexed again until none is. Its types go in
+// `types` when given (an empty `TypeArena.scratch()` of another
+// workspace's arena, so the two can merge), else in a new arena.
+fn daemonWorkspaceOf(
+  modules: List<DaemonModule>
+  types_in: TypeArena | null = null
+) -> DaemonWorkspace | DaemonError:
+  mut names = NameTable.new()
+  mut types = types_in ?: TypeArena.new()
+  mut table = SymTable.new()
+  mut placed: List<DaemonModule> = []
+  for m in modules:
+    id = now table.addModule(mut names, m.path)
+    now placed.push(DaemonModule(...m, id: id))
+  for m in placed:
+    r = indexModuleHeaders(mut table, mut names, mut types, m.id, m.index)
+    if r is SymTableError: return DaemonError(message: f'${m.path}: ${r.message}')
+  let sweeps = 0
+  while table.staleModules().length() > 0:
+    if sweeps > placed.length():
+      return DaemonError(message: "the modules' arenas do not settle (an import cycle)")
+    for id in table.staleModules():
+      m = placed.get(id) ?: return DaemonError(message: f'no module ${id}')
+      r = indexModuleHeaders(mut table, mut names, mut types, id, m.index)
+      if r is SymTableError: return DaemonError(message: f'${m.path}: ${r.message}')
+    now sweeps = sweeps.add(1, saturate)
+  DaemonWorkspace(modules: placed, table: table, names: names, types: types)
+
+// ---- Per-declaration header digests ----
+
+// Each declaration of `h` by name: its kind and the digest of its header
+// entry (file_header.lsc's canonical bytes).
+fn ddDeclDigests(h: FileHeader) -> Map<str, (str, str)>:
+  mut out = Map<str, (str, str)>()
+  for f in h.functions:
+    mut b = Bytes.withCapacity(128)
+    fhPutFnSig(mut b, f)
+    ddPutDigest(mut out, f.name, f.kind, b)
+  for s in h.structs:
+    mut b = Bytes.withCapacity(128)
+    fhPutStruct(mut b, s)
+    ddPutDigest(mut out, s.name, if s.is_error: "error" else: "struct", b)
+  for i in h.interfaces:
+    mut b = Bytes.withCapacity(128)
+    fhPutInterface(mut b, i)
+    ddPutDigest(mut out, i.name, if i.is_error: "error_interface" else: "interface", b)
+  for a in h.aliases:
+    mut b = Bytes.withCapacity(64)
+    fhPutAlias(mut b, a)
+    ddPutDigest(mut out, a.name, a.kind, b)
+  for c in h.consts:
+    mut b = Bytes.withCapacity(64)
+    fhPutConst(mut b, c)
+    ddPutDigest(mut out, c.name, "const", b)
+  for svc in h.services:
+    mut b = Bytes.withCapacity(128)
+    fhPutService(mut b, svc, true)
+    ddPutDigest(mut out, svc.name, "service", b)
+  for sc in h.scopes:
+    mut b = Bytes.withCapacity(32)
+    fhPutScope(mut b, sc)
+    ddPutDigest(mut out, sc.name, "scope", b)
+  for u in h.units:
+    mut b = Bytes.withCapacity(32)
+    fhPutUnit(mut b, u)
+    ddPutDigest(mut out, u.name, "unit", b)
+  out
+
+// A name declared twice keeps both digests, joined.
+fn ddPutDigest(mut out: Map<str, (str, str)>, name: str, kind: str, bytes: Bytes):
+  digest = hash.sha256(bytes).finish().hex()
+  if prev := out.get(name):
+    (prev_kind, prev_digest) = prev
+    now out[name] = (prev_kind, prev_digest + "+" + digest)
+  else:
+    now out[name] = (kind, digest)
+
+// Whether declarations of kind `kind` are used through values that need not
+// name them, so a change to one reaches files that never mention it.
+fn ddShapeKind(kind: str) -> bool:
+  [
+    "struct"
+    "error"
+    "interface"
+    "error_interface"
+    "enum"
+    "service"
+    "scope"
+    "unit"
+    "method"
+  ].contains(kind)
+
+// `S.m`'s method name `m`, or "".
+fn ddShortName(name: str) -> str:
+  dot = name.indexOf(".") ?: return ""
+  name.slice(dot.add(1, saturate), name.length()) ?: ""
+
+// ---- The bodies the `.lsci` carries ----
+
+// The functions of `m` whose bodies its `.lsci` carries: every exported
+// generic, `@inline`, block-taking or `Seq` function, and every such
+// function a carried body names, by its name, by its method name (`m` of
+// `S.m`) or, for a constructor call `S(..)`, as `S.new`: the walk of
+// `computeModuleLsciDigests`. A body's names are every name it holds, so
+// this is the `.lsci`'s set of template and inline entries, or more.
+fn daemonLsciCarried(m: DaemonModule) -> Map<str, bool>:
+  mut sigs = Map<str, FileHeaderFnSig>()
+  for f in m.index.functions:
+    now sigs[f.name] = f
+  for svc in m.index.services:
+    for meth in svc.methods:
+      now sigs[meth.name] = meth
+  mut by_short = Map<str, List<str>>()
+  for name in sigs.keys().sorted():
+    sig = sigs.get(name) ?: continue
+    if not lsciHasBodyEntry(sig): continue
+    short = ddShortName(name)
+    if short == "": continue
+    mut list = by_short.get(short) ?: []
+    now list.push(name)
+    now by_short[short] = list
+  mut body_names = Map<str, List<str>>()
+  for f in m.files:
+    for name in f.facts.body_names.keys():
+      mut list = body_names.get(name) ?: []
+      for n in f.facts.body_names.get(name) ?: []:
+        now list.push(n)
+      now body_names[name] = list
+  mut carried = Map<str, bool>()
+  mut queue: List<str> = []
+  for name in sigs.keys().sorted():
+    sig = sigs.get(name) ?: continue
+    if fhIsExportedVisibility(sig.visibility) and lsciHasBodyEntry(sig):
+      now carried[name] = true
+      now queue.push(name)
+  let qi = 0
+  while qi < queue.length():
+    name = queue.get(qi) ?: ""
+    now qi = qi.add(1, saturate)
+    for n in body_names.get(name) ?: []:
+      mut reached: List<str> = []
+      for target in [n, n + ".new"]:
+        if sig := sigs.get(target):
+          if lsciHasBodyEntry(sig): now reached.push(target)
+      for full in by_short.get(n) ?: []:
+        now reached.push(full)
+      for r in reached:
+        if not carried.has(r):
+          now carried[r] = true
+          now queue.push(r)
+  carried
+
+// ---- One module's edits ----
+
+// `h`'s imports as one text: each path, alias and names.
+fn ddImportsText(h: FileHeader) -> str:
+  [for i in h.imports: i.path + " as " + i.alias + " {" + i.names.join(",") + "}"].join("\n")
+
+// What one module's edits did, before it is merged into the plan.
+struct DdModuleOutcome:
+  module: int
+  path: str
+  dirty_files: List<str>
+  changed: List<str>
+  closure: List<str>
+  fallback: bool
+  // A fast path: body only, private or exported.
+  path_kind: str
+  detail: str
+  updated: DaemonModule
+  // Whether an edited file's import list changed: the module's arena is
+  // built again even when its header digest, which leaves imports out, is
+  // the same, so its `deps` follow its imports.
+  imports_changed: bool = false
+
+fn ddFileIndex(m: DaemonModule, path: str) -> int | null:
+  for i, f in m.files.enumerate():
+    if f.path == path: return i
+  null
+
+// The declarations of `files` that `seeds` reach: each seed, and each
+// declaration whose edges (its non-body names and, for a generic,
+// `@inline`, block-taking or `Seq` function, its body's names) hold a
+// name already reached, or a reached method's name `m`, until none is
+// added. Sorted.
+fn ddClosure(files: List<DaemonFile>, seeds: List<str>) -> List<str>:
+  // The names that can join: the declarations (and methods' names `m`).
+  // Other names (`int`, a parameter's) never do.
+  mut wanted = Map<str, bool>()
+  for f in files:
+    for d in f.header.decls:
+      now wanted[d.name] = true
+    for facet in [f.facts.decl_edges, f.facts.body_names]:
+      for decl in facet.keys():
+        now wanted[decl] = true
+  for name in seeds:
+    now wanted[name] = true
+  for name in wanted.keys():
+    short = ddShortName(name)
+    if short != "": now wanted[short] = true
+  // By such a name: the declarations whose edges hold it.
+  mut users = Map<str, List<str>>()
+  for f in files:
+    for facet in [f.facts.decl_edges, f.facts.body_names]:
+      for decl in facet.keys():
+        for n in facet.get(decl) ?: []:
+          if not wanted.has(n): continue
+          mut list = users.get(n) ?: []
+          now list.push(decl)
+          now users[n] = list
+  mut closure = Map<str, bool>()
+  mut queue = seeds.sorted()
+  let qi = 0
+  while qi < queue.length():
+    name = queue.get(qi) ?: ""
+    now qi = qi.add(1, saturate)
+    if closure.has(name): continue
+    now closure[name] = true
+    short = ddShortName(name)
+    for decl in users.get(name) ?: []:
+      if not closure.has(decl): now queue.push(decl)
+    if short != "":
+      for decl in users.get(short) ?: []:
+        if not closure.has(decl): now queue.push(decl)
+  closure.keys().sorted()
+
+// The plan of module `m` given its edited files `edited` (already parsed).
+fn ddPlanModule(m: DaemonModule, edited: List<DaemonFile>) -> DdModuleOutcome:
+  mut files = m.files
+  mut edited_paths: List<str> = []
+  mut changed = Map<str, bool>()
+  mut kinds = Map<str, str>()
+  let headers_same = true
+  let imports_changed = false
+  mut body_changed: List<str> = []
+  let exported_imports = ""
+  for nf in edited:
+    now edited_paths.push(nf.path)
+    i = ddFileIndex(m, nf.path) ?: continue
+    old = m.files.get(i) ?: continue
+    if old.header.header_digest != nf.header.header_digest: now headers_same = false
+    before = ddDeclDigests(old.header)
+    after = ddDeclDigests(nf.header)
+    for name in before.keys():
+      (kind, digest) = before.get(name) ?: ("", "")
+      now kinds[name] = kind
+      if after_entry := after.get(name):
+        (_, after_digest) = after_entry
+        if after_digest != digest: now changed[name] = true
+      else:
+        now changed[name] = true
+    for name in after.keys():
+      (kind, _) = after.get(name) ?: ("", "")
+      now kinds[name] = kind
+      if not before.has(name): now changed[name] = true
+    // A file's imports are no part of its header digest, but they decide
+    // what its signatures' `mod.Name` and `Name` resolve to: a changed
+    // import list changes every declaration of the file, and one with an
+    // exported declaration changes what its importers see.
+    if ddImportsText(old.header) != ddImportsText(nf.header):
+      now headers_same = false
+      now imports_changed = true
+      for d in nf.header.decls:
+        if fhIsExportedVisibility(d.visibility) and exported_imports == "":
+          now exported_imports = nf.path
+        now changed[d.name] = true
+        now kinds[d.name] = d.kind
+    for name in nf.facts.body_digests.keys():
+      if (old.facts.body_digests.get(name) ?: "") != (nf.facts.body_digests.get(name) ?: ""):
+        now body_changed.push(name)
+    if i >= 0 and i < files.length(): now files[i] = nf
+  index = buildModuleHeaderIndex([for f in files: f.header])
+  lsci = computeLsciSigDigest(index)
+  updated = DaemonModule(...m, files: files, index: index, lsci_digest: lsci)
+  // The bodies the `.lsci` carries, before the edits and after, and the
+  // module's merged signatures.
+  carried_before = daemonLsciCarried(m)
+  carried_after = daemonLsciCarried(updated)
+  mut sigs = Map<str, FileHeaderFnSig>()
+  for f in index.functions:
+    now sigs[f.name] = f
+  for svc in index.services:
+    for meth in svc.methods:
+      now sigs[meth.name] = meth
+  // A changed body the `.lsci` carries reaches the importers; a changed
+  // private generic, `@inline`, block-taking or `Seq` body it does not
+  // carry is a private change; any other body edit is body-only.
+  let carried_body = ""
+  mut private_bodies: List<str> = []
+  for name in body_changed:
+    if carried_before.has(name) or carried_after.has(name):
+      (if carried_body == "": now carried_body = name)
+      continue
+    sig = sigs.get(name) ?: continue
+    if not lsciHasBodyEntry(sig): continue
+    now private_bodies.push(name)
+    now changed[name] = true
+    now kinds[name] = sig.kind
+  base = DdModuleOutcome(
+    module: m.id
+    path: m.path
+    dirty_files: edited_paths.sorted()
+    changed: changed.keys().sorted()
+    closure: []
+    fallback: false
+    path_kind: daemonPathBodyOnly()
+    detail: ""
+    updated: updated
+    imports_changed: imports_changed
+  )
+  if headers_same and carried_body == "" and private_bodies.length() == 0: return base
+  all_files = [for f in files: f.path]
+  if lsci != m.lsci_digest or carried_body != "" or exported_imports != "":
+    let detail = "the exported .lsci signature digest changed"
+    if carried_body != "":
+      now detail = f'the body of `${carried_body}`, which the .lsci carries, changed'
+    if exported_imports != "":
+      now detail = f'the imports of ${exported_imports}, which declares exported names, changed'
+    return DdModuleOutcome(
+      ...base
+      dirty_files: all_files
+      path_kind: daemonPathExportedSig()
+      detail: detail
+    )
+  // The private path: grow the changed declarations along the
+  // declarations' non-body edges and the bodies of generic, `@inline`,
+  // block-taking and `Seq` functions.
+  mut by_name_kind = Map<str, str>()
+  mut exported = Map<str, bool>()
+  for d in index.decls:
+    now by_name_kind[d.name] = d.kind
+    if fhIsExportedVisibility(d.visibility): now exported[d.name] = true
+  for name in sigs.keys():
+    sig = sigs.get(name) ?: continue
+    if fhIsExportedVisibility(sig.visibility): now exported[name] = true
+  for name in kinds.keys():
+    if not by_name_kind.has(name): now by_name_kind[name] = kinds.get(name) ?: ""
+  closure_names = ddClosure(files, changed.keys().sorted())
+  // A closure that holds an exported declaration, or a function whose body
+  // the `.lsci` carries, reaches what importers see.
+  let surface = ""
+  for name in closure_names:
+    if surface != "": break
+    if exported.has(name) or carried_before.has(name) or carried_after.has(name): now surface = name
+  if surface != "":
+    first = (changed.keys().sorted().get(0)) ?: surface
+    return DdModuleOutcome(
+      ...base
+      dirty_files: all_files
+      closure: closure_names
+      path_kind: daemonPathExportedSig()
+      detail: f'`${first}` reaches `${surface}`, which the .lsci spells or carries'
+    )
+  let shape = ""
+  for name in closure_names:
+    if shape == "" and ddShapeKind(by_name_kind.get(name) ?: ""): now shape = name
+  if shape != "":
+    return DdModuleOutcome(
+      ...base
+      dirty_files: all_files
+      closure: closure_names
+      fallback: true
+      path_kind: daemonPathPrivateSig()
+      detail: f'`${shape}` (${by_name_kind.get(shape) ?: ""}) changed shape: the whole directory'
+    )
+  mut dirty = Map<str, bool>()
+  for p in edited_paths:
+    now dirty[p] = true
+  for f in files:
+    if dirty.has(f.path): continue
+    for name in closure_names:
+      short = ddShortName(name)
+      if f.facts.mentions.has(name) or (short != "" and f.facts.mentions.has(short)):
+        now dirty[f.path] = true
+        break
+  DdModuleOutcome(
+    ...base
+    dirty_files: dirty.keys().sorted()
+    closure: closure_names
+    path_kind: daemonPathPrivateSig()
+    detail: f'${closure_names.length()} declarations reach ${dirty.length()} of ${files.length()} files'
+  )
+
+// ---- The plan ----
+
+fn ddSlowPlan(ws: DaemonWorkspace, reason: str, detail: str) -> DaemonPlan:
+  mut files: List<str> = []
+  mut modules: List<str> = []
+  for m in ws.modules:
+    now modules.push(m.path)
+    for f in m.files:
+      now files.push(f.path)
+  DaemonPlan(
+    path: daemonPathSlow()
+    slow_path_reason: reason
+    dirty_files: files.sorted()
+    dirty_modules: modules.sorted()
+    files_rechecked: files.length()
+    modules_rechecked: modules.length()
+    changed_decls: []
+    closure_decls: []
+    whole_dir_fallback: false
+    reindexed_modules: []
+    detail: detail
+  )
+
+fn ddModuleAt(ws: DaemonWorkspace, path: str) -> int | null:
+  for i, m in ws.modules.enumerate():
+    if m.path == path: return i
+  null
+
+// The rank of a fast path: the dearest wins a batch.
+fn ddRank(path: str) -> int:
+  if path == daemonPathExportedSig(): return 3
+  if path == daemonPathPrivateSig(): return 2
+  1
+
+fn ddBaseName(path: str) -> str:
+  parts = path.split("/")
+  parts.get(parts.length().sub(1, saturate)) ?: path
+
+// Classifies `edits` against `ws`, plans what to check again and, on a fast
+// path, brings `ws` up to the edits (see the file's head). The last edit of
+// a file in a batch wins.
+fn daemonPlanEdits(
+  mut ws: DaemonWorkspace
+  edits: List<DaemonEdit>
+  limits: DaemonLimits = DaemonLimits()
+) -> DaemonPlan | DaemonError:
+  // The last edit of each file, in file order.
+  mut last = Map<str, DaemonEdit>()
+  for e in edits:
+    now last[e.module + "\n" + e.file_path] = e
+  keys = last.keys().sorted()
+  for key in keys:
+    e = last.get(key) ?: continue
+    if ddBaseName(e.file_path) == "package.lsc":
+      return ddSlowPlan(ws, daemonSlowPackageFile(), e.file_path)
+  for key in keys:
+    e = last.get(key) ?: continue
+    mi = ddModuleAt(ws, e.module) ?: return ddSlowPlan(ws, daemonSlowNewOrDeleted(), e.module)
+    m = ws.modules.get(mi) ?: return ddSlowPlan(ws, daemonSlowNewOrDeleted(), e.module)
+    if e.deleted or ddFileIndex(m, e.file_path) is null:
+      return ddSlowPlan(ws, daemonSlowNewOrDeleted(), e.file_path)
+  if keys.length() > limits.max_changed_files:
+    return ddSlowPlan(
+      ws
+      daemonSlowTooMany()
+      f'${keys.length()} files, over ${limits.max_changed_files}'
+    )
+  // Parse every edited file before changing anything.
+  mut by_module = Map<int, List<DaemonFile>>()
+  for key in keys:
+    e = last.get(key) ?: continue
+    parsed = daemonFileOf(e.file_path, e.new_source)
+    if parsed is DaemonError: return ddSlowPlan(ws, daemonSlowSyntaxError(), parsed.message)
+    mi = ddModuleAt(ws, e.module) ?: continue
+    mut list = by_module.get(mi) ?: []
+    now list.push(parsed)
+    now by_module[mi] = list
+  mut outcomes: List<DdModuleOutcome> = []
+  for mi in by_module.keys().sorted():
+    m = ws.modules.get(mi) ?: continue
+    now outcomes.push(ddPlanModule(m, by_module.get(mi) ?: []))
+  // The arenas' texts before the plan, for the shadow's oracle.
+  mut before: List<Map<str, str>> = []
+  if limits.shadow:
+    for m in ws.modules:
+      now before.push(daemonArenaTexts(ws.table, ws.names, ws.types, m.id))
+  // Install: each edited module's files, index and digest; an arena for
+  // each whose headers or imports changed; then each importer's arena
+  // rebuilt.
+  // The table, names and types out of `ws` while they change, so no write
+  // copies them (`ntPlace`); put back below.
+  mut table = ws.table
+  mut names = ws.names
+  mut types = ws.types
+  now ws.table = SymTable.new()
+  now ws.names = NameTable.new()
+  now ws.types = types.scratch()
+  installed = ddInstall(mut ws, mut table, mut names, mut types, outcomes)
+  now ws.table = table
+  now ws.names = names
+  now ws.types = types
+  if not limits.shadow or installed is DaemonError: return installed
+  shadow = daemonShadowDiffs(ws, before, installed, keys)
+  DaemonPlan(
+    ...installed
+    shadow_checked: true
+    shadow_diffs: shadow.lines
+    shadow_differences: shadow.count
+  )
+
+// ---- Importers ----
+
+// What an exported change of module `from_path` reaches in its importer
+// `n` (`ddImporterReach`).
+struct DdReach:
+  dirty_files: List<str>
+  closure: List<str>
+  fallback: bool
+  // A declaration of the closure that is exported or whose body `n`'s
+  // `.lsci` carries, so `n`'s own importers are reached too; or "".
+  surface: str
+
+fn ddImportAlias(i: FileHeaderImport) -> str:
+  if i.alias != "": return i.alias
+  ddBaseName(i.path)
+
+// `n`'s exported declarations, methods included.
+fn ddExportedOf(n: DaemonModule) -> Map<str, bool>:
+  mut out = Map<str, bool>()
+  for d in n.index.decls:
+    if fhIsExportedVisibility(d.visibility): now out[d.name] = true
+  for f in n.index.functions:
+    if fhIsExportedVisibility(f.visibility): now out[f.name] = true
+  for svc in n.index.services:
+    for meth in svc.methods:
+      if fhIsExportedVisibility(meth.visibility): now out[meth.name] = true
+  out
+
+// What an exported change of module `from_path` reaches in its importer
+// `n`: each file of `n` that imports it; the declarations of those files
+// whose edges name the import (its alias, `core` of `core.Name`, or a name
+// it brings in), grown through `n` (`ddClosure`); and each file of `n`
+// that mentions one of those, or every file of `n` when they hold a
+// declaration whose uses need not name it (`ddShapeKind`).
+fn ddImporterReach(n: DaemonModule, from_path: str) -> DdReach:
+  mut dirty = Map<str, bool>()
+  mut seeds = Map<str, bool>()
+  for f in n.files:
+    mut via: List<str> = []
+    for i in f.header.imports:
+      if i.path != from_path: continue
+      now via.push(ddImportAlias(i))
+      for name in i.names:
+        now via.push(name)
+    if via.length() == 0: continue
+    now dirty[f.path] = true
+    for facet in [f.facts.decl_edges, f.facts.body_names]:
+      for decl in facet.keys():
+        edges = facet.get(decl) ?: []
+        for v in via:
+          if edges.contains(v):
+            now seeds[decl] = true
+            break
+  if seeds.length() == 0:
+    return DdReach(dirty_files: dirty.keys().sorted(), closure: [], fallback: false, surface: "")
+  closure = ddClosure(n.files, seeds.keys().sorted())
+  exported = ddExportedOf(n)
+  carried = daemonLsciCarried(n)
+  mut kinds = Map<str, str>()
+  for d in n.index.decls:
+    now kinds[d.name] = d.kind
+  let surface = ""
+  let shape = ""
+  for name in closure:
+    if surface == "" and (exported.has(name) or carried.has(name)): now surface = name
+    if shape == "" and ddShapeKind(kinds.get(name) ?: ""): now shape = name
+  if shape != "":
+    return DdReach(
+      dirty_files: [for f in n.files: f.path]
+      closure: closure
+      fallback: true
+      surface: surface
+    )
+  for f in n.files:
+    if dirty.has(f.path): continue
+    for name in closure:
+      short = ddShortName(name)
+      if f.facts.mentions.has(name) or (short != "" and f.facts.mentions.has(short)):
+        now dirty[f.path] = true
+        break
+  DdReach(dirty_files: dirty.keys().sorted(), closure: closure, fallback: false, surface: surface)
+
+// Installs `outcomes` in `ws` and the table, names and types taken out of
+// it, and gives the plan.
+fn ddInstall(
+  mut ws: DaemonWorkspace
+  mut table: SymTable
+  mut names: NameTable
+  mut types: TypeArena
+  outcomes: List<DdModuleOutcome>
+) -> DaemonPlan | DaemonError:
+  mut reindexed = Map<str, bool>()
+  mut dirty_files = Map<str, bool>()
+  mut dirty_modules = Map<str, bool>()
+  mut changed: List<str> = []
+  mut closure: List<str> = []
+  let path = daemonPathBodyOnly()
+  let fallback = false
+  mut details: List<str> = []
+  mut surface_changed: List<int> = []
+  for o in outcomes:
+    mi = ddModuleAt(ws, o.path) ?: continue
+    if mi >= 0 and mi < ws.modules.length(): now ws.modules[mi] = o.updated
+    if o.detail != "": now details.push(o.path + ": " + o.detail)
+    if ddRank(o.path_kind) > ddRank(path): now path = o.path_kind
+    if o.fallback: now fallback = true
+    for n in o.changed:
+      now changed.push(n)
+    for n in o.closure:
+      now closure.push(n)
+    for f in o.dirty_files:
+      now dirty_files[f] = true
+    now dirty_modules[o.path] = true
+    if o.path_kind == daemonPathBodyOnly(): continue
+    if o.path_kind == daemonPathExportedSig(): now surface_changed.push(o.module)
+    // The header digest leaves imports out: an import list edit rebuilds
+    // the arena too, so its `deps` (and `importersOf`) follow the imports.
+    let replaced_now = false
+    stale_digest = o.updated.index.digest != ((table.arena(o.module)?.header_digest) ?: "")
+    if stale_digest or o.imports_changed:
+      built = buildModuleSymArena(table, mut names, mut types, o.module, o.updated.index)
+      if built is SymTableError: return DaemonError(message: f'${o.path}: ${built.message}')
+      (arena, _) = built
+      replaced = now table.replaceModule(o.module, arena)
+      if replaced is SymTableError: return DaemonError(message: f'${o.path}: ${replaced.message}')
+      now reindexed[o.path] = true
+      now replaced_now = true
+    if not replaced_now: continue
+    // Each importer's words name this module's local ids, which the new
+    // arena may have moved: rebuild its arena from its unchanged headers.
+    for imp in table.importersOf(o.module):
+      im = ws.modules.get(imp) ?: continue
+      rebuilt = buildModuleSymArena(table, mut names, mut types, imp, im.index)
+      if rebuilt is SymTableError: return DaemonError(message: f'${im.path}: ${rebuilt.message}')
+      (iarena, _) = rebuilt
+      refreshed = now table.refreshModule(imp, iarena)
+      if refreshed is SymTableError:
+        return DaemonError(message: f'${im.path}: ${refreshed.message}')
+      now reindexed[im.path] = true
+  // An exported change reaches each importer (`ddImporterReach`), and
+  // through an importer whose own exported surface it reaches, that
+  // importer's importers, and so on.
+  mut reached = Map<int, bool>()
+  for id in surface_changed:
+    now reached[id] = true
+  let qi = 0
+  while qi < surface_changed.length():
+    id = surface_changed.get(qi) ?: -1
+    now qi = qi.add(1, saturate)
+    m = ws.modules.get(id) ?: continue
+    for imp in table.importersOf(id):
+      im = ws.modules.get(imp) ?: continue
+      r = ddImporterReach(im, m.path)
+      for f in r.dirty_files:
+        now dirty_files[f] = true
+      if r.dirty_files.length() > 0: now dirty_modules[im.path] = true
+      for n in r.closure:
+        now closure.push(im.path + ":" + n)
+      if r.fallback: now fallback = true
+      if r.surface != "" and not reached.has(imp):
+        now reached[imp] = true
+        now surface_changed.push(imp)
+        now details.push(
+          f'${im.path}: `${r.surface}` names ${m.path}, so its importers are reached'
+        )
+  stale = table.staleModules()
+  if stale.length() > 0:
+    return DaemonError(message: f'${stale.length()} stale arenas after the plan')
+  files_list = dirty_files.keys().sorted()
+  modules_list = dirty_modules.keys().sorted()
+  DaemonPlan(
+    path: path
+    slow_path_reason: ""
+    dirty_files: files_list
+    dirty_modules: modules_list
+    files_rechecked: files_list.length()
+    modules_rechecked: modules_list.length()
+    changed_decls: changed.sorted()
+    closure_decls: closure.sorted()
+    whole_dir_fallback: fallback
+    reindexed_modules: reindexed.keys().sorted()
+    detail: details.join("; ")
+  )
+
+// ---- Shadow parity ----
+
+fn ddTy(types: TypeArena, names: NameTable, table: SymTable, module: int, r: TypeRef) -> str:
+  typeRefDebug(types, names, table, module, r)
+
+fn ddNameText(names: NameTable, r: NameRef) -> str:
+  names.resolve(r) ?: f'<name ${r.id}>'
+
+fn ddNamesText(names: NameTable, refs: List<NameRef>) -> str:
+  [for r in refs: ddNameText(names, r)].join(",")
+
+// `module`'s arena by symbol name: each symbol's kind, visibility, name and
+// what it resolves to, every type spelled by `typeRefDebug`, so two arenas
+// built apart compare by text. A name declared twice keeps its first
+// symbol, as the arena's index does. An absent arena gives no symbols.
+fn daemonArenaTexts(
+  table: SymTable
+  names: NameTable
+  types: TypeArena
+  module: int
+) -> Map<str, str>:
+  mut out = Map<str, str>()
+  a = table.arena(module) ?: return out
+  let local = 1
+  while local < a.syms.length():
+    e = a.entry(local) ?: break
+    name = ddNameText(names, e.name)
+    let vis = ""
+    if e.visibility == 2: now vis = "pub "
+    if e.visibility == 1: now vis = "pub(package) "
+    let body = f'kind ${e.kind}'
+    if f := a.fnOf(local):
+      owner = if f.owner > 0: ddNameText(names, (a.entry(f.owner)?.name) ?: nameNone()) else: ""
+      params = [
+        for i, p in f.params.enumerate(): (
+          ddNameText(names, f.param_names.get(i) ?: nameNone())
+          + ": "
+          + ddTy(types, names, table, module, p)
+        )
+      ]
+      now body = f'fn owner ${owner} kind ${f.method_kind} <${ddNamesText(names, f.type_params)}> (${params.join(", ")}) -> ${ddTy(types, names, table, module, f.ret)} errors ${ddTy(types, names, table, module, f.errors)} sig ${ddTy(types, names, table, module, f.sig)} waits ${f.waits} inline ${f.is_inline} generic ${f.is_generic} caps ${ddNamesText(names, f.capabilities)}'
+    elif t := a.typeOf(local):
+      now body = f'type ${e.kind} error ${t.is_error} <${ddNamesText(names, t.type_params)}> implements ${[for r in t.implements: ddTy(types, names, table, module, r)].join(",")}'
+    elif en := a.enumOf(local):
+      now body = f'enum ${ddNamesText(names, en.cases)} = ${ddTy(types, names, table, module, en.target)}'
+    elif al := a.aliasOf(local):
+      now body = f'alias = ${ddTy(types, names, table, module, al.target)}'
+    elif c := a.constOf(local):
+      // ddViewText treats name-like words as dependencies. Encode the tag
+      // numerically: neither a string's contents nor the word `string` is
+      // a reference to a declaration with that name.
+      tag = if c.literal_kind == "int": 1 elif c.literal_kind == "string": 2 else: 0
+      now body = f'const ${ddTy(types, names, table, module, c.ty)} literal ${c.is_literal} ${tag} ${c.literal_int}'
+    elif a.serviceOf(local) is ServiceSym:
+      now body = "service"
+    elif sc := a.scopeOf(local):
+      now body = f'scope class ${ddNameText(names, sc.scope_class)}'
+    elif u := a.unitOf(local):
+      now body = f'unit derived ${u.derived}'
+    fields = [
+      for fs in a.fieldsOf(
+        local
+      ): f'${ddNameText(names, fs.name)}: ${ddTy(types, names, table, module, fs.ty)} mut ${fs.is_mut} default ${fs.has_default}'
+    ]
+    if fields.length() > 0: now body = body + " fields " + fields.join(", ")
+    if not out.has(name): now out[name] = vis + body
+    now local = local.add(1, saturate)
+  out
+
+// The paths of the modules `module`'s arena depends on, sorted.
+fn ddDepsText(table: SymTable, names: NameTable, module: int) -> str:
+  a = table.arena(module) ?: return "<no arena>"
+  mut out: List<str> = []
+  for dep in a.deps:
+    id = dep.shiftRight(32).bitAnd(trMaxModuleId())
+    now out.push(ddNameText(names, table.pathOf(id) ?: nameNone()))
+  out.sorted().join(",")
+
+fn ddImportersText(table: SymTable, names: NameTable, module: int) -> str:
+  [
+    for id in table.importersOf(module): ddNameText(names, table.pathOf(id) ?: nameNone())
+  ].sorted().join(",")
+
+// Each identifier of `text`.
+fn ddTokens(text: str) -> List<str>:
+  let t = text
+  for sep in ["(", ")", "<", ">", "[", "]", ",", ":", "|", "=", "?", ".", "-", "{", "}"]:
+    now t = t.replace(sep, " ")
+  mut out: List<str> = []
+  for w in t.split(" "):
+    if w != "": now out.push(w)
+  out
+
+// What importers of a module see, from its arena's texts: each exported
+// symbol's text and, transitively, the text of each of the module's own
+// symbols those texts name.
+fn ddViewText(texts: Map<str, str>) -> str:
+  mut seen = Map<str, bool>()
+  mut queue: List<str> = []
+  for name in texts.keys().sorted():
+    if (texts.get(name) ?: "").startsWith("pub"):
+      now seen[name] = true
+      now queue.push(name)
+  let qi = 0
+  while qi < queue.length():
+    name = queue.get(qi) ?: ""
+    now qi = qi.add(1, saturate)
+    for w in ddTokens(texts.get(name) ?: ""):
+      if texts.has(w) and not seen.has(w):
+        now seen[w] = true
+        now queue.push(w)
+  [for name in seen.keys().sorted(): name + " " + (texts.get(name) ?: "")].join("\n")
+
+// What the shadow parity check found: a line per difference, except that
+// a module's symbol mismatches past the fifth share one line that counts
+// them, and the count of every difference.
+struct DaemonShadow:
+  lines: List<str>
+  count: int
+
+// The shadow parity check of `plan`, which brought `ws` up to the edits of
+// `edited` (`module + "\n" + file path` keys), against `before`, the
+// arenas' texts before it (see the file's head).
+fn daemonShadowDiffs(
+  ws: DaemonWorkspace
+  before: List<Map<str, str>>
+  plan: DaemonPlan
+  edited: List<str>
+) -> DaemonShadow:
+  mut diffs: List<str> = []
+  // Symbol mismatches past the fifth of a module: counted, not shown.
+  let hidden = 0
+  let counting_lines = 0
+  cold_r = daemonWorkspaceOf([for m in ws.modules: DaemonModule(...m, id: -1)], ws.types.scratch())
+  if cold_r is DaemonError:
+    return DaemonShadow(lines: [f'the cold rebuild failed: ${cold_r.message}'], count: 1)
+  cold = cold_r
+  // The cold arena's types merged into a copy of the warm one
+  // (`trMergeScratch`, as a parallel check's workers merge theirs): the
+  // warm arena, which only grows, must hold every type the cold one
+  // interned, so the merge adds none.
+  mut probe_types = ws.types
+  mut probe_names = ws.names
+  merged = trMergeScratch(mut probe_types, mut probe_names, [(cold.types, cold.names)])
+  if merged is TypeRefError:
+    now diffs.push(f'the cold types do not merge into the warm arena: ${merged.message}')
+  else:
+    added = (merged.get(0)?.added) ?: 0
+    if added > 0: now diffs.push(f'the warm arena lacks ${added} type nodes the cold one holds')
+  mut after: List<Map<str, str>> = []
+  for i, m in ws.modules.enumerate():
+    cm = (
+      cold.modules.get(i)
+      ?: return DaemonShadow(lines: [f'the cold rebuild has no module ${m.path}'], count: 1)
+    )
+    warm_t = daemonArenaTexts(ws.table, ws.names, ws.types, m.id)
+    cold_t = daemonArenaTexts(cold.table, cold.names, cold.types, cm.id)
+    // At most five symbol mismatches of a module are shown, so one bad plan
+    // cannot flood the server's `daemon.log`; one more line counts the
+    // rest, and the count holds them all.
+    let symbols = 0
+    for name in cold_t.keys().sorted():
+      w = warm_t.get(name) ?: "<absent>"
+      c = cold_t.get(name) ?: ""
+      if w != c:
+        if symbols < 5: now diffs.push(f'${m.path}: `${name}` is `${w}` warm, `${c}` cold')
+        now symbols = symbols.add(1, saturate)
+    for name in warm_t.keys().sorted():
+      if not cold_t.has(name):
+        if symbols < 5: now diffs.push(f'${m.path}: `${name}` is in the warm arena only')
+        now symbols = symbols.add(1, saturate)
+    if symbols > 5:
+      more = symbols.sub(5, saturate)
+      now diffs.push(f'${m.path}: ${more} more symbol differences not shown')
+      now hidden = hidden.add(more, saturate)
+      now counting_lines = counting_lines.add(1, saturate)
+    warm_digest = (ws.table.arena(m.id)?.header_digest) ?: ""
+    if warm_digest != m.index.digest:
+      now diffs.push(f'${m.path}: the arena was built from another index')
+    wd = ddDepsText(ws.table, ws.names, m.id)
+    cd = ddDepsText(cold.table, cold.names, cm.id)
+    if wd != cd: now diffs.push(f'${m.path}: deps `${wd}` warm, `${cd}` cold')
+    wi = ddImportersText(ws.table, ws.names, m.id)
+    ci = ddImportersText(cold.table, cold.names, cm.id)
+    if wi != ci: now diffs.push(f'${m.path}: importers `${wi}` warm, `${ci}` cold')
+    now after.push(cold_t)
+  if ws.table.staleModules().length() > 0: now diffs.push("a stale arena after the plan")
+  // The oracle: the files that must be dirty, each with why.
+  mut need = Map<str, str>()
+  for key in edited:
+    parts = key.split("\n")
+    p = parts.get(1) ?: ""
+    if p != "": now need[p] = "it was edited"
+  for i, m in ws.modules.enumerate():
+    b = before.get(i) ?: Map<str, str>()
+    a = after.get(i) ?: Map<str, str>()
+    mut moved: List<str> = []
+    for name in a.keys():
+      if (b.get(name) ?: "<absent>") != (a.get(name) ?: ""): now moved.push(name)
+    for name in b.keys():
+      if not a.has(name): now moved.push(name)
+    if moved.length() == 0: continue
+    for f in m.files:
+      if need.has(f.path): continue
+      for name in moved.sorted():
+        short = ddShortName(name)
+        if f.facts.mentions.has(name) or (short != "" and f.facts.mentions.has(short)):
+          now need[f.path] = f'it mentions `${name}`, whose resolved symbol changed'
+          break
+    if ddViewText(b) == ddViewText(a): continue
+    for other in ws.modules:
+      if other.path == m.path: continue
+      for f in other.files:
+        if need.has(f.path): continue
+        for imp in f.header.imports:
+          if imp.path == m.path:
+            now need[f.path] = f'it imports ${m.path}, whose exported view changed'
+            break
+  mut dirty = Map<str, bool>()
+  for f in plan.dirty_files:
+    now dirty[f] = true
+  for f in need.keys().sorted():
+    if not dirty.has(f): now diffs.push(f'the oracle wants ${f} dirty: ${need.get(f) ?: ""}')
+  DaemonShadow(
+    lines: diffs
+    count: diffs.length().sub(counting_lines, saturate).add(hidden, saturate)
+  )

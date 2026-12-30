@@ -1,0 +1,1262 @@
+// 2CNVAS Phase 0 B1: declared-only `waits` enforcement and resolution
+// (`LSC_WAITS_DECLARED_ONLY=off|verify|on`, default `off`).
+//
+// - `off`: legacy behavior (whole-program `waitingFunctions` / `stopWaitingOf`
+//   / `ifaceWaitsOf` fixed points). A small lazy cost: `declaredCheckerWaits`
+//   is built at most twice per check: on the Typer at the first `<=` of a
+//   `Task`-returning call (`calleeDeclaredWaits`), and in `decideWaits` at the
+//   first `<=` of a call legacy inference finds non-waiting.
+// - `on`: derives checker waits, `StopWaiting`, and `IfaceWaits` directly
+//   from declared `waits` annotations (`fnWaits(node.value)`) plus strictly
+//   local per-function checks — bypassing the whole-program fixed-point walks.
+// - `verify`: runs BOTH legacy whole-program inference and declared-only
+//   resolution + local enforcement, failing closed on any discrepancy where
+//   legacy says a function/closure/generator waits and declared-only misses it
+//   across checker waits, stops, lowering's `Waiting` set, and interface
+//   sets (`IfaceWaits`) in builds that verify module interfaces. Intentionally
+//   over-declared `waits` on a non-waiting function is allowed.
+
+// Whether `name` is exempt from local `waits` enforcement: the entry point
+// `main` (and `main$program` from `programMain()`, which test builds rename a
+// folder's own `main` to in `test_blocks.lsc`), plus compiler-synthetic
+// functions (`fcaSyntheticName` from fix_contracts.lsc: built-in hidden
+// modules, `it` test cases, computed consts, default-arg helpers, and spread
+// builders).
+fn declaredWaitsExempt(name: str) -> bool:
+  name == "main" or name == programMain() or fcaSyntheticName(name)
+
+// Whether a callee name should be enforced at call sites when it is in the
+// declared/inferred waiting set. Hidden `lsc-builtin::*` functions are exempt
+// from requiring their own caller checks (`declaredWaitsExempt`), but callers
+// of any annotated `lsc-builtin::*` waiting callee must still be enforced.
+fn declaredWaitsTrackedCallee(name: str) -> bool:
+  not declaredWaitsExempt(name) or name.startsWith("lsc-builtin::")
+
+// Whether `node` is a direct checker wait (matching `waitingScanBatch` in
+// typer_sites.lsc: `wait`, `await`, `wait-bind`, `tasks`, `walrus` value==1).
+fn declaredWaitsDirectNode(node: Node) -> bool:
+  k = node.kind
+  if k == "wait" or k == "await" or k == "wait-bind" or k == "tasks": return true
+  k == "walrus" and node.value == 1
+
+// Human-readable name for a direct wait node kind in diagnostics.
+fn declaredWaitsKindText(node: Node) -> str:
+  k = node.kind
+  if k == "wait": return "`<=`"
+  if k == "wait-bind": return "`<=`"
+  if k == "await": return "`await`"
+  if k == "tasks": return "`tasks:`"
+  if k == "walrus" and node.value == 1: return "`<:=`"
+  "`waits`"
+
+// O(F) declared waiting set over `checkedFunctions(program)`: waiting iff
+// `fnWaits(node.value)` (excluding `gpu fn`, which `gpu.lsc` refuses if it
+// declares `waits`) or `program.bodiless_waits`. This covers hidden carried
+// modules (`stream`, `crypto`, `ed25519`, ...) directly from their own `waits`
+// annotations with NO hand-kept name list, NO body walk, and NO fixed-point
+// propagation.
+fn declaredCheckerWaits(program: Program) -> Map<str, bool>:
+  mut waiting = Map<str, bool>()
+  for name in program.bodiless_waits:
+    now waiting[name] = true
+  nodes = program.nodes
+  count = nodes.length()
+  for fid in checkedFunctions(program):
+    if fid < 0 or fid >= count: continue
+    f = nodes[fid]
+    if f.kind != "fn" or fnIsGpu(f.value): continue
+    if fnWaits(f.value): now waiting[f.text] = true
+  // Bodyless interface methods declaring `waits` (signature header only).
+  for iid in program.interfaces:
+    iface = nodes.get(iid) ?: continue
+    for kid in iface.kids:
+      m = nodes.get(kid) ?: continue
+      if m.kind != "fn" or fnIsGpu(m.value): continue
+      if fnWaits(m.value): now waiting[m.text] = true
+  waiting
+
+// Interface-conformance covariance check for `waits`: a concrete method that
+// declares `waits` cannot satisfy an interface method that does NOT declare
+// `waits`. A non-`waits` implementation MAY satisfy a `waits` interface method.
+fn conformsWaitsCheck(
+  src: str
+  tgt: str
+  method: str
+  actual: Sig
+  required: Sig
+  enforce: bool
+) -> str | null:
+  if not enforce: return null
+  if actual.waits and not required.waits:
+    return f'method `${src}.${method}` declares `waits`, which `${tgt}.${method}` does not'
+  null
+
+// Local diagnostic message for a missing `waits` declaration on `fname`.
+fn missingWaitsDiag(line: int, col: int, fname: str, reason: str) -> Diagnostic:
+  helped(
+    line
+    col
+    f'function `${fname}` does not declare `waits`, but ${reason}'
+    f'add `waits` to `${fname}`\'s signature (or run `lsc fix --waits`)'
+  )
+
+// Local per-function enforcement over `checkedFunctions(program)`: every
+// non-`waits` body-bearing function/method/service-method (outside explicit
+// exemptions) must not contain a direct wait or call a `waits` function,
+// method, service method, or interface method (except lazy `Seq` calls).
+fn declaredWaitsCheckBatch(
+  program: Program
+  typer: Typer
+  env: Env
+  declared: Map<str, bool>
+  fids: List<int>
+  splits_mem: bool
+) -> null | Diagnostic:
+  nodes = program.nodes
+  count = nodes.length()
+  mut task_memo = Map<int, bool>()
+  for fid in fids:
+    if fid < 0 or fid >= count: continue
+    f = nodes[fid]
+    if f.kind != "fn" or fnIsGpu(f.value) or fnWaits(f.value): continue
+    if declaredWaitsExempt(f.text): continue
+    if program.set_aside.contains(f.text): continue
+    err = declaredWaitsCheckFnWith(
+      program
+      typer
+      env
+      declared
+      fid
+      f.text
+      splits_mem
+      mut task_memo
+    )
+    if err is Diagnostic: return err
+  null
+
+// An observed dispatch connects full interface/type names, never every method
+// sharing the same short name (an unrelated, unboxed struct is not a source).
+fn serviceInitializerInterfaceEdges(
+  mut calls: List<CallSite>
+  sigs: Map<str, Sig>
+  methods: Map<str, List<str>>
+  iface: str
+  source: str
+):
+  for method in methods.get(iface) ?: []:
+    actual = source + "." + method
+    if not sigs.has(actual): continue
+    now calls.push(
+      CallSite(caller: iface + "." + method, call: CallInstance(name: actual, args: []))
+    )
+
+// A boxed union contributes each member. Use the same cycle-protected walk as
+// implicit calls for tuple parts and derived Key/Order fields, whose methods
+// have no body in function_calls. Parameters dispatch through their own
+// function's bounds, not another function's same-named T.
+fn serviceInitializerInterfaceSource(
+  mut calls: List<CallSite>
+  sigs: Map<str, Sig>
+  methods: Map<str, List<str>>
+  env: Env
+  iface: str
+  source: int
+  bounds: Map<str, List<TypeBound>>
+):
+  mut view = env
+  for member in env.members(source):
+    info = env.info(member.ty)
+    if info.kind == "interface":
+      serviceInitializerInterfaceEdges(mut calls, sigs, methods, iface, info.name)
+      continue
+    for method in methods.get(iface) ?: []:
+      mut seen: List<int> = []
+      mut found: List<CallInstance> = []
+      mut params: List<int> = []
+      reachedMethods(mut view, sigs, member.ty, method, mut seen, mut found, mut params)
+      for actual in found:
+        // A parameter owned by the boxing function is not a parameter of the
+        // interface method. Its concrete table instances are resolved below.
+        let open = false
+        for arg in actual.args:
+          if view.hasParams(arg.ty): now open = true
+        if not open: now calls.push(CallSite(caller: iface + "." + method, call: actual))
+      for param in params:
+        for bound in bounds.get(view.info(param).name) ?: []:
+          if view.kind(bound.ty) != "interface": continue
+          actual = view.info(bound.ty).name + "." + method
+          if sigs.has(actual):
+            now calls.push(
+              CallSite(caller: iface + "." + method, call: CallInstance(name: actual, args: []))
+            )
+
+// No source-level function can share a service field's effect-graph identity.
+// Keep the identity stable across cached checks, independently of node ids.
+fn serviceInitializerFieldName(service_name: str, field: str) -> str:
+  service_name + ".$initializer." + field
+
+// Share nominal implementations AND observed structural dispatch: explicit
+// `as` boxing/reboxing and instantiated interface bounds (including structural
+// Key). Written calls instantiate generic dispatches; table edges start at
+// the interface method, not at the function constructing the table.
+fn observedInterfaceCalls(
+  program: Program
+  types: Map<int, int>
+  sigs: Map<str, Sig>
+  methods: Map<str, List<str>>
+  env: Env
+  written: List<CallSite>
+  dispatches: List<DispatchSite>
+) -> List<CallSite> | Diagnostic:
+  mut calls = written
+  mut view = env
+  for source, interfaces in env.implementations:
+    for iface in interfaces:
+      serviceInitializerInterfaceEdges(mut calls, sigs, methods, iface, source)
+  empty_bounds = Map<str, List<TypeBound>>()
+  mut function_bounds = Map<str, Map<str, List<TypeBound>>>()
+  for fid in checkedFunctions(program):
+    f = program.nodes.get(fid) ?: continue
+    sig = sigs.get(f.text) ?: continue
+    if sig.bounds.length() == 0: continue
+    scope = typeParameters(mut view, sig.type_params, sig.line, sig.col)!
+    bounds = resolveBounds(mut view, sig.bounds, scope)!
+    now function_bounds[f.text] = bounds
+    mut pending = [fid]
+    while pending.length() > 0:
+      at = now pending.pop() ?: continue
+      node = program.nodes.get(at) ?: continue
+      if node.kind == "interface-as":
+        target = types.get(at) ?: -1
+        source = types.get(node.kids.get(0) ?: -1) ?: -1
+        if view.kind(target) == "interface":
+          serviceInitializerInterfaceSource(
+            mut calls
+            sigs
+            methods
+            view
+            view.info(target).name
+            source
+            bounds
+          )
+      for kid in node.kids:
+        now pending.push(kid)
+  // This also covers casts directly inside service field initializers.
+  for at, node in program.nodes.enumerate():
+    if node.kind != "interface-as": continue
+    target = types.get(at) ?: -1
+    source = types.get(node.kids.get(0) ?: -1) ?: -1
+    if view.kind(target) == "interface":
+      serviceInitializerInterfaceSource(
+        mut calls
+        sigs
+        methods
+        view
+        view.info(target).name
+        source
+        empty_bounds
+      )
+  for site in written:
+    sig = sigs.get(site.call.name) ?: continue
+    if sig.bounds.length() == 0: continue
+    mut subst = Map<str, Declared>()
+    for i, name in sig.type_params.enumerate():
+      if arg := site.call.args.get(i): now subst[name] = arg
+    for bid in sig.bounds:
+      bound = view.nodeAt(bid)
+      arg = subst.get(bound.text) ?: continue
+      target = (now view.resolveWith(bound.kids.get(0) ?: -1, subst))!
+      if view.kind(target.ty) != "interface": continue
+      bounds = function_bounds.get(site.caller) ?: empty_bounds
+      serviceInitializerInterfaceSource(
+        mut calls
+        sigs
+        methods
+        view
+        view.info(target.ty).name
+        arg.ty
+        bounds
+      )
+  // Share one closure between table specialization and real invocation:
+  // either kind can expose a generic method that constructs another table.
+  // Tables start at contract.method, not at the boxing function, including
+  // when they resume pending implicit dispatches in a concrete method body.
+  for site in implicitCalls(mut view, sigs, calls, dispatches, table_to_contract: true):
+    now calls.push(site)
+  calls
+
+// The checker and waits migration share the observed boxing/bounds graph.
+// Keep its fallible type/bound resolution visible to both callers.
+fn nonWaitingResolvedWaits(
+  typer: Typer
+  env: Env
+  waiting: Map<str, bool>
+) -> Map<str, bool> | Diagnostic:
+  calls = observedInterfaceCalls(
+    typer.program
+    typer.types
+    typer.sigs
+    typer.methods
+    env
+    typer.function_calls
+    typer.dispatch_sites
+  )!
+  resolvedWaits(waiting, calls)
+
+// Inspect direct effects as well as call-graph effects for a body that cannot
+// wait. Synthetic values and service fields have no waits signature of their
+// own, and declared-only mode deliberately skips the legacy body scan.
+fn nonWaitingBodyReason(
+  typer: Typer
+  env: Env
+  waiting: Map<str, bool>
+  fid: int
+  splits_mem: bool
+  mut task_memo: Map<int, bool>
+) -> (int, int, str):
+  waitsFnEffectReasonMemo(
+    typer.program
+    typer.types
+    typer.case_types
+    typer.all_calls
+    typer.resolved_methods
+    typer.sigs
+    env
+    waiting
+    fid
+    false
+    splits_mem
+    true
+    mut task_memo
+  )
+
+// A service constructor has no `waits` signature and executes in its caller.
+// Enforce the JS constructor's plain-use restriction before native lowering,
+// in every waits mode. Inspect fields only: methods execute separately.
+fn serviceInitializersWaitsCheck(
+  program: Program
+  typer: Typer
+  env: Env
+  waiting: Map<str, bool>
+) -> null | Diagnostic:
+  splits_mem = splitsMemory(program)
+  mut task_memo = Map<int, bool>()
+  for sid in program.services:
+    svc = program.nodes.get(sid) ?: continue
+    for fid in svc.kids:
+      field = program.nodes.get(fid) ?: continue
+      if field.kind != "service-field": continue
+      // Like a function, a service-field stores its executable value last.
+      (
+        line,
+        col,
+        reason,
+      ) = nonWaitingBodyReason(typer, env, waiting, fid, splits_mem, mut task_memo)
+      implicit_waits = waiting.get(serviceInitializerFieldName(svc.text, field.text)) ?: false
+      if reason != "" or implicit_waits:
+        why = if reason != "": reason else: "uses implicit method dispatch that `waits`"
+        return helped(
+          if reason != "": line else: field.line
+          if reason != "": col else: field.col
+          f'field `${svc.text}.${field.text}` cannot wait in a service initializer: ${why}'
+          "initialize the value in a `waits` function and pass it to a service method instead"
+        )
+  null
+
+// A generic equality body has only a type parameter locally. Resolve its
+// observed specializations back to concrete callers before enforcing waits.
+// Waiting callers remain allowed; no purity bound is imposed on Equal.
+fn declaredEqualityWaitsCheck(
+  program: Program
+  typer: Typer
+  env: Env
+  declared: Map<str, bool>
+  fids: List<int>
+) -> null | Diagnostic:
+  mut dispatches: List<DispatchSite> = []
+  for site in typer.dispatch_sites:
+    if site.dispatch.route == equalsRoute(): now dispatches.push(site)
+  mut view = env
+  mut waiting = Map<str, str>()
+  for site in implicitCalls(mut view, typer.sigs, typer.function_calls, dispatches):
+    sig = typer.sigs.get(site.call.name) ?: continue
+    if sig.waits or (declared.get(site.call.name) ?: false):
+      if not waiting.has(site.caller): now waiting[site.caller] = site.call.name
+  for fid in fids:
+    f = program.nodes.get(fid) ?: continue
+    if f.kind != "fn" or fnIsGpu(f.value) or fnWaits(f.value): continue
+    if declaredWaitsExempt(f.text) or program.set_aside.contains(f.text): continue
+    callee = waiting.get(f.text) ?: continue
+    return missingWaitsDiag(
+      f.line
+      f.col
+      f.text
+      f'calls `${callee}`, which `waits`, through implicit equality'
+    )
+  null
+
+// Checks every checked function's declared `waits` signature using up to
+// `stopBatches()` tasks, returning the first diagnostic in `checkedFunctions`
+// order.
+fn declaredWaitsCheckAllInTasks[task](
+  program: Program
+  typer: Typer
+  env: Env
+  declared: Map<str, bool>
+) waits -> null | Diagnostic:
+  fids = checkedFunctions(program)
+  total = fids.length()
+  if total == 0: return null
+  splits_mem = splitsMemory(program)
+  if total <= 64:
+    local_err = declaredWaitsCheckBatch(program, typer, env, declared, fids, splits_mem)
+    if local_err is Diagnostic: return local_err
+    return declaredEqualityWaitsCheck(program, typer, env, declared, fids)
+  let per = 1
+  while per.mul(stopBatches(), saturate) < total:
+    now per = per.add(1, saturate)
+  mut tasks: List<Task<null | Diagnostic>> = []
+  let from = 0
+  while from < total:
+    let to = from.add(per, saturate)
+    if to > total: now to = total
+    batch = fids.slice(from, to) ?: []
+    now tasks.push(task declaredWaitsCheckBatch(program, typer, env, declared, batch, splits_mem))
+    now from = to
+  results <= tasks
+  for res in results:
+    if res is Diagnostic: return res
+  declaredEqualityWaitsCheck(program, typer, env, declared, fids)
+
+// Decodes a resolved method record (`resolved_methods` / `typed.methods`) to
+// its callee name for `Function`, `MutFunction`, `Service`, and `Interface`
+// calls; returns `""` for other variants or an empty record. Uses `indexOf` +
+// `slice` instead of `split("|")` to avoid per-call list allocation on hot
+// typecheck walks.
+fn waitsMethodCalleeName(resolved: str) -> str:
+  if resolved == "": return ""
+  len = resolved.length()
+  let start = 0
+  let is_iface = false
+  if resolved.startsWith("Function|"):
+    now start = 9
+  elif resolved.startsWith("MutFunction|"):
+    now start = 12
+  elif resolved.startsWith("Service|"):
+    now start = 8
+  elif resolved.startsWith("Interface|"):
+    now start = 10
+    now is_iface = true
+  else:
+    return ""
+  if not is_iface:
+    bar = resolved.indexOf("|", from: start) ?: len
+    return resolved.slice(start, bar) ?: ""
+  bar1 = resolved.indexOf("|", from: start) ?: return ""
+  iface = resolved.slice(start, bar1) ?: ""
+  mstart = bar1.add(1, saturate)
+  bar2 = resolved.indexOf("|", from: mstart) ?: len
+  method = resolved.slice(mstart, bar2) ?: ""
+  iface + "." + method
+
+// Whether a resolved method key denotes `Task.cancel()` (`typer_tasks.lsc`
+// records `"TaskCancel"` without a trailing pipe).
+fn waitsIsTaskCancel(resolved: str) -> bool:
+  resolved == "TaskCancel" or resolved.startsWith("TaskCancel|")
+
+// Whether a resolved method key denotes `Seq.collect()` (`typer_values.lsc`
+// records `"SeqCollect"` without a trailing pipe).
+fn waitsIsSeqCollect(resolved: str) -> bool:
+  resolved == "SeqCollect" or resolved.startsWith("SeqCollect|")
+
+// True iff `resolved` is an `Interface|iface|method` call whose declared
+// signature exists in `sigs` and does NOT declare `waits`. In `verify` and `on`
+// modes, `conformsWaitsCheck` and `declaredWaitsCheckBatch` guarantee that no
+// concrete implementation can wait unless the interface method itself declares
+// `waits`, so callers of pure interface methods must not be poisoned by
+// unrelated waiting `*.method` implementations via bare `.method`.
+fn waitsPureInterfaceMethod(resolved: str, sigs: Map<str, Sig>) -> bool:
+  if not resolved.startsWith("Interface|"): return false
+  callee = waitsMethodCalleeName(resolved)
+  if callee == "": return false
+  sig = sigs.get(callee) ?: return false
+  not sig.waits
+
+// Shared concrete `adt` iterator check: returns `T.next` if `node`'s receiver
+// is a concrete `adt` whose `T.next` waits (in `declared`, or in `sigs` when
+// `check_sigs` is true), else `""`.
+fn waitsIterNextCallee(
+  types: Map<int, int>
+  sigs: Map<str, Sig>
+  env: Env
+  declared: Map<str, bool>
+  node: Node
+  check_sigs: bool
+) -> str:
+  recv = node.kids.get(0) ?: -1
+  rty = types.get(recv) ?: -1
+  if rty >= 0 and env.kind(rty) == "adt":
+    next_name = env.info(rty).name + ".next"
+    let next_waits = declared.get(next_name) ?: false
+    if not next_waits and check_sigs:
+      if next_sig := sigs.get(next_name): now next_waits = next_sig.waits
+    if next_waits: return next_name
+  ""
+
+// Equality receivers shared by declared-effect checks and signature migration.
+// A pipe arm uses its remaining subject type, not the original union: an
+// earlier `is` arm can remove the member whose equality would wait.
+fn equalityReceivers(
+  program: Program
+  types: Map<int, int>
+  case_types: Map<int, int>
+  env: Env
+  node: Node
+) -> List<int>:
+  mut pairs: List<(int, int)> = []
+  if node.kind == "binary" and (node.text == "==" or node.text == "!="):
+    now pairs.push(
+      (types.get(node.kids.get(0) ?: -1) ?: -1, types.get(node.kids.get(1) ?: -1) ?: -1)
+    )
+  elif node.kind == "pipe-if" and node.value == 1:
+    subject = types.get(node.kids.get(0) ?: -1) ?: -1
+    for case_id in node.kids:
+      c = program.nodes.get(case_id) ?: continue
+      if c.kind != "case" or c.text != "compare": continue
+      op = (program.names.get(case_id) ?: []).get(0) ?: "=="
+      if op != "==" and op != "!=": continue
+      left = case_types.get(case_id) ?: subject
+      right = types.get(c.kids.get(0) ?: -1) ?: -1
+      now pairs.push((left, right))
+  elif (
+    (node.kind == "method" or node.kind == "optional-method-call")
+    and (node.text == "contains" or node.text == "indexOf")
+    and node.kids.length() == 2
+  ):
+    mut elements: List<int> = []
+    receiver = types.get(node.kids.get(0) ?: -1) ?: -1
+    for member in env.members(receiver):
+      if env.kind(member.ty) == "List": now elements.push(env.part(member.ty, 0).ty)
+    return elements
+  mut receivers: List<int> = []
+  for (left, right) in pairs:
+    // Sentinel tests do not dispatch to the other operand's `equals`.
+    lk = env.kind(left)
+    rk = env.kind(right)
+    if lk == "null" or lk == "End" or rk == "null" or rk == "End": continue
+    if left >= 0: now receivers.push(left)
+    if right >= 0 and right != left: now receivers.push(right)
+  receivers
+
+// A non-Key struct can have its own `equals`. Stop at a compatible pure
+// custom method rather than following fields it does not compare. The shared
+// dispatch walk also handles tuples, collections, generic fields and cycles.
+fn waitsEqualityCallee(
+  program: Program
+  types: Map<int, int>
+  case_types: Map<int, int>
+  sigs: Map<str, Sig>
+  env: Env
+  declared: Map<str, bool>
+  node: Node
+  check_sigs: bool
+) -> str:
+  receivers = equalityReceivers(program, types, case_types, env, node)
+  if receivers.length() == 0: return ""
+  mut view = env
+  mut seen: List<int> = []
+  mut found: List<CallInstance> = []
+  mut params: List<int> = []
+  for receiver in receivers:
+    reachedMethods(
+      mut view
+      sigs
+      receiver
+      "equals"
+      mut seen
+      mut found
+      mut params
+      equality: true
+    )
+  for call in found:
+    if declared.get(call.name) ?: false: return call.name
+    if check_sigs:
+      if sig := sigs.get(call.name):
+        if sig.waits: return call.name
+  ""
+
+// Shared call/method waiting check: returns the waiting callee name if `node`
+// at `id` calls a waiting function, method, service method, or interface
+// method, else `""`. When `iface_from_map` is true, interface methods are
+// checked in `declared`; otherwise they are checked via `sigs[full].waits`.
+fn waitsCallCallee(
+  calls: Map<int, CallInstance>
+  methods: Map<int, str>
+  sigs: Map<str, Sig>
+  declared: Map<str, bool>
+  id: int
+  node: Node
+  iface_from_map: bool
+) -> str:
+  k = node.kind
+  if k == "call":
+    if call := calls.get(id):
+      callee = call.name
+      if (declaredWaitsTrackedCallee(callee) and (declared.get(callee) ?: false)): return callee
+  elif k == "method" or k == "optional-method-call":
+    if resolved := methods.get(id):
+      return waitsMethodCalleeFromResolved(resolved, sigs, declared, iface_from_map)
+  ""
+
+// Memoized wrapper around `resultHoldsTask` that avoids allocating a `seen`
+// list for non-container types (`int`, `str`, `bool`, `adt`, `closure`, ...)
+// and caches each type id's result per batch in `declaredWaitsCheckBatch`
+// or `declaredStopWaitingBatch`.
+fn resultHoldsTaskMemo(env: Env, ty: int, mut memo: Map<int, bool>) -> bool:
+  if ty < 0: return false
+  if cached := memo.get(ty): return cached
+  k = env.kind(ty)
+  if k == "Task":
+    now memo[ty] = true
+    return true
+  if resultHoldsTaskContainer(k):
+    mut seen: List<int> = []
+    held = resultHoldsTask(env, ty, mut seen)
+    now memo[ty] = held
+    return held
+  now memo[ty] = false
+  false
+
+fn declaredFnReturnsTaskMemo(
+  typer: Typer
+  env: Env
+  fname: str
+  mut task_memo: Map<int, bool>
+) -> bool:
+  if sig := typer.sigs.get(fname): return resultHoldsTaskMemo(env, sig.ret.ty, mut task_memo)
+  false
+
+fn declaredClosureReturnsTaskMemo(
+  types: Map<int, int>
+  env: Env
+  nid: int
+  mut task_memo: Map<int, bool>
+) -> bool:
+  ty = types.get(nid) ?: -1
+  if ty < 0 or env.kind(ty) != "closure": return false
+  parts = env.parts(ty)
+  result = parts.get(parts.length().sub(1, saturate)) ?: return false
+  resultHoldsTaskMemo(env, result.ty, mut task_memo)
+
+// Shared helper checking a pre-fetched `resolved` method record against
+// `declared` / `sigs`, avoiding a second `methods.get(id)` lookup.
+fn waitsMethodCalleeFromResolved(
+  resolved: str
+  sigs: Map<str, Sig>
+  declared: Map<str, bool>
+  iface_from_map: bool
+) -> str:
+  callee = waitsMethodCalleeName(resolved)
+  if callee != "":
+    if resolved.startsWith("Interface|"):
+      (
+        if iface_from_map:
+          (if declared.get(callee) ?: false: return callee)
+        else:
+          if sig := sigs.get(callee):
+            if sig.waits: return callee
+      )
+    else:
+      if (declaredWaitsTrackedCallee(callee) and (declared.get(callee) ?: false)): return callee
+  ""
+
+// Shared per-function effect-rule walk used by both `declaredWaitsCheckFnWith`
+// (the `on` checker) and `fwFnNeedsWaits` (`lsc fix --waits`). Returns
+// `(line, col, reason)` for the first violation, or `(0, 0, "")` if clean.
+// Walks inside closures with each closure's own `ret_holds_task` (respecting
+// `splits_mem` / `handsUpHere` parity).
+fn waitsFnEffectReason(
+  program: Program
+  types: Map<int, int>
+  case_types: Map<int, int>
+  calls: Map<int, CallInstance>
+  methods: Map<int, str>
+  sigs: Map<str, Sig>
+  env: Env
+  declared: Map<str, bool>
+  fid: int
+  ret_holds_task: bool
+  splits_mem: bool
+  iface_from_map: bool = false
+) -> (int, int, str):
+  mut task_memo = Map<int, bool>()
+  waitsFnEffectReasonMemo(
+    program
+    types
+    case_types
+    calls
+    methods
+    sigs
+    env
+    declared
+    fid
+    ret_holds_task
+    splits_mem
+    iface_from_map
+    mut task_memo
+  )
+
+fn waitsFnEffectReasonMemo(
+  program: Program
+  types: Map<int, int>
+  case_types: Map<int, int>
+  calls: Map<int, CallInstance>
+  methods: Map<int, str>
+  sigs: Map<str, Sig>
+  env: Env
+  declared: Map<str, bool>
+  fid: int
+  ret_holds_task: bool
+  splits_mem: bool
+  iface_from_map: bool
+  mut task_memo: Map<int, bool>
+) -> (int, int, str):
+  nodes = program.nodes
+  count = nodes.length()
+  if fid < 0 or fid >= count: return (0, 0, "")
+  f = nodes[fid]
+  body = f.kids.get(f.kids.length().sub(1, saturate)) ?: -1
+  if body < 0 or body >= count: return (0, 0, "")
+  // Align with lowering's `handsUpHere` (lower_tasks.lsc:1245-1247): when a
+  // program splits `mem`, tasks cannot hand up past the frame that started
+  // them, so returning joins them even if the result type holds a `Task`.
+  start_ret_task = if splits_mem: false else: ret_holds_task
+  check_sigs = not iface_from_map
+  mut stack: List<(int, bool)> = [(body, start_ret_task)]
+  while stack.length() > 0:
+    (id, cur_ret_task) = now stack.pop() ?: break
+    if id < 0 or id >= count: continue
+    node = nodes[id]
+    if declaredWaitsDirectNode(node):
+      if node.kind == "wait" or node.kind == "wait-bind":
+        let inner = node.kids.get(node.kids.length().sub(1, saturate)) ?: -1
+        while inner >= 0 and inner < count:
+          ik = nodes[inner].kind
+          if (ik == "now" or ik == "optional") and nodes[inner].kids.length() > 0:
+            now inner = nodes[inner].kids.get(0) ?: -1
+          else:
+            break
+        if inner >= 0 and inner < count:
+          callee = waitsCallCallee(
+            calls
+            methods
+            sigs
+            declared
+            inner
+            nodes[inner]
+            iface_from_map
+          )
+          if callee != "": return (node.line, node.col, f'calls `${callee}`, which `waits`')
+      return (node.line, node.col, f'waits directly via ${declaredWaitsKindText(node)}')
+    k = node.kind
+    equality = waitsEqualityCallee(
+      program
+      types
+      case_types
+      sigs
+      env
+      declared
+      node
+      check_sigs
+    )
+    if equality != "":
+      return (node.line, node.col, f'calls `${equality}`, which `waits`, through implicit equality')
+    // Per reference.md:3549-3553, a function or closure whose result type holds
+    // a `Task` leaves unawaited `task` starts to its caller instead of waiting
+    // on return; `declaredStopWaiting` still records its stop bit from `bodyWalk`.
+    if k == "then" or (k == "task" and not cur_ret_task):
+      return (node.line, node.col, f'uses stop-bearing `${k}`')
+    // Concrete `adt` iterator resume (`for`, `collection-for`) whose `T.next`
+    // waits: enforced locally from the signature without a body walk. Erased
+    // `Iterator<T>`, `Seq<T>`, and interface receivers are the explicit
+    // exemption because their types carry no `waits` bit; stop safety there
+    // rests on `mayUnwindResume` / `stopResume` by name.
+    if k == "for" or k == "collection-for":
+      next_name = waitsIterNextCallee(types, sigs, env, declared, node, check_sigs)
+      if next_name != "": return (node.line, node.col, f'iterates `${next_name}`, which `waits`')
+    // B1: per reference.md:3549-3553, a function or closure whose own result
+    // holds no `Task` waits at scope end for any `Task` returned to it by a
+    // call, method call, or invoke.
+    if (
+      not cur_ret_task
+      and (k == "call" or k == "method" or k == "optional-method-call" or k == "invoke")
+    ):
+      nty = types.get(id) ?: -1
+      holds_task = resultHoldsTaskMemo(env, nty, mut task_memo)
+      if holds_task: return (node.line, node.col, "receives a `Task` that waits at scope end")
+    if k == "call":
+      if node.text == "$within": return (node.line, node.col, "uses stop-bearing `within`")
+      callee = waitsCallCallee(calls, methods, sigs, declared, id, node, iface_from_map)
+      if callee != "": return (node.line, node.col, f'calls `${callee}`, which `waits`')
+    elif k == "method" or k == "optional-method-call":
+      if resolved := methods.get(id):
+        if waitsIsTaskCancel(resolved):
+          return (node.line, node.col, "uses stop-bearing `.cancel()`")
+        if waitsIsSeqCollect(resolved):
+          next_name = waitsIterNextCallee(types, sigs, env, declared, node, check_sigs)
+          if next_name != "":
+            return (node.line, node.col, f'collects `${next_name}`, which `waits`')
+        else:
+          callee = waitsMethodCalleeFromResolved(resolved, sigs, declared, iface_from_map)
+          if callee != "": return (node.line, node.col, f'calls `${callee}`, which `waits`')
+    // Push kids in reverse order so the walk visits source order first.
+    let i = node.kids.length()
+    while i > 0:
+      now i = i.sub(1, saturate)
+      if kid := node.kids.get(i):
+        let kid_ret_task = cur_ret_task
+        if k == "closure" and i == 0:
+          now kid_ret_task = (
+            if splits_mem: false else: declaredClosureReturnsTaskMemo(types, env, id, mut task_memo)
+          )
+        now stack.push((kid, kid_ret_task))
+  (0, 0, "")
+
+// Checks one non-`waits` function body `fid` (`fname`) for direct waits or
+// calls to declared-`waits` callees (functions, methods, service methods,
+// interface methods). Walks inside closures too so waiting closures inside a
+// non-`waits` function fail closed.
+fn declaredWaitsCheckFnWith(
+  program: Program
+  typer: Typer
+  env: Env
+  declared: Map<str, bool>
+  fid: int
+  fname: str
+  splits_mem: bool
+  mut task_memo: Map<int, bool>
+) -> null | Diagnostic:
+  ret_holds_task = (
+    if splits_mem: false else: declaredFnReturnsTaskMemo(typer, env, fname, mut task_memo)
+  )
+  (
+    line,
+    col,
+    reason,
+  ) = waitsFnEffectReasonMemo(
+    program
+    typer.types
+    typer.case_types
+    typer.all_calls
+    typer.resolved_methods
+    typer.sigs
+    env
+    declared
+    fid
+    ret_holds_task
+    splits_mem
+    false
+    mut task_memo
+  )
+  if reason != "": return missingWaitsDiag(line, col, fname, reason)
+  null
+
+// Fail-closed parity check for `LSC_WAITS_DECLARED_ONLY=verify` (checker wait
+// set): every function that legacy whole-program `waitingFunctions` /
+// `resolvedWaits` says waits MUST be in `declared` (over-declared `waits`
+// where legacy is false and declared is true is permitted).
+fn verifyCheckerWaitsParity(
+  program: Program
+  legacy: Map<str, bool>
+  declared: Map<str, bool>
+) -> null | Diagnostic:
+  nodes = program.nodes
+  count = nodes.length()
+  for fid in checkedFunctions(program):
+    if fid < 0 or fid >= count: continue
+    f = nodes[fid]
+    if f.kind != "fn" or fnIsGpu(f.value): continue
+    if declaredWaitsExempt(f.text): continue
+    if (legacy.get(f.text) ?: false) and not (declared.get(f.text) ?: false):
+      return helped(
+        f.line
+        f.col
+        f'LSC_WAITS_DECLARED_ONLY=verify: `${f.text}` waits under whole-program inference but does not declare `waits`'
+        f'add `waits` to `${f.text}`\'s signature (or run `lsc fix --waits`)'
+      )
+  null
+
+// Derives `StopWaiting` strictly from declared `waits` plus local single-body
+// scans for stop-only constructs (`then`, `task`, `$within`, `TaskCancel`) and
+// closures — NO cross-file fixed-point propagation over all function bodies.
+struct DeclaredStopEntry:
+  name: str
+  fn_stops: bool
+  closures: List<int>
+
+fn declaredStopWaitingBatch(
+  program: Program
+  typed: Typed
+  fids: List<int>
+  splits_mem: bool
+) -> List<DeclaredStopEntry>:
+  mut out: List<DeclaredStopEntry> = []
+  mut task_memo = Map<int, bool>()
+  nodes = program.nodes
+  count = nodes.length()
+  for fid in fids:
+    if fid < 0 or fid >= count: continue
+    f = nodes[fid]
+    if f.kind != "fn" or fnIsGpu(f.value): continue
+    declared_fn = fnWaits(f.value)
+    body = f.kids.get(f.kids.length().sub(1, saturate)) ?: -1
+    let fn_stops = declared_fn
+    mut waiting_closures: List<int> = []
+    if body >= 0 and body < count:
+      walked = bodyWalk(program, typed, body)
+      if not fn_stops:
+        if walked.direct:
+          now fn_stops = true
+        else:
+          let fn_ret_task = false
+          if not splits_mem:
+            if sig := typed.sigs.get(f.text):
+              now fn_ret_task = resultHoldsTaskMemo(typed.env, sig.ret.ty, mut task_memo)
+          for at in walked.sites:
+            node = nodes.get(at) ?: continue
+            nk = node.kind
+            if nk == "call" and node.text == "$within":
+              now fn_stops = true
+              break
+            elif nk == "method" or nk == "optional-method-call":
+              if waitsIsTaskCancel(typed.methods.get(at) ?: ""):
+                now fn_stops = true
+                break
+            // B1: caller returning no `Task` waits at scope end for any `Task`
+            // received from a call, method call, or invoke (reference.md:3549-3553).
+            if (
+              not fn_ret_task
+              and (nk == "call" or nk == "method" or nk == "optional-method-call" or nk == "invoke")
+            ):
+              nty = typed.types.get(at) ?: -1
+              ntask = resultHoldsTaskMemo(typed.env, nty, mut task_memo)
+              if ntask:
+                now fn_stops = true
+                break
+      mut fn_closures = Map<int, bool>()
+      mut closure_lits: List<int> = []
+      mut closure_deps: List<List<int>> = []
+      for at in walked.closures:
+        cnode = nodes.get(at) ?: continue
+        literal = closureUnitOf(typed, at)
+        cbody = cnode.kids.get(0) ?: -1
+        if cbody >= 0 and cbody < count:
+          c_ret_task = if splits_mem:
+            false
+          else:
+            declaredClosureReturnsTaskMemo(typed.types, typed.env, at, mut task_memo)
+          (
+            c_direct,
+            c_deps,
+          ) = declaredClosureFactsMemo(
+            program
+            typed
+            walked.bound
+            cbody
+            c_ret_task
+            splits_mem
+            mut task_memo
+          )
+          if c_direct: now fn_closures[literal] = true
+          now closure_lits.push(literal)
+          now closure_deps.push(c_deps)
+      // Intra-function closure fixpoint (B4): propagates stop bits across
+      // `g = () => f()`, `(e)()`, and closures passed as arguments (e.g.
+      // `xs.map(f)`) without any cross-function body walk.
+      let c_changed = true
+      while c_changed:
+        now c_changed = false
+        for ci, literal in closure_lits.enumerate():
+          if fn_closures.get(literal) ?: false: continue
+          for dep in closure_deps.get(ci) ?: []:
+            if fn_closures.get(dep) ?: false:
+              now fn_closures[literal] = true
+              now c_changed = true
+              break
+      for literal, waits in fn_closures:
+        if waits: now waiting_closures.push(literal)
+    if fn_stops or waiting_closures.length() > 0:
+      now out.push(DeclaredStopEntry(name: f.text, fn_stops: fn_stops, closures: waiting_closures))
+  out
+
+fn mergeDeclaredStopEntries(
+  program: Program
+  typed: Typed
+  batches: List<List<DeclaredStopEntry>>
+) -> StopWaiting:
+  mut functions = Map<str, bool>()
+  mut closures = Map<int, bool>()
+  mut names: List<str> = []
+  let generators = false
+  for name in program.bodiless_waits:
+    if not functions.has(name):
+      now functions[name] = true
+      now names.push(name)
+  for batch in batches:
+    for entry in batch:
+      for literal in entry.closures:
+        now closures[literal] = true
+      if entry.fn_stops and not functions.has(entry.name):
+        now functions[entry.name] = true
+        now names.push(entry.name)
+        if sig := typed.sigs.get(entry.name):
+          if typed.env.kind(sig.ret.ty) == "Seq": now generators = true
+  StopWaiting(functions: functions, closures: closures, names: names, generators: generators)
+
+// Parallel version of `declaredStopWaiting` using up to `stopBatches()` tasks,
+// merging in deterministic `checkedFunctions` order.
+fn declaredStopWaitingInTasks[task](program: Program, typed: Typed) waits -> StopWaiting:
+  fids = checkedFunctions(program)
+  total = fids.length()
+  splits_mem = splitsMemory(program)
+  if total <= 64:
+    return mergeDeclaredStopEntries(
+      program
+      typed,
+      [declaredStopWaitingBatch(program, typed, fids, splits_mem)]
+    )
+  let per = 1
+  while per.mul(stopBatches(), saturate) < total:
+    now per = per.add(1, saturate)
+  mut tasks: List<Task<List<DeclaredStopEntry>>> = []
+  let from = 0
+  while from < total:
+    let to = from.add(per, saturate)
+    if to > total: now to = total
+    batch = fids.slice(from, to) ?: []
+    now tasks.push(task declaredStopWaitingBatch(program, typed, batch, splits_mem))
+    now from = to
+  made <= tasks
+  mergeDeclaredStopEntries(program, typed, made)
+
+fn declaredStopWaiting(program: Program, typed: Typed) -> StopWaiting:
+  mergeDeclaredStopEntries(
+    program
+    typed,
+    [declaredStopWaitingBatch(program, typed, checkedFunctions(program), splitsMemory(program))]
+  )
+
+// Local single-closure fact collector: returns `(direct, dep_literals)` where
+// `direct` is true iff closure body `body` contains a `stopWaits` node,
+// `$within`, `TaskCancel`, or calls a declared-`waits` / `bodiless_waits`
+// function, method, service method, or interface method; `dep_literals` names
+// closure literals called via `bound`, `invoke`, or passed as arguments.
+fn declaredClosureFacts(
+  program: Program
+  typed: Typed
+  bound: Map<str, List<int>>
+  body: int
+  ret_holds_task: bool = false
+  splits_mem: bool = false
+) -> (bool, List<int>):
+  mut task_memo = Map<int, bool>()
+  declaredClosureFactsMemo(program, typed, bound, body, ret_holds_task, splits_mem, mut task_memo)
+
+fn declaredClosureFactsMemo(
+  program: Program
+  typed: Typed
+  bound: Map<str, List<int>>
+  body: int
+  ret_holds_task: bool
+  splits_mem: bool
+  mut task_memo: Map<int, bool>
+) -> (bool, List<int>):
+  nodes = program.nodes
+  count = nodes.length()
+  let direct = false
+  mut deps: List<int> = []
+  mut stack: List<(int, bool)> = [(body, ret_holds_task)]
+  while stack.length() > 0:
+    (at, cur_ret_task) = now stack.pop() ?: break
+    if at < 0 or at >= count: continue
+    node = nodes[at]
+    k = node.kind
+    if stopWaits(k): now direct = true
+    // B1 (closure): a closure returning no `Task` waits at scope end for any
+    // `Task` returned by a call, method call, or invoke inside it.
+    if (
+      not cur_ret_task
+      and (k == "call" or k == "method" or k == "optional-method-call" or k == "invoke")
+    ):
+      nty = typed.types.get(at) ?: -1
+      ntask = resultHoldsTaskMemo(typed.env, nty, mut task_memo)
+      if ntask: now direct = true
+    let args: List<int> = []
+    if k == "call":
+      now args = node.kids
+      if node.text == "$within":
+        now direct = true
+      elif call := typed.calls.get(at):
+        (
+          if program.bodiless_waits.contains(call.name):
+            now direct = true
+          elif sig := typed.sigs.get(call.name):
+            if sig.waits: now direct = true
+        )
+      else:
+        for id in bound.get(node.text) ?: []:
+          if not deps.contains(id): now deps.push(id)
+    elif k == "invoke":
+      called = closureOf(typed, typed.types.get(node.kids.get(0) ?: -1) ?: -1)
+      if called >= 0 and not deps.contains(called): now deps.push(called)
+      now args = node.kids.slice(1, node.kids.length()) ?: []
+    elif k == "method" or k == "optional-method-call":
+      resolved = typed.methods.get(at) ?: ""
+      if waitsIsTaskCancel(resolved):
+        now direct = true
+      else:
+        callee = waitsMethodCalleeName(resolved)
+        if callee != "":
+          if program.bodiless_waits.contains(callee):
+            now direct = true
+          elif sig := typed.sigs.get(callee):
+            if sig.waits: now direct = true
+      now args = node.kids.slice(1, node.kids.length()) ?: []
+    for arg in args:
+      passed = closureOf(typed, typed.types.get(arg) ?: -1)
+      if passed >= 0 and not deps.contains(passed): now deps.push(passed)
+    for kid_i, kid in node.kids.enumerate():
+      let kid_ret_task = cur_ret_task
+      if k == "closure" and kid_i == 0:
+        now kid_ret_task = (
+          if splits_mem:
+            false
+          else:
+            declaredClosureReturnsTaskMemo(typed.types, typed.env, at, mut task_memo)
+        )
+      now stack.push((kid, kid_ret_task))
+  (direct, deps)
+
+// Local single-closure check: true iff closure body `body` directly contains a
+// `stopWaits` node, `$within`, `TaskCancel`, or calls a declared-`waits` or
+// `bodiless_waits` function, method, service method, or interface method.
+fn declaredClosureStops(program: Program, typed: Typed, body: int) -> bool:
+  (direct, _) = declaredClosureFacts(program, typed, Map<str, List<int>>(), body)
+  direct
+
+// Fail-closed parity check for `LSC_WAITS_DECLARED_ONLY=verify` (stop-waiting
+// semantics, distinct from checker waits because `stopWaits` includes `then`,
+// `task`, `$within`, `TaskCancel` while `waitingScanBatch` includes `walrus`
+// value==1). Every legacy waiting function/closure/generator must be covered.
+fn verifyStopWaitingParity(
+  program: Program
+  legacy: StopWaiting
+  declared: StopWaiting
+) -> Diagnostic | null:
+  for name, waits in legacy.functions:
+    if waits and not (declared.functions.get(name) ?: false):
+      let line = 0
+      let col = 0
+      for fid in checkedFunctions(program):
+        f = program.nodes.get(fid) ?: continue
+        if f.text == name:
+          now line = f.line
+          now col = f.col
+          break
+      return helped(
+        line
+        col
+        f'LSC_WAITS_DECLARED_ONLY=verify: `${name}` stops/waits under stopWaitingOf but not under declared-only waits'
+        f'add `waits` to `${name}`\'s signature (or run `lsc fix --waits`)'
+      )
+  for lit, waits in legacy.closures:
+    if waits and not (declared.closures.get(lit) ?: false):
+      cnode = program.nodes.get(lit) ?: noNode()
+      return diagnostic(
+        cnode.line
+        cnode.col
+        f'LSC_WAITS_DECLARED_ONLY=verify: closure at node ${lit} waits under stopWaitingOf but not under declared-only waits'
+      )
+  if legacy.generators and not declared.generators:
+    return diagnostic(
+      0
+      0
+      "LSC_WAITS_DECLARED_ONLY=verify: generators=true under stopWaitingOf but false under declared-only waits"
+    )
+  null
+
+// Derives `IfaceWaits` directly from declared `waits` without running legacy
+// `waitingFunctions` or `stopWaitingOf` whole-program fixpoints.
+fn declaredIfaceWaits(typed: Typed) -> IfaceWaits:
+  plain = typed.env.program
+  checker = declaredCheckerWaits(plain)
+  w = declaredStopWaiting(accessorClosures(plain, typed), typed)
+  mut answers = Map<str, bool>()
+  for name in w.names:
+    for method in stopAnswers(name):
+      now answers[method] = true
+  IfaceWaits(checker: checker, stops: w.functions, answers: answers, generators: w.generators)
+
+// True for root-only entry/test names that no importing module reads through
+// an interface (`main`, `main$program`, `test$*`). `lsc-builtin::*` and other
+// synthetic helpers stay checked here because user modules can read them.
+fn isIfaceWaitsEntryOnly(name: str) -> bool:
+  name == "main" or name == "main$program" or name.startsWith("test$")
+
+// Fail-closed parity check for `LSC_WAITS_DECLARED_ONLY=verify` over ALL four
+// `IfaceWaits` fields (`checker`, `stops`, `answers`, `generators`). Every bit
+// present in `legacy` must be present in `declared`, except root-only entry/test
+// names (`main`, `main$program`, `test$*`), which no importing module reads
+// and which `verifyStopWaitingParity` still checks in full. Over-declared
+// `waits` (declared=true, legacy=false) are permitted.
+fn verifyIfaceWaitsParity(
+  program: Program
+  legacy: IfaceWaits
+  declared: IfaceWaits
+) -> Diagnostic | null:
+  for name, waits in legacy.checker:
+    if waits and not isIfaceWaitsEntryOnly(name) and not (declared.checker.get(name) ?: false):
+      let line = 0
+      let col = 0
+      for fid in checkedFunctions(program):
+        f = program.nodes.get(fid) ?: continue
+        if f.text == name:
+          now line = f.line
+          now col = f.col
+          break
+      return helped(
+        line
+        col
+        f'LSC_WAITS_DECLARED_ONLY=verify: `${name}` waits under ifaceWaitsOf.checker but not under declared-only waits'
+        f'add `waits` to `${name}`\'s signature (or run `lsc fix --waits`)'
+      )
+  for name, waits in legacy.stops:
+    if waits and not isIfaceWaitsEntryOnly(name) and not (declared.stops.get(name) ?: false):
+      let line = 0
+      let col = 0
+      for fid in checkedFunctions(program):
+        f = program.nodes.get(fid) ?: continue
+        if f.text == name:
+          now line = f.line
+          now col = f.col
+          break
+      return helped(
+        line
+        col
+        f'LSC_WAITS_DECLARED_ONLY=verify: `${name}` waits under ifaceWaitsOf.stops but not under declared-only waits'
+        f'add `waits` to `${name}`\'s signature (or run `lsc fix --waits`)'
+      )
+  for method, waits in legacy.answers:
+    if waits and not (declared.answers.get(method) ?: false):
+      return diagnostic(
+        0
+        0
+        f'LSC_WAITS_DECLARED_ONLY=verify: method `${method}` answers waits under ifaceWaitsOf.answers but not under declared-only waits'
+      )
+  if legacy.generators and not declared.generators:
+    return diagnostic(
+      0
+      0
+      "LSC_WAITS_DECLARED_ONLY=verify: ifaceWaitsOf.generators=true under legacy but false under declared-only waits"
+    )
+  null

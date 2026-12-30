@@ -39,6 +39,10 @@
 //! The arm64 lowering the hazard slots' ordering rests on is held by
 //! compiler/lsc/secret_ordering.test.lsc.
 
+#[path = "support/base64.rs"]
+mod base64;
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/patched_runtime.rs"]
 mod patched_runtime;
 #[path = "support/lsc.rs"]
@@ -239,36 +243,13 @@ fn cut(mut form: Vec<u8>) -> Vec<u8> {
     form
 }
 
-/// Base64 of `bytes`, with no padding: each 6 bits, the last ones filled
-/// with zero bits.
-fn base64(bytes: &[u8], url: bool) -> Vec<u8> {
-    let alphabet: &[u8] = if url {
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-    } else {
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-    };
-    let bits = bytes.len() * 8;
-    let mut out = Vec::new();
-    let mut at = 0;
-    while at < bits {
-        let mut v = 0usize;
-        for k in 0..6 {
-            let bit = at + k;
-            let set = bit < bits && bytes[bit / 8] & (0x80 >> (bit % 8)) != 0;
-            v = v * 2 + usize::from(set);
-        }
-        out.push(alphabet[v]);
-        at += 6;
-    }
-    out
-}
-
 /// The characters of the base64 of `align` zero bytes and then `piece`
 /// that only the piece's bits decide.
 fn base64_middle(piece: &[u8], align: usize, url: bool) -> Vec<u8> {
     let mut padded = vec![0u8; align];
     padded.extend_from_slice(piece);
-    let encoded = base64(&padded, url);
+    let encoded = if url { base64::encode_url_unpadded(&padded) } else { base64::encode_unpadded(&padded) }
+        .into_bytes();
     let first = (align * 8).div_ceil(6);
     let last = (align + piece.len()) * 8 / 6;
     cut(encoded[first..last].to_vec())
@@ -1243,8 +1224,7 @@ fn node_names_the_bytes_cap_too() {
 }
 
 fn node_available() -> bool {
-    let found = Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success());
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
+    let found = ci::node_available();
     if !found {
         eprintln!("skipping: node is not installed");
     }

@@ -330,7 +330,7 @@ fn errors_keep_their_kinds() {
 /// byte, or by a name that ends inside it: every listing, through both
 /// routes and for `fs.list`, `fs.listRaw` and `fs.listInfo`, must still be
 /// Rust's byte order. Folders of 2 to 17 names cross the sort's runs of 8,
-/// and the shuffled ones of 600 and 3,000 merge through many levels.
+/// and the random ones of 600 and 3,000 merge through many levels.
 #[test]
 fn names_sharing_their_first_bytes_sort_by_bytes() {
     let base = fresh("keys");
@@ -381,8 +381,9 @@ fn names_sharing_their_first_bytes_sort_by_bytes() {
         add(&format!("edges{count}"), &edges[..count]);
     }
     add("edges", &edges);
-    // Shuffled names over a small alphabet, 1 to 14 characters, so many
-    // keys tie and many names are prefixes of others.
+    // Random names over a small alphabet, 1 to 14 characters, written in sorted
+    // order so they reach the sort in the filesystem's order; many keys tie and
+    // many names are prefixes of others.
     let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
     let mut next = |n: u64| {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);

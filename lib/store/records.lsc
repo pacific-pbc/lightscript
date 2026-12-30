@@ -75,16 +75,32 @@ pub error struct StoreError:
   key: str
   message: str
 
+// A matching guarded swap was refused by its read-only guard. Nothing was
+// written and the version is unchanged.
+pub error struct GuardRejected:
+  key: str
+
+// A bounded, read-only check immediately before a guarded swap writes.
+// It runs only after the normal lock, record read and expected-version check.
+// False is GuardRejected; StoreError fails closed. Implementations may read an
+// injected clock from files, but must not mutate, reenter the store, perform
+// actions, or wait for another operation needing this lock. The capability
+// boundary excludes file writes, network and process effects. Keep it short:
+// the store lock remains held while this check waits.
+pub interface SwapGuard:
+  fn allow[fs.read, clock](self) waits -> bool | StoreError
+
 // How long a write waits for another writer's lock, by default (each
 // write takes `wait_ms:`). A writer holds it for one read and one atomic
-// write; 30 s covers a slow disk. Hit: the write is a StoreError saying
+// write, and a guarded swap also for its guard's check; 30 s covers a slow
+// disk. Hit: the write is a StoreError saying
 // the lock is busy and naming its holder, and nothing is written.
 pub fn writeWaitMs() -> int in 0..86_400_000:
   30_000
 
 // Makes the store's folder `dir` if it is missing. A store is a value:
 // `s = Records(dir: dir)`.
-pub fn makeStoreDir[fs](dir: str) -> null | StoreError:
+pub fn makeStoreDir[fs](dir: str) waits -> null | StoreError:
   made <= fs.makeDirs(dir)
   if made is IoError: return StoreError(key: "", message: f'make ${dir}: ${made.message}')
   null
@@ -112,12 +128,12 @@ fn lockOf(s: Records) -> str:
   s.dir + "/.lock"
 
 // The record at `key` and its version: Missing when none.
-pub fn get[fs.read](s: Records, key: str) -> Got | Missing | StoreError:
+pub fn get[fs.read](s: Records, key: str) waits -> Got | Missing | StoreError:
   if not isKey(key): return badKey(key)
   got <= read(s, key)
   got
 
-fn read[fs.read](s: Records, key: str) -> Got | Missing | StoreError:
+fn read[fs.read](s: Records, key: str) waits -> Got | Missing | StoreError:
   path = fileOf(s, key)
   text <= fs.readTextStrict(path)
   if text is NotFoundError: return Missing(key: key)
@@ -171,7 +187,7 @@ pub fn list[fs.read](
   prefix: str = ""
   after: str = ""
   limit: int in 1..100_000 = 1000
-) -> List<str> | StoreError:
+) waits -> List<str> | StoreError:
   mut keys: List<str> = []
   walked <= walk(s.dir, "", mut keys)
   if walked is StoreError: return walked
@@ -183,7 +199,7 @@ pub fn list[fs.read](
     if out.length() >= limit: break
   out
 
-fn walk[fs.read](dir: str, under: str, mut keys: List<str>) -> null | StoreError:
+fn walk[fs.read](dir: str, under: str, mut keys: List<str>) waits -> null | StoreError:
   listed <= fs.list(dir)
   if listed is IoError: return StoreError(key: under, message: f'list ${dir}: ${listed.message}')
   for name in listed:
@@ -213,7 +229,7 @@ pub fn create[fs, clock](
   record: str
   writer: str = "records"
   wait_ms: int in 0..86_400_000 = writeWaitMs()
-) -> Wrote | Conflict | StoreError:
+) waits -> Wrote | Conflict | StoreError:
   if not isKey(key): return badKey(key)
   held <= takeFor(s, key, writer, wait_ms)
   if held is StoreError: return held
@@ -241,12 +257,56 @@ pub fn swap[fs, clock](
   record: str
   writer: str = "records"
   wait_ms: int in 0..86_400_000 = writeWaitMs()
-) -> Wrote | Conflict | StoreError:
+) waits -> Wrote | Conflict | StoreError:
+  out <= swapWithGuard(s, key, version, record, null, writer, wait_ms)
+  // A null guard never produces GuardRejected. Keep this invariant explicit
+  // while narrowing the shared body's result to swap's unchanged public type.
+  if out is GuardRejected:
+    return StoreError(key: key, message: "internal store invariant: unguarded swap rejected")
+  out
+
+// swap's expected-version rule, plus a read-only guard after that check,
+// under the same normal store lock. A rejection/error writes nothing. This is
+// an admission check before writeNext, not a guarantee that disk I/O completes
+// before a wall-clock deadline. Encoding/validation and atomic-write errors
+// retain their normal behavior.
+pub fn swapGuarded[fs, clock](
+  s: Records
+  key: str
+  version: int
+  record: str
+  guard: SwapGuard
+  writer: str = "records"
+  wait_ms: int in 0..86_400_000 = writeWaitMs()
+) waits -> Wrote | Conflict | GuardRejected | StoreError:
+  out <= swapWithGuard(s, key, version, record, guard, writer, wait_ms)
+  out
+
+// One CAS body for plain and guarded swaps. A null guard is ordinary swap;
+// otherwise the guard runs only after the version matches under the lock.
+// The optional private test channel signals AFTER a real acquisition returned
+// Busy. Every public call passes null, directly using the original takeFor
+// with no extra attempt or I/O. No runtime hook or public bypass is exposed.
+fn swapWithGuard[fs, clock](
+  s: Records
+  key: str
+  version: int
+  record: str
+  guard: SwapGuard | null
+  writer: str
+  wait_ms: int in 0..86_400_000
+  lock_busy: Channel<str> | null = null
+) waits -> Wrote | Conflict | GuardRejected | StoreError:
   if not isKey(key): return badKey(key)
-  held <= takeFor(s, key, writer, wait_ms)
+  held <= takeGuardedFor(s, key, writer, wait_ms, lock_busy)
   if held is StoreError: return held
   cur <= read(s, key)
-  let out: Wrote | Conflict | StoreError = StoreError(key: key, message: "unwritten")
+  let out: (
+    Wrote
+    | Conflict
+    | GuardRejected
+    | StoreError
+  ) = StoreError(key: key, message: "unwritten")
   if cur is StoreError:
     now out = cur
   else:
@@ -254,12 +314,36 @@ pub fn swap[fs, clock](
     if there != version:
       now out = Conflict(key: key, version: there)
     else:
-      w <= writeNext(s, key, record, cur)
-      now out = w
+      let allowed: bool | StoreError = true
+      if guard != null:
+        checked <= guard.allow[fs.read, clock]()
+        now allowed = checked
+      if allowed is StoreError:
+        now out = allowed
+      elif not allowed:
+        now out = GuardRejected(key: key)
+      else:
+        w <= writeNext(s, key, record, cur)
+        now out = w
   // The flock goes even if the holder record's removal fails; the next
   // writer then reports that record as left, which is all it costs.
   _ <= releaseLock(held)
   out
+
+fn takeGuardedFor[fs, clock](
+  s: Records
+  key: str
+  writer: str
+  wait_ms: int in 0..86_400_000
+  lock_busy: Channel<str> | null
+) waits -> Held | StoreError:
+  if lock_busy is null: return await takeFor(s, key, writer, wait_ms)
+  tried <= takeLock(lockOf(s), writer, timeout_ms: 0)
+  if tried is Busy:
+    sent <= lock_busy.send(key)
+    if sent is ChannelClosed: return StoreError(key: key, message: "test busy channel closed")
+    return await takeFor(s, key, writer, wait_ms)
+  takenFor(s, key, tried)
 
 // Writes `record` at `key` whatever is there.
 pub fn put[fs, clock](
@@ -268,7 +352,7 @@ pub fn put[fs, clock](
   record: str
   writer: str = "records"
   wait_ms: int in 0..86_400_000 = writeWaitMs()
-) -> Wrote | StoreError:
+) waits -> Wrote | StoreError:
   if not isKey(key): return badKey(key)
   held <= takeFor(s, key, writer, wait_ms)
   if held is StoreError: return held
@@ -301,7 +385,7 @@ pub fn remove[fs, clock](
   version: int
   writer: str = "records"
   wait_ms: int in 0..86_400_000 = writeWaitMs()
-) -> Removed | Conflict | Missing | StoreError:
+) waits -> Removed | Conflict | Missing | StoreError:
   if not isKey(key): return badKey(key)
   held <= takeFor(s, key, writer, wait_ms)
   if held is StoreError: return held
@@ -344,7 +428,7 @@ fn removedOf(s: Records, key: str) -> str:
   s.dir + "/.removed/" + key + ".v"
 
 // The version the last remove of `key` took away, 0 for none.
-fn removedAt[fs.read](s: Records, key: str) -> int | StoreError:
+fn removedAt[fs.read](s: Records, key: str) waits -> int | StoreError:
   path = removedOf(s, key)
   text <= fs.readTextStrict(path)
   if text is NotFoundError: return 0
@@ -353,7 +437,7 @@ fn removedAt[fs.read](s: Records, key: str) -> int | StoreError:
   if n is int and n >= 0: return n
   StoreError(key: key, message: f'${path} does not hold a version: refused')
 
-fn writeRemoved[fs](s: Records, key: str, version: int) -> null | StoreError:
+fn writeRemoved[fs](s: Records, key: str, version: int) waits -> null | StoreError:
   path = removedOf(s, key)
   made <= fs.makeDirs(dirOfFile(path))
   if made is IoError:
@@ -366,7 +450,7 @@ fn writeRemoved[fs](s: Records, key: str, version: int) -> null | StoreError:
 // record there, or, with none, the next after the last removed version
 // (removedAt), whose note then goes. A note a crash left between the two
 // is lower than the record's version, so it misleads no one.
-fn writeNext[fs](s: Records, key: str, record: str, cur: Got | Missing) -> Wrote | StoreError:
+fn writeNext[fs](s: Records, key: str, record: str, cur: Got | Missing) waits -> Wrote | StoreError:
   if cur is Got: return await writeEnvelope(s, key, record, cur.version.add(1, saturate))
   base <= removedAt(s, key)
   if base is StoreError: return base
@@ -383,8 +467,12 @@ fn takeFor[fs, clock](
   key: str
   writer: str
   wait_ms: int in 0..86_400_000
-) -> Held | StoreError:
+) waits -> Held | StoreError:
   got <= takeLock(lockOf(s), writer, timeout_ms: wait_ms)
+  takenFor(s, key, got)
+
+// One mapping for normal acquisition and the private test seam's first try.
+fn takenFor(s: Records, key: str, got: Held | Busy | IoError) -> Held | StoreError:
   if got:
     | is Held: got
     | is Busy:
@@ -394,7 +482,7 @@ fn takeFor[fs, clock](
       )
     | is IoError: StoreError(key: key, message: f'take ${lockOf(s)}: ${got.message}')
 
-fn writeEnvelope[fs](s: Records, key: str, record: str, version: int) -> Wrote | StoreError:
+fn writeEnvelope[fs](s: Records, key: str, record: str, version: int) waits -> Wrote | StoreError:
   path = fileOf(s, key)
   checked = json.parse(record)
   if checked is json.JsonError:

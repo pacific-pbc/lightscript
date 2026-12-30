@@ -132,7 +132,7 @@ The change:
    the status), `proc.run` and `exec` (`proc.output`, `proc.start`),
    `args.get`, `args.at` and `args.len` (`args.list()`), `args` used as
    a value and `args.list.get(0)` (the Rust lsc called both an unknown name with
-   no help), `#` comments, `s.len()` on a String, and a String's method
+   no help), `#` comments, `s.len()` on a `str`, and a `str` method
    on Bytes. lsc prints the same lines. `List.len`, `String.parseInt`,
    `toInt` and `toLower` already had help lines that name the form; the
    models still wrote them first, which only the docs can change.
@@ -176,7 +176,7 @@ passing runs, as in round 0. There were no eval errors.
    pass count, 32 against 33, holds within the noise: five tasks moved
    by one run, two up and three down.
 4. The top failures left with both, the next round's list: `..` in a
-   `for` (5), `text.split` on the `IoError | String` that `readText`
+   `for` (5), `text.split` on the `IoError | str` that `readText`
    gives, without `!` (3), `m.set(k, v)` on a Map (3), `s.reverse()`
    (3), `unknown type ProcError` (3), `proc.run` (3), and for Haiku `#`
    comments (4), `char` as a type (4), and replies that ask for

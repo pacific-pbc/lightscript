@@ -63,6 +63,12 @@ struct EncodeCacheUse:
   // (fix_on_build.lsc, `fixInCi`), where the test that built it then fails
   // (compile.lsc, `executableRuns`).
   strict: bool = false
+  // Whether it keeps anything: not after a closure hit (units_cache.lsc,
+  // `unitsKeeps`), whose build keeps nothing in the cache home.
+  keeps: bool = true
+  // Accumulator for store failures during `lsc build`, so `buildCommand`
+  // (driver.lsc) can emit a single summary warning on stderr.
+  store_failed: CacheStoreFailures | null = null
 
 fn noEncodeCache() -> EncodeCacheUse:
   EncodeCacheUse(dir: "", own: "", mode: "off", key: "", log: false)
@@ -75,13 +81,13 @@ fn encodeCacheOf[env, fs.read](
   target: str
   regalloc: bool
   program: str
-) -> EncodeCacheUse:
+) waits -> EncodeCacheUse:
   if cache.dir == "" or cache.own == "" or cache.encode == "off": return noEncodeCache()
   cut <= encodeCutoffOf(cache.dir, cache.own)
   use = encodeCacheUseOf(cache, cut, target, regalloc, program, fixInCi())
   // `LSC_ENCODE_SEED=off` turns off only the seed from another program's
   // pack; `LSC_ENCODE_CACHE=off` turns off the whole cache.
-  if lscSwitchMode("LSC_ENCODE_SEED") == "off":
+  if not onOffSwitchWanted("LSC_ENCODE_SEED"):
     return EncodeCacheUse(...use, family: "")
   use
 
@@ -110,6 +116,8 @@ fn encodeCacheUseOf(
     salt: cut.salt
     trip: cut.trip
     strict: strict
+    keeps: unitsKeeps(cache)
+    store_failed: cache.store_failed
   )
 
 // Early cutoff for the encode cache. The keys hold, in place of lsc's whole identity
@@ -136,7 +144,7 @@ struct EncodeCutoff:
   // (`codegen.keepCutoffDue`), so its cost does not.
   salt: str = ""
 
-fn encodeCutoffOf[env, fs.read](dir: str, own: str) -> EncodeCutoff:
+fn encodeCutoffOf[env, fs.read](dir: str, own: str) waits -> EncodeCutoff:
   trip = encodeCutoffTrip(dir)
   there <= fs.exists(trip)
   home = boundDigest()
@@ -299,11 +307,11 @@ fn encodeFamilyNamedOf(text: str) -> EncodeFamilyNamed | null:
 // The pack `use`'s family entry names, or null where it has none.
 fn encodeFamilyNamed[fs.read, fs.write, clock, env](
   use: EncodeCacheUse
-) -> EncodeFamilyNamed | null:
+) waits -> EncodeFamilyNamed | null:
   if use.family == "": return null
   named <= cacheHit(use.dir, use.family, encodeFamilyVersion(), read: use.read)
   if named is null: return null
-  text <= fs.readBytes(named.program)
+  text <= cacheHitBytes(named)
   if text is IoError: return null
   encodeFamilyNamedOf(text.textLossy())
 
@@ -315,7 +323,7 @@ fn encodeFamilyNamed[fs.read, fs.write, clock, env](
 // built in between does not leave the next program a poor seed.
 // Two builds storing at once may leave it naming the smaller pack, as the
 // last-stored rule before it could.
-fn encodeFamilyTakes[fs.read, fs.write, clock, env](use: EncodeCacheUse, units: int) -> bool:
+fn encodeFamilyTakes[fs.read, fs.write, clock, env](use: EncodeCacheUse, units: int) waits -> bool:
   named <= encodeFamilyNamed(use)
   if named is null: return true
   if named.key == use.key or named.units <= units: return true
@@ -352,9 +360,10 @@ fn noEncodePack() -> EncodePack:
   EncodePack(units: Map<str, Bytes>(), bytes: 0, ms: 0)
 
 // The units of `use`'s pack, or, where it has none, of the pack its
-// family names, the family's largest (`seeded`), or none where neither is one whole pack: a miss, never
+// family entry names, the largest stored (`encodeFamilyTakes`), marked
+// `seeded`, or none where neither is one whole pack: a miss, never
 // an error.
-fn readEncodePack[clock, fs.read, fs.write, env](use: EncodeCacheUse) -> EncodePack:
+fn readEncodePack[clock, fs.read, fs.write, env](use: EncodeCacheUse) waits -> EncodePack:
   if use.mode == "off": return noEncodePack()
   started = clock.monoMs()
   own <= readEncodePackAt(use, use.key)
@@ -374,10 +383,10 @@ fn readEncodePack[clock, fs.read, fs.write, env](use: EncodeCacheUse) -> EncodeP
 fn readEncodePackAt[fs.read, fs.write, clock, env](
   use: EncodeCacheUse
   key: str
-) -> EncodePack | null:
+) waits -> EncodePack | null:
   hit <= cacheHit(use.dir, key, encodePackVersion(), read: use.read)
   if hit is null: return null
-  read <= fs.readBytes(hit.program)
+  read <= cacheHitBytes(hit)
   if read is IoError: return null
   mut units = Map<str, Bytes>()
   token = encodeEntryInto(read, encodePackMagic(), mut units) ?: return null
@@ -386,7 +395,7 @@ fn readEncodePackAt[fs.read, fs.write, clock, env](
   let side_bytes = 0
   side_hit <= cacheHit(use.dir, encodeSideKey(key), encodeSideVersion(), read: use.read)
   if side_hit is CacheHit:
-    side_read <= fs.readBytes(side_hit.program)
+    side_read <= cacheHitBytes(side_hit)
     // Its token is compared before any unit is read, so a side entry left
     // from before a rewrite costs its read, not its parse.
     if not (side_read is IoError) and encodeEntryToken(side_read, encodeSideMagic()) == token:
@@ -437,6 +446,8 @@ fn encodeEntryInto(data: Bytes, magic: str, mut units: Map<str, Bytes>) -> str |
   let at = starts.length()
   token = data.slice(at, at.add(16, saturate)) ?: return null
   now at = at.add(16, saturate)
+  est = data.length() / 2048
+  if est > 16: now units.reserve(est)
   while at < data.length():
     key = data.slice(at, at.add(32, saturate)) ?: return null
     now at = at.add(32, saturate)
@@ -464,16 +475,118 @@ fn encodeEntryBytes(magic: str, token: str, units: List<codegen.X86KeptUnit>) ->
   for unit in units:
     now size = size.add(unit.entry.length(), saturate).add(42, saturate)
   mut out = Bytes.withCapacity(size)
+  encodeEntryHeaderInto(mut out, magic, token)
+  for unit in units:
+    encodeUnitInto(mut out, unit)
+  out
+
+// The header of an entry in `out`: its magic and its `token`, 16 bytes.
+fn encodeEntryHeaderInto(mut out: Bytes, magic: str, token: str):
   now out.append(magic.bytes())
   raw_token = Bytes.fromHex(token) ?: Bytes(size: 16, fill: 0)
   now out.append(if raw_token.length() == 16: raw_token else: Bytes(size: 16, fill: 0))
+
+// `unit` in `out`: its key's 32 bytes, its entry's length and its entry; a
+// unit whose key is not 32 bytes of hex is left out.
+fn encodeUnitInto(mut out: Bytes, unit: codegen.X86KeptUnit):
+  raw = Bytes.fromHex(unit.key) ?: return
+  if raw.length() != 32: return
+  now out.append(raw)
+  now out.pushVarint(unit.entry.length().to(uint64, saturate))
+  now out.append(unit.entry)
+
+// The size of `encodePackBytes(units)`, without making it.
+fn encodePackSize(units: List<codegen.X86KeptUnit>) -> int:
+  let size = encodeHeaderBytes()
   for unit in units:
-    raw = Bytes.fromHex(unit.key) ?: continue
-    if raw.length() != 32: continue
-    now out.append(raw)
-    now out.pushVarint(unit.entry.length().to(uint64, saturate))
-    now out.append(unit.entry)
-  out
+    now size = size.add(encodeUnitBytes(unit.entry), saturate)
+  size
+
+// How many bytes of a pack `cacheStorePack` holds before it writes them.
+fn encodePieceBytes() -> int:
+  8388608
+
+// `cacheStore` of `encodePackBytes(units, token)`, with the same file, which
+// it writes in pieces of about `encodePieceBytes()` bytes: the pack's whole
+// bytes are never held beside its units, which took as much as the units
+// again (about 240 MB for a large program's test, Dec 5 2026).
+fn cacheStorePack[clock, fs.read, fs.write](
+  dir: str
+  key: str
+  units: List<codegen.X86KeptUnit>
+  token: str
+  warnings: List<str>
+  version: str
+  failures: CacheStoreFailures | null
+) waits -> str | IoError:
+  temp = under(dir, f'.build-${key}-${clock.nowMs()}-${clock.monoNs()}')
+  piece = encodePieceBytes()
+  let mut out = Bytes.withCapacity(piece.add(65536, saturate))
+  encodeEntryHeaderInto(mut out, encodePackMagic(), token)
+  let first = true
+  for unit in units:
+    encodeUnitInto(mut out, unit)
+    if out.length() >= piece:
+      written <= encodePieceWritten(temp, out, first)
+      if written is IoError:
+        // A name that was there already is another build's.
+        if not first or ioKindWord(written) != "exists":
+          _ <= fs.remove(temp)
+          await cacheStoreRecord(failures, under(dir, key), encodePackSize(units), written.message)
+        return written
+      now first = false
+      now out = Bytes.withCapacity(piece.add(65536, saturate))
+  last <= encodePieceWritten(temp, out, first)
+  if last is IoError:
+    if not first or ioKindWord(last) != "exists":
+      _ <= fs.remove(temp)
+      await cacheStoreRecord(failures, under(dir, key), encodePackSize(units), last.message)
+    return last
+  installed <= cacheInstallAt(dir, key, under(dir, key), temp, warnings, version)
+  if installed is IoError:
+    _ <= fs.remove(temp)
+    _ <= fs.remove(temp + ".meta")
+    await cacheStoreRecord(failures, under(dir, key), encodePackSize(units), installed.message)
+  installed
+
+// `units` stored as `use`'s pack: in pieces (`cacheStorePack`), or, with
+// `LSC_ENCODE_LEAN=off`, from the whole pack's bytes made first, as before.
+fn packStored[clock, fs.read, fs.write, env](
+  use: EncodeCacheUse
+  units: List<codegen.X86KeptUnit>
+  token: str
+  warnings: List<str>
+) waits -> str | IoError:
+  if encodeLeanOn():
+    pieces <= cacheStorePack(
+      use.dir
+      use.key
+      units
+      token
+      warnings
+      encodePackVersion()
+      failures: use.store_failed
+    )
+    return pieces
+  bytes = encodePackBytes(units, token)
+  whole <= cacheStore(
+    use.dir
+    use.key
+    bytes
+    warnings
+    encodePackVersion()
+    failures: use.store_failed
+  )
+  whole
+
+// The piece `out` of a pack written to `temp`: the file's first, or added
+// to its end.
+fn encodePieceWritten[fs.write](temp: str, out: Bytes, first: bool) waits -> null | IoError:
+  if first:
+    written <= fs.writeBytes(temp, out, createNew: true, mode: 0o700)
+    return written
+  appended <= fs.appendBytes(temp, out, mode: 0o700)
+  appended
 
 // The bytes a unit whose entry is `entry` takes in a pack: its key, its
 // length as a varint and the entry.
@@ -502,8 +615,11 @@ fn encodePackUnitsUsed(
   used: List<str>
   stored: List<codegen.X86KeptUnit>
 ) -> List<codegen.X86KeptUnit>:
+  total = used.length().add(stored.length(), saturate)
   mut seen = Map<str, bool>()
+  if total > 0: now seen.reserve(total)
   mut out: List<codegen.X86KeptUnit> = []
+  if total > 0: now out.reserve(total)
   for key in used:
     if seen.has(key): continue
     entry = pack.units.get(key) ?: continue
@@ -515,17 +631,15 @@ fn encodePackUnitsUsed(
     now out.push(unit)
   out
 
-// What a build stores of the `units` it used, given the `pack` it read:
-// "same", nothing, where the pack and its side entry hold every one and
-// the side entry no other; "side", a side entry of `side`, the units the
-// pack itself lacks, where the pack stays; "pack", the whole pack again,
-// where there is none of this program's to keep (none read, a seed, or
-// none after a mismatch: compile.lsc's `x86PartsChecked` then gives
-// `noEncodePack()`), where a unit the build `recorded` has another entry in
-// the pack than it encoded now, or where the side entry's bytes and those of the pack's units no longer
-// used (`waste`) pass one in `share` of the pack's (`encodeSideShare`).
-// Units left unused in the pack cost nothing until then: a kept unit is
-// found by its key, whatever else the pack holds.
+// What a build stores of the `units` it used, given the `pack` it read: "same", nothing, where the
+// pack and its side entry hold every one and the side entry no other; "side", a side entry of
+// `side`, the units the pack itself lacks, where the pack stays; "pack", the whole pack again,
+// where there is none of this program's to keep (none read, a seed, or none after a mismatch:
+// compile.lsc's `x86PartsChecked` then gives `noEncodePack()`), where a unit the build `recorded`
+// has another entry in the pack than it encoded now, or where the side entry's bytes and those of
+// the pack's units no longer used (`waste`) pass one in `share` of the pack's (`encodeSideShare`).
+// Units left unused in the pack cost nothing until then: a kept unit is found by its key, whatever
+// else the pack holds.
 struct EncodeStorePlan:
   kind: str
   side: List<codegen.X86KeptUnit>
@@ -597,8 +711,15 @@ fn encodeTallyOf(parts: List<codegen.X86KeptPart>) -> EncodeTally:
   let found_bytes = 0
   let cutoff_bytes = 0
   let seed = 0
+  let total_used = 0
+  let total_stored = 0
+  for part in parts:
+    now total_used = total_used.add(part.used.length(), saturate)
+    now total_stored = total_stored.add(part.stored.length(), saturate)
   mut used: List<str> = []
+  if total_used > 0: now used.reserve(total_used)
   mut stored: List<codegen.X86KeptUnit> = []
+  if total_stored > 0: now stored.reserve(total_stored)
   for part in parts:
     now found_bytes = found_bytes.add(part.found_bytes, saturate)
     now cutoff_bytes = cutoff_bytes.add(part.cutoff_bytes, saturate)
@@ -646,8 +767,11 @@ fn storeEncodePack[clock, fs.read, fs.write, log, env](
   pack: EncodePack
   tally: EncodeTally
   first: EncodeTally
-):
+) waits:
   if use.mode == "off": return
+  if not use.keeps:
+    encodeCacheLog(use, "encode cache: nothing stored after a closure hit")
+    return
   started = clock.monoMs()
   units = encodePackUnitsUsed(pack, tally.used, tally.stored)
   plan = encodeStorePlanOf(pack, units, tally.stored, encodeSideShare())
@@ -655,16 +779,23 @@ fn storeEncodePack[clock, fs.read, fs.write, log, env](
   if plan.kind == "side":
     bytes = encodeSideBytes(plan.side, pack.token)
     no_side_warnings: List<str> = []
-    put <= cacheStore(use.dir, encodeSideKey(use.key), bytes, no_side_warnings, encodeSideVersion())
-    now stored = if put is IoError:
-      f'side entry not stored: ${put.message}'
+    side_key = encodeSideKey(use.key)
+    put <= cacheStore(
+      use.dir
+      side_key
+      bytes
+      no_side_warnings
+      encodeSideVersion()
+      failures: use.store_failed
+    )
+    if put is IoError:
+      now stored = f'side entry not stored: ${put.message}'
     else:
-      f'side entry of ${plan.side.length()} units, ${bytes.length()} bytes, stored beside the pack'
+      now stored = f'side entry of ${plan.side.length()} units, ${bytes.length()} bytes, stored beside the pack'
   elif plan.kind == "pack":
     token = encodePackTokenFor(use.key)
-    bytes = encodePackBytes(units, token)
     no_warnings: List<str> = []
-    put <= cacheStore(use.dir, use.key, bytes, no_warnings, encodePackVersion())
+    put <= packStored(use, units, token, no_warnings)
     // An empty side entry naming the new token takes the old one's place,
     // so no build reads a side entry left from before the rewrite. A
     // failed write leaves the old one, which its token keeps out.
@@ -677,14 +808,15 @@ fn storeEncodePack[clock, fs.read, fs.write, log, env](
         encodeSideBytes(empty, token)
         no_empty_warnings
         encodeSideVersion()
+        failures: use.store_failed
       )
-    now stored = if put is IoError:
-      f'pack not stored: ${put.message}'
+    if put is IoError:
+      now stored = f'pack not stored: ${put.message}'
     else:
-      f'pack of ${units.length()} units, ${bytes.length()} bytes, stored'
-    // The family entry names the largest pack, so the next program built
-    // with nothing of its own seeds from it. A failed write only loses a
-    // seed.
+      now stored = f'pack of ${units.length()} units, ${encodePackSize(units)} bytes, stored'
+    // The family entry names the largest pack stored (`encodeFamilyTakes`, which
+    // says when it does not), so the next program built with nothing of its
+    // own seeds from it. A failed write only loses a seed.
     if not (put is IoError) and use.family != "":
       takes <= encodeFamilyTakes(use, units.length())
       if takes:
@@ -695,6 +827,7 @@ fn storeEncodePack[clock, fs.read, fs.write, log, env](
           encodeFamilyText(use.key, units.length()).bytes()
           no_family_warnings
           encodeFamilyVersion()
+          failures: use.store_failed
         )
   took = clock.monoMs().sub(started, saturate)
   if use.mode == "verify":

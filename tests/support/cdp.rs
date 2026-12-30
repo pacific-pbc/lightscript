@@ -20,6 +20,7 @@ pub struct Cdp {
     to: ChildStdin,
     from: Receiver<String>,
     stderr: Option<JoinHandle<Vec<u8>>>,
+    stopped: bool,
     /// Messages read while waiting for another: events, mostly.
     backlog: Vec<String>,
     next: u32,
@@ -32,6 +33,17 @@ impl Cdp {
     /// Starts Chrome with a fresh profile in `directory`, each wait in
     /// this run bounded by `deadline`.
     pub fn start(chrome: &Path, directory: &Path, sandbox: bool, deadline: Instant) -> Cdp {
+        Self::start_with(chrome, directory, sandbox, deadline, &[])
+    }
+
+    /// Like [`Cdp::start`], passing `extra` Chrome command-line flags.
+    pub fn start_with(
+        chrome: &Path,
+        directory: &Path,
+        sandbox: bool,
+        deadline: Instant,
+        extra: &[&str],
+    ) -> Cdp {
         let mut command = Command::new("sh");
         command.arg("-c").arg("exec \"$0\" \"$@\" 3<&0 4>&1 </dev/null 1>&2").arg(chrome);
         command.args([
@@ -45,6 +57,7 @@ impl Cdp {
             // As Puppeteer does: a fresh profile never asks the macOS keychain.
             "--use-mock-keychain",
         ]);
+        command.args(extra);
         // As in tests/support/chrome.rs: a short folder for the profile and
         // TMPDIR, so Chrome's socket path fits.
         let profile = crate::chrome::ShortFolder::new();
@@ -90,11 +103,54 @@ impl Cdp {
             to,
             from,
             stderr: Some(stderr),
+            stopped: false,
             backlog: Vec::new(),
             next: 0,
             deadline,
             _profile: profile,
         }
+    }
+
+    /// Runs `work` against a fresh Chrome over CDP, starting sandboxed and
+    /// retrying once without the sandbox if Chrome's stderr reports
+    /// [`crate::chrome::NO_USABLE_SANDBOX`]. Chrome is always stopped before
+    /// returning, even if `work` panics. Returns `(value, stderr)` on success.
+    pub fn run_with_stderr<T>(
+        chrome: &Path,
+        directory: &Path,
+        deadline: Instant,
+        work: impl FnMut(&mut Cdp) -> Result<T, String>,
+    ) -> Result<(T, String), String> {
+        Self::run_with_args(chrome, directory, deadline, &[], work)
+    }
+
+    /// Like [`Cdp::run_with_stderr`], passing `extra` Chrome command-line flags.
+    pub fn run_with_args<T>(
+        chrome: &Path,
+        directory: &Path,
+        deadline: Instant,
+        extra: &[&str],
+        mut work: impl FnMut(&mut Cdp) -> Result<T, String>,
+    ) -> Result<(T, String), String> {
+        crate::chrome::retry_without_sandbox(|sandbox| {
+            let mut cdp = Cdp::start_with(chrome, directory, sandbox, deadline, extra);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&mut cdp)));
+            let stderr = cdp.stop();
+            match outcome {
+                Ok(result) => (result, stderr),
+                Err(panicked) => std::panic::resume_unwind(panicked),
+            }
+        })
+    }
+
+    /// Like [`Cdp::run_with_stderr`], discarding Chrome's stderr on success.
+    pub fn run<T>(
+        chrome: &Path,
+        directory: &Path,
+        deadline: Instant,
+        work: impl FnMut(&mut Cdp) -> Result<T, String>,
+    ) -> Result<T, String> {
+        Cdp::run_with_stderr(chrome, directory, deadline, work).map(|(value, _stderr)| value)
     }
 
     /// The next message from Chrome, by the deadline.
@@ -396,11 +452,13 @@ impl Cdp {
         let until = Instant::now() + Duration::from_secs(5);
         loop {
             if self.child.try_wait().unwrap().is_some() {
+                self.stopped = true;
                 break;
             }
             if Instant::now() > until {
                 self.child.kill().ok();
                 self.child.wait().ok();
+                self.stopped = true;
                 // Chrome's helpers can hold stderr open after a kill.
                 return "(killed 5 s after Browser.close)".to_string();
             }
@@ -408,6 +466,15 @@ impl Cdp {
         }
         let stderr = self.stderr.take().unwrap().join().unwrap_or_default();
         String::from_utf8_lossy(&stderr).into_owned()
+    }
+}
+
+impl Drop for Cdp {
+    fn drop(&mut self) {
+        if !self.stopped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 

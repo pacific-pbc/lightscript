@@ -41,10 +41,11 @@
 // type it names stay `pub` too, and so on through those types'
 // signatures (`fxReach`).
 //
-// A method call that finds a free function through its receiver type's
-// module is no use the link sees, so an item used only so by another
-// package is narrowed by this rule and refused at that package's next
-// check, which says what to write (`packageOnlyHelp`).
+// `fxCollectUses` combines `Linked.pub_uses` with typer-resolved calls and
+// method lookups (`Typed.calls` and `Typed.methods`, covering free-function
+// method calls through a receiver type's module as well as struct/interface
+// methods), shared by both `--rule package-only` (`LSC_PACKAGE_SCAN` included)
+// and `--tighten-exports`.
 //
 // The kill switch `LSC_PACKAGE_ONLY=off` (lsc_switches.lsc) and
 // `packageVisibilityOn()` (package_visibility.lsc) make the rule edit
@@ -61,7 +62,7 @@ fn fxRulesAsked(package_only: bool) -> List<str>:
 // (switch `lightscript/package-only`), `packageVisibilityOn()` for every
 // run.
 fn packageOnlyOn[env]() -> bool:
-  packageVisibilityOn() and fixVariable("LSC_PACKAGE_ONLY") != "off"
+  packageVisibilityOn() and onOffSwitchWanted("LSC_PACKAGE_ONLY")
 
 // The rule's id, as migrate_table.lsc names it.
 fn fxPackageOnlyRule() -> str:
@@ -84,16 +85,19 @@ fn fxParentOf(dir: str) -> str:
   dir.slice(0, at) ?: ""
 
 // What the list holds: the folder of the repo it is at the root of, each
-// `<owner folder>\u{0}<item>` that another package names, with who, and
+// `<owner folder>\u{0}<item>` that another package names, with who, optional
+// same-package cross-directory uses (`sibling\t<owner>\t<item>\t<user>`), and
 // the folders whose items stay `pub`.
 struct FxUsesList:
   root: str
   foreign: Map<str, str>
   keep: List<str>
+  sibling: Map<str, str> = Map<str, str>()
 
 fn fxUsesOf(folder: str, text: str) -> FxUsesList:
   let root = folder
   mut foreign = Map<str, str>()
+  mut sibling = Map<str, str>()
   let mut keep: List<str> = []
   for line in text.split("\n"):
     if line == "" or line.startsWith("#"): continue
@@ -106,11 +110,18 @@ fn fxUsesOf(folder: str, text: str) -> FxUsesList:
     if head == "root":
       if (parts.get(1) ?: "") != "": now root = parts.get(1) ?: folder
       continue
+    if head == "sibling":
+      owner = parts.get(1) ?: ""
+      item = parts.get(2) ?: ""
+      if owner != "" and item != "":
+        key = owner + "\u{0}" + item
+        if not sibling.has(key): now sibling[key] = parts.get(3) ?: ""
+      continue
     item = parts.get(1) ?: ""
     if head == "" or item == "": continue
     key = head + "\u{0}" + item
     if not foreign.has(key): now foreign[key] = parts.get(2) ?: ""
-  FxUsesList(root: root, foreign: foreign, keep: keep)
+  FxUsesList(root: root, foreign: foreign, keep: keep, sibling: sibling)
 
 // The list `LSC_PACKAGE_USES` names, else the nearest
 // `lightscript.package-uses` in the folder of `start` or one above it, up to
@@ -118,7 +129,7 @@ fn fxUsesOf(folder: str, text: str) -> FxUsesList:
 // folder count to run out, so a deep program finds its repo's list and a
 // program outside any repo (or under a workspace that makes its own `.git`)
 // stops there. null where there is none.
-fn fxFindUses[env, fs.read](start: str) -> FxUsesList | null:
+fn fxFindUses[env, fs.read](start: str) waits -> FxUsesList | null:
   named = fixVariable("LSC_PACKAGE_USES")
   if named != "":
     text <= fs.readTextStrict(named)
@@ -147,7 +158,7 @@ fn fxUnitDir(unit: ModuleUnit) -> str:
 
 // The real path of each module's folder, in the order of `loaded.units`
 // ("" for one with none).
-fn fxRealDirs[fs.read](loaded: Loaded) -> List<str>:
+fn fxRealDirs[fs.read](loaded: Loaded) waits -> List<str>:
   mut out: List<str> = []
   mut memo = Map<str, str>()
   for unit in loaded.units:
@@ -176,6 +187,113 @@ fn fxRelDir(root: str, real: str) -> str:
 // The linked name of `name` in module `module`.
 fn fxLinkedName(prefixes: List<str>, module: int, name: str) -> str:
   (prefixes.get(module) ?: "") + name
+
+// Module index of AST node `id`, returning `0` for an unlinked single-module
+// program (`program.linked_nodes == 0`).
+fn fxNodeModule(program: Program, id: int) -> int:
+  if program.linked_nodes == 0: return 0
+  slotModuleOf(program, id)
+
+// Linked name of top-level item at AST node `id` (adding the module prefix
+// where constants omit it on `Node.text`, matching `ifaceLinkedName`).
+fn fxDeclLinkedName(program: Program, id: int) -> str:
+  text = (program.nodes.get(id) ?: noNode()).text
+  module = fxNodeModule(program, id)
+  if module < 0: return text
+  prefix = program.module_prefixes.get(module) ?: ""
+  if prefix == "" or text.startsWith(prefix): return text
+  prefix + text
+
+// Unprefixed item name of `linked` in `module`.
+fn fxBaseName(prefixes: List<str>, module: int, linked: str) -> str:
+  prefix = prefixes.get(module) ?: ""
+  if prefix != "" and linked.startsWith(prefix): return linked.stripPrefix(prefix) ?: linked
+  linked
+
+// Maps each declared top-level linked item name of `program` to its declaring
+// `(module, base_name)` home.
+fn fxItemHomes(program: Program) -> Map<str, FxHome>:
+  prefixes = program.module_prefixes
+  mut homes = Map<str, FxHome>()
+  for ids in [
+    program.functions
+    program.structs
+    program.interfaces
+    program.aliases
+    program.services
+    program.consts
+  ]:
+    for id in ids:
+      n = program.nodes.get(id) ?: continue
+      if n.kind == "fn" and n.text.contains("."): continue
+      m = fxNodeModule(program, id)
+      if m < 0: continue
+      linked = fxDeclLinkedName(program, id)
+      if not homes.has(linked):
+        now homes[linked] = FxHome(module: m, name: fxBaseName(prefixes, m, linked))
+  homes
+
+// Records one deduplicated cross-module `(target_mod, item_name, from_mod)`
+// entry into `out` when `from_mod != target_mod`.
+fn fxAddUse(
+  target_mod: int
+  item_name: str
+  from_mod: int
+  mut seen: Map<str, bool>
+  mut out: List<(int, str, int)>
+):
+  if target_mod < 0 or from_mod < 0 or target_mod == from_mod or item_name == "": return
+  key = f'${target_mod}\u{0}${item_name}\u{0}${from_mod}'
+  if seen.has(key): return
+  now seen[key] = true
+  now out.push((target_mod, item_name, from_mod))
+
+// Resolves a typed callee name (`Typed.calls` or `Typed.methods`) to its
+// owning top-level item and records a cross-module use when `caller_mod`
+// differs from the target's declaring module.
+fn fxAddTypedUse(
+  homes: Map<str, FxHome>
+  caller_mod: int
+  callee_raw: str
+  mut seen: Map<str, bool>
+  mut out: List<(int, str, int)>
+):
+  owner = ifaceOwnerOf(callee_raw)
+  let target_item = if owner != "": owner else: callee_raw
+  if const_name := computedConstOf(target_item): now target_item = const_name
+  home = homes.get(target_item) ?: return
+  fxAddUse(home.module, home.name, caller_mod, mut seen, mut out)
+
+// Shared cross-module use collector for both `--rule package-only` (including
+// `LSC_PACKAGE_SCAN`) and `--tighten-exports`: combines `Linked.pub_uses` from
+// a renaming link with typer-resolved calls and method lookups (`Typed.calls`
+// and `Typed.methods`), capturing free-function UFCS method calls through a
+// receiver type's module as well as struct/interface methods.
+fn fxCollectUses(
+  loaded: Loaded
+  program: Program
+  typed: Typed | null
+  pub_uses: List<(int, str, int)>
+) -> List<(int, str, int)>:
+  mut out: List<(int, str, int)> = []
+  if loaded.units.length() < 2: return out
+  mut seen = Map<str, bool>()
+  for use in pub_uses:
+    (target, name, from) = use
+    fxAddUse(target, name, from, mut seen, mut out)
+  if t := typed:
+    homes = fxItemHomes(program)
+    for call_id, inst in t.calls.entries():
+      caller_mod = fxNodeModule(program, call_id)
+      fxAddTypedUse(homes, caller_mod, inst.name, mut seen, mut out)
+    for call_id, resolved in t.methods.entries():
+      if resolved.startsWith("Function|") or resolved.startsWith("MutFunction|"):
+        if bar := resolved.indexOf("|"):
+          callee = resolved.slice(bar.add(1, saturate), resolved.length()) ?: ""
+          if callee != "":
+            caller_mod = fxNodeModule(program, call_id)
+            fxAddTypedUse(homes, caller_mod, callee, mut seen, mut out)
+  out
 
 // The linked names that a `pub` item exports, as `Program.public` holds
 // them.
@@ -252,7 +370,7 @@ fn fxPackagePlan[fs.read](
   program: Program
   uses: List<(int, str, int)>
   list: FxUsesList | null
-) -> FxPackagePlan:
+) waits -> FxPackagePlan:
   prefixes = program.module_prefixes
   dirs <= fxRealDirs(loaded)
   let root = ""
@@ -361,7 +479,7 @@ fn fxPackagePlan[fs.read](
 
 // The program's uses of another package's items, as the scan file's
 // lines: `use TAB <owner real folder> TAB <item> TAB <user real folder>`.
-fn fxScanLines[fs.read](loaded: Loaded, uses: List<(int, str, int)>) -> List<str>:
+fn fxScanLines[fs.read](loaded: Loaded, uses: List<(int, str, int)>) waits -> List<str>:
   dirs <= fxRealDirs(loaded)
   mut lines: List<str> = []
   for use in uses:
@@ -386,7 +504,7 @@ fn fxPackageOnly[args, env, fs.read, fs.write, task](
   loaded: Loaded
   texts: List<str>
   mut rules: FixRules
-) -> FxPubs | FxAside:
+) waits -> FxPubs | FxAside:
   none = FxPubs(texts: texts, changed: false)
   scan = fixVariable("LSC_PACKAGE_SCAN")
   // No error of a build asks for this edit (`fxBuildLeftOut`).
@@ -408,8 +526,18 @@ fn fxPackageOnly[args, env, fs.read, fs.write, task](
     if isAside(linking): return fxAside(linking.message)
     return none
   if linking is CompileError: return none
-  uses = linking.linked.pub_uses
   lp = linking.linked.program
+  // The start and the computed constants' call rules run as their
+  // switches say (typer.lsc, `checkLinkedFor`).
+  checked_lp <= checkLinkedFor(
+    lp
+    unreadOverrides()
+    false
+    startsFor(startTasksMode(), checkCacheMode())
+    computedSummaryMode()
+  )
+  typed_opt = if checked_lp is Typed: checked_lp else: null
+  uses = fxCollectUses(loaded, lp, typed_opt, linking.linked.pub_uses)
   plan <= fxPackagePlan(loaded, parsed, lp, uses, list)
   if not plan.converged:
     first = (loaded.units.get(0) ?: noModuleUnit()).files.get(0) ?: ""

@@ -29,8 +29,8 @@
 //!    macOS CI host (macOS 27.2, as `pr-run` in the macOS CI run sandbox), whose
 //!    lines were these but devfs's: run.sb refuses /dev itself, so there
 //!    /dev/null is `permission permission denied`, an error too. The devfs line
-//!    was seen once on a Mac with no such sandbox. The mutant whose `aclFailed` gives an empty list gave `ok 0` for
-//!    the missing path and the folder of mode 0 on that host; the one whose
+//!    was seen once on a Mac with no such sandbox. The mutant whose `aclFailed` gives an empty list gave
+//!    `ok 0` for the missing path and the folder of mode 0 on that host; the one whose
 //!    platform check gives an empty list gave `ok 0` on Linux.
 //! 6. A filesec's length is exactly what its entry count makes, 44 + 24 *
 //!    count (44 for KAUTH_FILESEC_NOACL), as XNU packs it; one longer or
@@ -46,11 +46,15 @@
 //!    the file held (an earlier version of the hook), `answer(0, 0)` less its
 //!    last 4 bytes gave `ok 0`.
 //! 7. A build without the hook never reads LSC_TEST_ACL_ANSWER.
+
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
 /// The program, with one line for each case (its header says which).
 const PROGRAM: &str = include_str!("fs_acl/acl.lsc");
@@ -201,13 +205,6 @@ fn succeeded(output: Output) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
-
 fn scratch(name: &str) -> PathBuf {
     let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join("fs-acl")
@@ -329,7 +326,8 @@ fn a_filesec_s_length_is_exactly_what_its_count_makes() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     // Linux: an answer with no filesec (the returned-attributes bit clear)
     // reads the volume's flag next, which Linux has no call for, ENOSYS.
-    // ENOSYS has no shared text, so `aclFailed` names it, where it gave a bare "I/O failed". macOS reads a real flag there.
+    // ENOSYS has no shared text, so `aclFailed` names it, where it gave a bare "I/O failed". macOS reads a
+    // real flag there.
     if cfg!(target_os = "linux") {
         let mut no_filesec = 32u32.to_le_bytes().to_vec();
         no_filesec.extend_from_slice(&[0u8; 28]);

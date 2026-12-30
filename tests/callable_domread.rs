@@ -38,6 +38,8 @@
 
 #[path = "support/cdp.rs"]
 mod cdp;
+#[path = "support/ci.rs"]
+mod ci;
 
 #[path = "support/chrome.rs"]
 mod chrome;
@@ -194,6 +196,9 @@ for (const C of [HTMLInputElement, HTMLTextAreaElement, HTMLSelectElement]) {
   Object.defineProperty(C.prototype, "value", { get() { return "forged"; }, configurable: true });
 }
 Object.defineProperty(Element.prototype, "localName", { get() { return "div"; }, configurable: true });
+// `dom.read.visible`'s two, replaced too: the page script says everything is visible and connected.
+Element.prototype.checkVisibility = () => true;
+Object.defineProperty(Node.prototype, "isConnected", { get() { return true; }, configurable: true });
 const all = $domReadAll("li.row");
 put("rows", all.nodes.length);
 put("dropped", all.dropped);
@@ -239,6 +244,13 @@ put("has", $domReadHas(document.getElementById("box"), "p.msg") + "/" + $domRead
 const isNode = (v) => $apply($readHasInstance, $domReadNode, [v]);
 put("isnode", isNode(first) + "/" + isNode(null) + "/" + isNode({}));
 put("inview", $domReadInView(first) + "/" + $domReadInView(document.getElementById("below")) + "/" + $domReadInView(document.getElementById("hidden")) + "/" + $domReadInView(word));
+// `dom.read.visible`: CSS visibility, the page's replaced `checkVisibility` and `isConnected` unread.
+const vis = (id) => $domReadVisible(document.getElementById(id));
+put("visible", ["v_plain", "v_hidden", "v_override", "v_inherit", "v_opacity", "v_none", "v_cv", "v_zero", "v_far", "v_cva"].map(vis).join("/"));
+put("v_far_inview", $domReadInView(document.getElementById("v_far")));
+const loose = document.createElement("p");
+loose.textContent = "loose";
+put("v_other", $domReadVisible(loose) + "/" + $domReadVisible(document.getElementById("v_plain").firstChild) + "/" + $domReadVisible({}) + "/" + $domReadVisible(null));
 // The events and timers. The page stands in for the callable's frame
 // (`$callableEmit`), which only records what the runtime hands it.
 $domReadWatch();
@@ -293,6 +305,17 @@ body {{ margin: 0; }}
 </section>
 <p id="below">far down</p>
 <p id="hidden">not shown</p>
+<div id="vis">
+<p id="v_plain">plain</p>
+<p id="v_hidden" style="visibility:hidden">h</p>
+<div style="visibility:hidden"><span id="v_override" style="visibility:visible">o</span><span id="v_inherit">i</span></div>
+<div style="opacity:0"><span id="v_opacity">op</span></div>
+<div style="display:none"><span id="v_none">n</span></div>
+<div style="content-visibility:hidden;width:100px;height:100px"><span id="v_cv">c</span></div>
+<div id="v_zero" style="width:0;height:0;overflow:hidden"></div>
+<p id="v_far" style="position:absolute;left:-9000px;top:6000px">far</p>
+<div style="content-visibility:auto;contain-intrinsic-size:auto 100px;margin-top:4000px"><span id="v_cva">cva</span></div>
+</div>
 <input id="in" value="attrdefault">
 <input id="fresh" value="typed default">
 <textarea id="ta">tadefault</textarea>
@@ -344,20 +367,7 @@ fn drive(cdp: &mut Cdp, url: &str) -> Result<String, String> {
 fn run(chrome: &Path, directory: &Path) -> Result<String, String> {
     let deadline = Instant::now() + LIMIT;
     let url = format!("file://{}", directory.join("page.html").display());
-    let mut last = String::new();
-    for sandbox in [true, false] {
-        let mut cdp = Cdp::start(chrome, directory, sandbox, deadline);
-        let line = drive(&mut cdp, &url);
-        let stderr = cdp.stop();
-        match line {
-            Ok(line) => return Ok(line),
-            Err(e) if sandbox && stderr.contains("No usable sandbox") => {
-                last = format!("{e}\nstderr:\n{stderr}")
-            }
-            Err(e) => return Err(format!("{e}\nstderr:\n{stderr}")),
-        }
-    }
-    Err(last)
+    Cdp::run(chrome, directory, deadline, |cdp| drive(cdp, &url))
 }
 
 #[test]
@@ -397,6 +407,10 @@ fn the_read_functions_read_a_page_in_headless_chrome() {
         "has=true/false/false",
         "inview=true/false/false/true",
         "isnode=true/false/false",
+        // CSS visibility; the far element is visible though not in view.
+        "visible=yes/no/yes/no/no/no/no/no/yes/yes",
+        "v_far_inview=false",
+        "v_other=no/unknown/unknown/unknown",
         // The page events, each delivered once by kind; a focus that bubbles from an
         // element is not the window's; the timer's own.
         "installed=4/1",
@@ -415,5 +429,49 @@ fn the_read_functions_read_a_page_in_headless_chrome() {
     ];
     for w in want {
         assert!(line.split(' ').any(|f| f == w), "the page's line lacks `{w}`: {line}");
+    }
+}
+
+/// A world whose browser has no `Element.prototype.checkVisibility` when the runtime loads answers
+/// `"unknown"`, never `"yes"`, for a plain visible element; and one that has it at load keeps the
+/// captured original after a page script deletes it.
+#[test]
+fn visible_is_unknown_where_the_browser_cannot_check() {
+    let Some(chrome) = chrome::chrome() else {
+        eprintln!("LSC_SKIP_CHROME=1: the dom.read runtime test is skipped");
+        return;
+    };
+    let runtime =
+        std::fs::read_to_string(root().join("compiler/lsc/carried/jsgen-runtime-domread.js")).unwrap();
+    let html = |prelude: &str, after: &str| {
+        format!(
+            r#"<!doctype html>
+<html><head><meta charset="utf-8"></head><body><p id="p">plain</p><p id="h" style="visibility:hidden">hidden</p>
+<script>
+const $apply = Reflect.apply;
+const $Number = Number;
+const $BigInt = BigInt;
+const $setTimeout = globalThis.setTimeout;
+const $clearTimeout = globalThis.clearTimeout;
+function $callableEmit() {{}}
+class $Struct {{ constructor(kind) {{}} }}
+{prelude}
+{runtime}
+{after}
+const v = (id) => $domReadVisible(document.getElementById(id));
+window.lscDone = v("p") + "/" + v("h");
+</script></body></html>"#
+        )
+    };
+    let cases = [
+        ("visible_unsupported", "delete Element.prototype.checkVisibility;", "", "unknown/unknown"),
+        ("visible_deleted_later", "", "delete Element.prototype.checkVisibility;", "yes/no"),
+        ("visible_overridden_later", "", "Element.prototype.checkVisibility = () => true;", "yes/no"),
+    ];
+    for (name, prelude, after, want) in cases {
+        let dir = scratch(name);
+        std::fs::write(dir.join("page.html"), html(prelude, after)).unwrap();
+        let line = run(&chrome, &dir).unwrap_or_else(|e| panic!("{name}: no result: {e}"));
+        assert_eq!(line, want, "{name}");
     }
 }

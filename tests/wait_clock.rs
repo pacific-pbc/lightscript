@@ -445,6 +445,19 @@ fn a_fifo_write_without_a_clock_fails_rather_than_spin() {
     assert!(!text(&out.stderr).contains("clock.sleepMs"), "stderr: {}", text(&out.stderr));
 }
 
+/// `fs.appendText` to a FIFO with no reader waits on the same event-loop
+/// backoff via `lsc_fs_write_file`; with no clock it fails with the clock's
+/// error rather than spin.
+#[test]
+fn a_fifo_append_without_a_clock_fails_rather_than_spin() {
+    let dir = fresh("wait-clock-fifo-append");
+    let fifo = dir.join("fifo");
+    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let out = run_with("0", &["fifo-append", fifo.to_str().unwrap()]);
+    assert_eq!(text(&out.stdout), format!("fs.appendText: other {CLOCK}\n"), "stderr: {}", text(&out.stderr));
+    assert!(!text(&out.stderr).contains("clock.sleepMs"), "stderr: {}", text(&out.stderr));
+}
+
 /// A timed connect to a peer that never answers, whose clock fails while
 /// the connect waits.
 #[test]
@@ -737,8 +750,9 @@ fn a_failed_sleep_needs_no_free_io_worker() {
 /// for 600 ms, and "held" cancels a sleeping task inside the first and
 /// sleeps 10 ms inside the second. Sleeps wait off that lock (`sleepers`)
 /// and end even while the readiness pass waits for it
-/// (`lockServingSleeps`); a stop with nothing pending takes no I/O lock
-/// (`stopWake`). On main's runtime with only the hook added, both waited
+/// (`lockServingSleeps`); a stop with a sleep waiting or a held I/O lock
+/// writes the wake pipe without waiting on that lock (`stopWake`). On
+/// main's runtime with only the hook added, both waited
 /// for the lock: "held: sleep 509 ms, cancel 539 ms" in 3 runs of 3, where
 /// this gives 10 ms and 0 ms.
 #[cfg(target_os = "linux")]
@@ -759,6 +773,36 @@ fn a_sleep_ends_and_a_sleeping_task_stops_while_the_io_lock_is_held() {
             .collect();
         assert!(line.starts_with("held: sleep ") && line.ends_with(", cancelled"), "round {round}: {line}");
         assert!(numbers.len() == 2 && numbers[0] < 200 && numbers[1] < 200, "round {round}: {line}");
+    }
+}
+
+/// Cancelling a task that is not in `sleepers` (blocked on `Channel.receive`
+/// with no timeout) while another thread holds `guard` does not block on
+/// `guard`: `stopWake` writes the wake byte directly when `guard` is held
+/// and `wakeEnd(1)` is open. Before that branch, `stopWake` called
+/// `lock(guard())` whenever `sleepers` was empty and waited ~540 ms for the
+/// first 600 ms hold to end.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_non_sleeping_task_stops_while_the_io_lock_is_held() {
+    let exe = build();
+    for round in 0..3 {
+        let mut cmd = Command::new(&exe);
+        cmd.arg("held-channel").env("LSC_TEST_HOLD_IO", "1");
+        let out = run(cmd, Duration::from_secs(15));
+        let stdout = text(&out.stdout);
+        assert!(out.status.success(), "round {round}: {:?}: {}", out.status, text(&out.stderr));
+        let line = stdout.trim_end();
+        let numbers: Vec<u64> = line
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|part| !part.is_empty())
+            .map(|part| part.parse().unwrap())
+            .collect();
+        assert!(
+            line.starts_with("held-channel: cancel ") && line.ends_with(", cancelled"),
+            "round {round}: {line}"
+        );
+        assert!(numbers.len() == 1 && numbers[0] < 200, "round {round}: {line}");
     }
 }
 

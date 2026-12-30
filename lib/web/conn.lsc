@@ -9,47 +9,293 @@ import http
 // the connection is closed to the framework: at its end, after a read
 // error, after a refused request, after a reply to a request that does not
 // keep it alive, or after `handOff`. With a `write_timeout_ms`, every write
-// of a reply waits at most that long, so a peer that stops reading cannot
-// hold the connection's task for ever; null waits as long as the peer
-// takes.
+// of a reply or a refusal waits at most that long, so a peer that stops
+// reading cannot hold the connection's task for ever; null waits as long
+// as the peer takes.
 pub struct Connection:
   stream: Stream
   start: Bytes
   limits: http.RequestLimits
   open: bool
   write_timeout_ms: int | null = null
+  // How long one request may take to arrive whole, head and body, from
+  // its first byte; null for no bound. lsc/http's `read_timeout_ms`
+  // bounds each read, so a client that sends a byte a second passes every
+  // read; this bounds them all. Past it `next` answers 408 and closes.
+  // It holds only where the caller holds `clock`.
+  request_timeout_ms: int in 1..86400000 | null = 10000
   // Why the last `next` gave null with no request read: lsc/http's
-  // refusal, as `refused: <status> <message>`, or the read's error, as
-  // `read: <message>`; "" when the connection ended quietly (closed
-  // before a request began) or `next` gave a request. For the app's log,
-  // which the framework does not write.
+  // refusal, as `refused: <status> <message>` (a deadline that passed
+  // with no `read_failed` is one, with status 408), the read's error or
+  // passed deadline, as `read: <message>`, with `; answered <status>`
+  // when `read_failed` gave a reply and it was written, or `; answer
+  // <status> not written: <message>` when its write failed, or the
+  // `head_gate`'s answer, as `answered from the head: <status>`, with
+  // `; dropped: <why>` when the wire went without something of it (as
+  // `Sent.dropped` says for `send`, such as the plain 500 that goes in
+  // place of an answer lsc/http refuses), and `; not written: <message>`
+  // when its write failed; "" when the
+  // connection ended quietly (closed before a request began) or `next`
+  // gave a request. For the app's log, which the framework does not
+  // write.
   ended: str = ""
+  // What `next` writes when a read of a request fails, a read timeout or
+  // another read error, or when a deadline passes (`request_timeout_ms`,
+  // `body_timeout_ms`), before it closes: `ReadFailed`'s reply for the
+  // failure, or nothing when it gives null. Null, the default, closes
+  // with nothing written after a read that fails, as `next` always did,
+  // and answers a deadline with lsc/web's 408.
+  read_failed: ReadFailed | null = null
+  // A check of each request's head, once it is read and before any of its
+  // body is: `HeadGate.check` answers the request from its head alone
+  // (`HeadAnswer`: no body byte is read and no `100 Continue` is sent),
+  // or lets it go on (`HeadAdmit` or null), optionally with its own body
+  // limit and body deadline. `100 Continue` goes out only after the
+  // check passes. Null, the default, reads every request as before.
+  head_gate: HeadGate | null = null
+  // How long a request's body may take to arrive whole, from the end of
+  // its head; null, the default, for no bound of its own. It bounds all
+  // the reads of the body, as `request_timeout_ms` bounds the request's,
+  // and replaces `request_timeout_ms` for the body when set (a long
+  // upload can have longer than a head). Past it `next` answers as for
+  // `request_timeout_ms`: 408, or `read_failed`'s reply. It holds only
+  // where the caller holds `clock`. A `HeadAdmit` may set one for its
+  // request.
+  body_timeout_ms: int in 1..86400000 | null = null
+  // Whether a 413's close lingers (`settle`'s `lingerClose`): true, the
+  // default, keeps today's behaviour — the client may still be sending
+  // the refused body, and a lingering close lets it read the 413 rather
+  // than a reset. A server that reads connections on a fixed pool of
+  // tasks can set false to close at once after a 413, so the drain holds
+  // no task for it. It does not touch `HeadAnswer.linger`, which a head
+  // answer sets for itself.
+  linger_413: bool = true
+  // The head `nextHead` read, waiting for `readBody` or `answerHead`;
+  // null when none waits. The connection's own record of where the
+  // two-phase read stands: leave it to them.
+  pending: PendingHead | null = null
 
   // The next request, or null once the connection is closed. A request
   // that lsc/http refuses (a malformed head, a body over the limit) is
-  // answered here, and the connection closes.
-  fn next(mut self) -> Request | null:
+  // answered here, within `write_timeout_ms` as a reply is, and the
+  // connection closes. With `clock`, a request that has not arrived
+  // whole `request_timeout_ms` after its first byte, or whose body has
+  // not arrived `body_timeout_ms` after its head, is answered 408 (RFC
+  // 9110 section 15.5.9), or with `read_failed`'s reply, and the
+  // connection closes; the wait for that first byte, as on an idle
+  // kept-alive connection, is lsc/http's `read_timeout_ms`, and ends with
+  // no 408 of lsc/web's own, as before (a `read_failed` may still answer
+  // it). A read that fails (lsc/http's `read_timeout_ms` passes, or the
+  // read errs) closes the connection; with `read_failed`, its reply goes
+  // out first, as a refusal does, and nothing more is read. With a
+  // `head_gate`, each head is checked before its body is read: an answer
+  // from the head is written (encoded as `send` encodes a reply, with
+  // `Connection: close`), and the connection closes, after a lingering
+  // close when the answer asks for one.
+  //
+  // It is the two-phase read in one call: `nextHead`, then the
+  // `head_gate`'s check when there is one, then `answerHead` with its
+  // answer or `readBody` with its leave (null with no gate). Called while
+  // a head `nextHead` read still waits, it closes the connection and
+  // gives null, with `ended` saying `out of turn: ...`.
+  fn next[clock?](mut self) waits -> Request | null:
+    head <= now self.nextHead()
+    if head is OutOfTurn:
+      now self.ended = head.message
+      now self.close()
+      return null
+    if head == null: return null
+    let admit: HeadAdmit | null = null
+    gate = self.head_gate
+    if gate is HeadGate:
+      verdict = gate.check(head)
+      if verdict is HeadAnswer:
+        _ <= now self.answerHead(verdict)
+        return null
+      now admit = verdict
+    got <= now self.readBody(admit)
+    if got is Request: return got
+    null
+
+  // The first phase of a two-phase read (docs/l10-web.md, "The
+  // connection loop", item 4): the next request's head, read and parsed,
+  // with none of its body read and no `100 Continue` sent; or null once
+  // the connection is closed, as `next` gives it: a head lsc/http refuses
+  // (400, 414, 431, 417, 501, 505), a read that fails and the request
+  // deadline (`request_timeout_ms`, with `clock`) are answered and close
+  // the connection as in `next`, with `ended` saying why. The head then
+  // waits on the connection for its second phase, exactly one of
+  // `readBody`, which reads its body, or `answerHead`, which answers it
+  // from the head; the `head_gate`, if any, is `next`'s and does not run
+  // here. Called while a head waits, it gives `OutOfTurn` and changes
+  // nothing.
+  //
+  // The second phase may run in another task: hand that task the
+  // connection, as it is after `nextHead` (a value, over a `Channel` or as
+  // a task's argument), and from then on use only that task's copy. The
+  // copy left behind shares the socket but not the connection's record
+  // (`pending`, `start`, `open`, `ended`): it must not be read, written or
+  // closed again. Time spent between the phases counts towards the
+  // request deadline, and towards a body deadline, which runs from the
+  // end of the head.
+  fn nextHead[clock?](mut self) waits -> http.RequestHead | null | OutOfTurn:
+    if self.pending != null:
+      return OutOfTurn(
+        message: "out of turn: a head nextHead read still waits for readBody or answerHead"
+      )
     if not self.open: return null
     now self.ended = ""
-    got <= http.readRequest(self.stream, self.start, self.limits)
+    got <= readHeadFrom(self.stream, self.start, self.limits, self.request_timeout_ms)
+    if got is HeadGot:
+      now self.start = got.rest
+      now self.pending = got.pending
+      return got.pending.head
+    if got == null:
+      now self.close()
+      return null
+    await now self.settle(got)
+    null
+
+  // The second phase, reading the body: the body of the head `nextHead`
+  // read, by its framing, and the request whole, as `next` gives it; or
+  // null when its read fails, after it is answered and the connection
+  // closed as in `next` (`ended` says why). `admit` is the leave a
+  // `HeadGate` gives: its `body_bytes` and `body_timeout_ms` replace the
+  // connection's for this request; null keeps them. A declared length
+  // past the limit is answered 413 before any body byte and before
+  // `100 Continue`, a chunked body when it passes the limit. Only then
+  // does `100 Continue` go out, to a request that waits for it. The body
+  // deadline runs from the end of the head (`body_timeout_ms`, with
+  // `clock`), else the request's. With no head waiting (no `nextHead`,
+  // or its head already read or answered) it gives `OutOfTurn`, reads
+  // nothing and changes nothing.
+  fn readBody[clock?](mut self, admit: HeadAdmit | null) waits -> Request | null | OutOfTurn:
+    waiting = self.pending
+    if waiting is not PendingHead:
+      return OutOfTurn(
+        message: "out of turn: readBody with no head waiting; nextHead reads one, and readBody or answerHead takes it once"
+      )
+    now self.pending = null
+    got <= readBodyFrom(self.stream, self.start, self.limits, waiting, admit, self.body_timeout_ms)
     if got is http.ServerRequest:
       now self.start = got.rest
       return fromServer(got)
-    if got is http.RequestError:
-      s = self.stream
-      _ <= s.write(http.encodeRefusal(got))
-      now self.ended = f'refused: ${got.status} ${got.message}'
-    elif got is IoError:
-      now self.ended = f'read: ${got.message}'
+    await now self.settle(got)
+    null
+
+  // The second phase, answering from the head: writes `answer` to the
+  // head `nextHead` read as `next` writes a `HeadGate`'s answer (encoded
+  // as `send` encodes a reply to its method, with `Connection: close` and
+  // `answer.reason` as the reason phrase, within `write_timeout_ms`),
+  // reads no body byte and sends no `100 Continue`, then closes the
+  // connection, after a lingering close when `answer.linger`. `ended` is
+  // `answered from the head: <status>`, with `; dropped: <why>` when the
+  // wire went without something of it and `; not written: <message>`
+  // when the write failed. With no head waiting it gives `OutOfTurn`,
+  // writes nothing and changes nothing.
+  fn answerHead[clock?](mut self, answer: HeadAnswer) waits -> null | OutOfTurn:
+    waiting = self.pending
+    if waiting is not PendingHead:
+      return OutOfTurn(
+        message: "out of turn: answerHead with no head waiting; nextHead reads one, and readBody or answerHead takes it once"
+      )
+    now self.pending = null
+    status = answer.reply.status
+    wire = encodeReplyAs(answer.reply, waiting.head.method, false, answer.reason)
+    wrote <= self.writeWire(wire.bytes)
+    // What the wire went without, as `send`'s `Sent.dropped` says it,
+    // such as the plain 500 that went in place of an answer lsc/http
+    // refused: the answer's status alone would name a reply never sent.
+    answered = if wire.dropped == "":
+      f'answered from the head: ${status}'
+    else:
+      f'answered from the head: ${status}; dropped: ${wire.dropped}'
+    if wrote is IoError:
+      now self.ended = f'${answered}; not written: ${wrote.message}'
+    else:
+      now self.ended = answered
+      // The body the client may still be sending is unread, as after a
+      // 413: a lingering close lets it read the answer, not a reset.
+      if answer.linger:
+        await now self.lingerClose()
     now self.close()
     null
+
+  // Answers a read that did not give a request, as `next` always has, and
+  // closes the connection: lsc/http's refusal, a passed deadline or a
+  // failed read.
+  fn settle[clock?](mut self, got: http.RequestError | FailedRead | Overdue) waits:
+    if got is http.RequestError:
+      refused = if got.reply == null: http.refusal(self.limits, got.status, got.message) else: got
+      wrote <= self.writeWire(http.encodeRefusal(refused))
+      now self.ended = f'refused: ${refused.status} ${refused.message}'
+      // A 413 turns away a body the client may still be sending: a plain
+      // close with those bytes unread makes the kernel send a reset, and
+      // the client can lose the 413 to it. Any other refusal closes at
+      // once: a 408's client is a slow sender the deadline cut off, and a
+      // drain would hold its connection again. `linger_413: false`
+      // closes a 413 at once too, for a server whose connection tasks a
+      // drain would hold.
+      if wrote == null and refused.status == 413 and self.linger_413:
+        await now self.lingerClose()
+    elif got is Overdue:
+      builder = self.read_failed
+      if builder is ReadFailed:
+        now self.ended = f'read: ${got.message}'
+        failure = ReadFailure(timed_out: true, message: got.message, started: true, deadline: true)
+        await now self.answerFailure(builder, failure)
+      else:
+        // lsc/web's 408, as lsc/http's refusals are answered (`refused`).
+        late = http.refusal(self.limits, 408, got.message)
+        _ <= self.writeWire(http.encodeRefusal(late))
+        now self.ended = f'refused: 408 ${got.message}'
+    elif got is FailedRead:
+      now self.ended = f'read: ${got.error.message}'
+      builder = self.read_failed
+      if builder is ReadFailed:
+        failure = ReadFailure(
+          timed_out: got.error is TimedOutError
+          message: got.error.message
+          started: got.started
+        )
+        await now self.answerFailure(builder, failure)
+    now self.close()
+
+  // Writes `wire` on the connection's stream within `write_timeout_ms`,
+  // or as long as the client takes when it is null.
+  fn writeWire(self, wire: Bytes) waits -> null | IoError:
+    s = self.stream
+    limit = self.write_timeout_ms
+    if limit is int:
+      timed <= s.write(wire, timeout_ms: limit)
+      return timed
+    plain <= s.write(wire)
+    plain
+
+  // Writes `builder`'s reply to `failure`, when it gives one, and adds to
+  // `ended`, which already names the failure, whether it was written.
+  // lsc/http's refusal path, so the reply is framed and says `Connection:
+  // close` as `next`'s 400, 408 and 413 do. The connection then closes at
+  // once, with no lingering close whatever the status: a timed-out client
+  // is a slow sender, and a drain would hold its connection again.
+  fn answerFailure(mut self, builder: ReadFailed, failure: ReadFailure) waits:
+    given = builder.reply(failure)
+    if given is http.Refusal:
+      hook = GivenRefusal(refusal: given) as http.Refused
+      limits = http.RequestLimits(...self.limits, refused: hook)
+      wire = http.encodeRefusal(http.refusal(limits, given.status, failure.message))
+      done <= self.writeWire(wire)
+      if done is IoError:
+        now self.ended = f'${self.ended}; answer ${given.status} not written: ${done.message}'
+      else:
+        now self.ended = f'${self.ended}; answered ${given.status}'
 
   // Writes `reply` to `req`, then closes the connection if `req` does not
   // keep it alive, or the reply says `Connection: close`. `Sent` says
   // what the reply went without: log it. When the write fails and the
   // reply went without something, as why a 500 went in its place, the
   // error is an `OtherIoError` whose message says both (#984 item 4).
-  fn send(mut self, req: Request, reply: Reply) -> Sent | IoError:
+  fn send(mut self, req: Request, reply: Reply) waits -> Sent | IoError:
     if not self.open: return Sent(dropped: "the connection is closed, so the reply was not sent")
     s = self.stream
     wire = encodeReply(reply, req.method, req.keep_alive)
@@ -98,7 +344,7 @@ pub struct Connection:
     req: Request
     status: int
     headers: List<http.Header>
-  ) -> ReplyStream | IoError:
+  ) waits -> ReplyStream | IoError:
     if not self.open:
       return OtherIoError(message: "the connection is closed, so the reply was not started")
     let s = self.stream
@@ -151,7 +397,7 @@ pub struct Connection:
             message: f'the Content-Length header is not a number of bytes: "${stated}"'
           )
         now length = parsed
-      made = http.responseWriter(
+      made <= http.responseWriter(
         http.plain(s)
         status
         http.reasonPhrase(status)
@@ -166,7 +412,7 @@ pub struct Connection:
         return made
       now writer = made
     if writer == null:
-      done = http.plain(s).write(head, self.write_timeout_ms)
+      done <= http.plain(s).write(head, self.write_timeout_ms)
       if done is IoError:
         now self.close()
         return done
@@ -192,15 +438,45 @@ pub struct Connection:
   // gives null, `send` and `stream` refuse) and the stream is left open:
   // closing it is the route's. On a connection already closed the stream
   // is closed too.
+  //
+  // Between the two phases of a read (`nextHead`, then `readBody` or
+  // `answerHead`), `rest` is what was read after the head (the start of
+  // its body, or of what an upgrade sends), and the head no longer waits.
   fn handOff(mut self) -> HandOff:
     out = HandOff(stream: self.stream, rest: self.start)
     now self.start = "".bytes()
     now self.open = false
+    now self.pending = null
     out
 
+  // Closes the connection; a head `nextHead` read no longer waits.
   fn close(mut self):
+    now self.pending = null
     if not self.open: return
     let s = self.stream
+    now s.close()
+    now self.open = false
+
+  // A lingering close (RFC 9112 section 9.6; nginx's `lingering_close`,
+  // Go's `closeWriteAndWait`), after an answer whose request body the
+  // client may still be sending: shut the write side (the client reads
+  // the answer, then the end), read and throw away what the client still
+  // sends until it closes, goes quiet, or a bound is reached, then close.
+  // Closing at once, with the client's bytes unread in the socket's
+  // buffer, makes the kernel send a TCP reset, and a client still
+  // uploading can lose the answer to it. The bounds (`lingerMs`,
+  // `lingerReadMs`, `lingerBytes`) keep a client that never stops sending
+  // from holding the connection's task. `settle` comes here after a 413
+  // it wrote, when `linger_413` is on; `answerHead` (also reached through
+  // `next` with a `head_gate`) after a head gate's answer it wrote, when
+  // `HeadAnswer.linger` is on; a caller may also call it itself. Ordinary
+  // replies, keep-alive and lsc/http's other refusals never come here.
+  fn lingerClose[clock?](mut self) waits:
+    now self.pending = null
+    if not self.open: return
+    let s = self.stream
+    shut = now s.closeWrite()
+    if shut == null: await drainFor(s)
     now s.close()
     now self.open = false
 
@@ -237,7 +513,7 @@ pub struct ReplyStream:
   // write that fails or waits past `write_timeout_ms` closes the stream
   // and gives its `IoError`: that is how a route learns the client has
   // gone. A head-only reply (HEAD, 204) discards the bytes.
-  fn write(mut self, bytes: Bytes) -> null | IoError:
+  fn write(mut self, bytes: Bytes) waits -> null | IoError:
     if self.ended: return OtherIoError(message: "the reply has ended")
     size = bytes.length()
     if size == 0: return null
@@ -248,7 +524,7 @@ pub struct ReplyStream:
     held = self.writer
     if held is http.ResponseWriter:
       mut live = held
-      done = now live.write(bytes)
+      done <= now live.write(bytes)
       now self.writer = live
       if done is http.HttpError:
         // The reply is cut short for the client, which waits for the rest.
@@ -260,7 +536,7 @@ pub struct ReplyStream:
         now s.close()
         return done
       return null
-    done = http.plain(s).write(bytes, self.write_timeout_ms)
+    done <= http.plain(s).write(bytes, self.write_timeout_ms)
     if done is IoError:
       now self.ended = true
       now s.close()
@@ -272,14 +548,14 @@ pub struct ReplyStream:
   // since the client would wait for the rest. The connection then stays
   // for its next request, or closes when the reply was to close it. The
   // `Sent` says what the reply went without, as `send`'s does.
-  fn finish(mut self) -> Sent | IoError:
+  fn finish(mut self) waits -> Sent | IoError:
     if self.ended: return OtherIoError(message: "the reply has ended")
     now self.ended = true
     let s = self.stream
     held = self.writer
     if held is http.ResponseWriter:
       mut live = held
-      done = now live.finish()
+      done <= now live.finish()
       now self.writer = live
       if done is http.HttpError:
         now s.close()
@@ -301,12 +577,12 @@ pub struct ReplyStream:
   // one. For a route whose source failed (a vendor that died mid-stream).
   // The connection is closed to the framework already when the reply was
   // to close it; otherwise the route calls `now conn.close()` after.
-  fn abort(mut self):
+  fn abort(mut self) waits:
     now self.ended = true
     held = self.writer
     if held is http.ResponseWriter:
       mut live = held
-      now live.abort()
+      await now live.abort()
       now self.writer = live
     let s = self.stream
     now s.close()
@@ -319,6 +595,314 @@ pub struct ReplyStream:
 pub struct Sent:
   dropped: str
 
+// The bounds of a lingering close (`Connection.lingerClose`). Harm they
+// stop: a client that keeps sending would otherwise hold the connection's
+// task for as long as it likes after its refusal. Small, since the client
+// needs only the time to read a short refusal before the close:
+// 1. `lingerMs`: the whole drain, where the caller holds `clock`; without
+//    it, at most `lingerMs / lingerReadMs` reads, which bounds it as well.
+// 2. `lingerReadMs`: one read's wait; a client quiet that long has stopped
+//    sending, and the close is clean.
+// 3. `lingerBytes`: the most read and thrown away.
+fn lingerMs() -> int:
+  2000
+
+fn lingerReadMs() -> int:
+  250
+
+fn lingerBytes() -> int:
+  1048576
+
+// `lingerMs / lingerReadMs`: the most reads without `clock`.
+fn lingerReads() -> int:
+  each = lingerReadMs()
+  if each != 0 and each != -1: lingerMs() / each else: 1
+
+// Reads and throws away what the client still sends on `s`, within the
+// lingering close's bounds; ends at the client's end, a quiet read, a
+// read's error or a bound.
+fn drainFor[clock?](s: Stream) waits:
+  let left_bytes = lingerBytes()
+  let reads = 0
+  most_reads = lingerReads()
+  began = if clock != null: clock.monoMs() else: 0
+  while left_bytes > 0:
+    let wait = lingerReadMs()
+    if clock != null:
+      left = began.add(lingerMs(), saturate).sub(clock.monoMs(), saturate)
+      if left <= 0: return
+      now wait = wait.min(left)
+    elif reads >= most_reads:
+      return
+    got <= s.read(max: 65536, timeout_ms: wait)
+    if got is Bytes: now left_bytes = left_bytes.sub(got.length(), saturate) else: return
+    now reads = reads.add(1, saturate)
+
+// A head `Connection.nextHead` read and left waiting for its second
+// phase (`Connection.pending`): the head, with its body's framing still
+// to read; `head_end_ms`, when it ended on `clock.monoMs()` (null where
+// `nextHead`'s caller held no `clock`), from which a body deadline runs;
+// and `deadline_ms`, when the request's deadline (`request_timeout_ms`
+// from its first byte) passes, on the same clock, or null for none. The
+// connection's own record: `readBody` and `answerHead` read it, an app
+// does not build one.
+pub struct PendingHead:
+  head: http.RequestHead
+  head_end_ms: int | null
+  deadline_ms: int | null
+
+// A two-phase read's call out of its turn: `nextHead` while a head still
+// waits, or `readBody` or `answerHead` with none waiting (never read, or
+// already read or answered). It reads, writes and changes nothing, so a
+// mistake in the order is this error at once, never a wait on the
+// socket. `message` says which call and why.
+pub error struct OutOfTurn:
+  message: str
+
+// What `readHeadFrom` read: the head waiting for its second phase, and
+// the bytes read after it.
+struct HeadGot:
+  pending: PendingHead
+  rest: Bytes
+
+// A read that failed, and whether bytes of the request had arrived before
+// it (`ReadFailure.started`).
+struct FailedRead:
+  error: IoError
+  started: bool
+
+// A deadline that passed, the request's or its body's, with the message
+// `next` gives for it.
+struct Overdue:
+  message: str
+
+// How a read of a request failed in `Connection.next`, for its
+// `read_failed`. `timed_out`: one read waited lsc/http's
+// `read_timeout_ms` and got no bytes (a `TimedOutError`), whether or not
+// earlier reads brought part of the request, or a deadline passed; false
+// for any other read error, such as a reset. `message` is the error's, or
+// the deadline's, for a log, never the client's bytes. `started`: true
+// when bytes of this request had arrived before the failure, false when
+// none had (an idle kept-alive connection). `deadline`: true when the
+// request was not whole by `request_timeout_ms`, or its body by
+// `body_timeout_ms` (then `timed_out` and `started` are true too); false
+// for a read's own failure. Without a `read_failed`, a deadline is answered with lsc/web's
+// own 408 problem.
+pub struct ReadFailure:
+  timed_out: bool
+  message: str
+  started: bool
+  deadline: bool = false
+
+// The reply `Connection.next` writes for a read that failed or a deadline
+// that passed, before it closes the connection; null writes nothing, as
+// a read that fails without one. It is a reply and not a hook on the
+// stream: `next` writes it as it writes a refusal (lsc/http frames it and
+// adds `Connection: close`; a status outside 400 to 599 gets lsc/http's
+// plain answer for it), within `write_timeout_ms`, then closes without
+// reading what the client still sends. It runs before any route and holds
+// no capability. A JSON API's 408 `{"error":"timeout"}` is one:
+// `http.Refusal(status: 408, headers: [http.Header(name: "Content-Type",
+// value: "application/json")], body: "{\"error\":\"timeout\"}".bytes())`
+// when `timed_out`.
+pub interface ReadFailed:
+  fn reply(self, failure: ReadFailure) -> http.Refusal | null
+
+// One refusal, as the `http.Refused` that `next` writes a
+// `ReadFailed` reply through.
+struct GivenRefusal impl http.Refused:
+  refusal: http.Refusal
+
+  fn reply(self, status: int, message: str) -> http.Refusal:
+    self.refusal
+
+// A connection's check of each request's head (`Connection.head_gate`),
+// once the head is read and before any of its body is. `check` gives a
+// `HeadAnswer` to answer the request from its head alone; a `HeadAdmit`
+// to let it go on with its own body limit or body deadline; or null to
+// let it go on as the connection takes any request. It sees the method,
+// the target as sent, the version, the headers and the body's framing
+// (`head.body.chunked`, `head.body.length`, `head.body.done()` for none,
+// `head.expectsContinue()`). Like lsc/web's other hooks it holds no
+// capability: what it checks against (a token list, a route table) is in
+// its own fields.
+pub interface HeadGate:
+  fn check(self, head: http.RequestHead) -> HeadAnswer | HeadAdmit | null
+
+// A `HeadGate`'s answer to a request from its head alone. `next` writes
+// `reply` as `send` writes a reply to the request's method, with
+// `Connection: close` (none added when its headers say it), and `reason`
+// as the status line's reason phrase ("" for the status's own, such as
+// `Forbidden`); no body byte is read and no `100 Continue` is sent. Then
+// the connection closes: after a lingering close (`linger`, the default:
+// shut the write side, then read and drop what the client still sends,
+// within the bounds a 413's close has) so that a client sending its body
+// reads the answer rather than a reset; or at once.
+pub struct HeadAnswer:
+  reply: Reply
+  reason: str = ""
+  linger: bool = true
+
+// A `HeadGate`'s leave for a request to go on. `body_bytes` replaces the
+// connection's `RequestLimits.body_bytes` for this request: a declared
+// Content-Length past it is answered 413 before any body byte is read
+// (and before `100 Continue`), a chunked body when it passes it, each in
+// the connection's words for a 413. `body_timeout_ms` replaces the
+// connection's `body_timeout_ms` for this request. Null keeps the
+// connection's.
+pub struct HeadAdmit:
+  body_bytes: int | null = null
+  body_timeout_ms: int in 1..86400000 | null = null
+
+// One read of `s`, waiting at most `each_ms`, or as long as it takes.
+fn readFor(s: Stream, each_ms: int | null) waits -> Bytes | null | IoError:
+  if each_ms is int:
+    timed <= s.read(max: 65536, timeout_ms: each_ms)
+    return timed
+  plain <= s.read(max: 65536)
+  plain
+
+// The request deadline's `Overdue`.
+fn requestOverdue() -> Overdue:
+  Overdue(message: "the request did not arrive whole in time")
+
+// One read of `s` before `deadline` (on `clock.monoMs()`): each wait is
+// `min(each_ms, the time left)`; `overdue` once the time is spent. A wait
+// cut to the time left that times out is the deadline, even if its timer
+// fires a moment before `clock.monoMs()` reaches it; a per-read timeout
+// shorter than the time left stays the read's `TimedOutError`.
+fn readUntil[clock](
+  s: Stream
+  each_ms: int | null
+  deadline: int
+  overdue: Overdue
+) waits -> Bytes | null | IoError | Overdue:
+  left = deadline.sub(clock.monoMs(), saturate)
+  if left <= 0: return overdue
+  wait = if each_ms is int: each_ms.min(left) else: left
+  got <= s.read(max: 65536, timeout_ms: wait)
+  if got is TimedOutError and (wait >= left or clock.monoMs() >= deadline): return overdue
+  got
+
+// One read for `readHeadFrom` and `readBodyFrom`: before `deadline` with
+// `clock` (`readUntil`), else one wait of `each_ms`.
+fn readNext[clock?](
+  s: Stream
+  each_ms: int | null
+  deadline: int | null
+  overdue: Overdue
+) waits -> Bytes | null | IoError | Overdue:
+  if deadline is int and clock != null:
+    timed <= readUntil(s, each_ms, deadline, overdue)
+    return timed
+  plain <= readFor(s, each_ms)
+  plain
+
+// The head of `http.readRequest`'s loop (lib/http/server.lsc,
+// `readRequestOwn`), with each read from `readNext`: from `start` and
+// later reads, within the request's deadline (`limit_ms` from the first
+// byte, with `clock`). lsc/http holds no clock, gives each of its reads
+// one fixed timeout and reads head and body in one call, so this reads
+// the request itself over lsc/http's public parser. The head is parsed
+// with no body limit, so that a declared length meets the limit
+// `readBodyFrom` applies, which may be a `HeadAdmit`'s. Null when the
+// connection closes before a byte of a new request.
+fn readHeadFrom[clock?](
+  s: Stream
+  start: Bytes
+  limits: http.RequestLimits
+  limit_ms: int in 1..86400000 | null
+) waits -> HeadGot | http.RequestError | FailedRead | Overdue | null:
+  let begun = start
+  if begun.length() == 0:
+    first <= readFor(s, limits.read_timeout_ms)
+    if first is IoError: return FailedRead(error: first, started: false)
+    if first is null: return null
+    now begun = first
+  let deadline: int | null = null
+  if limit_ms is int and clock != null: now deadline = clock.monoMs().add(limit_ms, saturate)
+  mut parser = http.requestParserWith(http.RequestLimits(...limits, body_bytes: int.max))
+  let data = begun
+  let found: http.RequestHead | null = null
+  while found == null:
+    got = now parser.feed(data)
+    if got is http.RequestError: return got
+    now found = got
+    if found == null:
+      chunk <= readNext(s, limits.read_timeout_ms, deadline, requestOverdue())
+      if chunk is IoError: return FailedRead(error: chunk, started: true)
+      if chunk is Overdue: return chunk
+      if chunk is null:
+        return http.RequestError(
+          status: 400
+          message: "the connection closed before the request head ended"
+        )
+      now data = chunk
+  head = found
+  let head_end: int | null = null
+  if clock != null: now head_end = clock.monoMs()
+  HeadGot(
+    pending: PendingHead(head: head, head_end_ms: head_end, deadline_ms: deadline)
+    rest: parser.rest
+  )
+
+// The body of `waiting`'s head, from `rest` and later reads, as
+// `http.readRequest` reads one: bounded by `admit`'s `body_bytes`, else
+// the limits'; a declared length past it refused before any body byte
+// and before `100 Continue`; then `100 Continue` for a client that waits
+// for it; then the body within its deadline (`admit`'s
+// `body_timeout_ms`, else `body_ms`, from the end of the head, with
+// `clock`; else the request's).
+fn readBodyFrom[clock?](
+  s: Stream
+  rest: Bytes
+  limits: http.RequestLimits
+  waiting: PendingHead
+  admit: HeadAdmit | null
+  body_ms: int in 1..86400000 | null
+) waits -> http.ServerRequest | http.RequestError | FailedRead | Overdue:
+  head = waiting.head
+  let limit = limits.body_bytes
+  let body_limit_ms = body_ms
+  if admit is HeadAdmit:
+    wanted = admit.body_bytes
+    if wanted is int: now limit = wanted
+    wanted_ms = admit.body_timeout_ms
+    if wanted_ms is int: now body_limit_ms = wanted_ms
+  let mut body = http.RequestBody(...head.body, limit: limit)
+  if body.done(): return http.ServerRequest(head: head, body: Bytes(), rest: rest)
+  if not body.chunked and body.length > limit:
+    // lsc/http's 413 for a declared length past the limit, as its parser
+    // gives one: a feed of nothing meets the length still to come.
+    over = now body.feed(Bytes())
+    if over is http.RequestError: return over
+  let body_deadline = waiting.deadline_ms
+  let overdue = requestOverdue()
+  if body_limit_ms is int and clock != null:
+    // From the end of the head; from now when `nextHead` had no clock.
+    began = waiting.head_end_ms ?: clock.monoMs()
+    now body_deadline = began.add(body_limit_ms, saturate)
+    now overdue = Overdue(message: f'the request body did not arrive within ${body_limit_ms} ms')
+  if head.expectsContinue():
+    wrote <= s.write("HTTP/1.1 100 Continue\r\n\r\n".bytes())
+    if wrote is IoError: return FailedRead(error: wrote, started: true)
+  mut all = Bytes()
+  let piece = rest
+  while true:
+    got = now body.feed(piece)
+    if got is http.RequestError: return got
+    now all.append(got)
+    if body.done(): return http.ServerRequest(head: head, body: all, rest: body.leftover())
+    chunk <= readNext(s, limits.read_timeout_ms, body_deadline, overdue)
+    if chunk is IoError: return FailedRead(error: chunk, started: true)
+    if chunk is Overdue: return chunk
+    if chunk is null:
+      ended = body.finish()
+      if ended is http.RequestError: return ended
+      return http.RequestError(status: 400, message: "the connection closed inside the body")
+    now piece = chunk
+  http.RequestError(status: 400, message: "the connection closed inside the body")
+
 // A connection on an accepted stream, with lib/http's default limits.
 pub fn connection(s: Stream) -> Connection:
   connectionWith(s, http.requestLimits())
@@ -330,18 +914,30 @@ pub fn connection(s: Stream) -> Connection:
 // either, a body past `body_bytes` is `bodyTooLarge()`'s 413, which
 // carries the limit. An app's own hook wins: one that sets `refused`
 // alone has its words for the 413 too, as lsc/http gives it.
-// `write_timeout_ms` is how long each write of a reply may wait; null, the
-// default, waits as long as the client takes, as `send` always did. One
+// `write_timeout_ms` is how long each write of a reply, and of the refusal
+// `next` writes, may wait; null, the default, waits as long as the client
+// takes, as `send` always did. One
 // that waits longer gives a `TimedOutError` (from `send`, an `OtherIoError`
 // that says both when the reply also went without something): `send`
 // closes the connection, and a stream's write closes its stream, after
 // which the route calls `now conn.close()`. A write's deadline covers the
 // whole write, so a reply of P bytes is sent in T ms only to a client that
 // takes more than P bytes in T ms (1000 × P / T bytes a second).
+// `read_failed` is the reply to a read that fails or a deadline that
+// passes (`Connection.read_failed`); null closes with nothing written
+// after a failed read, and answers a deadline 408. `head_gate` checks
+// each request's head before its body is read (`Connection.head_gate`),
+// and `body_timeout_ms` bounds each body from the end of its head
+// (`Connection.body_timeout_ms`); null, the default for both, reads as
+// before.
 pub fn connectionWith(
   s: Stream
   limits: http.RequestLimits
   write_timeout_ms: int | null = null
+  request_timeout_ms: int in 1..86400000 | null = 10000
+  read_failed: ReadFailed | null = null
+  head_gate: HeadGate | null = null
+  body_timeout_ms: int in 1..86400000 | null = null
 ) -> Connection:
   let set = limits
   if limits.refused == null:
@@ -354,6 +950,10 @@ pub fn connectionWith(
     limits: set
     open: true
     write_timeout_ms: write_timeout_ms
+    request_timeout_ms: request_timeout_ms
+    read_failed: read_failed
+    head_gate: head_gate
+    body_timeout_ms: body_timeout_ms
   )
 
 // lsc/web's answer to a body past `RequestLimits.body_bytes`: 413
@@ -389,6 +989,7 @@ pub fn requestRefused() -> http.Refused:
 
 // The `code` of lsc/web's problem for a request lsc/http refuses with
 // `status`: `malformed_request` (400: a malformed head or body framing),
+// `request_timeout` (408: a request not whole by `request_timeout_ms`),
 // `content_too_large` (413), `uri_too_long` (414), `expectation_failed`
 // (417), `header_fields_too_large` (431), `not_implemented` (501: a
 // transfer coding other than chunked), `http_version_not_supported`
@@ -397,6 +998,7 @@ pub fn refusedCode(status: int) -> str:
   if status == 400: return "malformed_request"
   if status == 413: return "content_too_large"
   if status == 414: return "uri_too_long"
+  if status == 408: return "request_timeout"
   if status == 417: return "expectation_failed"
   if status == 431: return "header_fields_too_large"
   if status == 501: return "not_implemented"

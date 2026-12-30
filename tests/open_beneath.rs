@@ -249,12 +249,12 @@ fn an_exited_leader_whose_descendant_holds_a_pipe_is_bounded() {
     assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
 }
 
-/// A program that waits for `done` (the failed-fstat test's holder, and
+/// A program that waits for `done` (the failed-fstat tests' holder, and
 /// `a_renamed_child_never_leads_out`'s swapped-tree program), run by
 /// `run_for` on a thread of its own: finishing it, or dropping it on any
 /// exit from the test, a panic too, writes `done`, which ends the holder's wait, and joins the thread,
 /// so neither the holder nor its thread outlives the test (`run_for` ends
-/// the holder by 60 s whatever it does).
+/// the holder by the limit its caller gives, 60 s or 90 s, whatever it does).
 #[cfg(target_os = "linux")]
 struct Holder {
     done: PathBuf,

@@ -172,8 +172,10 @@ So for an lsc (or any of our Mac programs) you download by hand:
    the release's manifest on main, the file that the lsc-install tool's
    README, "Running stage 0", step 2, names). A checked hash from
    our forge stands in for Gatekeeper's check, which never passes an
-   ad-hoc signature. From a checkout of main you trust, one line does it
-   and prints `<file>: OK`:
+   ad-hoc signature. For lsc, from the top folder of a checkout of main
+   you trust, with `<file>` the download's full path, one command does it
+   and prints `<file>: OK` (anything else, such as `FAILED` or no `OK`
+   line, means stop):
 
    ```
    echo "$(grep -A3 '"asset": "lsc-aarch64-apple-darwin"' \
@@ -282,7 +284,9 @@ A laptop or a box with no lsc on it runs stage 0,
 `stage0.sh` from the lsc-install tool: one
 POSIX sh file that fetches the release's `lsc-install`, checks it
 against the sha256 you give it, and runs it with the rest of the
-arguments. It needs only what macOS and Ubuntu ship:
+arguments, including explicit `--manifest-url`/`--manifest-file` locations
+and the exact tag/manifest hash. `--source` configures asset transport
+only; stage 0 forwards these arguments unchanged. It needs only what macOS and Ubuntu ship:
 `/bin/sh`, `/usr/bin/curl`, `/usr/bin/sha256sum` (`/sbin/sha256sum` on
 macOS), and the base `mktemp`, `cat`, `find`, `chmod` and `rm`.
 `lsc-install` then installs one exact pin, in `lsc update`'s layout

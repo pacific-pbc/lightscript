@@ -96,7 +96,7 @@ grow(mut here)
       ([docs/n3-byte-buffers.md](n3-byte-buffers.md));
    4. `Set`.
    Any other type gives "a `mut` parameter must be a struct, not `T`".
-   `String` stays out: a `String` has no `mut` binding, so
+   `str` stays out: a `str` has no `mut` binding, so
    it changes only by reassignment with `let`.
 6. The aliasing rules are the same for every accepted type:
    1. the argument is a `mut` binding, never a field: `put(mut f.body)`

@@ -1341,11 +1341,19 @@ core of a document app. The maintainers build the package against the vectors.
    transforms left with no components carries no edit: the client drops it
    unsent, since the wire takes no empty op (Components, item 1). An edit
    of no components is refused when it is made.
-   1. The batch also stays within the wire reader's byte caps (The wire
-      reader, items 2.1 and 2.4.2). It ends before the first op whose body
-      would pass 256 KiB, or whose signed op would take the message's text
-      past 1 MiB. That op and the ops after it stay in the buffer, in
-      order, for the next send.
+   1. The batch also stays within the wire reader's component and byte caps
+      (Limits, item 1; The wire reader, items 2.1 and 2.4.2). Every op on
+      the wire holds at most 4,096 components and a body of at most 256 KiB;
+      if the buffer's front op has more than 4,096 components, or has more
+      than one component and its single-op body passes 256 KiB, the client
+      splits it as in item 10.5 (its first components keep its id, time and
+      `prov`, and the rest go back to the front of the buffer as the next
+      op, with a new id and the same time and `prov`,
+      `client-splits-op-over-component-cap`), unless a single
+      component alone passes 256 KiB. Otherwise the batch ends before the
+      first op whose body would pass 256 KiB, or whose signed op would take
+      the message's text past 1 MiB; that op and the ops after it stay in
+      the buffer, in order, for the next send.
    2. The client measures the message as it goes on the wire: each body
       with its batch's `batch_size`, `after` as `null` on the first op and
       64 hex digits on each other, and each signature as 128 hex digits
@@ -2190,8 +2198,11 @@ core of a document app. The maintainers build the package against the vectors.
 2. Each client has a queue up to the server and a queue down from it. The
    steps:
    1. `{"client": c, "edit": op, "time": t}`: `c` makes a local edit, an op
-      on its own current tree, at client time `t` (The client, item 2). If
-      `c` sends, the new message goes onto its up queue. With `"prov": p`,
+      on its own current tree, at client time `t` (The client, item 2). An
+      edit's op is read as a local edit: non-empty, every component within its
+      own caps, but not held to the wire's 4,096-component cap, since the
+      client splits it on send (The client, item 2.1). If `c` sends, the new
+      message goes onto its up queue. With `"prov": p`,
       `{"client": c, "edit": op, "prov": p, "time": t}`, the op's body
       carries `p` (The client, item 12).
    2. `{"receive": c}`: the server takes the next message off `c`'s up
@@ -2746,6 +2757,13 @@ core of a document app. The maintainers build the package against the vectors.
     accepted at revisions 1 and 2. The changed `prov` also changes x-1's
     signed bytes, so a real signature fails as well (Messages, item
     2.10.7).
+61. `client-splits-op-over-component-cap`: a makes one local edit of 4,097
+    components (4,096 replaces of `meta.k` with `1`, then one replace with
+    `2`) with a `prov`. Because the wire caps an op at 4,096 components, a
+    splits it into a-1 (the first 4,096 components) and a-2 (the 4,097th),
+    both keeping the original `time` and `prov`, sends a-1, then sends a-2
+    after its ack; both clients converge to `meta.k = 2` (The client, item
+    2.1).
 
 ### Error vectors
 

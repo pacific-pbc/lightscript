@@ -267,7 +267,7 @@ fn an_unused_optional_task_is_warned_of() {
     let directory = scratch("unused-task-optional");
     std::fs::write(
         directory.join("u.lsc"),
-        "fn g[task?, log]():\n  log(\"x\")\n\nfn main[log, task]():\n  await g()\n",
+        "fn g[task?, log]():\n  log(\"x\")\n\nfn main[log, task]():\n  g()\n",
     )
     .unwrap();
     let got = lsc_in(&directory, &["check", "u.lsc"]);
@@ -946,7 +946,12 @@ fn build_takes_several_sources() {
             assert!(summary.starts_with(&format!("built {out}")), "{lines}");
             let phases: Vec<&str> = lines
                 .lines()
-                .filter(|line| !line.starts_with("built "))
+                // The sections of a phase (`lsc lower times:`, `lsc link
+                // times:`) come before its line: read the rows by prefix.
+                .filter(|line| {
+                    !line.starts_with("built ")
+                        && ["lsc lower times: ", "lsc link times: "].iter().all(|p| !line.starts_with(p))
+                })
                 .map(|line| {
                     let phase = line.strip_prefix("lsc timing: ").and_then(|rest| rest.strip_suffix(" ms"));
                     let (name, ms) =
@@ -1829,9 +1834,9 @@ fn a_program_has_the_same_bytes_from_any_folder_under_one_name() {
     }
 }
 
-/// `--reached-only` is taken once, and a
-/// JS or wasm32 build, which lowers every function its own way, refuses
-/// it and writes nothing.
+/// `--reached-only` and `--all-functions` are each taken once and never
+/// together, and a JS or wasm32 build, which lowers every function its own
+/// way, refuses either and writes nothing.
 #[test]
 fn reached_only_is_given_once_and_only_to_a_native_build() {
     let directory = scratch("reached-only");
@@ -1853,6 +1858,26 @@ fn reached_only_is_given_once_and_only_to_a_native_build() {
             &["build", "--target", "wasm32", "--reached-only", "p.lsc", "-o", "wasm"],
             "`--reached-only` cuts a native build to the functions it reaches: `--target wasm32` lowers every function\n",
         ),
+        (
+            &["build", "--all-functions", "p.lsc", "--all-functions", "-o", "twice"],
+            "`--all-functions` is given twice\n",
+        ),
+        (
+            &["build", "--all-functions", "--reached-only", "p.lsc", "-o", "twice"],
+            "`--all-functions` builds every function and `--reached-only` only those the build reaches: give one\n",
+        ),
+        (
+            &["build", "--target", "node", "--all-functions", "p.lsc", "-o", "node"],
+            "`--all-functions` turns off a native build's cut to the functions it reaches: `--target node` has no such cut to turn off\n",
+        ),
+        (
+            &["build", "--target", "js", "--all-functions", "p.lsc", "-o", "js"],
+            "`--all-functions` turns off a native build's cut to the functions it reaches: `--target js` has no such cut to turn off\n",
+        ),
+        (
+            &["build", "--target", "wasm32", "--all-functions", "p.lsc", "-o", "wasm"],
+            "`--all-functions` turns off a native build's cut to the functions it reaches: `--target wasm32` has no such cut to turn off\n",
+        ),
     ];
     for (args, message) in refusals {
         let got = lsc_in(&directory, args);
@@ -1870,18 +1895,178 @@ fn reached_only_is_given_once_and_only_to_a_native_build() {
     }
 }
 
+/// `lsc` in `directory` with `directory/cache` as its cache home, the
+/// build cache's log on and `env` set, and none of the cut's switches but
+/// those `env` sets.
+fn lsc_cached(directory: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(lsc_bound());
+    command
+        .current_dir(directory)
+        .env("XDG_CACHE_HOME", directory.join("cache"))
+        .env("LSC_RUN_CACHE_LOG", "1")
+        .env("LSC_DIAGNOSTICS_LOG", "off")
+        .env("LSC_OUTPUT_LINK", "off");
+    for name in [
+        "LSC_BUILD_REACHED",
+        "LSC_REACHED_ONLY",
+        "LSC_REACHED_CHECK",
+        "LSC_REACHED_SERVICES",
+        "LSC_RUN_CACHE",
+    ] {
+        command.env_remove(name);
+    }
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    command.args(args).checked_output()
+}
+
+/// `lsc build` of `source` to `out` in `directory` (`lsc_cached`), which
+/// must pass: its bytes, and what it said on standard error.
+fn built_bytes(
+    directory: &Path,
+    extra: &[&str],
+    env: &[(&str, &str)],
+    source: &str,
+    out: &str,
+) -> (Vec<u8>, String) {
+    let mut args = vec!["build"];
+    args.extend_from_slice(extra);
+    args.extend_from_slice(&[source, "-o", out]);
+    let got = lsc_cached(directory, &args, env);
+    assert!(got.status.success(), "lsc {args:?} {env:?}: {}", text(&got.stderr));
+    (std::fs::read(directory.join(out)).unwrap(), text(&got.stderr))
+}
+
+/// A large module, `big`, that a program imports for one helper: `helper`,
+/// and 200 functions nothing but each other reaches.
+fn big_module() -> String {
+    let mut out = String::from("pub fn helper() -> int:\n  3\n");
+    for i in 0..200 {
+        out.push_str(&format!(
+            "\npub fn part{i}(xs: List<str>) -> str:\n  let out = \"\"\n  for x in xs:\n    now out = out + f'{i}:${{x}}:${{x.length()}};'\n  if out.length() > {i}: return out.trim()\n  out + \"{i}\"\n"
+        ));
+    }
+    out
+}
+
+/// A plain `lsc build`
+/// cuts to what the program reaches, so its size follows calls, not
+/// imports. A program that imports `big` for its one helper builds within
+/// a few KiB of the same program with the helper of its own, where a whole
+/// build (`--all-functions`) carries all of `big`. And one form: a plain
+/// build, `--reached-only` and `--reached-only` with the plain form's two
+/// switches spelled out are the same bytes under one cache key (the second
+/// and third are hits of the first), the test form's switches key apart
+/// (a miss), `--reached-only` under `LSC_BUILD_REACHED=off` is main's form
+/// again (a hit of the test form's entry), and `--all-functions`, `LSC_BUILD_REACHED=off` and
+/// `LSC_REACHED_ONLY=off` are the whole build's bytes under its key.
+#[test]
+fn a_plain_build_carries_only_what_it_reaches_in_one_form() {
+    let directory = scratch("plain-cut");
+    std::fs::create_dir_all(directory.join("big")).unwrap();
+    std::fs::write(directory.join("big/big.lsc"), big_module()).unwrap();
+    std::fs::write(directory.join("main.lsc"), "import big\n\nfn main[log]():\n  log(big.helper())\n")
+        .unwrap();
+    std::fs::write(
+        directory.join("own.lsc"),
+        "fn helper() -> int:\n  3\n\nfn main[log]():\n  log(helper())\n",
+    )
+    .unwrap();
+    let (plain, said) = built_bytes(&directory, &[], &[], "main.lsc", "plain");
+    assert_eq!(said, "lsc build: cache miss\n");
+    let (own, _) = built_bytes(&directory, &[], &[], "own.lsc", "own");
+    let (whole, said) = built_bytes(&directory, &["--all-functions"], &[], "main.lsc", "whole");
+    assert_eq!(said, "lsc build: cache miss\n", "--all-functions took the cut build's entry");
+    let (own_whole, _) = built_bytes(&directory, &["--all-functions"], &[], "own.lsc", "own-whole");
+    let sizes =
+        format!("plain {} (own {}), whole {} (own {})", plain.len(), own.len(), whole.len(), own_whole.len());
+    assert!(plain.len() <= own.len() + 16 * 1024, "the import grew the plain build: {sizes}");
+    assert!(
+        whole.len() >= own_whole.len() + 64 * 1024,
+        "the whole build carries less of big than expected: {sizes}"
+    );
+    assert!(plain.len() < whole.len(), "{sizes}");
+    let plain_form = [("LSC_REACHED_CHECK", "full"), ("LSC_REACHED_SERVICES", "off")];
+    for (extra, env, what) in [
+        (&["--reached-only"][..], &[][..], "--reached-only"),
+        (&["--reached-only"][..], &plain_form[..], "--reached-only in the plain form spelled out"),
+    ] {
+        let (bytes, said) = built_bytes(&directory, extra, env, "main.lsc", "same");
+        assert_eq!(said, "lsc build: cache hit\n", "{what}");
+        assert!(bytes == plain, "{what} gave other bytes than a plain build");
+    }
+    let test_form = [("LSC_REACHED_CHECK", "auto"), ("LSC_REACHED_SERVICES", "on")];
+    let (tested, said) = built_bytes(&directory, &["--reached-only"], &test_form, "main.lsc", "test-form");
+    assert_eq!(said, "lsc build: cache miss\n", "the test form took the plain form's entry");
+    // The kill switch gives an explicit `--reached-only` main's form back
+    // (the `auto` check and the services cut): the test form's entry.
+    let (killed, said) =
+        built_bytes(&directory, &["--reached-only"], &[("LSC_BUILD_REACHED", "off")], "main.lsc", "killed");
+    assert_eq!(said, "lsc build: cache hit\n", "--reached-only under LSC_BUILD_REACHED=off");
+    assert!(killed == tested, "--reached-only under LSC_BUILD_REACHED=off gave other bytes than main's form");
+    for (env, what) in [
+        (&[("LSC_BUILD_REACHED", "off")][..], "LSC_BUILD_REACHED=off"),
+        (&[("LSC_REACHED_ONLY", "off")][..], "LSC_REACHED_ONLY=off"),
+    ] {
+        let (bytes, said) = built_bytes(&directory, &[], env, "main.lsc", "off");
+        assert_eq!(said, "lsc build: cache hit\n", "{what}");
+        assert!(bytes == whole, "{what} gave other bytes than --all-functions");
+    }
+    if runs_here() {
+        for out in ["plain", "whole"] {
+            let ran = Command::new(directory.join(out)).checked_output();
+            assert_eq!(text(&ran.stdout), "3\n", "{out}");
+        }
+    }
+}
+
+/// A plain `lsc build`
+/// cuts after the full check, so a type error in an imported module's
+/// function nothing reaches still fails it, naming the line. The same
+/// cut with the reached check (`LSC_REACHED_CHECK=reached`), which skips
+/// that body, builds: so the cut ran, and the full check is what reports.
+/// Under `LSC_BUILD_REACHED=off`, `--reached-only` takes main's `auto`
+/// check and builds, as on main.
+#[test]
+fn a_plain_build_still_reports_a_type_error_nothing_reaches() {
+    let directory = scratch("plain-cut-check");
+    std::fs::create_dir_all(directory.join("util")).unwrap();
+    std::fs::write(
+        directory.join("util/util.lsc"),
+        "pub fn used() -> int:\n  7\n\npub fn broken() -> int:\n  \"not an int\"\n",
+    )
+    .unwrap();
+    std::fs::write(directory.join("main.lsc"), "import util\n\nfn main[log]():\n  log(util.used())\n")
+        .unwrap();
+    for (extra, what) in
+        [(&[][..], "a plain lsc build"), (&["--all-functions"][..], "lsc build --all-functions")]
+    {
+        let mut args = vec!["build"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["main.lsc", "-o", "out"]);
+        let got = lsc_cached(&directory, &args, &[]);
+        assert!(!got.status.success(), "{what} built: {}", text(&got.stderr));
+        assert!(text(&got.stderr).contains("util/util.lsc:5"), "{what}: {}", text(&got.stderr));
+        assert!(!directory.join("out").exists(), "{what} wrote out");
+    }
+    let (_, said) = built_bytes(&directory, &[], &[("LSC_REACHED_CHECK", "reached")], "main.lsc", "reached");
+    assert!(said.contains("cache miss"), "{said}");
+    // Under the kill switch an explicit `--reached-only` takes main's `auto`
+    // check, which leaves the unreached body unreported, as on main.
+    let (_, said) =
+        built_bytes(&directory, &["--reached-only"], &[("LSC_BUILD_REACHED", "off")], "main.lsc", "killed");
+    assert!(said.contains("cache miss"), "{said}");
+}
+
 /// `--reached-only`'s check (compiler/lsc/reach_check.lsc) of a
 /// linked build whose only skipped bodies are a hidden module's: `hash`'s,
 /// which `hash.sha256` links. The library module `shapes` is all reached,
-/// so it skips none of its own. A skipped body may look inside an interface
-/// value, so the check sets `Typed.looks_inside` (`reachedEnd`), and each
-/// interface value carries the marker that `s is Sq` reads
-/// (lower_interfaces.lsc, `markerEntry`). With `LSC_REACHED_ONLY=verify`, a
-/// reached check that left the flag off where the full check sets it fails
-/// the build (`reachedCompare`). Both forms of `describe` must run as the
-/// whole build runs them: one that looks inside, which sets the flag in both
-/// checks, and one that doesn't, whose flag only the reached check sets, as
-/// its report says.
+/// so it skips none of its own. Every interface value unconditionally carries
+/// the marker that `s is Sq` reads (lower_interfaces.lsc, `markerEntry` /
+/// `entryCount`), with no whole-program `looks_inside` flag. Both forms of
+/// `describe` must run as the whole build runs them and produce 0 differences
+/// and 0 reported items under `LSC_REACHED_ONLY=verify`.
 #[test]
 fn a_reached_check_that_skips_only_a_hidden_modules_bodies_keeps_interface_tests() {
     if !runs_here() {
@@ -1908,7 +2093,7 @@ fn a_reached_check_that_skips_only_a_hidden_modules_bodies_keeps_interface_tests
             "plain",
             "pub fn describe(s: Shape) -> str:\n  f'other ${s.area()}'\n",
             format!("other 9\nother 6\n{sha}\n"),
-            1,
+            0,
         ),
     ];
     for (name, describe, expected, reported) in cases {
@@ -1924,7 +2109,10 @@ fn a_reached_check_that_skips_only_a_hidden_modules_bodies_keeps_interface_tests
                 .env("XDG_CACHE_HOME", directory.join("cache"))
                 .env("LSC_BUILD_CACHE", "off");
             if verify {
-                command.env("LSC_REACHED_ONLY", "verify");
+                // The reached check's form, as `lsc test` hands its child:
+                // a plain `--reached-only` build takes the full check and
+                // compares none (reach.lsc, `reachedVerifyOf`).
+                command.env("LSC_REACHED_ONLY", "verify").env("LSC_REACHED_CHECK", "auto");
             }
             let got = command.args(args).checked_output();
             assert!(got.status.success(), "{name}: lsc {args:?}: {}", text(&got.stderr));
@@ -1933,9 +2121,8 @@ fn a_reached_check_that_skips_only_a_hidden_modules_bodies_keeps_interface_tests
         build(&["build", "main.lsc", "-o", "whole"], false);
         build(&["build", "--reached-only", "main.lsc", "-o", "cut"], false);
         let verified = text(&build(&["build", "--reached-only", "main.lsc", "-o", "verified"], true).stderr);
-        // Some library bodies skipped (hash's), no difference from the full
-        // check, and the conservative flag reported only where `describe`
-        // doesn't look inside.
+        // Some library bodies skipped (hash's), no difference and no
+        // conservative flag report from the full check.
         let line = verified
             .lines()
             .find(|line| line.contains(" library bodies checked"))

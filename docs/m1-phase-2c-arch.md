@@ -502,7 +502,7 @@ in the files it touches.
    1. any expression whose type is managed: codegen's
       `ownership::managed`, the predicate that decides where
       `lsc.retain`, `lsc.release` and `lsc.drop.<T>` calls go. It walks
-      enum variants, so an enum with a `String` variant counts. `gpu.rs`'s
+      enum variants, so an enum with a `str` variant counts. `gpu.rs`'s
       `allocates` (lines 239–254) is not enough: it reads only
       `env.fields`, which is empty for an enum, and returns false on a
       recursive ADT. Both take the same
@@ -547,7 +547,7 @@ in the files it touches.
    2. ``` an `[irq]` function holds only `irq` and `arch`: remove `task` ```
       (with the first other capability named);
    3. ``` an `[irq]` function cannot take type parameters ```;
-   4. ``` a `String` value allocates; `[irq]` code cannot allocate: an
+   4. ``` a `str` value allocates; `[irq]` code cannot allocate: an
       interrupt can arrive while a task holds the allocator's lock ```
       (with the type named, as `gpu.rs` names it);
    5. ``` `<=` is not allowed: `[irq]` code cannot start or wait on tasks ```
@@ -1878,7 +1878,7 @@ written, with no change, and its GICv3 addresses and steps work under QEMU
       the `match` lowering to decide.
    2. It includes a service method that declares `irq` (section 2.5,
       item 2.6).
-   3. It includes an enum with a `String` variant as a local, refused as
+   3. It includes an enum with a `str` variant as a local, refused as
       an allocation by `ownership::managed`.
 4. `handler_shapes_are_checked` (no QEMU): `onIrq` that is not `pub`, that
    lacks `irq`, that takes an `int`, or that returns a value: each gets the
@@ -2109,8 +2109,8 @@ QEMU `virt`; tests 26 to 32 and the link steps of 33 to 36 run without it.
        ``` `arch.dma.copyOut` takes 2 arguments, found 3 ```.
     4. A wrong type gets the usual mismatch: a `uint32` to `write8`,
        `write16` and `write64`, and as an address or a size; a `uint64` to
-       `write32` and as `copyIn`'s length; a `String` to `copyOut`
-       (``` expected `Bytes`, found `String` ```).
+       `write32` and as `copyIn`'s length; a `str` to `copyOut`
+       (``` expected `Bytes`, found `str` ```).
     5. The reads fit their width's type, and `size()` fits
        `uint64 in 1048576..1048576`. `uint64 in 0..1048575` gets
        ``` cannot prove that the value fits in `uint64 in 0..1048575`: it is in 1048576..1048576 ```.

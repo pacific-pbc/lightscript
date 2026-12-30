@@ -123,6 +123,7 @@ fn fmt_writes_one_record_of_counts_with_the_repo_and_no_path_or_secret() {
     assert!(!text(r, "lsc").is_empty());
     assert!(number(r, "time") > 1_700_000_000);
     let _ = number(r, "wall_ms");
+    assert!(r.get("measures_dropped").is_none(), "unexpected drops in {r:?}");
 }
 
 #[test]
@@ -286,6 +287,8 @@ fn a_build_records_its_phases_and_the_cache_miss_then_hit() {
         assert!(phases.get(phase).is_some(), "no `{phase}` in {first:?}");
     }
     assert!(second.get("phases").and_then(|p| p.get("parse")).is_none(), "a hit parsed: {second:?}");
+    assert!(first.get("measures_dropped").is_none(), "unexpected drops in {first:?}");
+    assert!(second.get("measures_dropped").is_none(), "unexpected drops in {second:?}");
 }
 
 #[test]

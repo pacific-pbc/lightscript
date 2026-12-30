@@ -6,8 +6,9 @@
 //! has none, where the kill switch, `LSC_SHA256_SCALAR=1`, asks for it,
 //! and on every other target. On a Linux host whose CPU has the
 //! instructions, and on an arm64 Mac, both paths run here, through the
-//! switch, and give the same digests (elsewhere both runs are the
-//! LightScript's):
+//! switch, and give the same digests (on an x86_64 or arm64 Linux CPU
+//! without them, both runs are the LightScript's; on other targets these
+//! native runs are skipped):
 //!
 //! 1. FIPS 180-4's examples (and NIST's CAVP short and long messages'
 //!    first answers): "abc", the empty message, the 448-bit and 896-bit
@@ -24,11 +25,11 @@
 //! 4. Each build holds its loop: the x86_64 build SHA-NI's `sha256rnds2`,
 //!    the arm64 build SHA2's `sha256h`, wherever the test runs. Where the
 //!    build runs on a CPU with the instructions (`sha_ni` on x86_64; an
-//!    arm64 run, whose CPU or qemu has SHA2), the hardware path is the
-//!    faster one, so the switch's two sides are different code, not one
-//!    path twice; under qemu-user, on another host's CPU, qemu's own log
-//!    shows the arm64 build's `sha256h` running without the switch and not
-//!    with it, as a speed ratio there is qemu's, not the CPU's.
+//!    arm64 host whose CPU has SHA2), the hardware path is the faster one,
+//!    so the switch's two sides are different code, not one path twice;
+//!    under qemu-user, on another host's CPU, qemu's own log shows the
+//!    arm64 build's `sha256h` running without the switch and not with it,
+//!    as a speed ratio there is qemu's, not the CPU's.
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
@@ -557,7 +558,8 @@ fn the_arm64_build_runs_sha2_where_it_runs() {
 fn the_qemu_log_reader_matches_whole_words() {
     assert!(qemu_ran_sha256h("IN:\nOBJD-T: 290300d0f642195e29013b91\n"));
     assert!(qemu_ran_sha256h("0x00400160:  sha256h  q22, q23, v25.4s\n"));
-    // The word's hex across two instructions, at a nibble or byte offset.
+    // The word's hex across two instructions, at a nibble or byte offset; a
+    // block without it; and its hex outside an `OBJD-T:` line.
     assert!(!qemu_ran_sha256h("OBJD-T: 2f642195e0000000\n"));
     assert!(!qemu_ran_sha256h("OBJD-T: 00f642195e000000\n"));
     assert!(!qemu_ran_sha256h("OBJD-T: 290300d029013b9149d01bd5\n"));
@@ -645,7 +647,7 @@ fn the_arm64_macos_build_holds_the_sha2_loop_and_its_switch_works() {
 }
 
 /// Item 4's program that names nothing but `log`, the shape a review
-/// named, scheduled on macOS like every program since that change: `SPEED`'s
+/// named, scheduled on macOS like every program since the scheduling change: `SPEED`'s
 /// 64 MiB, hashed three times; the digest.
 const PLAIN: &str = "fn main[log]():
   n = 67108864

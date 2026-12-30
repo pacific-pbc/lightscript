@@ -1,7 +1,7 @@
 ---
 kind: new
 fix: lsc migrate
-pr: lsc/stdlib-fluent-s1
+pr: 3777
 ---
 
 # Lists gain `flatMap`, `flatten`, `minBy` and `maxBy`

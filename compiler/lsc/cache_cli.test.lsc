@@ -1,0 +1,1514 @@
+// Unit tests for `lsc cache prune` (compiler/lsc/cache_cli.lsc) and dry-run
+// pruning (compiler/lsc/cache.lsc): argument parsing, `--max-bytes` size
+// parsing, error cases, missing/unavailable cache directories, `--dry-run`
+// vs real prune on `build` (renew window + `outputs/` + `.prune-ledger`) and
+// `run` (active reader leases + Rust `objects/` + `.prune-ledger`), and
+// `--json` + text formatting. `lsc test compiler/lsc` runs these
+// (tests/compiler_lsc_unit.rs).
+import json
+
+error struct CacheCliCheck:
+  message: str
+
+fn cacheCliSame(what: str, actual: str, expected: str) -> null | CacheCliCheck:
+  if actual == expected: return null
+  CacheCliCheck(message: f'${what}: expected ${expected}, got ${actual}')
+
+fn cacheCliTrue(what: str, actual: bool) -> null | CacheCliCheck:
+  if actual: return null
+  CacheCliCheck(message: f'${what}: expected true, got false')
+
+fn cacheCliAskOk(words: List<str>) -> CachePruneAsk | CacheCliCheck:
+  asked = cachePruneAsk(words)
+  if asked is str: return CacheCliCheck(message: asked)
+  asked
+
+fn cacheCliTargetOk(res: CachePruneItem | str) -> CachePruneItem | CacheCliCheck:
+  if res is str: return CacheCliCheck(message: res)
+  res
+
+fn cacheCliLeaseOk(lease: FileHandle | null) -> FileHandle | CacheCliCheck:
+  if lease is null: return CacheCliCheck(message: "failed to acquire cacheLease")
+  lease
+
+fn cacheCliLockKind(lock: CachePruneLock) -> str:
+  if lock.state:
+    | == .unleased: (if lock.held is FileHandle: "unleased:held" else: "unleased:none")
+    | == .reader_held: (if lock.held is null: "reader_held" else: "reader_held:leaked")
+    | == .exclusive_held: (if lock.held is null: "exclusive_held" else: "exclusive_held:leaked")
+    | == .open_failed:
+      if lock.held is null and lock.error != "": "open_failed" else: "open_failed:bad"
+
+fn cacheCliCloseLock(lock: CachePruneLock):
+  if f := lock.held: now f.close()
+
+fn cacheCliDecodeReport(encoded: str) -> CachePruneReport | CacheCliCheck:
+  decoded = json.decode<CachePruneReport>(encoded)
+  if decoded is json.DecodeError:
+    return CacheCliCheck(message: f'json decode failed: ${decoded.message}')
+  decoded
+
+fn cacheCliItemAt(items: List<CachePruneItem>, idx: int) -> CachePruneItem | CacheCliCheck:
+  item = items.get(idx)
+  if item is null: return CacheCliCheck(message: f'missing cache item ${idx}')
+  item
+
+fn cacheCliSizeText(text: str) -> str:
+  got = cacheMaxBytesSize(text)
+  if got is int: return got.text()
+  f'err:${got}'
+
+fn cacheCliMinAgeText(text: str) -> str:
+  got = cacheMinAgeNs(text)
+  if got is int: return got.text()
+  f'err:${got}'
+
+fn cacheCliKey(n: int) -> str:
+  let key = n.text()
+  while key.length() < 64:
+    now key = "0" + key
+  key
+
+fn cacheCliTempDir[fs.write]() waits -> str | CacheCliCheck:
+  made <= fs.makeTempDir("lsc-cache-cli-")
+  if made is IoError: return CacheCliCheck(message: f'temp dir: ${made.message}')
+  made
+
+fn cacheCliWriteFile[fs.write](path: str, size: int) waits -> null | CacheCliCheck:
+  let text = ""
+  while text.length() < size:
+    now text = text + "a"
+  wrote <= fs.writeText(path, text, createNew: true)
+  if wrote is IoError: return CacheCliCheck(message: f'write ${path}: ${wrote.message}')
+  null
+
+fn cacheCliSetAge[fs.write, clock](path: str, age_ms: int) waits -> null | CacheCliCheck:
+  ts = clock.nowMs().sub(age_ms, saturate)
+  set <= fs.setModifiedMs(path, ts)
+  if set is IoError: return CacheCliCheck(message: f'mtime ${path}: ${set.message}')
+  null
+
+fn cacheCliExists[fs.read](path: str) waits -> bool:
+  there <= fs.exists(path)
+  there is bool and there
+
+fn cacheCliInfoExists[fs.read](path: str) waits -> bool:
+  info <= fs.info(path)
+  info is FileInfo
+
+describe "cacheMaxBytesSize":
+  it "accepts non-negative integer bytes and LightScript byte units":
+    cacheCliSame("zero", cacheCliSizeText("0"), "0")!
+    cacheCliSame("zero_b", cacheCliSizeText("0_b"), "0")!
+    cacheCliSame("zero_mib", cacheCliSizeText("0_mib"), "0")!
+    cacheCliSame("plain bytes", cacheCliSizeText("1024"), "1024")!
+    cacheCliSame("underscores", cacheCliSizeText("1_000_000"), "1000000")!
+    cacheCliSame("kib", cacheCliSizeText("2_kib"), "2048")!
+    cacheCliSame("mib", cacheCliSizeText("512_mib"), "536870912")!
+    cacheCliSame("gib", cacheCliSizeText("2_gib"), "2147483648")!
+    cacheCliSame("kb", cacheCliSizeText("10_kb"), "10000")!
+    cacheCliSame("mb", cacheCliSizeText("5_mb"), "5000000")!
+    cacheCliSame("gb", cacheCliSizeText("1_gb"), "1000000000")!
+
+  it "rejects negative, empty, invalid, and old-spelled sizes":
+    for bad in ["", "-1", "-512_mib", "abc", "512m", "1g", "64mb", "99999999999999999999"]:
+      got = cacheMaxBytesSize(bad)
+      cacheCliTrue(f'rejects ${bad}', got is str)!
+    old = cacheMaxBytesSize("64mb")
+    cacheCliTrue("hints 64_mib", old is str and old.contains("64_mib"))!
+
+describe "cacheMinAgeNs":
+  it "accepts 0 and non-negative integer durations in s, m, h, d":
+    cacheCliSame("zero", cacheCliMinAgeText("0"), "0")!
+    cacheCliSame("0s", cacheCliMinAgeText("0s"), "0")!
+    cacheCliSame("0m", cacheCliMinAgeText("0m"), "0")!
+    cacheCliSame("0h", cacheCliMinAgeText("0h"), "0")!
+    cacheCliSame("0d", cacheCliMinAgeText("0d"), "0")!
+    cacheCliSame("30s", cacheCliMinAgeText("30s"), "30000000000")!
+    cacheCliSame("15m", cacheCliMinAgeText("15m"), "900000000000")!
+    cacheCliSame("24h", cacheCliMinAgeText("24h"), "86400000000000")!
+    cacheCliSame("7d", cacheCliMinAgeText("7d"), "604800000000000")!
+    cacheCliSame("max days", cacheCliMinAgeText("106751d"), "9223286400000000000")!
+
+  it "rejects empty, negative, non-numeric, bare non-zero, unknown unit, and overflow durations":
+    for bad in [
+      ""
+      "-0"
+      "-1s"
+      "-5m"
+      "10"
+      "abc"
+      "s"
+      "1.5h"
+      "10ms"
+      "1w"
+      "1y"
+      "10S"
+      " 10s"
+      "10s "
+      "106752d"
+      "2562048h"
+      "99999999999999999999s"
+    ]:
+      got = cacheMinAgeNs(bad)
+      cacheCliTrue(f'rejects ${bad}', got is str)!
+
+describe "cachePruneAsk":
+  it "defaults to --all when no target flag is passed":
+    asked = cacheCliAskOk([])!
+    cacheCliTrue("build", asked.build)!
+    cacheCliTrue("run", asked.run)!
+    cacheCliTrue("not help", not asked.help)!
+    cacheCliTrue("not dry_run", not asked.dry_run)!
+    cacheCliTrue("not json", not asked.json)!
+    cacheCliTrue("no max_bytes", asked.max_bytes is null)!
+    cacheCliSame("default min_age_ns", asked.min_age_ns.text(), "0")!
+
+  it "parses --build, --run, --all, --max-bytes, --min-age, --dry-run, --json, and --help":
+    b = cacheCliAskOk(["--build", "--dry-run", "--max-bytes", "512_mib", "--min-age", "30m"])!
+    cacheCliTrue("build only: build", b.build)!
+    cacheCliTrue("build only: not run", not b.run)!
+    cacheCliTrue("dry_run", b.dry_run)!
+    cacheCliSame("max_bytes", (b.max_bytes ?: -1).text(), "536870912")!
+    cacheCliSame("min_age 30m", b.min_age_ns.text(), "1800000000000")!
+
+    r = cacheCliAskOk(["--run", "--max-bytes=0", "--min-age=2h", "--json"])!
+    cacheCliTrue("run only: not build", not r.build)!
+    cacheCliTrue("run only: run", r.run)!
+    cacheCliTrue("json", r.json)!
+    cacheCliSame("max_bytes=0", (r.max_bytes ?: -1).text(), "0")!
+    cacheCliSame("min_age=2h", r.min_age_ns.text(), "7200000000000")!
+
+    z = cacheCliAskOk(["--min-age", "0"])!
+    cacheCliSame("min_age 0", z.min_age_ns.text(), "0")!
+
+    both = cacheCliAskOk(["--build", "--run"])!
+    cacheCliTrue("both build", both.build)!
+    cacheCliTrue("both run", both.run)!
+
+    all_flag = cacheCliAskOk(["--all"])!
+    cacheCliTrue("all build", all_flag.build)!
+    cacheCliTrue("all run", all_flag.run)!
+
+    h = cacheCliAskOk(["--build", "--help"])!
+    cacheCliTrue("help", h.help)!
+
+  it "rejects unknown flags, positional args, missing or duplicate flags, and bad values":
+    for bad in [
+      ["--bogus"],
+      ["extra"],
+      ["--max-bytes"],
+      ["--max-bytes", "10", "--max-bytes", "20"],
+      ["--max-bytes", "-5"],
+      ["--max-bytes=nope"],
+      ["--min-age"],
+      ["--min-age", "10m", "--min-age", "20m"],
+      ["--min-age", "-5s"],
+      ["--min-age=10ms"],
+      ["--min-age=10"],
+      ["--min-age=999999d"]
+    ]:
+      got = cachePruneAsk(bad)
+      cacheCliTrue(f'rejects ${bad.join(" ")}', got is str)!
+
+describe "cachePruneTarget" [clock, env, fs.read, fs.write, proc]:
+  it "succeeds cleanly on missing directory and unavailable cacheHomeDir without creating dirs":
+    unavail_raw <= cachePruneTarget("build", null, 1024, false)
+    unavail = cacheCliTargetOk(unavail_raw)!
+    cacheCliTrue("unavail not exists", not unavail.exists)!
+    cacheCliSame("unavail dir", unavail.dir, "")!
+    cacheCliSame("unavail entries", unavail.entries_removed.text(), "0")!
+    cacheCliSame("unavail freed", unavail.freed_bytes.text(), "0")!
+    cacheCliSame("unavail remaining", unavail.remaining_bytes.text(), "0")!
+
+    made <= cacheCliTempDir()
+    top = made!
+    missing = under(top, "does-not-exist")
+    dry_raw <= cachePruneTarget("run", missing, 0, true)
+    real_raw <= cachePruneTarget("run", missing, 0, false)
+    missing_there <= cacheCliExists(missing)
+    await fs.removeTree(top)!
+    dry = cacheCliTargetOk(dry_raw)!
+    real = cacheCliTargetOk(real_raw)!
+    cacheCliTrue("missing dir not created", not missing_there)!
+    cacheCliTrue("dry missing exists=false", not dry.exists)!
+    cacheCliTrue("real missing exists=false", not real.exists)!
+
+  it "dry-run vs real prune on build cache preserves renew window, prunes outputs, and writes ledger":
+    made <= cacheCliTempDir()
+    dir = made!
+    // Old entry (2 hours ago): eligible for prune.
+    old_key = cacheCliKey(1)
+    await cacheCliWriteFile(under(dir, old_key), 200)!
+    await cacheCliWriteFile(under(dir, old_key + ".meta"), 20)!
+    await cacheCliSetAge(under(dir, old_key), 7200000)!
+    await cacheCliSetAge(under(dir, old_key + ".meta"), 7200000)!
+    // Fresh entry (now): inside cacheRenewKeptNs() renew window, must stay even at max=0.
+    fresh_key = cacheCliKey(2)
+    await cacheCliWriteFile(under(dir, fresh_key), 150)!
+    await cacheCliWriteFile(under(dir, fresh_key + ".meta"), 20)!
+    // Stale outputs/ record pointing to a missing key (old enough for outputsPrune).
+    outs = outputsFolder(dir)
+    await fs.makeDirs(outs, mode: 0o700)!
+    stale_out = under(outs, cacheCliKey(9))
+    await cacheCliWriteFile(stale_out, 30)!
+    await cacheCliSetAge(stale_out, 7200000)!
+    // Stale .build- temp file (2 days old): dry-run must keep, real prune removes.
+    stale_tmp = under(dir, ".build-stale-1")
+    await cacheCliWriteFile(stale_tmp, 10)!
+    await cacheCliSetAge(stale_tmp, 172800000)!
+
+    // Dry-run at max=0: reports old_key removal, modifies NOTHING.
+    dry_raw <= cachePruneTarget("build", dir, 0, true)
+    old_after_dry <= cacheCliExists(under(dir, old_key))
+    fresh_after_dry <= cacheCliExists(under(dir, fresh_key))
+    out_after_dry <= cacheCliExists(stale_out)
+    tmp_after_dry <= cacheCliExists(stale_tmp)
+    ledger_after_dry <= cacheCliExists(pruneLedger(dir))
+
+    // Real prune at max=0: deletes old_key, stale_out, stale_tmp; keeps fresh_key; writes ledger.
+    real_raw <= cachePruneTarget("build", dir, 0, false)
+    old_after_real <= cacheCliExists(under(dir, old_key))
+    fresh_after_real <= cacheCliExists(under(dir, fresh_key))
+    out_after_real <= cacheCliExists(stale_out)
+    tmp_after_real <= cacheCliExists(stale_tmp)
+    ledger_text <= fs.readTextStrict(pruneLedger(dir))
+    await fs.removeTree(dir)!
+
+    dry = cacheCliTargetOk(dry_raw)!
+    real = cacheCliTargetOk(real_raw)!
+    cacheCliTrue("dry exists", dry.exists)!
+    cacheCliSame("dry entries_removed", dry.entries_removed.text(), "1")!
+    cacheCliSame("dry removed_entries", dry.removed_entries.text(), "1")!
+    cacheCliSame("dry outputs_removed", dry.outputs_removed.text(), "1")!
+    cacheCliSame("dry temps_removed", dry.temps_removed.text(), "1")!
+    cacheCliSame("dry failed_entries", dry.failed_entries.text(), "0")!
+    cacheCliSame("dry unlinked_bytes", dry.unlinked_bytes.text(), "260")!
+    cacheCliSame("dry freed_bytes", dry.freed_bytes.text(), "260")!
+    cacheCliSame("dry remaining_bytes", dry.remaining_bytes.text(), "170")!
+    cacheCliTrue("dry kept old entry", old_after_dry)!
+    cacheCliTrue("dry kept fresh entry", fresh_after_dry)!
+    cacheCliTrue("dry kept stale output", out_after_dry)!
+    cacheCliTrue("dry kept stale tmp", tmp_after_dry)!
+    cacheCliTrue("dry wrote no ledger", not ledger_after_dry)!
+
+    walked = ledger_text is str and ledger_text.startsWith("walked ")
+    cacheCliTrue("real exists", real.exists)!
+    cacheCliSame("real entries_removed", real.entries_removed.text(), "1")!
+    cacheCliSame("real removed_entries", real.removed_entries.text(), "1")!
+    cacheCliSame("real outputs_removed", real.outputs_removed.text(), "1")!
+    cacheCliSame("real temps_removed", real.temps_removed.text(), "1")!
+    cacheCliSame("real failed_entries", real.failed_entries.text(), "0")!
+    cacheCliSame("real unlinked_bytes", real.unlinked_bytes.text(), "260")!
+    cacheCliSame("real freed_bytes", real.freed_bytes.text(), "260")!
+    cacheCliSame("real remaining_bytes", real.remaining_bytes.text(), "170")!
+    cacheCliTrue("real removed old entry", not old_after_real)!
+    cacheCliTrue("real kept fresh entry", fresh_after_real)!
+    cacheCliTrue("real pruned stale output", not out_after_real)!
+    cacheCliTrue("real removed stale tmp", not tmp_after_real)!
+    cacheCliTrue("real wrote walked ledger", walked)!
+
+  it "dry-run vs real prune on run cache honours active reader leases and Rust objects":
+    made <= cacheCliTempDir()
+    dir = made!
+    // Entry 1: actively leased via cacheLease, must survive both dry-run and real prune.
+    leased_key = cacheCliKey(10)
+    await cacheCliWriteFile(under(dir, leased_key), 300)!
+    await cacheCliWriteFile(under(dir, leased_key + ".meta"), 20)!
+    await cacheCliSetAge(under(dir, leased_key + ".meta"), 7200000)!
+    taken <= cacheLease(dir, leased_key)
+    lease = cacheCliLeaseOk(leaseHandle(taken))!
+    // Entry 2: unleased, no lock file yet (dry-run must NOT create one).
+    free_key = cacheCliKey(11)
+    await cacheCliWriteFile(under(dir, free_key), 250)!
+    await cacheCliWriteFile(under(dir, free_key + ".meta"), 20)!
+    await cacheCliSetAge(under(dir, free_key + ".meta"), 7200000)!
+    // Rust object in objects/.
+    obj_dir = under(dir, runObjects())
+    await fs.makeDirs(obj_dir, mode: 0o700)!
+    obj_path = under(obj_dir, cacheCliKey(12) + ".o")
+    await cacheCliWriteFile(obj_path, 80)!
+    await cacheCliSetAge(obj_path, 7200000)!
+
+    dry_raw <= cachePruneTarget("run", dir, 0, true)
+    free_after_dry <= cacheCliExists(under(dir, free_key))
+    free_lock_after_dry <= cacheCliExists(cacheLockFile(dir, free_key))
+    obj_after_dry <= cacheCliExists(obj_path)
+    ledger_after_dry <= cacheCliExists(pruneLedger(dir))
+
+    real_raw <= cachePruneTarget("run", dir, 0, false)
+    leased_after_real <= cacheCliExists(under(dir, leased_key))
+    free_after_real <= cacheCliExists(under(dir, free_key))
+    obj_after_real <= cacheCliExists(obj_path)
+    ledger_text <= fs.readTextStrict(pruneLedger(dir))
+    now lease.close()
+    await fs.removeTree(dir)!
+
+    dry = cacheCliTargetOk(dry_raw)!
+    real = cacheCliTargetOk(real_raw)!
+    cacheCliSame("dry entries", dry.entries_removed.text(), "1")!
+    cacheCliSame("dry objects", dry.objects_removed.text(), "1")!
+    cacheCliSame("dry freed", dry.freed_bytes.text(), "350")!
+    cacheCliSame("dry remaining", dry.remaining_bytes.text(), "320")!
+    cacheCliTrue("dry kept free entry", free_after_dry)!
+    cacheCliTrue("dry did not create lock file", not free_lock_after_dry)!
+    cacheCliTrue("dry kept object", obj_after_dry)!
+    cacheCliTrue("dry wrote no ledger", not ledger_after_dry)!
+
+    walked = ledger_text is str and ledger_text.startsWith("walked ")
+    cacheCliSame("real entries", real.entries_removed.text(), "1")!
+    cacheCliSame("real objects", real.objects_removed.text(), "1")!
+    cacheCliSame("real freed", real.freed_bytes.text(), "350")!
+    cacheCliSame("real remaining", real.remaining_bytes.text(), "320")!
+    cacheCliTrue("real preserved leased entry", leased_after_real)!
+    cacheCliTrue("real removed free entry", not free_after_real)!
+    cacheCliTrue("real removed object", not obj_after_real)!
+    cacheCliTrue("real wrote walked ledger", walked)!
+
+  it "shared lock classifier covers missing, unleased, reader lease, and exclusive prune lock in dry-run and live prune":
+    made <= cacheCliTempDir()
+    dir = made!
+    // Entry A: existing, unleased `<key>.lock` (the common kept-program case).
+    unleased_key = cacheCliKey(20)
+    await cacheCliWriteFile(under(dir, unleased_key), 200)!
+    await cacheCliWriteFile(under(dir, unleased_key + ".meta"), 20)!
+    await cacheCliSetAge(under(dir, unleased_key + ".meta"), 7200000)!
+    unleased_lock_path = cacheLockFile(dir, unleased_key)
+    opened_u <= cacheLockOpen(unleased_lock_path)
+    u_file = opened_u!
+    now u_file.close()
+    // Entry B: exclusive flock held by a concurrent pruner (`.exclusive_held`).
+    excl_key = cacheCliKey(21)
+    await cacheCliWriteFile(under(dir, excl_key), 300)!
+    await cacheCliWriteFile(under(dir, excl_key + ".meta"), 20)!
+    await cacheCliSetAge(under(dir, excl_key + ".meta"), 7200000)!
+    excl_lock_path = cacheLockFile(dir, excl_key)
+    opened_x <= cacheLockOpen(excl_lock_path)
+    x_file = opened_x!
+    excl_ok <= cacheLockHeld(x_file, excl_lock_path, false)
+    // Entry C: shared reader lease (`.reader_held`).
+    leased_key = cacheCliKey(22)
+    await cacheCliWriteFile(under(dir, leased_key), 150)!
+    await cacheCliWriteFile(under(dir, leased_key + ".meta"), 20)!
+    await cacheCliSetAge(under(dir, leased_key + ".meta"), 7200000)!
+    taken <= cacheLease(dir, leased_key)
+    lease = cacheCliLeaseOk(leaseHandle(taken))!
+
+    // Direct state checks on `cachePruneLockClassify` for dry-run (`true`) and
+    // live prune (`false`).
+    missing_lock_path = cacheLockFile(dir, cacheCliKey(99))
+    dry_missing <= cachePruneLockClassify(missing_lock_path, true)
+    missing_exists_after_dry <= cacheCliExists(missing_lock_path)
+    live_missing <= cachePruneLockClassify(missing_lock_path, false)
+    missing_exists_after_live <= cacheCliExists(missing_lock_path)
+    // While live prune holds the exclusive handle, both dry-run and live see `.exclusive_held`.
+    dry_while_live_missing <= cachePruneLockClassify(missing_lock_path, true)
+    live_while_live_missing <= cachePruneLockClassify(missing_lock_path, false)
+    cacheCliCloseLock(live_missing)
+    _ <= fs.remove(missing_lock_path)
+
+    dry_unleased <= cachePruneLockClassify(unleased_lock_path, true)
+    live_unleased <= cachePruneLockClassify(unleased_lock_path, false)
+    dry_while_live_unleased <= cachePruneLockClassify(unleased_lock_path, true)
+    live_while_live_unleased <= cachePruneLockClassify(unleased_lock_path, false)
+    cacheCliCloseLock(live_unleased)
+
+    leased_lock_path = cacheLockFile(dir, leased_key)
+    dry_leased <= cachePruneLockClassify(leased_lock_path, true)
+    live_leased <= cachePruneLockClassify(leased_lock_path, false)
+
+    dry_excl <= cachePruneLockClassify(excl_lock_path, true)
+    live_excl <= cachePruneLockClassify(excl_lock_path, false)
+
+    // Dry-run: removes Entry A (220 B), keeps Entry C (170 B), skips Entry B
+    // and subtracts Entry B's 320 B from remaining_bytes (matching live prune).
+    dry_raw <= cachePruneTarget("run", dir, 0, true)
+    unleased_after_dry <= cacheCliExists(under(dir, unleased_key))
+    unleased_lock_after_dry <= cacheCliExists(unleased_lock_path)
+
+    // Real prune in the exact same lock state must agree byte-for-byte.
+    real_raw <= cachePruneTarget("run", dir, 0, false)
+    unleased_after_real <= cacheCliExists(under(dir, unleased_key))
+    unleased_lock_after_real <= cacheCliExists(unleased_lock_path)
+    excl_after_real <= cacheCliExists(under(dir, excl_key))
+    leased_after_real <= cacheCliExists(under(dir, leased_key))
+    now x_file.close()
+    now lease.close()
+    await fs.removeTree(dir)!
+
+    cacheCliTrue("acquired exclusive lock", excl_ok)!
+    cacheCliSame("dry missing", cacheCliLockKind(dry_missing), "unleased:none")!
+    cacheCliTrue("dry missing created no lock file", not missing_exists_after_dry)!
+    cacheCliSame("live missing", cacheCliLockKind(live_missing), "unleased:held")!
+    cacheCliTrue("live missing created lock file", missing_exists_after_live)!
+    cacheCliSame(
+      "dry while live holds missing lock"
+      cacheCliLockKind(dry_while_live_missing)
+      "exclusive_held"
+    )!
+    cacheCliSame(
+      "live while live holds missing lock"
+      cacheCliLockKind(live_while_live_missing)
+      "exclusive_held"
+    )!
+    cacheCliSame("dry unleased", cacheCliLockKind(dry_unleased), "unleased:none")!
+    cacheCliSame("live unleased", cacheCliLockKind(live_unleased), "unleased:held")!
+    cacheCliSame(
+      "dry while live holds unleased lock"
+      cacheCliLockKind(dry_while_live_unleased)
+      "exclusive_held"
+    )!
+    cacheCliSame(
+      "live while live holds unleased lock"
+      cacheCliLockKind(live_while_live_unleased)
+      "exclusive_held"
+    )!
+    cacheCliSame("dry shared lease", cacheCliLockKind(dry_leased), "reader_held")!
+    cacheCliSame("live shared lease", cacheCliLockKind(live_leased), "reader_held")!
+    cacheCliSame("dry exclusive lock", cacheCliLockKind(dry_excl), "exclusive_held")!
+    cacheCliSame("live exclusive lock", cacheCliLockKind(live_excl), "exclusive_held")!
+
+    dry = cacheCliTargetOk(dry_raw)!
+    real = cacheCliTargetOk(real_raw)!
+    cacheCliSame("dry entries", dry.entries_removed.text(), "1")!
+    cacheCliSame("dry freed", dry.freed_bytes.text(), "220")!
+    cacheCliSame("dry remaining", dry.remaining_bytes.text(), "170")!
+    cacheCliTrue("dry kept unleased entry", unleased_after_dry)!
+    cacheCliTrue("dry kept unleased lock file", unleased_lock_after_dry)!
+
+    cacheCliSame("real entries", real.entries_removed.text(), "1")!
+    cacheCliSame("real freed", real.freed_bytes.text(), "220")!
+    cacheCliSame("real remaining", real.remaining_bytes.text(), "170")!
+    cacheCliTrue("real removed unleased entry", not unleased_after_real)!
+    cacheCliTrue("real removed unleased lock file", not unleased_lock_after_real)!
+    cacheCliTrue("real skipped exclusive-locked entry", excl_after_real)!
+    cacheCliTrue("real kept shared-leased entry", leased_after_real)!
+
+  it "shared lock classifier handles open failures and read-only lock files across dry-run and live prune":
+    made <= cacheCliTempDir()
+    dir = made!
+    // Entry 1: `<k1>.lock` is a directory (open fails with IoError even as root).
+    // Dry-run classifies unreadable lock as `.reader_held` (keeps entry & bytes,
+    // 0 failures); live prune classifies as `.open_failed` (records
+    // failure + error message, keeps entry & bytes).
+    k1 = cacheCliKey(23)
+    await cacheCliWriteFile(under(dir, k1), 210)!
+    await cacheCliWriteFile(under(dir, k1 + ".meta"), 20)!
+    await cacheCliSetAge(under(dir, k1 + ".meta"), 7200000)!
+    k1_lock = cacheLockFile(dir, k1)
+    await fs.makeDir(k1_lock, mode: 0o700)!
+
+    dry_dir_lock <= cachePruneLockClassify(k1_lock, true)
+    live_dir_lock <= cachePruneLockClassify(k1_lock, false)
+    cacheCliCloseLock(live_dir_lock)
+
+    dry_raw <= cachePruneTarget("run", dir, 0, true)
+    real_raw <= cachePruneTarget("run", dir, 0, false)
+    k1_after_real <= cacheCliExists(under(dir, k1))
+    await fs.removeTree(dir)!
+
+    cacheCliSame("dry dir lock", cacheCliLockKind(dry_dir_lock), "reader_held")!
+    cacheCliSame("live dir lock", cacheCliLockKind(live_dir_lock), "open_failed")!
+    dry = cacheCliTargetOk(dry_raw)!
+    real = cacheCliTargetOk(real_raw)!
+    cacheCliSame("dry dir-lock removed", dry.entries_removed.text(), "0")!
+    cacheCliSame("dry dir-lock failed", dry.failed_entries.text(), "0")!
+    cacheCliSame("dry dir-lock remaining", dry.remaining_bytes.text(), "230")!
+    cacheCliSame("real dir-lock removed", real.entries_removed.text(), "0")!
+    cacheCliSame("real dir-lock failed", real.failed_entries.text(), "1")!
+    cacheCliSame("real dir-lock remaining", real.remaining_bytes.text(), "230")!
+    cacheCliTrue(
+      "real dir-lock error mentions .lock",
+      (real.errors.get(0) ?: "").contains(k1 + ".lock:")
+    )!
+    cacheCliTrue("real dir-lock kept entry", k1_after_real)!
+
+    // Entry 2 (non-root only): read-only `0444` unleased `<k2>.lock`.
+    // Dry-run trusts `fs.lockHeld`'s false on `PermissionError` (`unleased:none`),
+    // while live prune records `.open_failed`.
+    if proc.selfIds().euid == 0:
+      return null
+    made2 <= cacheCliTempDir()
+    dir2 = made2!
+    k2 = cacheCliKey(24)
+    await cacheCliWriteFile(under(dir2, k2), 180)!
+    await cacheCliWriteFile(under(dir2, k2 + ".meta"), 20)!
+    await cacheCliSetAge(under(dir2, k2 + ".meta"), 7200000)!
+    k2_lock = cacheLockFile(dir2, k2)
+    await cacheCliWriteFile(k2_lock, 0)!
+    await fs.chmod(k2_lock, mode: 0o444)!
+
+    dry_ro_lock <= cachePruneLockClassify(k2_lock, true)
+    live_ro_lock <= cachePruneLockClassify(k2_lock, false)
+    cacheCliCloseLock(live_ro_lock)
+    dry2_raw <= cachePruneTarget("run", dir2, 0, true)
+    real2_raw <= cachePruneTarget("run", dir2, 0, false)
+    k2_after_real <= cacheCliExists(under(dir2, k2))
+    await fs.chmod(k2_lock, mode: 0o600)!
+    await fs.removeTree(dir2)!
+
+    cacheCliSame("dry ro lock", cacheCliLockKind(dry_ro_lock), "unleased:none")!
+    cacheCliSame("live ro lock", cacheCliLockKind(live_ro_lock), "open_failed")!
+    dry2 = cacheCliTargetOk(dry2_raw)!
+    real2 = cacheCliTargetOk(real2_raw)!
+    cacheCliSame("dry ro removed", dry2.entries_removed.text(), "1")!
+    cacheCliSame("dry ro freed", dry2.freed_bytes.text(), "200")!
+    cacheCliSame("dry ro remaining", dry2.remaining_bytes.text(), "0")!
+    cacheCliSame("real ro removed", real2.entries_removed.text(), "0")!
+    cacheCliSame("real ro failed", real2.failed_entries.text(), "1")!
+    cacheCliSame("real ro remaining", real2.remaining_bytes.text(), "200")!
+    cacheCliTrue(
+      "real ro error mentions .lock",
+      (real2.errors.get(0) ?: "").contains(k2 + ".lock:")
+    )!
+    cacheCliTrue("real ro kept entry", k2_after_real)!
+
+  it "refuses non-directory and symlink cache paths":
+    made <= cacheCliTempDir()
+    top = made!
+    file_path = under(top, "not-a-dir")
+    await cacheCliWriteFile(file_path, 4)!
+    real_dir = under(top, "real-dir")
+    await fs.makeDir(real_dir, mode: 0o700)!
+    link_path = under(top, "link-dir")
+    await fs.symlink(real_dir, link_path)!
+
+    file_res <= cachePruneTarget("build", file_path, 0, true)
+    link_res <= cachePruneTarget("run", link_path, 0, false)
+    await fs.removeTree(top)!
+
+    file_err = file_res is str and file_res.contains("not a directory")
+    link_err = link_res is str and link_res.contains("not a directory")
+    cacheCliTrue("refuses regular file", file_err)!
+    cacheCliTrue("refuses symlink", link_err)!
+
+  it "gives identical run-cache prune results held (`LSC_LOAD_DIRS=on`) and by path (`off`)":
+    made_a <= cacheCliTempDir()
+    dir_a = made_a!
+    made_b <= cacheCliTempDir()
+    dir_b = made_b!
+    k1 = cacheCliKey(1)
+    k2 = cacheCliKey(2)
+    for dir in [dir_a, dir_b]:
+      await cacheCliWriteFile(under(dir, k1), 200)!
+      await cacheCliWriteFile(under(dir, k1 + ".meta"), 20)!
+      await cacheCliSetAge(under(dir, k1 + ".meta"), 7200000)!
+      await cacheCliWriteFile(under(dir, k2), 150)!
+      await cacheCliWriteFile(under(dir, k2 + ".meta"), 20)!
+      await cacheCliSetAge(under(dir, k2 + ".meta"), 3600000)!
+    plan_a = CachePrunePlan(name: "run", dir: dir_a, exists: true, max_bytes: 200)
+    plan_b = CachePrunePlan(name: "run", dir: dir_b, exists: true, max_bytes: 200)
+    dry_held <= cachePruneRunPlanWith(plan_a, true, true)
+    dry_path <= cachePruneRunPlanWith(plan_b, true, false)
+    real_held <= cachePruneRunPlanWith(plan_a, false, true)
+    real_path <= cachePruneRunPlanWith(plan_b, false, false)
+    k1_held <= cacheCliExists(under(dir_a, k1))
+    k1_path <= cacheCliExists(under(dir_b, k1))
+    k2_held <= cacheCliExists(under(dir_a, k2))
+    k2_path <= cacheCliExists(under(dir_b, k2))
+    await fs.removeTree(dir_a)!
+    await fs.removeTree(dir_b)!
+    cacheCliSame(
+      "dry entries parity"
+      dry_held.entries_removed.text()
+      dry_path.entries_removed.text()
+    )!
+    cacheCliSame("dry freed parity", dry_held.freed_bytes.text(), dry_path.freed_bytes.text())!
+    cacheCliSame(
+      "dry remaining parity"
+      dry_held.remaining_bytes.text()
+      dry_path.remaining_bytes.text()
+    )!
+    cacheCliSame("real entries", real_held.entries_removed.text(), "1")!
+    cacheCliSame(
+      "real entries parity"
+      real_held.entries_removed.text()
+      real_path.entries_removed.text()
+    )!
+    cacheCliSame("real freed parity", real_held.freed_bytes.text(), real_path.freed_bytes.text())!
+    cacheCliSame(
+      "real remaining parity"
+      real_held.remaining_bytes.text()
+      real_path.remaining_bytes.text()
+    )!
+    cacheCliTrue("oldest evicted held", not k1_held)!
+    cacheCliTrue("oldest evicted path", not k1_path)!
+    cacheCliTrue("newer kept held", k2_held)!
+    cacheCliTrue("newer kept path", k2_path)!
+
+  it "min-age protects entry dir whose dir mtime is old when a descendant file is fresh, then prunes once all are old":
+    made <= cacheCliTempDir()
+    dir = made!
+    key = cacheCliKey(40)
+    entry_dir = under(dir, key)
+    sub_dir = under(entry_dir, "nested")
+    await fs.makeDirs(sub_dir, mode: 0o700)!
+    child_file = under(sub_dir, "prog")
+    await cacheCliWriteFile(child_file, 300)!
+    meta_file = under(dir, key + ".prog.meta")
+    await cacheCliWriteFile(meta_file, 20)!
+    // Age the entry dir, sub_dir, and meta file to 2 hours ago, but leave
+    // the nested child file fresh (now).
+    await cacheCliSetAge(meta_file, 7200000)!
+    await cacheCliSetAge(sub_dir, 7200000)!
+    await cacheCliSetAge(entry_dir, 7200000)!
+
+    one_hour_ns = 3600000000000
+    dry_protected_raw <= cachePruneTarget("run", dir, 0, true, min_age_ns: one_hour_ns)
+    real_protected_raw <= cachePruneTarget("run", dir, 0, false, min_age_ns: one_hour_ns)
+    still_there <= cacheCliExists(child_file)
+
+    // Now age the child file too (and re-age parent dirs in case mtime shifted).
+    await cacheCliSetAge(child_file, 7200000)!
+    await cacheCliSetAge(sub_dir, 7200000)!
+    await cacheCliSetAge(entry_dir, 7200000)!
+
+    dry_old_raw <= cachePruneTarget("run", dir, 0, true, min_age_ns: one_hour_ns)
+    real_old_raw <= cachePruneTarget("run", dir, 0, false, min_age_ns: one_hour_ns)
+    gone_after <= cacheCliExists(entry_dir)
+    await fs.removeTree(dir)!
+
+    dry_p = cacheCliTargetOk(dry_protected_raw)!
+    real_p = cacheCliTargetOk(real_protected_raw)!
+    dry_o = cacheCliTargetOk(dry_old_raw)!
+    real_o = cacheCliTargetOk(real_old_raw)!
+    cacheCliSame("dry protected removed", dry_p.removed_entries.text(), "0")!
+    cacheCliSame("dry protected count", dry_p.protected_entries.text(), "1")!
+    cacheCliSame("real protected removed", real_p.removed_entries.text(), "0")!
+    cacheCliSame("real protected count", real_p.protected_entries.text(), "1")!
+    cacheCliTrue("fresh descendant protected entry", still_there)!
+    cacheCliSame("dry old removed", dry_o.removed_entries.text(), "1")!
+    cacheCliSame("dry old unlinked", dry_o.unlinked_bytes.text(), "320")!
+    cacheCliSame("real old removed", real_o.removed_entries.text(), "1")!
+    cacheCliSame("real old unlinked", real_o.unlinked_bytes.text(), "320")!
+    cacheCliTrue("all-old entry pruned", not gone_after)!
+
+  it "reports partial failure on chmod 0555 entry dir, excludes failed bytes, and still prunes removable entries":
+    if proc.selfIds().euid == 0: return null
+    made <= cacheCliTempDir()
+    dir = made!
+    // Entry 1: `<k1>/prog` inside a chmod 0555 directory (partial failure:
+    // `<k1>.prog.meta` in writable `dir` unlinks (20 B), while `<k1>/prog`
+    // (300 B) fails EACCES and must NOT count in unlinked_bytes/freed_bytes).
+    k1 = cacheCliKey(51)
+    k1_dir = under(dir, k1)
+    await fs.makeDir(k1_dir, mode: 0o700)!
+    await cacheCliWriteFile(under(k1_dir, "prog"), 300)!
+    await cacheCliWriteFile(under(dir, k1 + ".prog.meta"), 20)!
+    await cacheCliSetAge(under(k1_dir, "prog"), 7200000)!
+    await cacheCliSetAge(k1_dir, 7200000)!
+    await cacheCliSetAge(under(dir, k1 + ".prog.meta"), 7200000)!
+    // Entry 2: normal removable entry (250 + 20 = 270 B).
+    k2 = cacheCliKey(52)
+    k2_dir = under(dir, k2)
+    await fs.makeDir(k2_dir, mode: 0o700)!
+    await cacheCliWriteFile(under(k2_dir, "prog"), 250)!
+    await cacheCliWriteFile(under(dir, k2 + ".prog.meta"), 20)!
+    await cacheCliSetAge(under(k2_dir, "prog"), 7200000)!
+    await cacheCliSetAge(k2_dir, 7200000)!
+    await cacheCliSetAge(under(dir, k2 + ".prog.meta"), 7200000)!
+
+    await fs.chmod(k1_dir, mode: 0o555)!
+    res_raw <= cachePruneTarget("run", dir, 0, false)
+    k1_prog_exists <= cacheCliExists(under(k1_dir, "prog"))
+    k2_exists <= cacheCliExists(k2_dir)
+    ledger_exists <= cacheCliExists(pruneLedger(dir))
+    // Always restore mode before cleanup and assertions.
+    await fs.chmod(k1_dir, mode: 0o755)!
+    await fs.removeTree(dir)!
+
+    res = cacheCliTargetOk(res_raw)!
+    cacheCliSame("removed_entries excludes failed", res.removed_entries.text(), "1")!
+    cacheCliSame("entries_removed matches removed_entries", res.entries_removed.text(), "1")!
+    cacheCliSame("failed_entries", res.failed_entries.text(), "1")!
+    cacheCliSame("unlinked_bytes excludes failed 300B", res.unlinked_bytes.text(), "290")!
+    cacheCliSame("freed_bytes equals unlinked_bytes", res.freed_bytes.text(), "290")!
+    cacheCliSame("remaining_bytes keeps failed 300B", res.remaining_bytes.text(), "300")!
+    cacheCliTrue("errors non-empty", res.errors.length() > 0)!
+    cacheCliTrue("failed entry file remained", k1_prog_exists)!
+    cacheCliTrue("removable entry pruned", not k2_exists)!
+    cacheCliTrue("ledger not written on partial failure", not ledger_exists)!
+
+  it "dry-run matches real run across entries, outputs (including newly-unreferenced), stale temps, and min-age":
+    made <= cacheCliTempDir()
+    dir = made!
+    outs = outputsFolder(dir)
+    await fs.makeDirs(outs, mode: 0o700)!
+    // 1. Old build entry (2h old, 200 + 20 = 220 B) -> evicted.
+    old_key = cacheCliKey(61)
+    await cacheCliWriteFile(under(dir, old_key), 200)!
+    await cacheCliWriteFile(under(dir, old_key + ".meta"), 20)!
+    await cacheCliSetAge(under(dir, old_key), 7200000)!
+    await cacheCliSetAge(under(dir, old_key + ".meta"), 7200000)!
+    // 2. Output record sealed for `old_key` (2h old): becomes unreferenced when
+    //    `old_key` is evicted in this same prune! Dry-run must predict it too.
+    rec_for_old = under(outs, cacheCliKey(62))
+    rec_text = f'${old_key}\n200 1 1 1\n'
+    await cacheSealedWrite(
+      rec_for_old
+      cacheRecordSealFile(rec_for_old)
+      rec_text
+      under(outs, ".build-rec")
+      failures: null
+    )!
+    await cacheCliSetAge(rec_for_old, 7200000)!
+    await cacheCliSetAge(cacheRecordSealFile(rec_for_old), 7200000)!
+    rec_info <= fs.info(rec_for_old)
+    seal_info <= fs.info(cacheRecordSealFile(rec_for_old))
+    rec_bytes = (
+      if rec_info is FileInfo: rec_info.size else: 0
+    ).add(if seal_info is FileInfo: seal_info.size else: 0, saturate)
+    // 3. Young unreferenced output record (10m old): older than outputsFreshNs (1m),
+    //    but younger than `--min-age 1h` -> MUST be protected in both dry-run and real run.
+    young_out = under(outs, cacheCliKey(63))
+    await cacheCliWriteFile(young_out, 40)!
+    await cacheCliSetAge(young_out, 600000)!
+    // 4. Stale `.build-` dir (2 days old) containing an old child file (50 B) -> pruned.
+    stale_dir = under(dir, ".build-stale-dir")
+    await fs.makeDir(stale_dir, mode: 0o700)!
+    await cacheCliWriteFile(under(stale_dir, "artifact"), 50)!
+    await cacheCliSetAge(under(stale_dir, "artifact"), 172800000)!
+    await cacheCliSetAge(stale_dir, 172800000)!
+    // 5. `.build-` dir whose dir mtime is 2 days old but child file is fresh -> protected!
+    fresh_tmp_dir = under(dir, ".build-active-dir")
+    await fs.makeDir(fresh_tmp_dir, mode: 0o700)!
+    await cacheCliWriteFile(under(fresh_tmp_dir, "wip"), 60)!
+    await cacheCliSetAge(fresh_tmp_dir, 172800000)!
+
+    one_hour_ns = 3600000000000
+    dry_raw <= cachePruneTarget("build", dir, 0, true, min_age_ns: one_hour_ns)
+    rec_after_dry <= cacheCliExists(rec_for_old)
+    stale_dir_after_dry <= cacheCliExists(stale_dir)
+    ledger_after_dry <= cacheCliExists(pruneLedger(dir))
+
+    real_raw <= cachePruneTarget("build", dir, 0, false, min_age_ns: one_hour_ns)
+    rec_after_real <= cacheCliExists(rec_for_old)
+    young_out_after_real <= cacheCliExists(young_out)
+    stale_dir_after_real <= cacheCliExists(stale_dir)
+    fresh_tmp_after_real <= cacheCliExists(fresh_tmp_dir)
+    await fs.removeTree(dir)!
+
+    dry = cacheCliTargetOk(dry_raw)!
+    real = cacheCliTargetOk(real_raw)!
+    expected_bytes = 220.add(rec_bytes, saturate).add(50, saturate)
+    cacheCliSame("dry entries", dry.removed_entries.text(), "1")!
+    cacheCliSame("dry outputs", dry.outputs_removed.text(), "1")!
+    cacheCliSame("dry temps", dry.temps_removed.text(), "1")!
+    cacheCliSame("dry protected", dry.protected_entries.text(), "1")!
+    cacheCliSame("dry unlinked_bytes", dry.unlinked_bytes.text(), expected_bytes.text())!
+    cacheCliTrue("dry kept rec_for_old", rec_after_dry)!
+    cacheCliTrue("dry kept stale_dir", stale_dir_after_dry)!
+    cacheCliTrue("dry wrote no ledger", not ledger_after_dry)!
+
+    cacheCliSame("real entries", real.removed_entries.text(), dry.removed_entries.text())!
+    cacheCliSame("real outputs", real.outputs_removed.text(), dry.outputs_removed.text())!
+    cacheCliSame("real temps", real.temps_removed.text(), dry.temps_removed.text())!
+    cacheCliSame("real protected", real.protected_entries.text(), dry.protected_entries.text())!
+    cacheCliSame("real unlinked_bytes", real.unlinked_bytes.text(), dry.unlinked_bytes.text())!
+    cacheCliSame("real freed_bytes", real.freed_bytes.text(), dry.freed_bytes.text())!
+    cacheCliSame("real remaining_bytes", real.remaining_bytes.text(), dry.remaining_bytes.text())!
+    cacheCliTrue("real removed rec_for_old", not rec_after_real)!
+    cacheCliTrue("real kept young_out", young_out_after_real)!
+    cacheCliTrue("real removed stale_dir", not stale_dir_after_real)!
+    cacheCliTrue("real kept fresh_tmp_dir", fresh_tmp_after_real)!
+
+  it "enforces min-age on objects/*.o and .write-* temps with dry-run parity":
+    made <= cacheCliTempDir()
+    dir = made!
+    objs = under(dir, runObjects())
+    await fs.makeDirs(objs, mode: 0o700)!
+    // 1. Old object (3 days old, 120 B) -> pruned under --min-age 2d.
+    old_obj = under(objs, cacheCliKey(71) + ".o")
+    await cacheCliWriteFile(old_obj, 120)!
+    await cacheCliSetAge(old_obj, 259200000)!
+    // 2. Young object (1 day old, 150 B) -> protected under --min-age 2d.
+    young_obj = under(objs, cacheCliKey(72) + ".o")
+    await cacheCliWriteFile(young_obj, 150)!
+    await cacheCliSetAge(young_obj, 86400000)!
+    // 3. Stale .write-* temp older than 1d AND older than --min-age 2d (3d old, 80 B) -> pruned.
+    old_write = under(objs, ".write-stale-old")
+    await cacheCliWriteFile(old_write, 80)!
+    await cacheCliSetAge(old_write, 259200000)!
+    // 4. Stale .write-* temp older than 1d (36h old, 70 B) but younger than --min-age 2d -> protected.
+    mid_write = under(objs, ".write-stale-mid")
+    await cacheCliWriteFile(mid_write, 70)!
+    await cacheCliSetAge(mid_write, 129600000)!
+
+    two_days_ns = 172800000000000
+    dry_raw <= cachePruneTarget("run", dir, 0, true, min_age_ns: two_days_ns)
+    old_write_after_dry <= cacheCliExists(old_write)
+    old_obj_after_dry <= cacheCliExists(old_obj)
+    real_raw <= cachePruneTarget("run", dir, 0, false, min_age_ns: two_days_ns)
+    old_obj_after <= cacheCliExists(old_obj)
+    young_obj_after <= cacheCliExists(young_obj)
+    old_write_after <= cacheCliExists(old_write)
+    mid_write_after <= cacheCliExists(mid_write)
+    await fs.removeTree(dir)!
+
+    dry = cacheCliTargetOk(dry_raw)!
+    real = cacheCliTargetOk(real_raw)!
+    cacheCliSame("dry objects_removed", dry.objects_removed.text(), "1")!
+    cacheCliSame("dry temps_removed", dry.temps_removed.text(), "1")!
+    cacheCliSame("dry protected_entries", dry.protected_entries.text(), "2")!
+    cacheCliSame("dry unlinked_bytes", dry.unlinked_bytes.text(), "200")!
+    cacheCliSame("dry remaining_bytes", dry.remaining_bytes.text(), "220")!
+    cacheCliTrue("dry kept old_write", old_write_after_dry)!
+    cacheCliTrue("dry kept old_obj", old_obj_after_dry)!
+    cacheCliSame("real objects_removed", real.objects_removed.text(), dry.objects_removed.text())!
+    cacheCliSame("real temps_removed", real.temps_removed.text(), dry.temps_removed.text())!
+    cacheCliSame(
+      "real protected_entries"
+      real.protected_entries.text()
+      dry.protected_entries.text()
+    )!
+    cacheCliSame("real unlinked_bytes", real.unlinked_bytes.text(), dry.unlinked_bytes.text())!
+    cacheCliSame("real remaining_bytes", real.remaining_bytes.text(), dry.remaining_bytes.text())!
+    cacheCliTrue("real removed old_obj", not old_obj_after)!
+    cacheCliTrue("real kept young_obj", young_obj_after)!
+    cacheCliTrue("real removed old_write", not old_write_after)!
+    cacheCliTrue("real kept mid_write", mid_write_after)!
+
+  it "enforces min-age on orphan output seals and removes stale .build-* folders in outputs/ via held handle":
+    made <= cacheCliTempDir()
+    dir = made!
+    outs = outputsFolder(dir)
+    await fs.makeDirs(outs, mode: 0o700)!
+    // 1. Orphan seal <key>.id younger than --min-age 1h (10m old) -> protected.
+    young_seal = under(outs, cacheCliKey(81) + ".id")
+    await fs.symlink("47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU", young_seal)!
+    await cacheCliSetAge(young_seal, 600000)!
+    // 2. Orphan seal <key>.id older than --min-age 1h (2h old) -> pruned.
+    old_seal = under(outs, cacheCliKey(82) + ".id")
+    await fs.symlink("47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU", old_seal)!
+    await cacheCliSetAge(old_seal, 7200000)!
+    old_seal_info <= fs.info(old_seal)
+    old_seal_bytes = if old_seal_info is FileInfo: old_seal_info.size else: 0
+    // 3. Stale .build-* folder inside outputs/ (2 days old, old child 55 B) -> pruned.
+    stale_out_dir = under(outs, ".build-out-stale")
+    await fs.makeDir(stale_out_dir, mode: 0o700)!
+    await cacheCliWriteFile(under(stale_out_dir, "part"), 55)!
+    await cacheCliSetAge(under(stale_out_dir, "part"), 172800000)!
+    await cacheCliSetAge(stale_out_dir, 172800000)!
+    // 4. .build-* folder inside outputs/ with old dir (2d) but fresh child (now) -> kept.
+    active_out_dir = under(outs, ".build-out-active")
+    await fs.makeDir(active_out_dir, mode: 0o700)!
+    await cacheCliWriteFile(under(active_out_dir, "wip"), 65)!
+    await cacheCliSetAge(active_out_dir, 172800000)!
+    // 5. Fresh .build-* folder inside outputs/ (dir itself is fresh) -> skipped without walking.
+    fresh_out_dir = under(outs, ".build-out-fresh")
+    await fs.makeDir(fresh_out_dir, mode: 0o700)!
+    await cacheCliWriteFile(under(fresh_out_dir, "now"), 35)!
+
+    one_hour_ns = 3600000000000
+    dry_raw <= cachePruneTarget("build", dir, 0, true, min_age_ns: one_hour_ns)
+    old_seal_after_dry <= cacheCliInfoExists(old_seal)
+    stale_out_after_dry <= cacheCliExists(stale_out_dir)
+    real_raw <= cachePruneTarget("build", dir, 0, false, min_age_ns: one_hour_ns)
+    young_seal_after <= cacheCliInfoExists(young_seal)
+    old_seal_after <= cacheCliInfoExists(old_seal)
+    stale_out_after <= cacheCliExists(stale_out_dir)
+    active_out_after <= cacheCliExists(active_out_dir)
+    fresh_out_after <= cacheCliExists(fresh_out_dir)
+    await fs.removeTree(dir)!
+
+    dry = cacheCliTargetOk(dry_raw)!
+    real = cacheCliTargetOk(real_raw)!
+    expected_unlinked = old_seal_bytes.add(55, saturate)
+    cacheCliSame("dry temps_removed", dry.temps_removed.text(), "1")!
+    cacheCliSame("dry protected_entries", dry.protected_entries.text(), "1")!
+    cacheCliSame("dry unlinked_bytes", dry.unlinked_bytes.text(), expected_unlinked.text())!
+    cacheCliTrue("dry kept old_seal", old_seal_after_dry)!
+    cacheCliTrue("dry kept stale_out_dir", stale_out_after_dry)!
+    cacheCliSame("real temps_removed", real.temps_removed.text(), dry.temps_removed.text())!
+    cacheCliSame(
+      "real protected_entries"
+      real.protected_entries.text()
+      dry.protected_entries.text()
+    )!
+    cacheCliSame("real unlinked_bytes", real.unlinked_bytes.text(), dry.unlinked_bytes.text())!
+    cacheCliTrue("real kept young_seal", young_seal_after)!
+    cacheCliTrue("real removed old_seal", not old_seal_after)!
+    cacheCliTrue("real removed stale_out_dir", not stale_out_after)!
+    cacheCliTrue("real kept active_out_dir", active_out_after)!
+    cacheCliTrue("real kept fresh_out_dir", fresh_out_after)!
+
+  it "protects an entry containing an unreadable subtree under min-age":
+    if proc.selfIds().euid == 0: return null
+    made <= cacheCliTempDir()
+    dir = made!
+    key = cacheCliKey(91)
+    entry_dir = under(dir, key)
+    sub_dir = under(entry_dir, "locked")
+    await fs.makeDirs(sub_dir, mode: 0o700)!
+    await cacheCliWriteFile(under(sub_dir, "prog"), 180)!
+    meta_file = under(dir, key + ".prog.meta")
+    await cacheCliWriteFile(meta_file, 20)!
+    await cacheCliSetAge(under(sub_dir, "prog"), 7200000)!
+    await cacheCliSetAge(sub_dir, 7200000)!
+    await cacheCliSetAge(entry_dir, 7200000)!
+    await cacheCliSetAge(meta_file, 7200000)!
+
+    await fs.chmod(sub_dir, mode: 0o000)!
+    one_hour_ns = 3600000000000
+    dry_raw <= cachePruneTarget("run", dir, 0, true, min_age_ns: one_hour_ns)
+    real_raw <= cachePruneTarget("run", dir, 0, false, min_age_ns: one_hour_ns)
+    still_there <= cacheCliExists(entry_dir)
+    await fs.chmod(sub_dir, mode: 0o700)!
+    await fs.removeTree(dir)!
+
+    dry = cacheCliTargetOk(dry_raw)!
+    real = cacheCliTargetOk(real_raw)!
+    cacheCliSame("dry protected unreadable", dry.protected_entries.text(), "1")!
+    cacheCliSame("dry removed unreadable", dry.removed_entries.text(), "0")!
+    cacheCliSame("real protected unreadable", real.protected_entries.text(), "1")!
+    cacheCliSame("real removed unreadable", real.removed_entries.text(), "0")!
+    cacheCliTrue("unreadable entry kept", still_there)!
+
+  it "prunes a folder entry and stale .build-* folder by path when held_folder is false":
+    made <= cacheCliTempDir()
+    dir = made!
+    key = cacheCliKey(92)
+    entry_dir = under(dir, key)
+    nested = under(entry_dir, "sub")
+    await fs.makeDirs(nested, mode: 0o700)!
+    await cacheCliWriteFile(under(nested, "prog"), 240)!
+    meta_file = under(dir, key + ".prog.meta")
+    await cacheCliWriteFile(meta_file, 20)!
+    await cacheCliSetAge(under(nested, "prog"), 7200000)!
+    await cacheCliSetAge(nested, 7200000)!
+    await cacheCliSetAge(entry_dir, 7200000)!
+    await cacheCliSetAge(meta_file, 7200000)!
+
+    stale_tmp = under(dir, ".build-path-stale")
+    await fs.makeDir(stale_tmp, mode: 0o700)!
+    await cacheCliWriteFile(under(stale_tmp, "part"), 45)!
+    await cacheCliSetAge(under(stale_tmp, "part"), 172800000)!
+    await cacheCliSetAge(stale_tmp, 172800000)!
+
+    one_hour_ns = 3600000000000
+    dry <= cachePrune(dir, [], 0, true, true, false, 0, true, one_hour_ns)
+    entry_after_dry <= cacheCliExists(entry_dir)
+    tmp_after_dry <= cacheCliExists(stale_tmp)
+    real <= cachePrune(dir, [], 0, true, true, false, 0, false, one_hour_ns)
+    entry_after_real <= cacheCliExists(entry_dir)
+    tmp_after_real <= cacheCliExists(stale_tmp)
+    await fs.removeTree(dir)!
+
+    cacheCliSame("path dry entries", dry.entries.text(), "1")!
+    cacheCliSame("path dry temps", dry.temps.text(), "1")!
+    cacheCliSame("path dry unlinked_bytes", dry.unlinked_bytes.text(), "305")!
+    cacheCliTrue("path dry kept entry", entry_after_dry)!
+    cacheCliTrue("path dry kept stale tmp", tmp_after_dry)!
+    cacheCliSame("path real entries", real.entries.text(), dry.entries.text())!
+    cacheCliSame("path real temps", real.temps.text(), dry.temps.text())!
+    cacheCliSame("path real unlinked_bytes", real.unlinked_bytes.text(), dry.unlinked_bytes.text())!
+    cacheCliSame("path real failed", real.failed.text(), "0")!
+    cacheCliTrue("path real removed entry", not entry_after_real)!
+    cacheCliTrue("path real removed stale tmp", not tmp_after_real)!
+
+describe "cachePrune output formatting":
+  it "encodes stable JSON and concise text lines":
+    report = CachePruneReport(
+      dry_run: true
+      min_age_seconds: 3600
+      caches: [
+        CachePruneItem(
+          name: "build"
+          dir: "/tmp/cache/lsc/build"
+          exists: true
+          max_bytes: 1024
+          entries_removed: 1
+          removed_entries: 1
+          failed_entries: 0
+          protected_entries: 2
+          objects_removed: 0
+          outputs_removed: 1
+          temps_removed: 1
+          unlinked_bytes: 500
+          freed_bytes: 500
+          remaining_bytes: 400
+          errors: []
+        )
+        CachePruneItem(
+          name: "run"
+          dir: "/tmp/cache/lsc/run"
+          exists: false
+          max_bytes: 2048
+          entries_removed: 0
+          removed_entries: 0
+          failed_entries: 0
+          protected_entries: 0
+          objects_removed: 0
+          outputs_removed: 0
+          temps_removed: 0
+          unlinked_bytes: 0
+          freed_bytes: 0
+          remaining_bytes: 0
+          errors: []
+        )
+      ]
+    )
+    encoded = cachePruneReportJson(report)
+    decoded = cacheCliDecodeReport(encoded)!
+    cacheCliTrue("dry_run round-trip", decoded.dry_run)!
+    cacheCliSame("min_age_seconds", decoded.min_age_seconds.text(), "3600")!
+    cacheCliSame("caches count", decoded.caches.length().text(), "2")!
+    first = cacheCliItemAt(decoded.caches, 0)!
+    second = cacheCliItemAt(decoded.caches, 1)!
+    cacheCliSame("first name", first.name, "build")!
+    cacheCliSame("first unlinked", first.unlinked_bytes.text(), "500")!
+    cacheCliSame("first freed", first.freed_bytes.text(), "500")!
+    cacheCliSame("first protected", first.protected_entries.text(), "2")!
+    cacheCliTrue("second exists=false", not second.exists)!
+
+    line1 = cachePruneLine(first, true)
+    cacheCliTrue("dry-run line mentions (dry-run)", line1.contains("(dry-run)"))!
+    cacheCliTrue("dry-run line says would remove 1 entry", line1.contains("would remove 1 entry"))!
+    cacheCliTrue(
+      "dry-run line says protected by min-age"
+      line1.contains("2 protected by min-age")
+    )!
+    cacheCliTrue("dry-run line says bytes unlinked", line1.contains("500 bytes unlinked"))!
+    line2 = cachePruneLine(second, false)
+    cacheCliTrue("missing line says missing", line2.contains(": missing "))!
+
+// Builds a synthetic `FileInfo` for unit-testing `treeDescendantRefusal` /
+// `treeDescendantAllowed`.
+fn cacheCliFakeInfo(kind: str, mine: bool, device: int) -> FileInfo:
+  FileInfo(
+    kind: kind
+    mode: 0o700
+    mine: mine
+    rootOwned: not mine
+    size: 64
+    modified: 0
+    modifiedNs: 0
+    device: device
+    inode: 101
+    uid: if mine: 1000 else: 0
+    gid: 0
+    links: 1
+    changedNs: 0
+  )
+
+describe "tree descendant eligibility and bounded errors":
+  it "allows owned same-device descendants and fails closed on non-owned or cross-device":
+    held_dev = 42
+    for kind in ["dir", "file", "link"]:
+      ok = cacheCliFakeInfo(kind, true, held_dev)
+      cacheCliTrue(f'owned same-dev ${kind} allowed', treeDescendantAllowed(ok, held_dev))!
+      cacheCliTrue(
+        f'owned same-dev ${kind} no refusal'
+        treeDescendantRefusal(ok, held_dev) == null
+      )!
+
+      foreign = cacheCliFakeInfo(kind, false, held_dev)
+      cacheCliTrue(f'non-owned ${kind} rejected', not treeDescendantAllowed(foreign, held_dev))!
+      foreign_reason = treeDescendantRefusal(foreign, held_dev) ?: ""
+      cacheCliTrue(
+        f'non-owned ${kind} reason mentions owner'
+        foreign_reason.contains("not owned")
+      )!
+
+      cross_dev = cacheCliFakeInfo(kind, true, 99)
+      cacheCliTrue(
+        f'cross-device ${kind} rejected'
+        not treeDescendantAllowed(cross_dev, held_dev)
+      )!
+      cross_reason = treeDescendantRefusal(cross_dev, held_dev) ?: ""
+      cacheCliTrue(f'cross-device ${kind} reason mentions device', cross_reason.contains("device"))!
+
+      both_bad = cacheCliFakeInfo(kind, false, 99)
+      cacheCliTrue(
+        f'non-owned cross-device ${kind} rejected'
+        not treeDescendantAllowed(both_bad, held_dev)
+      )!
+
+  it "bounds long prune error strings to at most 256 UTF-8 bytes":
+    short = "outputs/abc: permission denied"
+    cacheCliSame("short error unchanged", boundedPruneError(short), short)!
+    let long = ""
+    let i = 0
+    while i < 40:
+      now long = long + "0123456789"
+      now i = i.add(1, saturate)
+    bounded = boundedPruneError(long)
+    cacheCliTrue("bounded length <= 256", bounded.length() <= 256)!
+    cacheCliTrue("bounded ends with ellipsis", bounded.endsWith("..."))!
+
+describe "outputs/ and objects/ walk error accounting" [clock, env, fs.read, fs.write, log, proc]:
+  it "treats missing outputs/ and objects/ (NotFoundError) as benign with failed == 0":
+    made <= cacheCliTempDir()
+    dir = made!
+    build_dry_raw <= cachePruneTarget("build", dir, 0, true)
+    build_real_raw <= cachePruneTarget("build", dir, 0, false)
+    run_dry_raw <= cachePruneTarget("run", dir, 0, true)
+    run_real_raw <= cachePruneTarget("run", dir, 0, false)
+    await fs.removeTree(dir)!
+
+    build_dry = cacheCliTargetOk(build_dry_raw)!
+    build_real = cacheCliTargetOk(build_real_raw)!
+    run_dry = cacheCliTargetOk(run_dry_raw)!
+    run_real = cacheCliTargetOk(run_real_raw)!
+    cacheCliSame("build dry failed", build_dry.failed_entries.text(), "0")!
+    cacheCliSame("build real failed", build_real.failed_entries.text(), "0")!
+    cacheCliSame("run dry failed", run_dry.failed_entries.text(), "0")!
+    cacheCliSame("run real failed", run_real.failed_entries.text(), "0")!
+    cacheCliSame("build dry errors", build_dry.errors.length().text(), "0")!
+    cacheCliSame("run real errors", run_real.errors.length().text(), "0")!
+
+  it "records IoError failures with dry-run parity when outputs/ or objects/ is a symlink":
+    made <= cacheCliTempDir()
+    dir = made!
+    outside <= cacheCliTempDir()
+    out_dir = outside!
+    victim = under(out_dir, cacheCliKey(101) + ".o")
+    await cacheCliWriteFile(victim, 200)!
+    await cacheCliSetAge(victim, 172800000)!
+
+    build_dir = under(dir, "build")
+    run_dir = under(dir, "run")
+    await fs.makeDirs(build_dir, mode: 0o700)!
+    await fs.makeDirs(run_dir, mode: 0o700)!
+    await fs.symlink(out_dir, outputsFolder(build_dir))!
+    await fs.symlink(out_dir, under(run_dir, runObjects()))!
+
+    build_dry_raw <= cachePruneTarget("build", build_dir, 0, true)
+    build_real_raw <= cachePruneTarget("build", build_dir, 0, false)
+    run_dry_raw <= cachePruneTarget("run", run_dir, 0, true)
+    run_real_raw <= cachePruneTarget("run", run_dir, 0, false)
+    victim_kept <= cacheCliExists(victim)
+    await fs.removeTree(dir)!
+    await fs.removeTree(out_dir)!
+
+    build_dry = cacheCliTargetOk(build_dry_raw)!
+    build_real = cacheCliTargetOk(build_real_raw)!
+    run_dry = cacheCliTargetOk(run_dry_raw)!
+    run_real = cacheCliTargetOk(run_real_raw)!
+    cacheCliSame("symlink outputs dry failed", build_dry.failed_entries.text(), "1")!
+    cacheCliSame("symlink outputs real failed", build_real.failed_entries.text(), "1")!
+    cacheCliTrue("symlink outputs dry has error", build_dry.errors.length() > 0)!
+    cacheCliTrue("symlink outputs real has error", build_real.errors.length() > 0)!
+    cacheCliSame("symlink objects dry failed", run_dry.failed_entries.text(), "1")!
+    cacheCliSame("symlink objects real failed", run_real.failed_entries.text(), "1")!
+    cacheCliTrue("symlink objects dry has error", run_dry.errors.length() > 0)!
+    cacheCliTrue("symlink objects real has error", run_real.errors.length() > 0)!
+    cacheCliTrue("symlink target untouched", victim_kept)!
+
+  it "records IoError failures with dry-run parity on unreadable outputs/, objects/, and records":
+    if proc.selfIds().euid == 0: return null
+    made <= cacheCliTempDir()
+    dir = made!
+    // 1. Unreadable outputs/ directory (0o000).
+    build_locked = under(dir, "build-locked")
+    outs_locked = outputsFolder(build_locked)
+    await fs.makeDirs(outs_locked, mode: 0o700)!
+    await cacheCliWriteFile(under(outs_locked, cacheCliKey(102)), 90)!
+    await fs.chmod(outs_locked, mode: 0o000)!
+
+    b_lock_dry_raw <= cachePruneTarget("build", build_locked, 0, true)
+    b_lock_real_raw <= cachePruneTarget("build", build_locked, 0, false)
+    await fs.chmod(outs_locked, mode: 0o700)!
+
+    // 2. Unreadable objects/ directory (0o000).
+    run_locked = under(dir, "run-locked")
+    objs_locked = under(run_locked, runObjects())
+    await fs.makeDirs(objs_locked, mode: 0o700)!
+    await cacheCliWriteFile(under(objs_locked, cacheCliKey(103) + ".o"), 90)!
+    await fs.chmod(objs_locked, mode: 0o000)!
+
+    r_lock_dry_raw <= cachePruneTarget("run", run_locked, 0, true)
+    r_lock_real_raw <= cachePruneTarget("run", run_locked, 0, false)
+    await fs.chmod(objs_locked, mode: 0o700)!
+
+    // 3. Unreadable output record file (0o000) and unreadable .build-* subdir inside outputs/.
+    build_rec = under(dir, "build-rec")
+    outs_rec = outputsFolder(build_rec)
+    await fs.makeDirs(outs_rec, mode: 0o700)!
+    rec_path = under(outs_rec, cacheCliKey(104))
+    await cacheCliWriteFile(rec_path, 80)!
+    await cacheCliSetAge(rec_path, 172800000)!
+    await fs.chmod(rec_path, mode: 0o000)!
+
+    bad_tmp = under(outs_rec, ".build-unreadable-out")
+    bad_sub = under(bad_tmp, "locked")
+    await fs.makeDirs(bad_sub, mode: 0o700)!
+    await cacheCliWriteFile(under(bad_sub, "part"), 40)!
+    await cacheCliSetAge(under(bad_sub, "part"), 172800000)!
+    await cacheCliSetAge(bad_sub, 172800000)!
+    await cacheCliSetAge(bad_tmp, 172800000)!
+    await fs.chmod(bad_sub, mode: 0o000)!
+
+    b_rec_dry_raw <= cachePruneTarget("build", build_rec, 0, true)
+    rec_after_dry <= cacheCliExists(rec_path)
+    tmp_after_dry <= cacheCliExists(bad_tmp)
+    b_rec_real_raw <= cachePruneTarget("build", build_rec, 0, false)
+    rec_after_real <= cacheCliExists(rec_path)
+    tmp_after_real <= cacheCliExists(bad_tmp)
+    await fs.chmod(bad_sub, mode: 0o700)!
+    await fs.chmod(rec_path, mode: 0o600)!
+    await fs.removeTree(dir)!
+
+    b_lock_dry = cacheCliTargetOk(b_lock_dry_raw)!
+    b_lock_real = cacheCliTargetOk(b_lock_real_raw)!
+    cacheCliSame("unreadable outputs dry failed", b_lock_dry.failed_entries.text(), "1")!
+    cacheCliSame("unreadable outputs real failed", b_lock_real.failed_entries.text(), "1")!
+    cacheCliTrue("unreadable outputs dry error", b_lock_dry.errors.length() > 0)!
+    cacheCliTrue("unreadable outputs real error", b_lock_real.errors.length() > 0)!
+
+    r_lock_dry = cacheCliTargetOk(r_lock_dry_raw)!
+    r_lock_real = cacheCliTargetOk(r_lock_real_raw)!
+    cacheCliSame("unreadable objects dry failed", r_lock_dry.failed_entries.text(), "1")!
+    cacheCliSame("unreadable objects real failed", r_lock_real.failed_entries.text(), "1")!
+    cacheCliTrue("unreadable objects dry error", r_lock_dry.errors.length() > 0)!
+    cacheCliTrue("unreadable objects real error", r_lock_real.errors.length() > 0)!
+
+    b_rec_dry = cacheCliTargetOk(b_rec_dry_raw)!
+    b_rec_real = cacheCliTargetOk(b_rec_real_raw)!
+    cacheCliSame("unreadable record+tmp dry failed", b_rec_dry.failed_entries.text(), "2")!
+    cacheCliSame("unreadable record+tmp real failed", b_rec_real.failed_entries.text(), "2")!
+    cacheCliSame("unreadable record+tmp dry outputs", b_rec_dry.outputs_removed.text(), "0")!
+    cacheCliSame("unreadable record+tmp real outputs", b_rec_real.outputs_removed.text(), "0")!
+    cacheCliSame("unreadable record+tmp dry temps", b_rec_dry.temps_removed.text(), "0")!
+    cacheCliSame("unreadable record+tmp real temps", b_rec_real.temps_removed.text(), "0")!
+    cacheCliTrue("unreadable record+tmp dry errors", b_rec_dry.errors.length() >= 2)!
+    cacheCliTrue("unreadable record+tmp real errors", b_rec_real.errors.length() >= 2)!
+    cacheCliTrue("dry kept unreadable record", rec_after_dry)!
+    cacheCliTrue("dry kept unreadable tmp", tmp_after_dry)!
+    cacheCliTrue("real kept unreadable record", rec_after_real)!
+    cacheCliTrue("real kept unreadable tmp", tmp_after_real)!
+
+  it "records unlink IoError failures on read-only outputs/ and objects/ without dry-run mutation":
+    if proc.selfIds().euid == 0: return null
+    made <= cacheCliTempDir()
+    dir = made!
+    build_ro = under(dir, "build-ro")
+    outs_ro = outputsFolder(build_ro)
+    await fs.makeDirs(outs_ro, mode: 0o700)!
+    out_rec = under(outs_ro, cacheCliKey(105))
+    await cacheCliWriteFile(out_rec, 100)!
+    await cacheCliSetAge(out_rec, 172800000)!
+    await fs.chmod(outs_ro, mode: 0o500)!
+
+    run_ro = under(dir, "run-ro")
+    objs_ro = under(run_ro, runObjects())
+    await fs.makeDirs(objs_ro, mode: 0o700)!
+    obj_file = under(objs_ro, cacheCliKey(106) + ".o")
+    write_tmp = under(objs_ro, ".write-ro-stale")
+    await cacheCliWriteFile(obj_file, 110)!
+    await cacheCliWriteFile(write_tmp, 60)!
+    await cacheCliSetAge(obj_file, 172800000)!
+    await cacheCliSetAge(write_tmp, 172800000)!
+    await fs.chmod(objs_ro, mode: 0o500)!
+
+    b_ro_dry_raw <= cachePruneTarget("build", build_ro, 0, true)
+    b_ro_real_raw <= cachePruneTarget("build", build_ro, 0, false)
+    r_ro_dry_raw <= cachePruneTarget("run", run_ro, 0, true)
+    r_ro_real_raw <= cachePruneTarget("run", run_ro, 0, false)
+    rec_still <= cacheCliExists(out_rec)
+    obj_still <= cacheCliExists(obj_file)
+    write_still <= cacheCliExists(write_tmp)
+    await fs.chmod(outs_ro, mode: 0o700)!
+    await fs.chmod(objs_ro, mode: 0o700)!
+    await fs.removeTree(dir)!
+
+    b_ro_dry = cacheCliTargetOk(b_ro_dry_raw)!
+    b_ro_real = cacheCliTargetOk(b_ro_real_raw)!
+    r_ro_dry = cacheCliTargetOk(r_ro_dry_raw)!
+    r_ro_real = cacheCliTargetOk(r_ro_real_raw)!
+    cacheCliTrue("dry-run ro outputs kept file", rec_still)!
+    cacheCliSame("real ro outputs failed", b_ro_real.failed_entries.text(), "1")!
+    cacheCliSame("real ro outputs unlinked_bytes", b_ro_real.unlinked_bytes.text(), "0")!
+    cacheCliTrue("real ro outputs has error", b_ro_real.errors.length() > 0)!
+    cacheCliSame("dry ro outputs candidate", b_ro_dry.outputs_removed.text(), "1")!
+    cacheCliTrue("real ro objects kept files", obj_still and write_still)!
+    cacheCliSame("real ro objects failed", r_ro_real.failed_entries.text(), "2")!
+    cacheCliSame("real ro objects unlinked_bytes", r_ro_real.unlinked_bytes.text(), "0")!
+    cacheCliTrue("real ro objects has errors", r_ro_real.errors.length() >= 2)!
+    cacheCliSame("dry ro objects candidate", r_ro_dry.objects_removed.text(), "1")!
+
+  it "reports dry-run vs live failure parity for a folder entry with an unreadable subtree when min-age is 0":
+    if proc.selfIds().euid == 0: return null
+    made <= cacheCliTempDir()
+    dir = made!
+    key = cacheCliKey(107)
+    entry_dir = under(dir, key)
+    sub_dir = under(entry_dir, "locked")
+    await fs.makeDirs(sub_dir, mode: 0o700)!
+    await cacheCliWriteFile(under(sub_dir, "prog"), 180)!
+    meta_file = under(dir, key + ".prog.meta")
+    await cacheCliWriteFile(meta_file, 20)!
+    await cacheCliSetAge(under(sub_dir, "prog"), 7200000)!
+    await cacheCliSetAge(sub_dir, 7200000)!
+    await cacheCliSetAge(entry_dir, 7200000)!
+    await cacheCliSetAge(meta_file, 7200000)!
+
+    await fs.chmod(sub_dir, mode: 0o000)!
+    dry_raw <= cachePruneTarget("run", dir, 0, true, min_age_ns: 0)
+    entry_after_dry <= cacheCliExists(entry_dir)
+    meta_after_dry <= cacheCliExists(meta_file)
+    real_raw <= cachePruneTarget("run", dir, 0, false, min_age_ns: 0)
+    entry_after_real <= cacheCliExists(entry_dir)
+    meta_after_real <= cacheCliExists(meta_file)
+    await fs.chmod(sub_dir, mode: 0o700)!
+    await fs.removeTree(dir)!
+
+    dry = cacheCliTargetOk(dry_raw)!
+    real = cacheCliTargetOk(real_raw)!
+    cacheCliSame("dry failed on unreadable folder", dry.failed_entries.text(), "1")!
+    cacheCliSame("dry removed_entries", dry.removed_entries.text(), "0")!
+    cacheCliSame("dry unlinked_bytes", dry.unlinked_bytes.text(), "0")!
+    cacheCliTrue("dry has error", dry.errors.length() > 0)!
+    cacheCliTrue("dry kept entry and meta", entry_after_dry and meta_after_dry)!
+    cacheCliSame("real failed on unreadable folder", real.failed_entries.text(), "1")!
+    cacheCliSame("real removed_entries", real.removed_entries.text(), "0")!
+    cacheCliSame("real unlinked_bytes", real.unlinked_bytes.text(), "0")!
+    cacheCliTrue("real has error", real.errors.length() > 0)!
+    cacheCliTrue("real kept unreadable entry dir and meta", entry_after_real and meta_after_real)!
+
+  it "refuses cross-device descent and unlink across openVerifiedChildDir, held walkers, and path fallbacks":
+    made <= cacheCliTempDir()
+    dir = made!
+    tree = under(dir, "tree")
+    sub = under(tree, "sub")
+    await fs.makeDirs(sub, mode: 0o700)!
+    top_file = under(tree, "top")
+    leaf_file = under(sub, "leaf")
+    await cacheCliWriteFile(top_file, 100)!
+    await cacheCliWriteFile(leaf_file, 200)!
+    tinfo <= fs.info(tree)
+    if tinfo is IoError:
+      await fs.removeTree(dir)!
+      return CacheCliCheck(message: f'stat tree: ${tinfo.message}')!
+    wrong_dev = tinfo.device.add(1, saturate)
+
+    opened_tree <= fs.openDir(tree, write: true)
+    if opened_tree is IoError:
+      await fs.removeTree(dir)!
+      return CacheCliCheck(message: f'openDir tree: ${opened_tree.message}')!
+    d = opened_tree
+    child_open <= openVerifiedChildDir(d, "sub", "tree/sub", wrong_dev)
+    stats_held <= folderTreeStatsHandle(d, "tree", wrong_dev, 0)
+    rm_held <= removeTreeVerifiedHandle(d, "tree", wrong_dev)
+    now d.close()
+
+    stats_path <= folderTreeStats(tree, 0, wrong_dev)
+    stats_on_dev <= folderTreeStatsOnDevice(tree, wrong_dev, 0)
+    rm_path <= removeTreeVerified(tree, wrong_dev)
+    rm_on_dev <= removeTreeVerifiedOnDevice(tree, wrong_dev)
+    top_kept <= cacheCliExists(top_file)
+    leaf_kept <= cacheCliExists(leaf_file)
+    await fs.removeTree(dir)!
+
+    cacheCliTrue(
+      "openVerifiedChildDir rejected"
+      child_open.dir == null and not child_open.vanished
+    )!
+    cacheCliTrue("openVerifiedChildDir mentions device", child_open.error.contains("device"))!
+    cacheCliTrue("folderTreeStatsHandle rejected", stats_held.rejected)!
+    cacheCliSame("folderTreeStatsHandle bytes", stats_held.bytes.text(), "0")!
+    cacheCliTrue("folderTreeStatsHandle mentions device", stats_held.error.contains("device"))!
+    cacheCliTrue("removeTreeVerifiedHandle failed", rm_held.failed and not rm_held.any_unlinked)!
+    cacheCliSame("removeTreeVerifiedHandle unlinked", rm_held.unlinked_bytes.text(), "0")!
+    cacheCliTrue("removeTreeVerifiedHandle mentions device", rm_held.error.contains("device"))!
+    cacheCliTrue("folderTreeStats rejected", stats_path.rejected)!
+    cacheCliSame("folderTreeStats bytes", stats_path.bytes.text(), "0")!
+    cacheCliTrue("folderTreeStats mentions device", stats_path.error.contains("device"))!
+    cacheCliTrue("folderTreeStatsOnDevice rejected", stats_on_dev.rejected)!
+    cacheCliTrue("folderTreeStatsOnDevice mentions device", stats_on_dev.error.contains("device"))!
+    cacheCliTrue("removeTreeVerified failed", rm_path.failed and not rm_path.any_unlinked)!
+    cacheCliTrue("removeTreeVerified mentions device", rm_path.error.contains("device"))!
+    cacheCliTrue(
+      "removeTreeVerifiedOnDevice failed"
+      rm_on_dev.failed and not rm_on_dev.any_unlinked
+    )!
+    cacheCliTrue("removeTreeVerifiedOnDevice mentions device", rm_on_dev.error.contains("device"))!
+    cacheCliTrue("cross-device files untouched", top_kept and leaf_kept)!
+
+  it "exits 1 from cacheTool under --dry-run when traversal fails and 0 when clean":
+    made <= cacheCliTempDir()
+    dir = made!
+    xdg_clean = under(dir, "xdg-clean")
+    clean_build = under(under(xdg_clean, "lsc"), "build")
+    await fs.makeDirs(clean_build, mode: 0o700)!
+    out_clean = Channel<str>(capacity: 64)
+    err_clean = Channel<str>(capacity: 64)
+    code_clean <= cacheTool[
+      clock
+      env.with([f'XDG_CACHE_HOME=${xdg_clean}'])
+      fs.read
+      fs.write
+      log.into(out_clean, err_clean)
+    ](["prune", "--build", "--max-bytes", "0", "--dry-run", "--json"])
+
+    // Symlinked outputs/ under --dry-run must exit 1 with failed_entries == 1.
+    xdg_sym = under(dir, "xdg-sym")
+    sym_build = under(under(xdg_sym, "lsc"), "build")
+    outside = under(dir, "outside")
+    await fs.makeDirs(sym_build, mode: 0o700)!
+    await fs.makeDirs(outside, mode: 0o700)!
+    await fs.symlink(outside, outputsFolder(sym_build))!
+    out_sym = Channel<str>(capacity: 64)
+    err_sym = Channel<str>(capacity: 64)
+    code_sym <= cacheTool[
+      clock
+      env.with([f'XDG_CACHE_HOME=${xdg_sym}'])
+      fs.read
+      fs.write
+      log.into(out_sym, err_sym)
+    ](["prune", "--build", "--max-bytes", "0", "--dry-run", "--json"])
+    mut sym_lines: List<str> = []
+    while true:
+      v <= out_sym.tryReceive()
+      if v is str: now sym_lines.push(v) else: break
+    sym_report = cacheCliDecodeReport(sym_lines.join("\n"))!
+    sym_item = cacheCliItemAt(sym_report.caches, 0)!
+
+    // Unreadable subtree under --dry-run (non-root) must also exit 1 without mutating.
+    let code_unreadable = 1
+    let unreadable_failed = 1
+    let unreadable_kept = true
+    if proc.selfIds().euid != 0:
+      xdg_run = under(dir, "xdg-run")
+      run_dir = under(under(xdg_run, "lsc"), "run")
+      key = cacheCliKey(108)
+      entry_dir = under(run_dir, key)
+      locked = under(entry_dir, "locked")
+      await fs.makeDirs(locked, mode: 0o700)!
+      await cacheCliWriteFile(under(locked, "prog"), 120)!
+      meta = under(run_dir, key + ".prog.meta")
+      await cacheCliWriteFile(meta, 20)!
+      await cacheCliSetAge(under(locked, "prog"), 7200000)!
+      await cacheCliSetAge(locked, 7200000)!
+      await cacheCliSetAge(entry_dir, 7200000)!
+      await cacheCliSetAge(meta, 7200000)!
+      await fs.chmod(locked, mode: 0o000)!
+      out_run = Channel<str>(capacity: 64)
+      err_run = Channel<str>(capacity: 64)
+      now code_unreadable <= cacheTool[
+        clock
+        env.with([f'XDG_CACHE_HOME=${xdg_run}'])
+        fs.read
+        fs.write
+        log.into(out_run, err_run)
+      ](["prune", "--run", "--max-bytes", "0", "--dry-run", "--json"])
+      e_kept <= cacheCliExists(entry_dir)
+      m_kept <= cacheCliExists(meta)
+      now unreadable_kept = e_kept and m_kept
+      await fs.chmod(locked, mode: 0o700)!
+      mut run_lines: List<str> = []
+      while true:
+        v <= out_run.tryReceive()
+        if v is str: now run_lines.push(v) else: break
+      run_report = cacheCliDecodeReport(run_lines.join("\n"))!
+      run_item = cacheCliItemAt(run_report.caches, 0)!
+      now unreadable_failed = run_item.failed_entries
+
+    await fs.removeTree(dir)!
+    cacheCliSame("clean dry-run exit code", code_clean.text(), "0")!
+    cacheCliSame("symlinked outputs dry-run exit code", code_sym.text(), "1")!
+    cacheCliTrue("symlinked outputs dry_run flag", sym_report.dry_run)!
+    cacheCliSame("symlinked outputs failed_entries", sym_item.failed_entries.text(), "1")!
+    cacheCliSame("unreadable subtree dry-run exit code", code_unreadable.text(), "1")!
+    cacheCliSame("unreadable subtree failed_entries", unreadable_failed.text(), "1")!
+    cacheCliTrue("unreadable subtree dry-run kept files", unreadable_kept)!

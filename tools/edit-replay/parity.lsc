@@ -1,0 +1,585 @@
+// Three-arm parity runner (cold oracle vs unserved cached vs served resident),
+// diagnostic normalization, timing/RSS parsing, verdict checking, and JSONL
+// report encoding.
+
+import editcommon
+import json
+
+struct ArmRun:
+  arm: str
+  status: int
+  wall_ms: int
+  rss_mb: float64
+  bin_sha256: str
+  bin_bytes: int
+  stdout_text: str
+  stderr_text: str
+  norm_diag: str
+  phase_ms: Map<str, int>
+  check_rechecks: int | null = null
+  actually_served: bool
+  error: str = ""
+
+struct StepReport:
+  step: int
+  kind: str
+  file: str
+  cold_ms: int
+  unserved_ms: int
+  served_ms: int | null
+  actually_served: bool
+  cold_rss_mb: float64
+  unserved_rss_mb: float64
+  served_client_rss_mb: float64 | null
+  phase_ms: Map<str, int>
+  bin_sha256: str = ""
+  cold_diag: str = ""
+  unserved_check_rechecks: int | null = null
+  served_check_rechecks: int | null = null
+  parity_ok: bool
+  diag_ok: bool
+  mismatch_detail: str
+
+struct ParityVerdict:
+  parity_ok: bool
+  diag_ok: bool
+  mismatch_detail: str
+
+fn bytesToText(b: Bytes) -> str:
+  s = b.text()
+  if s is str: return s
+  b.textLossy()
+
+// Parses `lsc timing: <phase> <ms> ms` lines from build stderr into a phase ->
+// milliseconds map.
+fn parsePhaseTimings(stderr_text: str) -> Map<str, int>:
+  mut phases = Map<str, int>()
+  for raw in stderr_text.split("\n"):
+    rest = raw.trim().stripPrefix("lsc timing: ") ?: continue
+    words = rest.fields()
+    if words.length() < 3: continue
+    if (words.last() ?: "") != "ms": continue
+    ms_text = words.get(words.length().sub(2, saturate)) ?: continue
+    ms = int.parse(ms_text)
+    if ms is not int: continue
+    phase_words = words.slice(0, words.length().sub(2, saturate)) ?: continue
+    phase = phase_words.join(" ")
+    if phase != "": now phases[phase] = ms
+  phases
+
+// Parses the check-cache miss (re-check) count from build stderr, reading
+// `lsc build: check cache: <hits> hits, <misses> misses, ...` (under
+// `LSC_BUILD_CACHE_LOG=1`) or `lsc timing: check kept <kept> of <runs> runs`,
+// returning `null` if neither line is present.
+fn parseCheckRechecks(stderr_text: str) -> int | null:
+  for raw in stderr_text.split("\n"):
+    line = raw.trim()
+    if rest := line.stripPrefix("lsc build: check cache: "):
+      words = rest.fields()
+      if (
+        words.length() >= 4
+        and (words.get(1) ?: "") == "hits,"
+        and (words.get(3) ?: "") == "misses,"
+      ):
+        misses = int.parse(words.get(2) ?: "")
+        if misses is int and misses >= 0: return misses
+    if rest := line.stripPrefix("lsc timing: check kept "):
+      words = rest.fields()
+      if words.length() < 4: continue
+      if (words.get(1) ?: "") != "of": continue
+      if (words.get(3) ?: "") != "runs": continue
+      kept = int.parse(words.get(0) ?: "")
+      runs = int.parse(words.get(2) ?: "")
+      if kept is int and runs is int and runs >= kept: return runs.sub(kept, saturate)
+  null
+
+// Parses peak RSS in MB from `/usr/bin/time` output (Linux `maxrss_kb <k>` or
+// macOS `<bytes> maximum resident set size`).
+fn parseRssMb(time_text: str) -> float64:
+  for raw in time_text.split("\n"):
+    line = raw.trim()
+    if rest := line.stripPrefix("maxrss_kb "):
+      val = float64.fromText(rest.fields().get(0) ?: "")
+      if val is float64: return val / 1024.0
+    elif line.endsWith("maximum resident set size"):
+      val = float64.fromText(line.fields().get(0) ?: "")
+      if val is float64: return val / 1048576.0
+  0.0
+
+// Whether a stderr line is compiler telemetry / cache logging rather than a
+// user-facing diagnostic. Real compiler errors/warnings (e.g.
+// `lsc build: warning:`, `lsc build: EARLY-CUTOFF-MISMATCH:`,
+// `lsc server: this build may be stale:`) are preserved.
+fn isTelemetryLine(line: str) -> bool:
+  if line.startsWith("lsc timing: "): return true
+  if line.startsWith("lsc timing at: "): return true
+  if line.startsWith("lsc link times: "): return true
+  if line.startsWith("lsc lower times: "): return true
+  if line.startsWith("lsc: this build is not served ("): return true
+  if line.startsWith("lsc build: "):
+    if (
+      line.startsWith("lsc build: warning:")
+      or line.startsWith("lsc build: error:")
+      or line.startsWith("lsc build: EARLY-CUTOFF-MISMATCH:")
+    ):
+      return false
+    return true
+  if line.startsWith("built ") and line.endsWith(" s"): return true
+  false
+
+// Normalizes compiler diagnostics so cold, unserved, and served builds can be
+// compared byte-for-byte: strips non-diagnostic telemetry lines and replaces
+// volatile work/tree/output paths with fixed placeholders.
+fn normalizeDiagnostics(
+  stdout_text: str
+  stderr_text: str
+  tree_dir: str
+  work_dir: str
+  out_path: str
+) -> str:
+  combined = if stdout_text == "":
+    stderr_text
+  elif stderr_text == "":
+    stdout_text
+  else:
+    stdout_text + "\n" + stderr_text
+  let mut kept: List<str> = []
+  for raw in combined.split("\n"):
+    line = raw.stripSuffix("\r") ?: raw
+    if isTelemetryLine(line): continue
+    let norm = line
+    if out_path != "": now norm = norm.replace(out_path, "<OUT>")
+    if tree_dir != "": now norm = norm.replace(tree_dir, "<TREE>")
+    if work_dir != "": now norm = norm.replace(work_dir, "<WORK>")
+    now kept.push(norm)
+  // Trim trailing blank lines while preserving internal diagnostic formatting.
+  while kept.length() > 0 and (kept.last() ?: "") == "":
+    now kept = kept.slice(0, kept.length().sub(1, saturate)) ?: []
+  kept.join("\n")
+
+fn shortDiag(text: str) -> str:
+  first = (text.split("\n").get(0) ?: "").trim()
+  if first.length() <= 160: return first
+  (first.slice(0, 157) ?: first) + "..."
+
+// Compares cold oracle against unserved cached and (optionally) served arms on
+// exit status, normalized diagnostics, executable SHA-256 bytes, and expected
+// error outcome.
+fn evaluateStepParity(
+  cold: ArmRun
+  unserved: ArmRun
+  served: ArmRun | null
+  expect_outcome: str
+) -> ParityVerdict:
+  mut issues: List<str> = []
+  let parity_ok = true
+  let diag_ok = true
+  if cold.error != "":
+    now parity_ok = false
+    now diag_ok = false
+    now issues.push("cold runner error: " + cold.error)
+  if unserved.error != "":
+    now parity_ok = false
+    now diag_ok = false
+    now issues.push("unserved runner error: " + unserved.error)
+  if s := served:
+    if s.error != "":
+      now parity_ok = false
+      now diag_ok = false
+      now issues.push("served runner error: " + s.error)
+  if expect_outcome == "error" and cold.status == 0:
+    now diag_ok = false
+    now parity_ok = false
+    now issues.push("expected compile error, but cold build exited 0")
+  if expect_outcome == "ok" and cold.status != 0:
+    now parity_ok = false
+    now issues.push(f'expected valid build, but cold exited ${cold.status}: ${cold.norm_diag}')
+  // Unserved vs cold: status, diagnostics, and executable SHA-256.
+  if unserved.status != cold.status:
+    now diag_ok = false
+    now parity_ok = false
+    now issues.push(f'exit status mismatch cold=${cold.status} unserved=${unserved.status}')
+  if unserved.norm_diag != cold.norm_diag:
+    now diag_ok = false
+    now issues.push(
+      f'diagnostic mismatch cold vs unserved (cold="${shortDiag(cold.norm_diag)}" unserved="${shortDiag(unserved.norm_diag)}")'
+    )
+  if cold.status == 0 and unserved.status == 0:
+    if unserved.bin_sha256 != cold.bin_sha256 or unserved.bin_bytes != cold.bin_bytes:
+      now parity_ok = false
+      now issues.push(
+        f'binary mismatch cold=${cold.bin_sha256}(${cold.bin_bytes}B) unserved=${unserved.bin_sha256}(${unserved.bin_bytes}B)'
+      )
+  // Served vs cold: status, diagnostics, and executable SHA-256.
+  if s := served:
+    if s.status != cold.status:
+      now diag_ok = false
+      now parity_ok = false
+      now issues.push(f'exit status mismatch cold=${cold.status} served=${s.status}')
+    if s.norm_diag != cold.norm_diag:
+      now diag_ok = false
+      now issues.push(
+        f'diagnostic mismatch cold vs served (cold="${shortDiag(cold.norm_diag)}" served="${shortDiag(s.norm_diag)}")'
+      )
+    if cold.status == 0 and s.status == 0:
+      if s.bin_sha256 != cold.bin_sha256 or s.bin_bytes != cold.bin_bytes:
+        now parity_ok = false
+        now issues.push(
+          f'binary mismatch cold=${cold.bin_sha256}(${cold.bin_bytes}B) served=${s.bin_sha256}(${s.bin_bytes}B)'
+        )
+  ParityVerdict(parity_ok: parity_ok, diag_ok: diag_ok, mismatch_detail: issues.join("; "))
+
+// Encodes one `StepReport` as a single compact JSONL line using typed
+// `json.encode<StepReport>`.
+fn encodeStepJsonl(report: StepReport) -> str:
+  encoded = json.encode<StepReport>(report)
+  if encoded is str: return encoded
+  // Only reachable if a float64 field were NaN/Inf; sanitize RSS fields to 0.0.
+  safe = StepReport(
+    ...report
+    cold_rss_mb: 0.0
+    unserved_rss_mb: 0.0
+    served_client_rss_mb: if report.served_client_rss_mb is null: null else: 0.0
+  )
+  fallback = json.encode<StepReport>(safe)
+  if fallback is str: fallback else: ""
+
+// Chooses a short `XDG_RUNTIME_DIR` path so `<dir>/lsc/<16-hex>.sock` stays
+// under the 100-byte `sun_path` limit (compiler/lsc/server_name.lsc).
+fn chooseRuntimeDir(work: str) -> (str, bool):
+  candidate = joinPath(work, "run")
+  // `<dir>/lsc/` (5) + `<16 hex>.sock` (21) = +26 bytes; keep <= 100 bytes.
+  if candidate.bytes().length().add(26, saturate) <= 100:
+    return (candidate, false)
+  tag = hash.sha256(work.bytes()).finish().hex().slice(0, 12) ?: "replay"
+  (f'/tmp/lsc-er-${tag}', true)
+
+// Ensures the compiler binary has basename `lsc` so the front door activates
+// the resident build server when `LSC_SERVER=on` (compiler/lsc/front.lsc).
+fn stageLscBinary[fs](lsc_arg: str, work: str) waits -> str | IoError:
+  if lsc_arg == "lsc" or lsc_arg.endsWith("/lsc"): return lsc_arg
+  bin_dir = joinPath(work, "bin")
+  made <= fs.makeDirs(bin_dir, mode: 0o755)
+  if made is IoError: return made
+  staged = joinPath(bin_dir, "lsc")
+  bytes <= fs.readBytes(lsc_arg)
+  if bytes is IoError: return bytes
+  aside = staged + ".tmp"
+  wrote <= fs.writeBytes(aside, bytes, mode: 0o755)
+  if wrote is IoError:
+    _ <= fs.remove(aside)
+    return wrote
+  _ <= fs.chmod(aside, mode: 0o755)
+  renamed <= fs.rename(aside, staged)
+  if renamed is IoError:
+    _ <= fs.remove(aside)
+    return renamed
+  staged
+
+// Environment variables unset before every compiler invocation so ambient test
+// harness or CI variables do not mask explicit arm settings. Cache verify switch
+// names are derived from `editcommon.unservedCacheVerifySwitches()` so the list
+// stays in sync with the canonical switch table.
+fn armUnsetVars() -> List<str>:
+  mut out = [
+    "LSC_TEST_COMPILER"
+    "LSC_FRONT_DOOR"
+    "LSC_COMPILER"
+    "CI"
+    "LSC_BUILD_CACHE"
+    "LSC_SERVER"
+  ]
+  for sw in editcommon.unservedCacheVerifySwitches():
+    name = sw.split("=").get(0) ?: ""
+    if name != "": now out.push(name)
+  out
+
+fn coldArmEnv(work: str) -> List<str>:
+  [
+    "LSC_SERVER=off"
+    "LSC_BUILD_CACHE=off"
+    "LSC_BUILD_SUMMARY=off"
+    "LSC_DIAGNOSTICS_LOG=off"
+    "LSC_FIX=off"
+    "LSC_BUILD_CACHE_LOG=1"
+    "XDG_CACHE_HOME=" + joinPath(work, "cache-cold")
+  ]
+
+fn unservedArmEnv(work: str, verify: bool) -> List<str>:
+  let out = [
+    "LSC_SERVER=off"
+    "LSC_BUILD_SUMMARY=off"
+    "LSC_DIAGNOSTICS_LOG=off"
+    "LSC_FIX=off"
+    "LSC_BUILD_CACHE_LOG=1"
+    "XDG_CACHE_HOME=" + joinPath(work, "cache-unserved")
+  ]
+  if verify: now out = out.concat(editcommon.unservedCacheVerifySwitches())
+  out
+
+fn servedArmEnv(work: str, runtime_dir: str, memory_budget: str, verify: bool) -> List<str>:
+  let out = [
+    "LSC_SERVER=on"
+    "LSC_SERVER_LOG=1"
+    "LSC_SERVER_MEMORY=" + memory_budget
+    "LSC_BUILD_SUMMARY=off"
+    "LSC_DIAGNOSTICS_LOG=off"
+    "LSC_FIX=off"
+    "LSC_BUILD_CACHE_LOG=1"
+    "XDG_RUNTIME_DIR=" + runtime_dir
+    "XDG_CACHE_HOME=" + joinPath(work, "cache-served")
+  ]
+  // Uses `editcommon.servedCacheVerifySwitches()` (omitting
+  // `LSC_LINK_CACHE=verify` and `LSC_SOURCES_CACHE=verify` so the resident
+  // server's in-memory link patch and tree move stay active; both are verified
+  // on the unserved arm on the same step).
+  if verify:
+    now out = out.concat(editcommon.servedCacheVerifySwitches())
+  out
+
+// Waits up to 30 s for any `.busy` or `.resetting` server mark in
+// `<runtime_dir>/lsc` to clear before the next step.
+fn waitServerIdle[fs, clock](runtime_dir: str) waits:
+  sock_dir = joinPath(runtime_dir, "lsc")
+  began = clock.monoMs()
+  while clock.monoMs().sub(began, saturate) < 30000:
+    listed <= fs.list(sock_dir)
+    if listed is IoError: return
+    if not listed.any(name => name.endsWith(".busy") or name.endsWith(".resetting")): return
+    await clock.sleepMs(20)
+
+// Total byte size of server `.out` and `.err` log files under `<runtime_dir>/lsc`.
+// Every served build appends its stdout/stderr (`--timings` or diagnostics) to
+// those files before replying, even when the server recycles immediately after
+// its 5th build (so `lsc server status` no longer shows a live PID).
+fn serverLogTotalBytes[fs.read](runtime_dir: str) waits -> int:
+  sock_dir = joinPath(runtime_dir, "lsc")
+  listed <= fs.list(sock_dir)
+  if listed is IoError: return 0
+  let total = 0
+  for name in listed:
+    if not name.endsWith(".out") and not name.endsWith(".err"): continue
+    info <= fs.info(joinPath(sock_dir, name))
+    if info is IoError: continue
+    now total = total.add(info.size, saturate)
+  total
+
+// Checks whether a resident server is running under `runtime_dir`.
+fn serverHasLiveInstance[proc, env](lsc: str, tree_dir: str, runtime_dir: str) waits -> bool:
+  r <= proc.output(
+    lsc
+    args: ["server", "status"]
+    inherit: true
+    unset: armUnsetVars()
+    env: ["XDG_RUNTIME_DIR=" + runtime_dir, "LSC_SERVER=on", "LSC_DIAGNOSTICS_LOG=off"]
+    cwd: tree_dir
+    timeout_ms: 15000
+    max_bytes: 1048576
+  )
+  if r is IoError or r.status != 0: return false
+  out = bytesToText(r.stdout)
+  not out.contains("none running") and out.contains(" pid ")
+
+// Stops every resident server under `runtime_dir` and removes an external
+// short runtime dir if one was created.
+fn stopServedCleanup[fs, proc, env](
+  lsc: str
+  tree_dir: str
+  runtime_dir: str
+  remove_runtime_dir: bool
+) waits:
+  _ <= proc.output(
+    lsc
+    args: ["server", "stop", "--all"]
+    inherit: true
+    unset: armUnsetVars()
+    env: ["XDG_RUNTIME_DIR=" + runtime_dir, "LSC_SERVER=on", "LSC_DIAGNOSTICS_LOG=off"]
+    cwd: tree_dir
+    timeout_ms: 30000
+    max_bytes: 1048576
+  )
+  if remove_runtime_dir: _ <= fs.removeTree(runtime_dir)
+
+// Runs one build arm (`cold`, `unserved`, or `served`), timing wall clock and
+// peak RSS (via `/usr/bin/time` when available), hashing the output executable,
+// and returning normalized diagnostics and phase timings.
+fn runOneArm[env, fs, proc, clock](
+  arm: str
+  lsc: str
+  program: str
+  tree_dir: str
+  work_dir: str
+  out_path: str
+  extra_env: List<str>
+  runtime_dir: str
+  use_time_bin: bool
+) waits -> ArmRun:
+  _ <= fs.remove(out_path)
+  let before_log_bytes = 0
+  if arm == "served":
+    await waitServerIdle(runtime_dir)
+    before <= serverLogTotalBytes(runtime_dir)
+    now before_log_bytes = before
+  build_args = ["build", "--timings", program, "-o", out_path]
+  time_file = joinPath(work_dir, f'time-${arm}.txt')
+  _ <= fs.remove(time_file)
+  t0 = clock.monoNs()
+  let status = -1
+  let out_bytes = Bytes()
+  let err_bytes = Bytes()
+  let run_err = ""
+  if use_time_bin:
+    time_args = if env.platform == "darwin":
+      ["-l", "-p", "-o", time_file, lsc].concat(build_args)
+    else:
+      ["-o", time_file, "-f", "real %e\nuser %U\nsys %S\nmaxrss_kb %M", lsc].concat(build_args)
+    r <= proc.output(
+      "/usr/bin/time"
+      args: time_args
+      inherit: true
+      unset: armUnsetVars()
+      env: extra_env
+      cwd: tree_dir
+      timeout_ms: 300000
+      max_bytes: 67108864
+    )
+    if r is IoError:
+      now run_err = r.message
+    else:
+      now status = r.status
+      now out_bytes = r.stdout
+      now err_bytes = r.stderr
+  else:
+    r <= proc.output(
+      lsc
+      args: build_args
+      inherit: true
+      unset: armUnsetVars()
+      env: extra_env
+      cwd: tree_dir
+      timeout_ms: 300000
+      max_bytes: 67108864
+    )
+    if r is IoError:
+      now run_err = r.message
+    else:
+      now status = r.status
+      now out_bytes = r.stdout
+      now err_bytes = r.stderr
+  t1 = clock.monoNs()
+  wall_ms = t1.sub(t0, saturate) / 1000000
+  let rss_mb = 0.0
+  if use_time_bin:
+    time_text <= fs.readTextStrict(time_file)
+    if time_text is str: now rss_mb = parseRssMb(time_text)
+  stdout_text = bytesToText(out_bytes)
+  stderr_text = bytesToText(err_bytes)
+  let sha = ""
+  let bin_len = 0
+  if run_err == "" and status == 0:
+    bin <= fs.readBytes(out_path)
+    if bin is IoError:
+      now run_err = "reading output binary: " + bin.message
+    else:
+      now bin_len = bin.length()
+      now sha = hash.sha256(bin).finish().hex()
+  let served_ok = false
+  if arm == "served" and run_err == "":
+    not_served = (
+      stderr_text.contains("lsc: this build is not served (")
+      or stderr_text.contains("lsc: no build server:")
+    )
+    if not not_served:
+      after_log_bytes <= serverLogTotalBytes(runtime_dir)
+      live <= serverHasLiveInstance(lsc, tree_dir, runtime_dir)
+      now served_ok = live or after_log_bytes != before_log_bytes
+  ArmRun(
+    arm: arm
+    status: status
+    wall_ms: wall_ms
+    rss_mb: rss_mb
+    bin_sha256: sha
+    bin_bytes: bin_len
+    stdout_text: stdout_text
+    stderr_text: stderr_text
+    norm_diag: normalizeDiagnostics(stdout_text, stderr_text, tree_dir, work_dir, out_path)
+    phase_ms: parsePhaseTimings(stderr_text)
+    check_rechecks: parseCheckRechecks(stderr_text)
+    actually_served: served_ok
+    error: run_err
+  )
+
+// Runs all configured arms for one step and returns the structured `StepReport`.
+fn runStepArms[env, fs, proc, clock](
+  step: EditStep
+  lsc: str
+  program: str
+  tree_dir: str
+  work_dir: str
+  runtime_dir: str
+  memory_budget: str
+  served_on: bool
+  verify_on: bool
+  use_time_bin: bool
+) waits -> StepReport:
+  out_path = joinPath(work_dir, "out/prog")
+  cold <= runOneArm(
+    "cold"
+    lsc
+    program
+    tree_dir
+    work_dir
+    out_path
+    coldArmEnv(work_dir)
+    runtime_dir
+    use_time_bin
+  )
+  unserved <= runOneArm(
+    "unserved"
+    lsc
+    program
+    tree_dir
+    work_dir
+    out_path
+    unservedArmEnv(work_dir, verify_on)
+    runtime_dir
+    use_time_bin
+  )
+  let served: ArmRun | null = null
+  if served_on:
+    ran <= runOneArm(
+      "served"
+      lsc
+      program
+      tree_dir
+      work_dir
+      out_path
+      servedArmEnv(work_dir, runtime_dir, memory_budget, verify_on)
+      runtime_dir
+      use_time_bin
+    )
+    now served = ran
+  verdict = evaluateStepParity(cold, unserved, served, step.expect_outcome)
+  // Record phase timings from the fastest active incremental arm (served if
+  // enabled, else unserved).
+  chosen_phases = if s := served: s.phase_ms else: unserved.phase_ms
+  StepReport(
+    step: step.step
+    kind: step.kind
+    file: step.file
+    cold_ms: cold.wall_ms
+    unserved_ms: unserved.wall_ms
+    served_ms: if s := served: s.wall_ms else: null
+    actually_served: if s := served: s.actually_served else: false
+    cold_rss_mb: cold.rss_mb
+    unserved_rss_mb: unserved.rss_mb
+    served_client_rss_mb: if s := served: s.rss_mb else: null
+    phase_ms: chosen_phases
+    bin_sha256: cold.bin_sha256
+    cold_diag: cold.norm_diag
+    unserved_check_rechecks: unserved.check_rechecks
+    served_check_rechecks: if s := served: s.check_rechecks else: null
+    parity_ok: verdict.parity_ok
+    diag_ok: verdict.diag_ok
+    mismatch_detail: verdict.mismatch_detail
+  )

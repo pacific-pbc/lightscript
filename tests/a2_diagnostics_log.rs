@@ -728,6 +728,22 @@ fn a_usage_error_is_its_message_alone() {
     );
 }
 
+/// The usage message's build `--target` list names every target a build
+/// accepts today (`nativeTargets()` plus the bare-metal `bareTarget()`), so
+/// the derived list cannot drop `arm64-none` again (the help-prose follow-up
+/// item); the list derives from `buildTargets()`, so a new target joins
+/// it without a change here.
+#[test]
+fn usage_lists_every_target_the_build_accepts() {
+    let dir = workspace("usage-target-list");
+    let log = dir.join("log/d.jsonl");
+    let bare = lsc(&dir, &log, &[]);
+    let said = String::from_utf8_lossy(&bare.stderr);
+    for target in ["x86_64-linux", "arm64-linux", "arm64-macos", "arm64-none"] {
+        assert!(said.contains(target), "usage does not name `{target}`: {said}");
+    }
+}
+
 /// An unknown first word names the command it most likely means, before
 /// the usage, and still fails; a word that may be a secret is not echoed.
 #[test]

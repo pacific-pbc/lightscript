@@ -6,7 +6,9 @@
 //! stay ignored in a `terminal:` child, through a `signals.stop()` while it
 //! lives, and in the program after its reap. On Linux, a
 //! realtime signal started ignored stays ignored in a child `proc.output`
-//! starts.
+//! starts. SIGCHLD is the exception: a program started with it
+//! ignored puts it back to its default, so it can still wait for its
+//! children.
 
 #![cfg(unix)]
 
@@ -297,5 +299,37 @@ fn a_child_keeps_a_realtime_signal_started_ignored() {
     ignored.finish();
     let mut default = Program::start_ignoring("realtime-default", REALTIME_CHILD, false, &[]);
     assert_eq!(default.line(), "168 0");
+    default.finish();
+}
+
+/// A child that sleeps 1 s and exits 3: the program prints its status, or
+/// the error, and whether the call took the child's whole second.
+#[cfg(target_os = "linux")]
+const SLEEPING_CHILD: &str = r#"
+fn main[proc, clock, log]():
+  start = clock.monoMs()
+  got <= proc.output("/bin/sh", args: ["-c", "sleep 1; exit 3"], timeout_ms: 10000)
+  waited = clock.monoMs() - start >= 1000
+  if got is IoError:
+    print(f'failed: ${got.message}, waited ${waited}')
+    return
+  print(f'${got.status}, waited ${waited}')
+"#;
+
+/// Started with SIGCHLD (17) ignored, as Linux keeps it across execve, the
+/// program still gets its child's status: the runtime puts SIGCHLD back to
+/// its default at start (runtime/tasks.lsc, `defaultChildSignal`). Left
+/// ignored, the kernel would reap the child itself, so the wait would last
+/// until the child ended and then fail (ECHILD), and `proc.output` would
+/// give an error after the child's second. The same program started at the
+/// defaults is the control.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_started_with_sigchld_ignored_still_gets_its_childs_status() {
+    let mut ignored = Program::start_ignoring("sigchld-ignored", SLEEPING_CHILD, false, &[17]);
+    assert_eq!(ignored.line(), "3, waited true");
+    ignored.finish();
+    let mut default = Program::start_ignoring("sigchld-default", SLEEPING_CHILD, false, &[]);
+    assert_eq!(default.line(), "3, waited true");
     default.finish();
 }

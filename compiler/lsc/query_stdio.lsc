@@ -1,0 +1,251 @@
+import json
+
+// A session is an immutable review snapshot. Restart after editing source,
+// manifests or symlinks. Keep at most four checked programs, least-recently
+// used first: multi-package repositories must not retain every checked AST.
+struct QueryCacheEntry:
+  path: str
+  context: QueryContext
+
+struct QuerySession:
+  root: str
+  trusted: Map<str, str>
+  entry: str = ""
+  cache: List<QueryCacheEntry> = []
+  // Internal test/measurement counters, never part of the wire protocol.
+  loads: int = 0
+  hits: int = 0
+
+fn queryRequestOptions(request: json.Doc, root: str, entry: str) -> QueryOptions | QueryError:
+  if request.kind(0) != "object": return queryUsageError("request must be a JSON object")
+  op = request.getString(0, "op")
+  if op is json.JsonError: return queryUsageError("request needs a string op")
+  let options = QueryOptions(op: op, root: root)
+  fields = request.keys(0)
+  for key in fields:
+    if key == "id" or key == "op": continue
+    if not ["at", "symbol", "entry", "file", "query", "limit"].contains(key):
+      return queryUsageError("unknown query parameter: " + key)
+    node = request.get(0, key) ?: continue
+    if key == "limit":
+      number = request.int(node)
+      if number is json.JsonError: return queryUsageError("limit must be an integer")
+      now options = QueryOptions(...options, limit: number)
+    else:
+      text = request.string(node)
+      if text is json.JsonError: return queryUsageError(key + " must be a string")
+      if key == "at":
+        now options = QueryOptions(...options, at: text)
+      elif key == "symbol":
+        now options = QueryOptions(...options, symbol: text)
+      elif key == "entry":
+        now options = QueryOptions(...options, entry: text)
+      elif key == "file":
+        now options = QueryOptions(...options, file: text)
+      elif key == "query":
+        now options = QueryOptions(...options, query: text)
+  // Outline is deliberately file-selected, just as in the one-shot command.
+  if op != "outline" and not fields.contains("entry"):
+    now options = QueryOptions(...options, entry: entry)
+  queryValidateOptions(options, fields)
+
+// Preserve arbitrary IDs (null, bool, exact integer/decimal, string, object or
+// list). Drop only insignificant whitespace outside strings, so an ID cannot
+// inject physical response lines even for an internal multiline Doc caller.
+fn queryIdText(text: str) -> str:
+  mut out: List<str> = []
+  let quoted = false
+  let escaped = false
+  for char in text.chars():
+    if quoted:
+      now out.push(char)
+      if escaped:
+        now escaped = false
+      elif char == "\\":
+        now escaped = true
+      elif char == "\"":
+        now quoted = false
+    elif char == "\"":
+      now quoted = true
+      now out.push(char)
+    elif not [" ", "\t", "\r", "\n"].contains(char):
+      now out.push(char)
+  out.join("")
+
+fn queryWithId(output: str, request: json.Doc) -> str:
+  if request.kind(0) != "object": return output
+  id = request.get(0, "id") ?: return output
+  // allow: hand-json: splice an already validated exact JSON ID into a typed-encoded object without rounding numbers
+  "{\"id\":" +
+  queryIdText(request.text(id)) +
+  "," +
+  (output.slice(1) ?: "}")
+
+fn querySessionRequest[args, env, fs.read, log, task](
+  session: QuerySession
+  line: str
+) waits -> (QuerySession, str):
+  request = json.parse(line)
+  if request is json.JsonError:
+    return (
+      session,
+      queryFailureText(QueryError(code: "invalid_json", message: "invalid request JSON")),
+    )
+  parsed = queryRequestOptions(request, session.root, session.entry)
+  if parsed is QueryError: return (session, queryWithId(queryFailureText(parsed), request))
+  options <= queryCanonicalOptions(parsed)
+  if options is QueryError: return (session, queryWithId(queryFailureText(options), request))
+  // Discover canonical scope, but do not stat every module file on a warm
+  // request. Cold preparation alone probes whether a package has roots.
+  path <= queryLoadPath(options, false)
+  if path is QueryError: return (session, queryWithId(queryFailureText(path), request))
+  selected = if options.file != "": options.file else: queryAtFile(options.at)
+  // A file not imported by the package's root program has its own canonical
+  // loader fallback. Never reuse that fallback for another sibling file.
+  let chosen: QueryCacheEntry | null = null
+  mut kept: List<QueryCacheEntry> = []
+  for cached in session.cache:
+    same = (
+      cached.path == path
+      and (
+        options.entry != ""
+        or selected == ""
+        or cached.context.loaded.files.contains(under(session.root, selected))
+      )
+    )
+    // A loader fallback is selected-file-only, not the package's root index.
+    usable = (
+      cached.context.path == path
+      or (
+        options.entry == ""
+        and selected != ""
+        and cached.context.path == under(session.root, selected)
+      )
+    )
+    if chosen == null and same and usable: now chosen = cached else: now kept.push(cached)
+  if chosen != null:
+    now kept.push(chosen)
+    fresh = QuerySession(...session, cache: kept, hits: session.hits.add(1, saturate))
+    context = QueryContext(...chosen.context, options: options)
+    return (fresh, queryWithId(queryOutput(context), request))
+  prepared <= queryPrepare(options, session.trusted)
+  fresh = QuerySession(...session, loads: session.loads.add(1, saturate))
+  if prepared is QueryError: return (fresh, queryWithId(queryFailureText(prepared), request))
+  let mut cache = session.cache
+  if cache.length() >= 4: now cache = cache.slice(1) ?: []
+  now cache.push(QueryCacheEntry(path: path, context: prepared))
+  (QuerySession(...fresh, cache: cache), queryWithId(queryOutput(prepared), request))
+
+struct QueryStdioStartup:
+  root: str = ""
+  entry: str = ""
+  help: bool = false
+
+// Startup has no query selectors. Parse its own small flag set rather than
+// fabricating an operation or removing --stdio words that may be flag values.
+fn queryStdioStartup(given: List<str>) -> QueryStdioStartup | QueryError:
+  let options = QueryStdioStartup()
+  mut seen: List<str> = []
+  let i = 0
+  while i < given.length():
+    flag = given.get(i) ?: ""
+    now i = i.add(1, saturate)
+    if flag == "--help" or flag == "-h": return QueryStdioStartup(help: true)
+    if flag == "--stdio":
+      if seen.contains(flag): return queryUsageError("give --stdio once")
+      now seen.push(flag)
+      continue
+    if ["--json", "--read-only", "--no-daemon", "--offline"].contains(flag): continue
+    if flag != "--root" and flag != "--entry":
+      return queryUsageError("unknown stdio startup flag: " + flag)
+    if seen.contains(flag): return queryUsageError("give " + flag + " once")
+    value = given.get(i) ?: return queryUsageError(flag + " needs a value")
+    if value.startsWith("--") or value == "-h": return queryUsageError(flag + " needs a value")
+    now i = i.add(1, saturate)
+    now seen.push(flag)
+    if flag == "--root":
+      now options = QueryStdioStartup(...options, root: value)
+    else:
+      now options = QueryStdioStartup(...options, entry: value)
+  if not seen.contains("--stdio"): return queryUsageError("stdio startup needs --stdio")
+  if not seen.contains("--root"): return queryUsageError("query needs --root")
+  if options.root == "": return queryUsageError("--root needs a directory")
+  if options.entry != "" and not queryPathSpelling(options.entry):
+    return QueryError(
+      code: "outside_root"
+      message: "file paths must be relative to --root with no .. component"
+    )
+  options
+
+fn queryCanonicalStdioStartup[fs.read](
+  options: QueryStdioStartup
+) waits -> QueryStdioStartup | QueryError:
+  root <= queryRoot(options.root)
+  if root is QueryError: return root
+  let entry = options.entry
+  if entry != "":
+    found <= queryPath(root, entry)
+    if found is QueryError: return found
+    now entry = queryRelative(root, found)
+  QueryStdioStartup(...options, root: root, entry: entry)
+
+// Stream.write completes all bytes or returns IoError; its runtime handles
+// short OS writes (runtime/streams.lsc, writeAttempt). Write a complete line
+// directly, with no buffered output handle or exit-time flush left behind.
+fn queryStdioLine[stdio.output](text: str) waits -> null | IoError:
+  await stdio.output.write((text + "\n").bytes())
+
+// Only this transport receives stdio. The frontend retains its read-only
+// narrowed filesystem boundary and never receives proc, net or fs.write.
+fn queryStdio[args, env, fs.read, log, stdio, task](given: List<str>) waits -> int in 0..255:
+  parsed = queryStdioStartup(given)
+  if parsed is QueryError:
+    wrote <= queryStdioLine(queryFailureText(parsed))
+    if wrote is IoError: return 1
+    return 1
+  if parsed.help:
+    wrote <= queryStdioLine(queryUsage())
+    if wrote is IoError: return 1
+    return 0
+  options <= queryCanonicalStdioStartup(parsed)
+  if options is QueryError:
+    wrote <= queryStdioLine(queryFailureText(options))
+    if wrote is IoError: return 1
+    return 1
+  // Invalid flags, roots and entries return before carried resources are read;
+  // a secondary resource error must never replace the startup diagnostic.
+  trusted <= readCarriedHome()
+  if trusted is CompileError:
+    wrote <= queryStdioLine(
+      queryFailureText(
+        QueryError(code: "parse_error", message: "compiler source resources could not be loaded")
+      )
+    )
+    if wrote is IoError: return 1
+    return 1
+  root = options.root
+  entry = options.entry
+  mut reader = stdio.input.reader()
+  let session = QuerySession(root: root, entry: entry, trusted: trusted)
+  while true:
+    line <= reader.readLine()
+    if line is End: return 0
+    if line is IoError:
+      if line is InvalidDataError or line is TooLargeError:
+        wrote <= queryStdioLine(
+          queryFailureText(
+            QueryError(
+              code: "invalid_json"
+              message: "request line is invalid UTF-8 or exceeds 1 MiB"
+            )
+          )
+        )
+        if wrote is IoError: return 1
+        continue
+      return 1
+    if line.trim() == "": continue
+    (next, output) <= querySessionRequest(session, line)
+    now session = next
+    wrote <= queryStdioLine(output)
+    if wrote is IoError: return 1
+  0

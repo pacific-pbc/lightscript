@@ -4,7 +4,7 @@ fix: none
 pr: 34791
 ---
 
-# `lsc catalog --serve` imports `lsc/json` and `lsc/catalog_server` where the package names no `catalog_server` dependency
+# `lsc catalog --serve` imports `lsc/catalog_server`, and `lsc/json` where it uses JSON, where the package names no `catalog_server` dependency
 
 1. What changed. The dispatch module that `lsc catalog --serve` writes
    imports the catalog_server package lsc carries,

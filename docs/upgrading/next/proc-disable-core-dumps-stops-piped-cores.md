@@ -1,7 +1,7 @@
 ---
 kind: behaviour
 fix: none
-pr: lsc/coredump-fix
+pr: 6552
 ---
 
 # `proc.disableCoreDumps()` also stops a piped core, on Linux

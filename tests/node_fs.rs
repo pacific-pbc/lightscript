@@ -7,6 +7,8 @@
 //! check that nothing outside the narrowing changed, and the race test
 //! swaps a directory for a symbolic link while node runs.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 // lsc_test_compiler.rs loads its own copy through lsc_build.rs; each copy
@@ -19,20 +21,13 @@ mod strace_tool;
 #[path = "support/traced.rs"]
 mod traced;
 
+use ci::node_available;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 /// node's full path: each run clears the environment, `PATH` included.
 fn node() -> PathBuf {
@@ -1309,7 +1304,7 @@ fn main[fs, args, log, task]():
         assert!(started.elapsed() < Duration::from_secs(10), "{label}: took {:?}", started.elapsed());
         assert_eq!(
             text(&out.stdout),
-            "other task readText: text inside\nfifo read file I/O failed\nfifo write file I/O failed\nfifo info: other\n",
+            "other task readText: text inside\nfifo read file I/O failed\nfifo write file I/O failed\nfifo info: pipe\n",
             "{label}: {}",
             text(&out.stderr)
         );
@@ -2510,8 +2505,38 @@ fn remove_tree_writable_names_a_missing_proc() {
 #[cfg(target_os = "linux")]
 #[test]
 fn remove_tree_writable_never_follows_a_swapped_link() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
-    let source = |rounds: u32| {
+    fn try_exchange(a: &Path, b: &Path) -> bool {
+        let from = CString::new(a.as_os_str().as_bytes()).unwrap();
+        let to = CString::new(b.as_os_str().as_bytes()).unwrap();
+        unsafe extern "C" {
+            fn renameat2(
+                old_dir: i32,
+                old: *const std::ffi::c_char,
+                new_dir: i32,
+                new: *const std::ffi::c_char,
+                flags: u32,
+            ) -> i32;
+        }
+        // SAFETY: two NUL-terminated paths that live across the call;
+        // AT_FDCWD (-100) and RENAME_EXCHANGE (2).
+        unsafe { renameat2(-100, from.as_ptr(), -100, to.as_ptr(), 2) == 0 }
+    }
+    let source = |rounds: u32, wait_for_sw: bool| {
+        let wait_block = if wait_for_sw {
+            "    let tries = 0
+    while tries < 200:
+      have <= fs.info(root + \"/t/sw\")
+      if have is FileInfo: break
+      await clock.sleepMs(2)
+      now tries = tries + 1
+"
+        } else {
+            ""
+        };
+        let caps = if wait_for_sw { "fs, args, log, clock" } else { "fs, args, log" };
         format!(
             "{TREE_HELPERS}
 fn pinText(r: null | TreeError) -> int:
@@ -2523,14 +2548,14 @@ fn deniedAt(r: null | TreeError, root: str) -> int:
   if tdone(r, root) == \"permission denied @ /t/sw\": return 1
   0
 
-fn main[fs, args, log]():
+fn main[{caps}]():
   root = rootOf()
   let pinned = 0
   let denied = 0
   let pins = 0
   let i = 0
   while i < {rounds}:
-    a <= fs.removeTree(root + \"/t/sw\", writable: true)
+{wait_block}    a <= fs.removeTree(root + \"/t/sw\", writable: true)
     now pinned = pinned.add(pinText(a), saturate)
     now denied = denied.add(deniedAt(a, root), saturate)
     checked <= fs.info(root + \"/t/sw\")
@@ -2545,8 +2570,8 @@ fn main[fs, args, log]():
 "
         )
     };
-    let b = build("remove-tree-writable-race", &source(3000));
-    let hooked = hook_build("remove-tree-writable-race-hooked", &source(150));
+    let b = build("remove-tree-writable-race", &source(3000, false));
+    let hooked = hook_build("remove-tree-writable-race-hooked", &source(150, true));
     let mode = |path: &Path, bits: u32| std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits));
     for (label, script) in [("native", None), ("node", Some(&b.node)), ("poisoned", Some(&b.poisoned))] {
         if script.is_some() && !node_available() {
@@ -2560,52 +2585,115 @@ fn main[fs, args, log]():
         mode(&ro, 0o500).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let swaps = Arc::new(AtomicUsize::new(0));
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let swapper = {
             let (stop, swaps, root, ro) = (stop.clone(), swaps.clone(), root.clone(), ro.clone());
             std::thread::spawn(move || {
                 let t = root.join("t");
                 let sw = t.join("sw");
-                let (sw_dir, sw_dir2, sw_link) = (t.join("sw-dir"), t.join("sw-dir2"), t.join("sw-link"));
+                // Keep the staging entries inside `t` (same parent directory as
+                // `sw`) so `renameat2(..., RENAME_EXCHANGE)` can atomically swap
+                // 0o500 directories without needing write permission to update
+                // their `..` entries.
+                let (s1, s2) = (t.join("sw-1"), t.join("sw-2"));
                 let mode = |path: &Path, bits: u32| {
                     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits));
                 };
-                let started = Instant::now();
-                while !stop.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(60) {
-                    let _ = std::fs::create_dir(&t);
-                    // What a walk left at `sw` goes, a link as a link.
-                    if let Ok(meta) = std::fs::symlink_metadata(&sw) {
-                        if meta.is_dir() {
-                            open_up(&sw);
-                            let _ = std::fs::remove_dir_all(&sw);
-                        } else {
-                            let _ = std::fs::remove_file(&sw);
+                let make_ro_dir = |dir: &Path| {
+                    let needs_reset = match std::fs::symlink_metadata(dir) {
+                        Ok(meta) if meta.is_dir() => {
+                            let bits = meta.permissions().mode() & 0o7777;
+                            bits != 0o500 || std::fs::symlink_metadata(dir.join("f")).is_err()
                         }
-                    }
-                    // Two 0o500 folders of ours, each with a file in it.
-                    for dir in [&sw_dir, &sw_dir2] {
-                        match std::fs::symlink_metadata(dir) {
-                            Ok(meta) if meta.is_dir() => mode(dir, 0o700),
-                            _ => {
-                                let _ = std::fs::create_dir(dir);
-                            }
+                        Ok(_) => {
+                            let _ = std::fs::remove_file(dir);
+                            let _ = std::fs::create_dir(dir);
+                            true
                         }
+                        Err(_) => {
+                            let _ = std::fs::create_dir(dir);
+                            true
+                        }
+                    };
+                    if needs_reset {
+                        mode(dir, 0o700);
                         let _ = std::fs::write(dir.join("f"), "f");
                         mode(dir, 0o500);
                     }
-                    if std::fs::symlink_metadata(&sw_link).is_err() {
-                        let _ = std::os::unix::fs::symlink(&ro, &sw_link);
+                };
+                let make_link = |link: &Path| {
+                    if let Ok(meta) = std::fs::symlink_metadata(link) {
+                        if meta.file_type().is_symlink() {
+                            return;
+                        }
+                        if meta.is_dir() {
+                            open_up(link);
+                            let _ = std::fs::remove_dir_all(link);
+                        } else {
+                            let _ = std::fs::remove_file(link);
+                        }
                     }
-                    for from in [&sw_dir, &sw_dir2, &sw_link] {
-                        if std::fs::rename(from, &sw).is_ok() {
-                            std::thread::sleep(Duration::from_micros(100));
-                            if std::fs::rename(&sw, from).is_ok() {
-                                swaps.fetch_add(1, Ordering::SeqCst);
+                    let _ = std::os::unix::fs::symlink(&ro, link);
+                };
+                let refill = || {
+                    let _ = std::fs::create_dir(&t);
+                    let mut have_link = [&sw, &s1, &s2]
+                        .iter()
+                        .any(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()));
+                    for p in [&sw, &s1, &s2] {
+                        match std::fs::symlink_metadata(p) {
+                            Ok(m) if m.file_type().is_symlink() => {}
+                            Ok(m) if m.is_dir() => {
+                                if !have_link && p == &s2 {
+                                    make_link(p);
+                                    have_link = true;
+                                } else {
+                                    make_ro_dir(p);
+                                }
+                            }
+                            _ => {
+                                if !have_link {
+                                    make_link(p);
+                                    have_link = true;
+                                } else {
+                                    make_ro_dir(p);
+                                }
                             }
                         }
                     }
+                };
+                // Keep two 0o500 directories (distinct inodes) and one link to
+                // `outside/ro` alive across `{t/sw, t/sw-1, t/sw-2}` and
+                // alternate RENAME_EXCHANGE with `sw-1` and `sw-2`, cycling
+                // `t/sw` through D1 -> D2 -> L -> D1 -> D2 -> L with no ENOENT gap.
+                let _ = std::fs::create_dir_all(&t);
+                make_ro_dir(&sw);
+                make_ro_dir(&s1);
+                make_link(&s2);
+                let _ = ready_tx.send(());
+                let started = Instant::now();
+                let mut step: usize = 0;
+                while !stop.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(60) {
+                    let slot = if step.is_multiple_of(2) { &s1 } else { &s2 };
+                    step += 1;
+                    if let Ok(meta) = std::fs::symlink_metadata(slot)
+                        && meta.is_dir()
+                    {
+                        make_ro_dir(slot);
+                    }
+                    if try_exchange(slot, &sw) {
+                        swaps.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        refill();
+                        if try_exchange(slot, &sw) {
+                            swaps.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_micros(300));
                 }
             })
         };
+        ready_rx.recv().unwrap();
         let out = match script {
             None => run_hooked(&hooked, &root, &[("LSC_TEST_SLOW_CHMOD", "1")]),
             Some(s) => {

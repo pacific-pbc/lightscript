@@ -1530,6 +1530,25 @@ fn a_callable_may_list_dom_read() {
     assert!(js.contains("$domReadValue"), "the callable carries no dom.read.value");
     assert!(js.contains("$readValueGetters"), "the callable carries no captured value getters");
     forbidden(&js);
+    // `dom.read.visible(n)` is `str` ("yes", "no" or "unknown"): a source compares it with
+    // "yes" and the build carries `$domReadVisible`; used as a bool it does not build.
+    let visible = changed(
+        &fixture("counter.dom.lsc"),
+        "pub fn ratio(mut s: State, a: NoArgs) -> Ratio:\n  Ratio(half: 0.5)",
+        "pub fn ratio[dom.read](mut s: State, a: NoArgs) -> Ratio:\n  found = dom.read.all(\"p\")\n  for n in found.nodes:\n    if dom.read.visible(n) == \"yes\":\n      return Ratio(half: 1.0)\n  Ratio(half: 0.5)",
+    );
+    let js = std::fs::read_to_string(callable("domvisible", &visible)).unwrap();
+    assert!(js.contains("$domReadVisible"), "the callable carries no dom.read.visible");
+    forbidden(&js);
+    refuses(
+        "dom-visible-bool",
+        &changed(
+            &fixture("counter.dom.lsc"),
+            "pub fn ratio(mut s: State, a: NoArgs) -> Ratio:\n  Ratio(half: 0.5)",
+            "pub fn ratio[dom.read](mut s: State, a: NoArgs) -> Ratio:\n  found = dom.read.all(\"p\")\n  for n in found.nodes:\n    if dom.read.visible(n):\n      return Ratio(half: 1.0)\n  Ratio(half: 0.5)",
+        ),
+        "expected `bool`, found `str`",
+    );
     // `dom.status`'s reads build, with no page tail; `next` waits, so it does not.
     let status = changed(
         &fixture("counter.dom.lsc"),
@@ -1571,7 +1590,7 @@ fn events(name: &str) -> PathBuf {
 const NO: &str = r#"{"none":true}"#;
 const PEEK: &str = r#"{"peek":false}"#;
 
-/// The answer of `read`, as `log`'s text, from an `{"ok":{"log":...}}`.
+/// The answer of `read`, as `log`'s text, wherever `log` sits in its `{"ok":{...}}`.
 fn log_of(answer: &str) -> String {
     let rest = answer.split(r#""log":""#).nth(1).unwrap_or_else(|| panic!("not a read: {answer}"));
     rest.split(r#"","events""#).next().unwrap().to_string()

@@ -528,24 +528,42 @@ async function $swBodyUpTo(r, most) {
   return new Blob(parts);
 }
 
-// Saves `r` under `path`, in the shell's cache or the pages'; a page goes
-// last in line, and the oldest past 32 go.
+// The worker's saves, one at a time, in the order their bodies were read
+// (`$swSave`): a save that counted the pages while another was between
+// its count and its put would keep more than 32.
+let $swSaving = Promise.resolve();
+
+// Saves `r` under `path`, in the shell's cache or the pages'. Its body is
+// read at once; the cache work waits its turn behind the saves before it.
 async function $swSave(config, path, r, page) {
   const body = await $swBodyUpTo(r, $offlineBodyMost);
   if (body === null) {
     $swLine("lsc: offline: " + path + " is over 4 MiB, so it is not saved");
     return;
   }
+  const turn = $swSaving.then(() => $swPut(config, path, r, body, page));
+  $swSaving = turn.catch(() => null);
+  return turn;
+}
+
+// One save's cache work: a page goes last in line, and the oldest go
+// first, before the put, so the pages' cache never holds more than 32,
+// not even while a save is under way or after the browser stops the
+// worker in the middle of one. A page saved before keeps its copy all
+// the while: the count leaves its own key out and never drops it, and
+// the put replaces it and puts it last in line (the Cache API's put), so
+// an offline visit while it is refreshed still finds it.
+async function $swPut(config, path, r, body, page) {
   const cache = await caches.open(page ? $swPagesCache() : $swShellCache());
   const key = $swKey(config, path);
-  await cache.delete(key);
-  await cache.put(key, new Response(body, { status: r.status, statusText: r.statusText, headers: r.headers }));
-  if (!page) return;
-  const kept = await cache.keys();
-  for (let i = 0; i + $offlinePagesMost < kept.length; i++) {
-    $swLine("lsc: offline: " + kept[i].url + " is dropped, the oldest of more than 32 saved pages");
-    await cache.delete(kept[i]);
+  if (page) {
+    const kept = (await cache.keys()).filter((k) => k.url !== key.url);
+    for (let i = 0; i + $offlinePagesMost <= kept.length; i++) {
+      $swLine("lsc: offline: " + kept[i].url + " is dropped, the oldest of more than 32 saved pages");
+      await cache.delete(kept[i]);
+    }
   }
+  await cache.put(key, new Response(body, { status: r.status, statusText: r.statusText, headers: r.headers }));
 }
 
 // The network's answer, `{r}`, or its error, `{e}`, or `{late}` once `ms`

@@ -15,9 +15,13 @@
 //! SIGTERM at their defaults, whatever this test inherited (`nohup`
 //! leaves SIGHUP ignored, and a signal a program starts with ignored stays
 //! ignored, tests/m13_nohup.rs), so the signals programs get theirs.
+
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -55,13 +59,6 @@ fn program(name: &str) -> (String, String) {
     let source = std::fs::read_to_string(dir.join(format!("{name}.lsc"))).unwrap();
     let expected = std::fs::read_to_string(dir.join(format!("{name}.out"))).unwrap();
     (source, expected)
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 /// A raw string constant from `tests/golden_node.rs`, so that this test

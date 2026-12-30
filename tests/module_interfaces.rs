@@ -216,6 +216,10 @@ fn each_class_shows_in_the_log() {
     );
     let first = build(&directory, &cache, "verify");
     assert!(summary(&first).contains(" 0 agree, 0 key-only, 0 iface-only, 0 text moved, "), "{first}");
+    assert!(
+        summary(&first).contains("lsc.contract_leak_count=0; lsc.lsci_changed_reason={first_seen="),
+        "{first}"
+    );
     assert!(disagreements(&first).is_empty(), "{first}");
 
     // A small leaf's body: `user` reads it through the inliner, which its
@@ -229,6 +233,8 @@ fn each_class_shows_in_the_log() {
         vec!["IFACE-ONLY user (check part moved: none; inline part moved: api; stamp unchanged)".to_string()],
         "{leaf}"
     );
+    assert!(summary(&leaf).contains("lsc.contract_leak_count=1;"), "{leaf}");
+    assert!(summary(&leaf).contains("inline_body=1"), "{leaf}");
 
     // A large function's body: no plan inlines it, so no read moves.
     next_run(&directory, 2);
@@ -236,6 +242,7 @@ fn each_class_shows_in_the_log() {
     let large = build(&directory, &cache, "verify");
     assert!(disagreements(&large).is_empty(), "{large}");
     assert!(summary(&large).contains(" 0 key-only, 0 iface-only, "), "{large}");
+    assert!(summary(&large).contains("lsc.contract_leak_count=0;"), "{large}");
 
     // A `pub` signature `user` reads: its stamp and its read both move.
     next_run(&directory, 3);
@@ -248,6 +255,8 @@ fn each_class_shows_in_the_log() {
     edit(&directory, "api/api.lsc", "  n * 2\n", "  n * by\n");
     let signature = build(&directory, &cache, "verify");
     assert!(disagreements(&signature).is_empty(), "{signature}");
+    assert!(summary(&signature).contains("lsc.contract_leak_count=0;"), "{signature}");
+    assert!(summary(&signature).contains("fn_signatures="), "{signature}");
 
     // A function that is not `pub` grown past `api`'s slot moves the later
     // modules' bases, which their stamps hold and no interface does.
@@ -265,6 +274,8 @@ fn each_class_shows_in_the_log() {
         assert!(line.starts_with("KEY-ONLY "), "{base}");
         assert!(line.contains("(stamp: base; imports unchanged: "), "{base}");
     }
+    assert!(summary(&base).contains(&format!("lsc.contract_leak_count={};", lines.len())), "{base}");
+    assert!(summary(&base).contains(&format!("private_or_body_leak={}", lines.len())), "{base}");
 
     // A seeded KEY-ONLY: `other`'s record's stamp and `signatures` input
     // changed by hand, as if its key had moved with nothing it reads.
@@ -291,6 +302,8 @@ fn each_class_shows_in_the_log() {
         "{seed}"
     );
     assert!(summary(&seed).contains(" 1 key-only, 0 iface-only, "), "{seed}");
+    assert!(summary(&seed).contains("lsc.contract_leak_count=1;"), "{seed}");
+    assert!(summary(&seed).contains("private_or_body_leak=1"), "{seed}");
 
     // A new call of the leaf `bump` in `other`: whether `bump` is a leaf is
     // its own ops' property, so `user`'s read of `api` does not move.
@@ -328,6 +341,8 @@ fn off_writes_nothing_and_changes_no_binary() {
     // so in the timings log, which a build under `off` does not.
     let logged = std::fs::read_to_string(&log).unwrap();
     assert!(logged.contains("\"iface_new\":"), "{logged}");
+    assert!(logged.contains("\"lsc.contract_leak_count\":0"), "{logged}");
+    assert!(logged.contains("\"lsc.lsci_changed_reason\":{\"first_seen\":"), "{logged}");
     // The record lists the loaded modules first, then the hidden ones the
     // link adds after them (interfaces.lsc, `ifaceStampTexts`).
     let record = std::fs::read_to_string(&records(&verify_cache)[0]).unwrap();

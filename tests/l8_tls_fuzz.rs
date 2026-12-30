@@ -26,13 +26,19 @@
 //! 4. Each `regression_*` test replays an input that a campaign found: one
 //!    that still fails is ignored with the reason until the fix lands
 //!    (docs/l8-tls.md, "Risks and open questions").
+
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
+#[path = "support/tls_harness.rs"]
+mod tls_harness;
 
 #[path = "crdt/json.rs"]
 #[allow(dead_code)]
 mod json;
 
+use ci::node_available;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -57,14 +63,6 @@ fn succeeded(output: Output) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 /// tests/golden_node.rs's poisoned prelude, read from that file so that
@@ -254,73 +252,11 @@ struct Program {
     node: Option<PathBuf>,
 }
 
-/// The fuzzer's capabilities: `random` and `clock` for lib/tls_client's
-/// (`clock` also times the run), `fs.read` for cases.txt and the inputs it
-/// replays.
-const CAPABILITIES: &str = "log, args, clock, random, fs.read";
-
-/// lib/tls_client's manifest as the fuzzer's, its dependencies' paths made
-/// absolute.
-fn manifest() -> String {
-    let library = root().join("lib/tls_client");
-    let manifest = std::fs::read_to_string(library.join("package.lsc")).unwrap();
-    assert!(
-        manifest.contains("capabilities: [random, clock]"),
-        "lib/tls_client's manifest changed: {manifest}"
-    );
-    let mut manifest = manifest
-        .replace("name: \"lsc/tls_client\"", "name: \"lsc/tls_fuzz\"")
-        .replace("capabilities: [random, clock]", &format!("capabilities: [{CAPABILITIES}]"));
-    while let Some(at) = manifest.find("path: \"../") {
-        let from = at + "path: \"".len();
-        let end = from + manifest[from..].find('"').unwrap();
-        let absolute = library.join(&manifest[from..end]).canonicalize().unwrap();
-        manifest.replace_range(from..end, absolute.to_str().unwrap());
-    }
-    manifest
-}
-
-/// `source` with the function `name` defined once, renamed `to`.
-fn renamed(source: &str, name: &str, to: &str) -> String {
-    let from = format!("\nfn {name}(");
-    assert_eq!(source.matches(&from).count(), 1, "the source defines `{name}` once");
-    source.replace(&from, &format!("\nfn {to}("))
-}
-
 fn build(name: &str) -> Program {
     let directory = scratch(name);
-    let library = root().join("lib/tls_client");
-    for entry in std::fs::read_dir(&library).unwrap() {
-        let path = entry.unwrap().path();
-        let file = path.file_name().unwrap().to_str().unwrap().to_string();
-        if !file.ends_with(".lsc") || file == "package.lsc" {
-            continue;
-        }
-        let source = std::fs::read_to_string(&path).unwrap();
-        let mut source = format!("\n{source}").replace("\npub ", "\n");
-        if file == "servercert.lsc" {
-            source = renamed(&source, "serverPublicKey", "realServerPublicKey");
-        } else if file == "signature.lsc" {
-            source = renamed(&source, "verify", "realVerify");
-        }
-        std::fs::write(directory.join(&file), &source[1..]).unwrap();
-    }
-    for file in ["common.lsc", "trace.lsc", "server.lsc"] {
-        std::fs::copy(library.join("harness/handshake").join(file), directory.join(file)).unwrap();
-    }
-    std::fs::copy(library.join("harness/real/pki.lsc"), directory.join("pki.lsc")).unwrap();
-    for entry in std::fs::read_dir(root().join("fuzz/tls")).unwrap() {
-        let path = entry.unwrap().path();
-        let file = path.file_name().unwrap().to_str().unwrap().to_string();
-        if !file.ends_with(".lsc") {
-            continue;
-        }
-        let to = if file == "main.lsc" { file.clone() } else { format!("fz_{file}") };
-        assert!(!directory.join(&to).exists(), "{to} is in two of the program's sources");
-        std::fs::copy(&path, directory.join(&to)).unwrap();
-    }
-    std::fs::write(directory.join("package.lsc"), manifest()).unwrap();
-    succeeded(invoke(&directory, &["pkg", "lock", "."]));
+    tls_harness::stage_tls_fuzz_program(&root(), &directory, |dir| {
+        succeeded(invoke(dir, &["pkg", "lock", "."]));
+    });
     let cases = directory.join("cases.txt");
     std::fs::write(&cases, cases_text()).unwrap();
     let native = directory.join("fuzz");
@@ -333,7 +269,7 @@ fn build(name: &str) -> Program {
         ));
         Some(poisoned(&script))
     } else {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
         None
     };
     Program { directory, cases, native, node }
@@ -954,7 +890,7 @@ fn minimise(lines: Vec<String>, fails: &mut dyn FnMut(&[String]) -> bool) -> Vec
 fn campaign() {
     let settings = CampaignSettings::from_env();
     let program = program();
-    assert!(settings.platform == Platform::Native || program.node.is_some(), "node is not on PATH");
+    assert!(settings.platform == Platform::Native || program.node.is_some(), "node does not run here");
     std::fs::create_dir_all(&settings.out).unwrap();
     let start = Instant::now();
     let deadline = start + Duration::from_secs(settings.seconds);

@@ -1,0 +1,306 @@
+// Unit tests of the chunked lowering tail (`placedChunks`,
+// `withDropTableChunks`, `codegen.leafScanOf`, `codegen.inlinePlanFromScans`,
+// `codegen.x86ScanChunk`, `codegen.x86PartsOfChunkScans`,
+// `formLeafDifferenceChunks` and `inlinedRunsChunks`): each matches the
+// flat-list path identically across chunk splits, including runs that
+// bridge across chunk boundaries, small loops, wide asm `.balign`s, drop
+// tables and `LSC_LOWER_FORMS=verify`. `lsc test compiler/lsc` runs them.
+
+import codegen
+
+error struct ChunkCheck:
+  message: str
+
+fn chkSame(what: str, ok: bool) -> null | ChunkCheck:
+  if ok: return null
+  ChunkCheck(message: what)
+
+fn chkEnter(index: int, params: int = 1, values: int = 3, noinline: bool = false) -> codegen.Op:
+  codegen.Enter(index: index, params: params, values: values, kept: params, noinline: noinline)
+
+// A small multi-function program exercising:
+// - fn 0: leaf helper (adds 1)
+// - fn 1: leaf calling leaf 0
+// - fn 2: stub calling fn 5 (site 0)
+// - fn 3: wide asm (.balign 64) + DropIndex
+// - fn 4: small loop calling leaf 1 (triggers x86Parts cut + loop unroll after inline)
+// - fn 5: non-leaf caller (noinline) with DropIndex and calls to leaf 1, stub 2, fn 3, fn 4
+// - fn 6: main with 2 params calling fn 5 and referencing a second DropIndex
+fn chkSampleFunctions() -> List<List<codegen.Op>>:
+  f0: List<codegen.Op> = [
+    chkEnter(0, params: 1, values: 2)
+    codegen.Arith(dst: 1, op: "+", a: 0, b: codegen.Lit(value: 1))
+    codegen.Return(value: 1)
+  ]
+  f1: List<codegen.Op> = [
+    chkEnter(1, params: 1, values: 3)
+    codegen.Call(dst: 1, callee: 0, args: [0])
+    codegen.Arith(dst: 2, op: "+", a: 1, b: codegen.Lit(value: 2))
+    codegen.Return(value: 2)
+  ]
+  f2: List<codegen.Op> = [
+    chkEnter(2, params: 1, values: 2)
+    codegen.Call(dst: 1, callee: 5, args: [0])
+    codegen.Return(value: 1)
+  ]
+  f3: List<codegen.Op> = [
+    chkEnter(3, params: 1, values: 3, noinline: true)
+    codegen.Asm(lines: [".balign 64", "nop"], uses: [], results: [], clobbers: [])
+    codegen.DropIndex(dst: 1, callee: 5)
+    codegen.Arith(dst: 2, op: "+", a: 0, b: 1)
+    codegen.Return(value: 2)
+  ]
+  f4: List<codegen.Op> = [
+    chkEnter(4, params: 1, values: 5, noinline: true)
+    codegen.Copy(dst: 1, src: codegen.Lit(value: 0))
+    codegen.Copy(dst: 2, src: codegen.Lit(value: 0))
+    codegen.Place(label: 0)
+    codegen.Compare(dst: 3, op: "<", a: 1, b: 0)
+    codegen.Branch(cond: 3, label: 1, when: false)
+    codegen.Call(dst: 4, callee: 1, args: [1])
+    codegen.Arith(dst: 2, op: "+", a: 2, b: 4)
+    codegen.Arith(dst: 1, op: "+", a: 1, b: codegen.Lit(value: 1))
+    codegen.Jump(label: 0)
+    codegen.Place(label: 1)
+    codegen.Return(value: 2)
+  ]
+  f5: List<codegen.Op> = [
+    chkEnter(5, params: 1, values: 5, noinline: true)
+    codegen.DropIndex(dst: 1, callee: 3)
+    codegen.Call(dst: 2, callee: 1, args: [0])
+    codegen.Call(dst: 3, callee: 2, args: [2])
+    codegen.Call(dst: 4, callee: 4, args: [3])
+    codegen.Arith(dst: 4, op: "+", a: 4, b: 1)
+    codegen.Return(value: 4)
+  ]
+  f6: List<codegen.Op> = [
+    chkEnter(6, params: 2, values: 4, noinline: true)
+    codegen.DropIndex(dst: 2, callee: 5)
+    codegen.Call(dst: 3, callee: 5, args: [0])
+    codegen.Arith(dst: 3, op: "+", a: 3, b: 2)
+    codegen.Return(value: 3)
+  ]
+  [f0, f1, f2, f3, f4, f5, f6]
+
+fn chkSampleCode(ops: List<codegen.Op>) -> codegen.Code:
+  no_bytes: List<Bytes> = []
+  codegen.Code(
+    ops: ops
+    labels: 2
+    funcs: 7
+    main: 6
+    status: true
+    strings: no_bytes
+    data: no_bytes
+    tls: no_bytes
+    write_failed: -1
+    entries: false
+    sites: [0, 0, 0, 1, 1, 0, 1]
+  )
+
+fn chkGroup(funcs: List<List<codegen.Op>>, sizes: List<int>) -> List<List<codegen.Op>>:
+  mut out: List<List<codegen.Op>> = []
+  let at = 0
+  for sz in sizes:
+    mut chunk: List<codegen.Op> = []
+    let k = 0
+    while k < sz and at < funcs.length():
+      for op in funcs.get(at) ?: []:
+        now chunk.push(op)
+      now at = at.add(1, saturate)
+      now k = k.add(1, saturate)
+    if chunk.length() > 0: now out.push(chunk)
+  out
+
+describe "chunked lowering tail":
+  it "placedChunks matches joinedOps across chunk counts and relocations" [task]:
+    funcs = chkSampleFunctions()
+    plain = samePlaces()
+    moved_places = JobPlaces(
+      ...plain
+      same: false
+      labels: 10
+      data: 0
+      data_at: [2, 3]
+      tls: 0
+      tls_at: [1]
+    )
+    mut parts: List<OpsPart> = []
+    let i = 0
+    for f in funcs:
+      now parts.push(OpsPart(ops: f, places: if i % 2 == 0: plain else: moved_places))
+      now i = i.add(1, saturate)
+    // Also test a non-Enter trailing fragment staying attached to its chunk.
+    now parts.push(OpsPart(ops: [codegen.Place(label: 1)], places: moved_places))
+    expected = joinedOps(parts)
+    // Below `placedChunkMinOps()` (4,096 ops), `placedChunks` stays in one chunk.
+    small_chunks <= placedChunks(parts, 4)
+    chkSame("below min_ops stays 1 chunk", small_chunks.length() == 1)!
+    chkSame("below min_ops flattened parity", flattenedChunks(small_chunks) == expected)!
+    // With `min_ops: 1`, `placedChunksWithMin` splits into multiple parallel
+    // chunks for targets > 1 while keeping every chunk after the first on an Enter.
+    for target in [1, 2, 4, 16]:
+      chunks <= placedChunksWithMin(parts, target, 1)
+      if target == 1:
+        chkSame("target=1 gives 1 chunk", chunks.length() == 1)!
+      else:
+        chkSame(f'target=${target} splits into >=2 chunks', chunks.length() >= 2)!
+      chkSame(f'flattened parity target=${target}', flattenedChunks(chunks) == expected)!
+      let c = 1
+      while c < chunks.length():
+        first = chunks.get(c)?.get(0)
+        chkSame(f'chunk ${c} starts with Enter (target=${target})', first is codegen.Enter)!
+        now c = c.add(1, saturate)
+    // Above `placedChunkMinOps()`, `placedChunks` splits without lowering the
+    // threshold.
+    mut large_parts: List<OpsPart> = []
+    let large_ops = 0
+    while large_ops <= placedChunkMinOps():
+      for part in parts:
+        now large_parts.push(part)
+        now large_ops = large_ops.add(part.ops.length(), saturate)
+    large_expected = joinedOps(large_parts)
+    large_chunks <= placedChunks(large_parts, 4)
+    chkSame("above min_ops splits into >=2 chunks", large_chunks.length() >= 2)!
+    chkSame("above min_ops flattened parity", flattenedChunks(large_chunks) == large_expected)!
+    let lc = 1
+    while lc < large_chunks.length():
+      first = large_chunks.get(lc)?.get(0)
+      chkSame(f'large chunk ${lc} starts with Enter', first is codegen.Enter)!
+      now lc = lc.add(1, saturate)
+    empty_chunks <= placedChunks([], 4)
+    chkSame("empty parts", empty_chunks.length() == 0)!
+
+  it "withDropTableChunks matches withDropTable with and without heap and with zero drops" [task]:
+    funcs = chkSampleFunctions()
+    flat_ops = flattenedChunks(funcs)
+    for heap in [true, false]:
+      mut flat_code = chkSampleCode(flat_ops)
+      flat_table = withDropTable(mut flat_code, "x86_64-linux", heap, false)
+      mut chunk_code = chkSampleCode([])
+      mut chunks = chkGroup(funcs, [2, 2, 2, 1])
+      chunk_table <= withDropTableChunks(mut chunks, mut chunk_code, "x86_64-linux", heap, false)
+      chkSame(f'heap=${heap} table functions', chunk_table.functions == flat_table.functions)!
+      chkSame(f'heap=${heap} table words', chunk_table.words == flat_table.words)!
+      chkSame(f'heap=${heap} ops parity', flattenedChunks(chunks) == flat_code.ops)!
+      chkSame(f'heap=${heap} data parity', chunk_code.data == flat_code.data)!
+      chkSame(f'heap=${heap} funcs parity', chunk_code.funcs == flat_code.funcs)!
+      chkSame(f'heap=${heap} main parity', chunk_code.main == flat_code.main)!
+      chkSame(f'heap=${heap} labels parity', chunk_code.labels == flat_code.labels)!
+    // Zero DropIndex ops fast path.
+    no_drop_funcs = [funcs.get(0) ?: [], funcs.get(1) ?: []]
+    mut flat_none = codegen.Code(
+      ...chkSampleCode(flattenedChunks(no_drop_funcs))
+      funcs: 2
+      main: 1
+    )
+    none_table = withDropTable(mut flat_none, "x86_64-linux", true, false)
+    mut chunk_none = codegen.Code(...chkSampleCode([]), funcs: 2, main: 1)
+    mut none_chunks = no_drop_funcs
+    chunk_none_table <= withDropTableChunks(
+      mut none_chunks
+      mut chunk_none
+      "x86_64-linux"
+      true
+      false
+    )
+    chkSame("zero drops table", chunk_none_table.functions == none_table.functions)!
+    chkSame("zero drops ops", flattenedChunks(none_chunks) == flat_none.ops)!
+
+  it "inlinePlanFromScans and x86PartsOfChunkScans match flat inlinePlan and x86Parts" [task]:
+    funcs = chkSampleFunctions()
+    flat_ops = flattenedChunks(funcs)
+    mut flat_code = chkSampleCode(flat_ops)
+    _ = withDropTable(mut flat_code, "x86_64-linux", false, false)
+    flat_plan = codegen.inlinePlan(flat_code)
+    if flat_plan is codegen.CodegenError:
+      chkSame(f'flat inlinePlan failed: ${flat_plan.message}', false)!
+    else:
+      for grouping in [[7], [3, 4], [2, 2, 2, 1], [1, 1, 1, 1, 1, 1, 1]]:
+        mut chunks = chkGroup(funcs, grouping)
+        mut ccode = chkSampleCode([])
+        _ <= withDropTableChunks(mut chunks, mut ccode, "x86_64-linux", false, false)
+        scans = [for chunk in chunks: codegen.leafScanOf(chunk)]
+        chunk_plan = codegen.inlinePlanFromScans(scans, ccode.labels, ccode.sites, ccode.entries)
+        if chunk_plan is codegen.CodegenError:
+          chkSame(f'chunk inlinePlan failed: ${chunk_plan.message}', false)!
+        else:
+          chkSame("leaves parity", chunk_plan.found.leaves == flat_plan.found.leaves)!
+          chkSame("stubs parity", chunk_plan.found.stubs == flat_plan.found.stubs)!
+          chkSame("bodies parity", chunk_plan.found.bodies == flat_plan.found.bodies)!
+          chkSame("labels parity", chunk_plan.labels == flat_plan.labels)!
+          chkSame("copies parity", chunk_plan.copies == flat_plan.copies)!
+        x86_scans = [for chunk in chunks: codegen.x86ScanChunk(chunk)]
+        for jobs in [1, 2, 4, 16]:
+          flat_cuts = codegen.x86Parts(flat_code, jobs)
+          chunk_cuts = codegen.x86PartsOfChunkScans(x86_scans, jobs)
+          chkSame(f'x86Parts parity jobs=${jobs}', chunk_cuts == flat_cuts)!
+      // Refuses entries == true identically.
+      bad = codegen.inlinePlanFromScans([], 0, [], true)
+      chkSame("refuses entries=true", bad is codegen.CodegenError)!
+
+  it "inlinedRunsChunks matches inlinedRunsIn across chunk splits and bridges" [task]:
+    funcs = chkSampleFunctions()
+    for jobs in [1, 2, 4, 16]:
+      mut flat_code = chkSampleCode(flattenedChunks(funcs))
+      _ = withDropTable(mut flat_code, "x86_64-linux", true, false)
+      expected <= inlinedRunsIn(mut flat_code, jobs, -1, null, 0, null, null, true, true)
+      if expected is codegen.CodegenError:
+        chkSame(f'flat inlinedRunsIn failed: ${expected.message}', false)!
+      else:
+        for grouping in [[7], [3, 4], [2, 2, 2, 1], [1, 1, 1, 1, 1, 1, 1]]:
+          mut chunks = chkGroup(funcs, grouping)
+          mut ccode = chkSampleCode([])
+          _ <= withDropTableChunks(mut chunks, mut ccode, "x86_64-linux", true, false)
+          got <= inlinedRunsChunks(mut chunks, ccode, jobs, -1, null, 0, null, true, true)
+          if got is codegen.CodegenError:
+            chkSame(f'chunk inlinedRunsChunks failed: ${got.message}', false)!
+          else:
+            chkSame(f'runs parity jobs=${jobs}', got.runs == expected.runs)!
+            chkSame(f'labels parity jobs=${jobs}', got.labels == expected.labels)!
+            chkSame(f'leaves parity jobs=${jobs}', got.leaves == expected.leaves)!
+            chkSame(f'taken parity jobs=${jobs}', got.taken == expected.taken)!
+            chkSame(f'from_end parity jobs=${jobs}', got.from_end == expected.from_end)!
+            chkSame(f'chunks freed jobs=${jobs}', chunks.length() == 0)!
+
+  it "formLeafDifferenceChunks matches formLeafDifference on matching and mismatched facts" [task]:
+    funcs = chkSampleFunctions()
+    mut flat_code = chkSampleCode(flattenedChunks(funcs))
+    _ = withDropTable(mut flat_code, "x86_64-linux", false, false)
+    flat_plan = codegen.inlinePlan(flat_code)
+    if flat_plan is codegen.CodegenError:
+      chkSame(flat_plan.message, false)!
+    else:
+      mut chunks = chkGroup(funcs, [2, 2, 3])
+      mut ccode = chkSampleCode([])
+      _ <= withDropTableChunks(mut chunks, mut ccode, "x86_64-linux", false, false)
+      scans = [for chunk in chunks: codegen.leafScanOf(chunk)]
+      mut kept = Map<int, FormLeaf>()
+      now kept[0] = FormLeaf(ops: funcs.get(0) ?: [], asm: false)
+      now kept[3] = FormLeaf(ops: [], asm: true)
+      ok_flat = formLeafDifference(
+        flat_code.ops
+        flat_code.sites
+        flat_code.labels
+        kept
+        flat_plan.found
+      )
+      ok_chunk = formLeafDifferenceChunks(scans, ccode.sites, ccode.labels, kept, flat_plan.found)
+      chkSame("matching kept facts", ok_flat == "" and ok_chunk == "")!
+      mut bad_kept = kept
+      now bad_kept[0] = FormLeaf(ops: [], asm: false)
+      bad_flat = formLeafDifference(
+        flat_code.ops
+        flat_code.sites
+        flat_code.labels
+        bad_kept
+        flat_plan.found
+      )
+      bad_chunk = formLeafDifferenceChunks(
+        scans
+        ccode.sites
+        ccode.labels
+        bad_kept
+        flat_plan.found
+      )
+      chkSame("mismatched kept facts", bad_flat != "" and bad_chunk == bad_flat)!

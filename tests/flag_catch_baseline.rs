@@ -190,7 +190,7 @@ fn moved_tree(name: &str) -> PathBuf {
 
 /// The same baseline text one folder higher names another file
 /// (`main.lsc` from `base`, not `sub/main.lsc`), so the build keys apart and
-/// judges again (flag_catch.lsc, `flagCatchKeyPlace`): a kept executable
+/// judges again (flag_catch.lsc, `flagCatchKeyText`: the count its line allows): a kept executable
 /// from the first build would skip the gate.
 #[test]
 fn a_baseline_moved_to_another_folder_keys_apart() {
@@ -505,19 +505,20 @@ fn main[log, args]() -> null:
     )
     .unwrap();
     std::fs::create_dir_all(base.join("broken")).unwrap();
-    // It calls a getter (`.getBool(`), so the self-count checks it, and fails.
+    // The self-count checks it, as every file, and it fails.
     std::fs::write(base.join("broken/broken.lsc"), "fn main(\n  read.getBool(\n").unwrap();
-    // It fails too, but only names `getInt32(`, no getter's method call: it
-    // is counted 0 from its text, never named as not measured, as a sqlite file that names its own `getInt32` is.
-    std::fs::write(base.join("broken/named.lsc"), "fn main(\n  getInt32(\n").unwrap();
     std::fs::write(base.join("lsc-baselines.txt"), "flag-catch broken/broken.lsc 2\n").unwrap();
     let (wrote, said) = lsc(&base, false, &["fix", "--write-baseline", "flag-catch"]);
-    assert!(wrote.status.success(), "write: {said}");
-    // A first write only lowers or keeps: broken's line stays, unmeasured.
+    // A first write only lowers or keeps: broken's line stays, unmeasured;
+    // the files with sites and no line are named, as the check names them,
+    // and fail the write.
+    assert!(
+        !wrote.status.success() && said.contains("flag-catch scripts/a.lsc: has 1 sites"),
+        "write: {said}"
+    );
     let lines = std::fs::read_to_string(base.join("lsc-baselines.txt")).unwrap();
     assert_eq!(lines, "flag-catch broken/broken.lsc 2\n", "{said}");
     assert!(said.contains("broken/broken.lsc not measured, its line kept"), "named: {said}");
-    assert!(!said.contains("broken/named.lsc"), "a file with no getter call is counted 0: {said}");
     std::fs::write(base.join("lsc-baselines.txt"), "").unwrap();
     let (initial, said) = lsc(&base, false, &["fix", "--write-baseline", "flag-catch", "--initial"]);
     assert!(initial.status.success(), "--initial: {said}");
@@ -608,6 +609,72 @@ fn main[log, args]() -> null:
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A plain write agrees with the check: a file whose sites are over its line
+/// (no line is 0) is named with the check's message and the write fails,
+/// where it said only "unchanged" and passed while `lsc check` failed (a
+/// consumer's file with 5 sites and no line, after a compiler bump). The
+/// write still never raises or adds a line. So do the two early ends of the
+/// write (every line dropped, so the file is removed; the file left as it
+/// was) and a write from `--counts`.
+#[test]
+fn a_plain_write_names_a_file_over_its_line_and_fails() {
+    let base = tree("over");
+    std::fs::write(base.join("lsc-baselines.txt"), "flag-catch gone.lsc 1\n").unwrap();
+    let (checked, said) = lsc(&base, true, &["check", "main.lsc"]);
+    assert!(
+        !checked.status.success()
+            && said.contains("flag-catch: main.lsc has 1 sites; lsc-baselines.txt allows 0;"),
+        "the check: {said}"
+    );
+    let (wrote, said) = lsc(&base, false, &["fix", "--write-baseline", "flag-catch"]);
+    assert!(!wrote.status.success(), "the write fails: {said}");
+    assert!(
+        said.contains("flag-catch main.lsc: has 1 sites; lsc-baselines.txt allows 0")
+            && said.contains("LSC_FLAG_CATCH=on lsc check"),
+        "the write names the file the check names: {said}"
+    );
+    // The line for a file that is gone is still dropped, and none is added.
+    assert!(
+        !base.join("lsc-baselines.txt").exists(),
+        "no line raised or added: {:?}",
+        std::fs::read_to_string(base.join("lsc-baselines.txt"))
+    );
+    // The file unchanged (another check's line only): the write still
+    // names main.lsc and fails, and the file is as it was.
+    std::fs::write(base.join("lsc-baselines.txt"), "other-check x.lsc 5\n").unwrap();
+    let (unchanged, said) = lsc(&base, false, &["fix", "--write-baseline", "flag-catch"]);
+    assert!(
+        !unchanged.status.success()
+            && said.contains("lsc-baselines.txt unchanged")
+            && said.contains("flag-catch main.lsc: has 1 sites; lsc-baselines.txt allows 0"),
+        "unchanged, and over: {said}"
+    );
+    assert_eq!(std::fs::read_to_string(base.join("lsc-baselines.txt")).unwrap(), "other-check x.lsc 5\n");
+    // From counts made already (`--counts`, as under Bazel): a counted file
+    // with sites and no line is named the same way, and the write fails.
+    let (counted, said) = lsc(&base, true, &["check", "--site-counts", "counts.txt", "main.lsc"]);
+    assert!(
+        std::fs::read_to_string(base.join("counts.txt"))
+            .unwrap_or_default()
+            .contains("flag-catch main.lsc 1\n"),
+        "the count ({:?}): {said}",
+        counted.status
+    );
+    let (from_counts, said) =
+        lsc(&base, false, &["fix", "--write-baseline", "flag-catch", "--counts", "counts.txt"]);
+    assert!(
+        !from_counts.status.success()
+            && said.contains("flag-catch main.lsc: has 1 sites; lsc-baselines.txt allows 0"),
+        "--counts, over: {said}"
+    );
+    assert_eq!(std::fs::read_to_string(base.join("lsc-baselines.txt")).unwrap(), "other-check x.lsc 5\n");
+    // With its line, the write passes and keeps it.
+    std::fs::write(base.join("lsc-baselines.txt"), "flag-catch main.lsc 1\n").unwrap();
+    let (agrees, said) = lsc(&base, false, &["fix", "--write-baseline", "flag-catch"]);
+    assert!(agrees.status.success() && said.contains("unchanged"), "with its line: {said}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// A module folder that resolves an import only beside its program's root
 /// (as the post office's do) can't be checked alone: the self-count
 /// checks the programs of the nearest folder above it, which read it.
@@ -647,5 +714,471 @@ fn the_message_names_a_flag_given_by_a_variable_as_name() {
     .unwrap();
     let (on, said) = lsc(&base, true, &["check", "main.lsc"]);
     assert!(!on.status.success() && said.contains("`getBool(\"name\") catch ...` turns"), "{said}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A program for the wider sites: one of each kind
+/// that counts, and the shapes that don't. Lines, 1-based:
+/// - 7: `catch` on a name bound to `getBool` (counts);
+/// - 8: `is FlagError` on that name, which logs (counts);
+/// - 9: `is FlagError` on a getter's name that only returns it (no site);
+/// - 13: a pipe case `| is flags.FlagError` on `getInt` (counts);
+/// - 18: `getString(name) catch ""` in `text`, a helper: the inline site
+///   the check always counts;
+/// - 24 and 25: two calls of `text` (count, one each);
+/// - 29: `flags.values(...) catch Given()` (counts);
+/// - 30: `flags.values(...) catch return null`, which handles it (no site);
+/// - 38: `self.read.getString(name) catch ""` in `Cmd.text`, a method
+///   helper: an inline site; 45: a call of it, `c.text("a")` (counts);
+/// - 48: `catch` on a `let` name, which may be bound again (no site);
+/// - 50: a negated test, `is not FlagError` (no site);
+/// - 51: `flags.values(...) catch fallback()`, a fallback other than
+///   constructing the values' type (no site).
+const WIDE: &str = "import lsc/flags
+import lsc/json
+
+fn read1[log](read: flags.Parsed) -> null | flags.FlagError:
+  r = read.getBool(\"verbose\")
+  n = read.getInt(\"limit\")
+  quiet = r catch false
+  if r is flags.FlagError: log(\"bad\")
+  if n is flags.FlagError:
+    return n
+  if read.getInt(\"limit\"):
+    | is int: log(\"n\")
+    | is flags.FlagError: log(\"x\")
+  if quiet: log(\"q\")
+  null
+
+fn text(read: flags.Parsed, name: str) -> str:
+  read.getString(name) catch \"\"
+
+struct Given:
+  verbose: bool = false
+
+fn read2[log](read: flags.Parsed) -> null:
+  log(text(read, \"a\"))
+  log(text(read, \"b\"))
+  null
+
+fn read3[log](read: flags.Parsed) -> null:
+  g = flags.values(read, json.codec<Given>()) catch Given()
+  h = flags.values(read, json.codec<Given>()) catch return null
+  if g.verbose and h.verbose: log(\"v\")
+  null
+
+struct Cmd:
+  read: flags.Parsed
+
+  fn text(self, name: str) -> str:
+    self.read.getString(name) catch \"\"
+
+fn fallback() -> Given:
+  Given(verbose: true)
+
+fn read4[log](read: flags.Parsed) -> null:
+  c = Cmd(read: read)
+  log(c.text(\"a\"))
+  let r = read.getBool(\"verbose\")
+  now r = read.getBool(\"verbose\")
+  q = r catch false
+  s = read.getBool(\"verbose\")
+  if s is not flags.FlagError: log(\"ok\")
+  g = flags.values(read, json.codec<Given>()) catch fallback()
+  if q and g.verbose: log(\"v\")
+  null
+
+fn main[log, args]() -> null | flags.FlagError:
+  read = flags.parse(
+    flags.command(\"t\", \"T.\").flag(flags.boolFlag(\"verbose\", false, \"say more\")).flag(flags.intFlag(\"limit\", 3, \"at most\")).flag(flags.stringFlag(\"a\", \"\", \"a\")).flag(flags.stringFlag(\"b\", \"\", \"b\"))
+    args.list()
+  )
+  if read is flags.Parsed:
+    read1(read)!
+    read2(read)
+    read3(read)
+    read4(read)
+  null
+";
+
+#[test]
+fn the_wider_sites_count() {
+    let base = tree("wide");
+    std::fs::write(base.join("main.lsc"), WIDE).unwrap();
+    std::fs::write(base.join("lsc-baselines.txt"), "").unwrap();
+    // The two inline sites and seven more.
+    let (on, said) = lsc(&base, true, &["check", "main.lsc"]);
+    assert!(!on.status.success(), "on: {said}");
+    assert!(
+        said.contains("flag-catch: main.lsc has 9 sites; lsc-baselines.txt allows 0;"),
+        "on, 9 sites: {said}"
+    );
+    for line in [7, 8, 13, 18, 24, 25, 29, 38, 45] {
+        let at = format!("main.lsc:{line}:");
+        let found = said.lines().any(|l| l.starts_with(&at) && l.contains(": error: flag-catch"));
+        assert!(found, "a site on line {line}: {said}");
+    }
+    // Each kind says what it is.
+    for (line, what) in [
+        (7, "`getBool(\"verbose\")`'s FlagError, handled here, hides a misread"),
+        (13, "`getInt(\"limit\")`'s FlagError, handled here,"),
+        (24, "`text` swallows a getter's FlagError for the flag it is given"),
+        (
+            29,
+            "`flags.values(...) catch` with the values' own defaults ignores the user's invalid input in silence",
+        ),
+    ] {
+        let at = format!("main.lsc:{line}:");
+        let found = said.lines().any(|l| l.starts_with(&at) && l.contains(what));
+        assert!(found, "line {line} says {what}: {said}");
+    }
+    for line in [9, 30, 48, 50, 51] {
+        assert!(!said.contains(&format!("main.lsc:{line}:")), "no site on line {line}: {said}");
+    }
+    // A line for the 9 passes.
+    std::fs::write(base.join("lsc-baselines.txt"), "flag-catch main.lsc 9\n").unwrap();
+    let (allowed, said) = lsc(&base, true, &["build", "-o", "t.bin", "main.lsc"]);
+    assert!(allowed.status.success(), "allowed: {said}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// `lsc fix --write-baseline flag-catch` counts a helper's calls from a file
+/// that names no getter. The helper is in a module of its own (`cli`), and
+/// `main.lsc` only calls it, so a prefilter that skipped a file calling no
+/// getter by name would count main.lsc 0 unchecked.
+#[test]
+fn the_wider_write_counts_a_helpers_calls_from_a_file_that_names_no_getter() {
+    let base = tree("wide-write");
+    std::fs::create_dir_all(base.join("cli")).unwrap();
+    std::fs::write(
+        base.join("cli/cli.lsc"),
+        "import lsc/flags\n\npub fn text(read: flags.Parsed, name: str) -> str:\n  read.getString(name) catch \"\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("main.lsc"),
+        "import lsc/flags
+import cli
+
+fn main[log, args]() -> null:
+  read = flags.parse(flags.command(\"t\", \"T.\").flag(flags.stringFlag(\"a\", \"\", \"a\")), args.list())
+  if read is flags.Parsed:
+    log(cli.text(read, \"a\"))
+    log(cli.text(read, \"a\"))
+  null
+",
+    )
+    .unwrap();
+    std::fs::write(base.join("lsc-baselines.txt"), "").unwrap();
+    let (on, said) = lsc(&base, false, &["fix", "--write-baseline", "flag-catch", "--initial"]);
+    assert!(on.status.success(), "on: {said}");
+    let lines = std::fs::read_to_string(base.join("lsc-baselines.txt")).unwrap();
+    assert_eq!(
+        lines, "flag-catch cli/cli.lsc 1\nflag-catch main.lsc 2\n",
+        "on, the helper's two calls in main.lsc too: {said}"
+    );
+    // The check agrees with the lines it wrote.
+    let (checked, said) = lsc(&base, true, &["check", "main.lsc"]);
+    assert!(checked.status.success(), "on, the written lines pass: {said}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The review's follow-up shapes, with the wider sites on (lines, 1-based):
+/// - 4: `getString(name) catch ""` in `flagText`, a helper: the inline site
+///   the check always counts; 7: `flagBool` passes its own `name` on to
+///   it, so `flagBool` is a helper too and that call counts;
+/// - 11: `is bool` with an else, which the FlagError takes (counts);
+/// - 15: `is bool` whose else is only an `elif` on the same name (no site:
+///   the `elif`'s own test, 17, `is FlagError`, counts);
+/// - 21: a pipe case `| else` beside `| is int` (counts);
+/// - 22: `is not FlagError` with an else (counts);
+/// - 31: `catch` on a name bound to a getter inside a block (counts);
+/// - 34: `catch` on a later `r` bound to `int.parse`, not the block's
+///   getter-bound `r` (no site);
+/// - 44: two calls of `flagBool` (count, one each);
+/// - 52: `catch` on a getter-bound `r` in one branch (counts); 56: `catch` on
+///   a loop's own `r` in the other branch (no site: it is no getter's).
+const WIDE_SHAPES: &str = "import lsc/flags
+
+fn flagText(read: flags.Parsed, name: str) -> str:
+  read.getString(name) catch \"\"
+
+fn flagBool(read: flags.Parsed, name: str) -> bool:
+  flagText(read, name) == \"yes\"
+
+fn branches[log](read: flags.Parsed) -> null:
+  r = read.getBool(\"verbose\")
+  if r is bool:
+    log(\"b\")
+  else:
+    log(\"e\")
+  if r is bool:
+    log(\"b\")
+  elif r is flags.FlagError:
+    log(\"e\")
+  if read.getInt(\"limit\"):
+    | is int: log(\"i\")
+    | else: log(\"x\")
+  if r is not flags.FlagError:
+    log(\"ok\")
+  else:
+    log(\"bad\")
+  null
+
+fn scoped[log](read: flags.Parsed) -> null:
+  if true:
+    r = read.getBool(\"verbose\")
+    v = r catch false
+    if v: log(\"v\")
+  r = int.parse(\"3\")
+  x = r catch 0
+  log(f'${x}')
+  null
+
+fn main[log, args]() -> null:
+  read = flags.parse(
+    flags.command(\"t\", \"T.\").flag(flags.boolFlag(\"verbose\", false, \"say more\")).flag(flags.intFlag(\"limit\", 3, \"at most\")).flag(flags.stringFlag(\"a\", \"\", \"a\")).flag(flags.stringFlag(\"b\", \"\", \"b\"))
+    args.list()
+  )
+  if read is flags.Parsed:
+    if flagBool(read, \"a\") and flagBool(read, \"b\"): log(\"ab\")
+    branches(read)
+    scoped(read)
+  null
+
+fn sibling[log](read: flags.Parsed, wide: bool) -> null:
+  if wide:
+    r = read.getBool(\"verbose\")
+    v = r catch false
+    log(f'${v}')
+  else:
+    for r in [int.parse(\"1\")]:
+      x = r catch 0
+      log(f'${x}')
+  null
+";
+
+#[test]
+fn the_wider_sites_take_else_branches_blocks_and_wrappers_of_helpers() {
+    let base = tree("wide-shapes");
+    std::fs::write(base.join("main.lsc"), WIDE_SHAPES).unwrap();
+    std::fs::write(base.join("lsc-baselines.txt"), "").unwrap();
+    let (on, said) = lsc(&base, true, &["check", "main.lsc"]);
+    assert!(!on.status.success(), "on: {said}");
+    assert!(
+        said.contains("flag-catch: main.lsc has 10 sites; lsc-baselines.txt allows 0;"),
+        "on, 10 sites: {said}"
+    );
+    let on_line = |line: u32| {
+        let at = format!("main.lsc:{line}:");
+        said.lines().filter(|l| l.starts_with(&at) && l.contains(": error: flag-catch")).count()
+    };
+    for line in [4, 7, 11, 17, 21, 22, 31, 52] {
+        assert_eq!(on_line(line), 1, "one site on line {line}: {said}");
+    }
+    assert_eq!(on_line(44), 2, "the two calls of flagBool: {said}");
+    for line in [15, 34, 56] {
+        assert_eq!(on_line(line), 0, "no site on line {line}: {said}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The wrapper and branch shapes the second review asked for, in a tree with
+/// a helper module (`cli`). Lines of main.lsc, 1-based:
+/// - 8: `Opts.text`, a method helper: its inline site; 11: the method
+///   wrapper `Opts.on` calls it as `self.text(name)` (counts: the receiver
+///   stands for `self`, parameter 0);
+/// - 14: `modWrap` calls the module helper as `cli.text(read, name)`
+///   (counts: the module is the call's first kid);
+/// - 18: `is bool` with no else, and 19: `is not FlagError` with no else
+///   (no site: no branch the FlagError takes);
+/// - 20: `is not bool`, whose then branch the FlagError takes (counts);
+/// - 23: `| is FlagError` beside `| else` (counts once, on the FlagError
+///   case; none on 24);
+/// - 26: an `opt*` getter's `is null` with an else, and 31-32: its pipe
+///   `| is int` and `| else` (no site: those branches get a value too);
+/// - 42: `o.on("a")` and `modWrap(read, "b")`, a call of each wrapper;
+/// - 76-106: the follow-up shapes (the assertions' comment says each).
+const WIDE_WRAPPERS_MAIN: &str = "import lsc/flags
+import cli
+
+struct Opts:
+  read: flags.Parsed
+
+  fn text(self, name: str) -> str:
+    self.read.getString(name) catch \"\"
+
+  fn on(self, name: str) -> bool:
+    self.text(name) == \"yes\"
+
+fn modWrap(read: flags.Parsed, name: str) -> bool:
+  cli.text(read, name) == \"yes\"
+
+fn tests[log](read: flags.Parsed) -> null:
+  r = read.getBool(\"verbose\")
+  if r is bool: log(\"b\")
+  if r is not flags.FlagError: log(\"ok\")
+  if r is not bool:
+    log(\"bad\")
+  if read.getInt(\"limit\"):
+    | is flags.FlagError: log(\"e\")
+    | else: log(\"x\")
+  o = read.optString(\"a\")
+  if o is null:
+    log(\"none\")
+  else:
+    log(\"some\")
+  if read.optInt(\"n\"):
+    | is int: log(\"n\")
+    | else: log(\"x\")
+  null
+
+fn main[log, args]() -> null:
+  read = flags.parse(
+    flags.command(\"t\", \"T.\").flag(flags.boolFlag(\"verbose\", false, \"say more\")).flag(flags.intFlag(\"limit\", 3, \"at most\")).flag(flags.stringFlag(\"a\", \"\", \"a\")).flag(flags.intFlag(\"n\", 0, \"n\"))
+    args.list()
+  )
+  if read is flags.Parsed:
+    o = Opts(read: read)
+    if o.on(\"a\") and modWrap(read, \"b\"): log(\"ab\")
+    tests(read)
+  null
+
+fn freeText(read: flags.Parsed, name: str) -> str:
+  r = read.getString(name)
+  r catch \"\"
+
+fn ufcsWrap(read: flags.Parsed, name: str) -> bool:
+  read.freeText(name) == \"yes\"
+
+fn useUfcs(read: flags.Parsed) -> bool:
+  ufcsWrap(read, \"c\")
+
+fn notArm[log](read: flags.Parsed) -> null:
+  if read.getInt(\"limit\"):
+    | is not int: log(\"e\")
+    | else: log(\"x\")
+  null
+
+fn refused(name: str, e: flags.FlagError) -> str:
+  \"--\" + name + \": \" + e.message
+
+fn textOf(read: flags.Parsed, name: str) -> str:
+  got = read.getString(name)
+  if got is flags.FlagError: return refused(name, got)
+  got
+
+fn useTextOf(read: flags.Parsed) -> str:
+  textOf(read, \"d\")
+
+const tag_prefix: str = \"p\"
+
+fn tagged(prefix: str, read: flags.Parsed, name: str) -> str:
+  got = read.getString(name) catch \"\"
+  prefix + got
+
+fn viaConst(read: flags.Parsed, name: str) -> str:
+  tag_prefix.tagged(read, name)
+
+fn useConst(read: flags.Parsed) -> str:
+  viaConst(read, \"e\")
+
+fn optElse[log](read: flags.Parsed) -> null:
+  if read.optString(\"a\"):
+    | is not flags.FlagError: log(\"v\")
+    | else: log(\"e\")
+  null
+
+fn two(read: flags.Parsed, a: str, b: str) -> str:
+  x = read.getString(a) catch \"\"
+  y = read.getString(b) catch \"\"
+  x + y
+
+fn viaFirst(read: flags.Parsed, name: str) -> str:
+  two(read, name, \"lit\")
+
+fn useFirst(read: flags.Parsed) -> str:
+  viaFirst(read, \"f\")
+
+fn notWrap(read: flags.Parsed) -> bool:
+  modWrap(read, \"lit\")
+
+fn useNotWrap(read: flags.Parsed) -> bool:
+  notWrap(read)
+
+fn optNotT[log](read: flags.Parsed) -> null:
+  if read.optString(\"a\"):
+    | is not flags.FlagError: log(\"value or none\")
+    | is not str: log(\"only the error\")
+    | else: log(\"x\")
+  null
+
+fn optNotTOnly[log](read: flags.Parsed) -> null:
+  if read.optString(\"a\"):
+    | is not flags.FlagError: log(\"value or none\")
+    | is not str: log(\"only the error\")
+  null
+";
+const WIDE_WRAPPERS_CLI: &str = "import lsc/flags
+
+pub fn text(read: flags.Parsed, name: str) -> str:
+  read.getString(name) catch \"\"
+";
+
+#[test]
+fn the_wider_sites_take_method_and_module_wrappers_and_only_the_errors_branch() {
+    let base = tree("wide-wrappers");
+    std::fs::write(base.join("main.lsc"), WIDE_WRAPPERS_MAIN).unwrap();
+    std::fs::create_dir_all(base.join("cli")).unwrap();
+    std::fs::write(base.join("cli/cli.lsc"), WIDE_WRAPPERS_CLI).unwrap();
+    std::fs::write(base.join("lsc-baselines.txt"), "").unwrap();
+    let (on, said) = lsc(&base, true, &["check", "main.lsc"]);
+    assert!(!on.status.success(), "on: {said}");
+    assert!(
+        said.contains("flag-catch: main.lsc has 22 sites; lsc-baselines.txt allows 0;"),
+        "on, 22 sites: {said}"
+    );
+    let on_line = |line: u32| {
+        let at = format!("main.lsc:{line}:");
+        said.lines().filter(|l| l.starts_with(&at) && l.contains(": error: flag-catch")).count()
+    };
+    // 48: a `catch` on a name bound to a getter; 51: the method-style call
+    // of that helper, `read.freeText(name)`, whose receiver is its first
+    // argument; 54: a call of that wrapper; 58: `| is not int`, the first
+    // case that takes the error, before `| else`.
+    for line in [8, 11, 14, 20, 23, 48, 51, 54, 58] {
+        assert_eq!(on_line(line), 1, "one site on line {line}: {said}");
+    }
+    assert_eq!(on_line(42), 2, "a call of each wrapper: {said}");
+    // 67 reads the error it reports, so `textOf` is no helper and its call
+    // on 71 counts nothing.
+    for line in [18, 19, 24, 26, 28, 31, 32, 59, 67, 71] {
+        assert_eq!(on_line(line), 0, "no site on line {line}: {said}");
+    }
+    // 76, 92 and 93: inline sites. 80: `tag_prefix.tagged(read, name)`, a
+    // top-level `const` as the receiver, which is no module, so `read`
+    // and `name` are the helper's 2nd and 3rd arguments: `viaConst` passes
+    // its own `name` as the flag's name, and its call on 83 counts (the
+    // checked program holds the receiver as a call of the `const`'s getter,
+    // so this guards that the receiver is never taken for a module). 88: an
+    // `opt*` getter's `| else` after `| is not FlagError`, which takes only
+    // the error. 97: `two` reads both `a` and `b` with a swallow, and
+    // `viaFirst` passes its own `name` as the first of them, so its call
+    // on 100 counts. 103: `modWrap(read, "lit")` calls a helper. 111: an
+    // `opt*` getter's `| is not str` after `| is not FlagError`, which takes
+    // only the error; 118: the same with no `| else` after it, where main
+    // counted nothing.
+    for line in [76, 80, 83, 88, 92, 93, 97, 100, 103, 111, 118] {
+        assert_eq!(on_line(line), 1, "one site on line {line}: {said}");
+    }
+    // 87: `| is not FlagError`, whose case takes the values. 106: `notWrap`
+    // passes its own `read` only in `modWrap`'s first place and a literal
+    // where `modWrap` takes the flag's name (`cli.text(read, name)` gives
+    // `name` as `cli.text`'s 2nd argument), so it is no helper and its call
+    // counts nothing. 110: that `| is not FlagError`; 112: the `| else`
+    // after `| is not str`, which gets nothing.
+    for line in [87, 106, 110, 112, 117] {
+        assert_eq!(on_line(line), 0, "no site on line {line}: {said}");
+    }
     let _ = std::fs::remove_dir_all(&base);
 }

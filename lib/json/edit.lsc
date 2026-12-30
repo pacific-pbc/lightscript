@@ -1,0 +1,242 @@
+// A lossless edit is a strict, immutable original Doc and disjoint source
+// spans. Paths and reads always address that original snapshot. See decision
+// 2026-12-29-006000 for punctuation/trivia footprints and conservative conflicts.
+
+struct JsonEditSpan:
+  start: int
+  end: int
+  text: str
+  object: int = -1
+  key: str = ""
+  deletion: bool = false
+
+// A value replacement permits an insertion at either endpoint, not inside.
+// Deletions own their punctuation and both endpoints; two insertions at the
+// same anchor still conflict. Merely adjacent nonempty spans do not.
+fn jsonEditClash(a: JsonEditSpan, b: JsonEditSpan) -> bool:
+  if a.start == a.end:
+    if b.start == b.end: return a.start == b.start
+    if b.deletion: return a.start >= b.start and a.start <= b.end
+    return a.start > b.start and a.start < b.end
+  if b.start == b.end: return jsonEditClash(b, a)
+  a.start < b.end and b.start < a.end
+
+fn jsonEditError(doc: Doc, node: int, message: str) -> JsonError:
+  JsonError(at: doc.at(node), message: "json.edit: " + message, path: jsonPathOf(doc, node))
+
+fn jsonEditItemStart(doc: Doc, node: int) -> int:
+  if doc.keyEndAt(node) > doc.keyStartAt(node): return doc.keyStartAt(node)
+  doc.at(node)
+
+// Whitespace preceding original child `slot`, without its comma. The gap
+// is parser-proven punctuation/trivia only, so no value is searched.
+fn jsonEditSeparator(doc: Doc, container: int, children: List<int>, slot: int) -> str:
+  child = children.get(slot) ?: return ""
+  end = jsonEditItemStart(doc, child)
+  if slot == 0: return doc.source.slice(doc.at(container).add(1, saturate), end) ?: ""
+  previous = children.get(slot.sub(1, saturate)) ?: return ""
+  let start = doc.endAt(previous)
+  bytes = doc.source.bytes()
+  while start < end:
+    if jsonByte(bytes, start) == 44: return doc.source.slice(start.add(1, saturate), end) ?: ""
+    now start = start.add(1, saturate)
+  ""
+
+// A Raw is not itself proof of strict JSON (verbatim may repeat keys, and
+// a caller can change Raw.source). Only the parsed root value is inserted;
+// whitespace outside it is not part of a replacement value.
+fn jsonEditValue(value: Raw) -> str | JsonError:
+  parsed = parseStrict(value.text())!
+  parsed.text(parsed.root())
+
+// `edit` alone constructs the checked original snapshot. As with Doc and
+// Raw, fields are read-only by convention, not an in-process security wall.
+pub struct Editor:
+  doc: Doc
+  spans: List<JsonEditSpan>
+
+  // Resolve a path in the original snapshot, never pending edits.
+  fn node(self, path: List<str | int>) -> int | JsonError:
+    let node = self.doc.root()
+    for step in path:
+      if step is str:
+        if self.doc.tagAt(node) != 5:
+          return jsonEditError(self.doc, node, "key step requires object")
+        now node = self.doc.get(node, step) ?: return self.doc.missingKey(node, step)
+      else:
+        if self.doc.tagAt(node) != 4:
+          return jsonEditError(self.doc, node, "index step requires array")
+        if step < 0 or step >= self.doc.len(node):
+          return jsonEditError(self.doc, node, "array index out of range")
+        now node = (
+          self.doc.items(node).get(step)
+          ?: return jsonEditError(self.doc, node, "array index out of range")
+        )
+    node
+
+  fn get<T>(self, codec: Codec<T>, path: List<str | int>) -> T | DecodeError | JsonError:
+    node = self.node(path)!
+    codec.decodeDoc(self.doc, node)
+
+  // Validate conflicts before constructing the new value. Keep spans sorted
+  // so render copies each original gap once, with no inverse offsets.
+  fn queued(self, span: JsonEditSpan) -> Editor | JsonError:
+    for old in self.spans:
+      if jsonEditClash(old, span):
+        return JsonError(
+          at: span.start
+          message: "json.edit: overlapping edit footprints"
+          path: jsonPathAt(self.doc.source, span.start)
+        )
+      if span.object >= 0 and old.object == span.object and old.key == span.key:
+        return jsonEditError(self.doc, span.object, "duplicate added key")
+    mut spans: List<JsonEditSpan> = []
+    let inserted = false
+    for old in self.spans:
+      if (
+        not inserted
+        and (span.start < old.start or (span.start == old.start and span.end < old.end))
+      ):
+        now spans.push(span)
+        now inserted = true
+      now spans.push(old)
+    if not inserted: now spans.push(span)
+    Editor(doc: self.doc, spans: spans)
+
+  fn setRaw(self, path: List<str | int>, value: Raw) -> Editor | JsonError:
+    node = self.node(path)!
+    text = jsonEditValue(value)!
+    self.queued(JsonEditSpan(start: self.doc.at(node), end: self.doc.endAt(node), text: text))
+
+  fn set<T>(self, codec: Codec<T>, path: List<str | int>, value: T) -> Editor | JsonError:
+    self.setRaw(path, Raw.of(codec.encode(value)!)!)
+
+  // The insertion footprint for either kind of container. `item` includes
+  // an encoded key and colon for an object member, only the value for arrays.
+  fn insertion(self, container: int, slot: int, item: str, key: str | null) -> Editor | JsonError:
+    children = self.doc.items(container)
+    count = children.length()
+    if slot < 0 or slot > count:
+      return jsonEditError(self.doc, container, "insertion index out of range")
+    let at = self.doc.at(container).add(1, saturate)
+    let text = item
+    if count > 0:
+      if slot < count:
+        child = children.get(slot) ?: return jsonEditError(self.doc, container, "invalid child")
+        now at = jsonEditItemStart(self.doc, child)
+        separator_slot = if slot == 0 and count > 1: 1 else: slot
+        now text = item + "," + jsonEditSeparator(self.doc, container, children, separator_slot)
+      else:
+        last = (
+          children.get(count.sub(1, saturate))
+          ?: return jsonEditError(self.doc, container, "invalid child")
+        )
+        now at = self.doc.endAt(last)
+        now text = (
+          ","
+          + jsonEditSeparator(self.doc, container, children, count.sub(1, saturate))
+          + item
+        )
+    object = if key is str: container else: -1
+    self.queued(JsonEditSpan(start: at, end: at, text: text, object: object, key: key ?: ""))
+
+  fn insertRaw(self, path: List<str | int>, at: int, value: Raw) -> Editor | JsonError:
+    node = self.node(path)!
+    if self.doc.tagAt(node) != 4: return jsonEditError(self.doc, node, "insert requires array")
+    text = jsonEditValue(value)!
+    self.insertion(node, at, text, null)
+
+  fn insert<T>(
+    self
+    codec: Codec<T>
+    path: List<str | int>
+    at: int
+    value: T
+  ) -> Editor | JsonError:
+    self.insertRaw(path, at, Raw.of(codec.encode(value)!)!)
+
+  fn addRaw(
+    self
+    path: List<str | int>
+    key: str
+    value: Raw
+    before: str | null
+  ) -> Editor | JsonError:
+    node = self.node(path)!
+    if self.doc.tagAt(node) != 5: return jsonEditError(self.doc, node, "add requires object")
+    if self.doc.get(node, key) is int:
+      return jsonEditError(self.doc, node, "added key already exists")
+    let slot = self.doc.len(node)
+    if before is str:
+      child = self.doc.get(node, before) ?: return self.doc.missingKey(node, before)
+      item = self.doc.nodes.get(child) ?: return jsonEditError(self.doc, node, "invalid child")
+      now slot = item.slot
+    children = self.doc.items(node)
+    let colon = ":"
+    if children.length() > 0:
+      anchor_slot = if slot < children.length(): slot else: children.length().sub(1, saturate)
+      anchor = (
+        children.get(anchor_slot)
+        ?: return jsonEditError(self.doc, node, "invalid colon anchor")
+      )
+      now colon = (
+        self.doc.source.slice(self.doc.keyEndAt(anchor), self.doc.at(anchor))
+        ?: return jsonEditError(self.doc, node, "invalid colon span")
+      )
+    text = quote(key) + colon + jsonEditValue(value)!
+    self.insertion(node, slot, text, key)
+
+  fn add<T>(
+    self
+    codec: Codec<T>
+    path: List<str | int>
+    key: str
+    value: T
+    before: str | null
+  ) -> Editor | JsonError:
+    self.addRaw(path, key, Raw.of(codec.encode(value)!)!, before: before)
+
+  fn remove(self, path: List<str | int>) -> Editor | JsonError:
+    node = self.node(path)!
+    if node == self.doc.root(): return jsonEditError(self.doc, node, "cannot remove root")
+    item = self.doc.nodes.get(node) ?: return jsonEditError(self.doc, node, "invalid node")
+    children = self.doc.items(item.parent)
+    let start = jsonEditItemStart(self.doc, node)
+    let end = self.doc.endAt(node)
+    next_slot = item.slot.add(1, saturate)
+    if next_slot < children.length():
+      next = children.get(next_slot) ?: return jsonEditError(self.doc, node, "invalid next child")
+      now end = jsonEditItemStart(self.doc, next)
+    elif item.slot > 0:
+      previous = (
+        children.get(item.slot.sub(1, saturate))
+        ?: return jsonEditError(self.doc, node, "invalid previous child")
+      )
+      now start = self.doc.endAt(previous)
+    self.queued(JsonEditSpan(start: start, end: end, text: "", deletion: true))
+
+  fn render(self) -> str | JsonError:
+    let output = ""
+    let at = 0
+    for span in self.spans:
+      gap = (
+        self.doc.source.slice(at, span.start)
+        ?: return jsonEditError(self.doc, 0, "invalid source span")
+      )
+      now output = output + gap + span.text
+      now at = span.end
+    tail = (
+      self.doc.source.slice(at, self.doc.source.length())
+      ?: return jsonEditError(self.doc, 0, "invalid final span")
+    )
+    now output = output + tail
+    // Combined nesting, duplicate keys and punctuation are checked as a whole.
+    // Copying original gaps above is the untouched-byte guarantee.
+    parseStrict(output)!
+    output
+
+// Strict JSON only, repeated decoded keys rejected at every depth. There is
+// deliberately no blank-input/container creation branch or hand-splice fallback;
+// the JSON value null remains valid input.
+pub fn edit(text: str) -> Editor | JsonError:
+  Editor(doc: parseStrict(text)!, spans: [])

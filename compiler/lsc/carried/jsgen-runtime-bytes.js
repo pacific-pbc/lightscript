@@ -780,6 +780,7 @@ const $f64Words = new $Uint32ArrayCtor($f64Slot.buffer);
 const $f32Slot = new $Float32ArrayCtor(new $ArrayBufferCtor(4));
 const $f32Word = new $Uint32ArrayCtor($f32Slot.buffer);
 // The words are in platform byte order: 1.0 is `0x3ff00000_00000000`.
+// shake: with $f64Slot
 $f64Slot[0] = 1;
 const $f64Hi = $f64Words[1] === 0x3ff00000 ? 1 : 0;
 const $f64Lo = 1 - $f64Hi;
@@ -1062,6 +1063,42 @@ function $bytesPushUtf8(w, s) {
   });
 }
 
+// `now b.pushCodePoint(c)`: appends the UTF-8 bytes of scalar code point
+// `c` (a `number` or a `bigint`) into `w` (`$bytesExtend`), returning the
+// new Bytes wrapper, or `null` without touching `w` for a negative value,
+// a surrogate (U+D800 to U+DFFF) or one past U+10FFFF.
+function $bytesPushCodePoint(w, c) {
+  if (typeof c === "bigint") {
+    if (c < 0n || c > 0x10ffffn) return null;
+    c = $Number(c);
+  }
+  if (c < 0 || c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff)) return null;
+  if (c < 0x80) {
+    return $bytesExtend(w, 1, (out, at) => {
+      out[at] = c;
+    });
+  }
+  if (c < 0x800) {
+    return $bytesExtend(w, 2, (out, at) => {
+      out[at] = 0xc0 | (c >> 6);
+      out[at + 1] = 0x80 | (c & 0x3f);
+    });
+  }
+  if (c < 0x10000) {
+    return $bytesExtend(w, 3, (out, at) => {
+      out[at] = 0xe0 | (c >> 12);
+      out[at + 1] = 0x80 | ((c >> 6) & 0x3f);
+      out[at + 2] = 0x80 | (c & 0x3f);
+    });
+  }
+  return $bytesExtend(w, 4, (out, at) => {
+    out[at] = 0xf0 | (c >> 18);
+    out[at + 1] = 0x80 | ((c >> 12) & 0x3f);
+    out[at + 2] = 0x80 | ((c >> 6) & 0x3f);
+    out[at + 3] = 0x80 | (c & 0x3f);
+  });
+}
+
 // S2-10: the base64 alphabets (RFC 4648, sections 4 and 5) as character
 // codes, by 6-bit value, and back: `$base64Values` gives a code's value
 // in the standard alphabet and `$base64UrlValues` in the URL-safe one, 64
@@ -1070,10 +1107,12 @@ const $base64StdCodes = new $Uint8ArrayCtor(64);
 const $base64UrlCodes = new $Uint8ArrayCtor(64);
 const $base64Values = new $Uint8ArrayCtor(256);
 const $base64UrlValues = new $Uint8ArrayCtor(256);
+// shake: with $base64Values $base64UrlValues
 for (let i = 0; i < 256; i++) {
   $base64Values[i] = 64;
   $base64UrlValues[i] = 64;
 }
+// shake: with $base64StdCodes $base64UrlCodes $base64Values $base64UrlValues
 for (let v = 0; v < 64; v++) {
   const c = v < 26 ? v + 65 : v < 52 ? v + 71 : v < 62 ? v - 4 : 0;
   $base64StdCodes[v] = c === 0 ? (v === 62 ? 43 : 47) : c;

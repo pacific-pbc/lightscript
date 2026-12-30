@@ -19,6 +19,8 @@
 //! exit status must match byte for byte. Standard input, where a program
 //! reads it, comes in pieces, with a pause before each.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
@@ -29,20 +31,13 @@ mod kind_of;
 #[path = "support/socket_link.rs"]
 mod socket_link;
 
+use ci::node_available;
 use std::io::Write;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 /// node's full path: each run clears the environment, `PATH` included.
 fn node() -> PathBuf {
@@ -795,12 +790,12 @@ import lsc/log as logger
 
 fn main[log]() -> null | logger.LogError:
   l = logger.new().level("debug")!.with([logger.field("service", "api")])
-  await l.debug("starting")
-  await l.with([logger.field("port", 8080), logger.field("tls", false)]).info("listening")
+  l.debug("starting")
+  l.with([logger.field("port", 8080), logger.field("tls", false)]).info("listening")
   quiet = l.level("warn")!
-  await quiet.info("not written")
-  await quiet.warn("slow request")
-  await l.jsonLines().error("disk \"full\"\n")
+  quiet.info("not written")
+  quiet.warn("slow request")
+  l.jsonLines().error("disk \"full\"\n")
   log(quiet.enabled("info"))
   log(l.line("info", "a=b")!)
   null

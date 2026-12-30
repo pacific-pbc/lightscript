@@ -8,25 +8,20 @@
 //! random strings over a pool of such scalars; and every case of
 //! `vendor/unicode/GraphemeBreakTest-17.0.0.txt`.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/comments.rs"]
 mod comments;
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 fn lsc(args: &[&str]) -> Output {
     Command::new(lsc_test_compiler::path()).args(args).output().unwrap()

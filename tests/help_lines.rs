@@ -5,6 +5,8 @@
 //! must run and print its `// expect:` lines, so a help line never names code that does not
 //! compile.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/comments.rs"]
 mod comments;
 
@@ -15,6 +17,7 @@ mod lsc_test_compiler;
 #[path = "support/pick_jobs.rs"]
 mod pick_jobs;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -37,7 +40,7 @@ fn lsc() -> Command {
 /// twin and `target` (`native`, `node`), under this binary's scratch
 /// folder. A twin's run starts there, never in the repository's folder:
 /// `method-stream-read-text`'s `stdout: "pipe"` names a file, and run in
-/// the repository's folder it left `pipe` beside the sources, where compiler_lsc_check_jobs's
+/// the repository's folder it left `pipe` in the repository's root, where compiler_lsc_check_jobs's
 /// `kept_apart_errors_match_the_serial_loop_with_jobs`, which lists that
 /// folder before and after, would see it.
 fn run_folder(fixed: &Path, target: &str) -> PathBuf {
@@ -259,18 +262,6 @@ fn the_shards_take_each_program_once() {
     let mut taken: Vec<PathBuf> = FIX_SHARDS.iter().flat_map(|&shard| programs_of_shard(shard)).collect();
     taken.sort_unstable();
     assert_eq!(taken, programs());
-}
-
-fn node_available() -> bool {
-    let found = Command::new("node")
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 /// An integer type's name called as another language calls its reader or
@@ -821,8 +812,8 @@ fn fix_reasons_name_no_compiler_internals() {
     for entry in std::fs::read_dir(&dir).expect("read compiler/lsc") {
         let path = entry.expect("dir entry").path();
         let name = path.file_name().unwrap().to_string_lossy().to_string();
-        // fmt_write.lsc holds `setuidAside`, which `lsc fix` gives. Target-marked files are now skipped, so sources.lsc
-        // and targets.lsc no longer contain their former fix stand-asides.
+        // fmt_write.lsc holds `setuidAside`, which `lsc fix` gives. Target-marked files are now skipped, so
+        // sources.lsc and targets.lsc no longer contain their former fix stand-asides.
         let scanned = name.starts_with("fix") || name == "fmt_write.lsc";
         if !scanned || !name.ends_with(".lsc") || name.ends_with(".test.lsc") {
             continue;

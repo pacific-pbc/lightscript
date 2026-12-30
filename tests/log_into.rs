@@ -3,18 +3,18 @@
 //! call's capability list, as `env.with(...)` and `fs.under(dir)` are
 //! (docs/reference.md, "Capabilities").
 //!
-//! 1. Natively: `log.out` and `log.outBytes` go to `out`; `log.err`,
-//!    `log.errBytes` and `log.debug` to `err`; a function the callee
-//!    calls with `log`, and a task it starts, write to the same channels;
-//!    nothing reaches the real descriptors.
-//! 2. A write never waits: a full channel, a closed one, bytes that are
-//!    not UTF-8 and a secret's write each give the write's `IoError`, and
-//!    send nothing.
+//! 1. Natively: `log(x)` and `log.info(x)` go to `out`; `log.warn`,
+//!    `log.error` and `log.debug` to `err`; a function the callee calls
+//!    with `log`, and a task it starts, write to the same channels;
+//!    nothing reaches the real descriptors. A byte write is a Stream's
+//!    (`stdio.output.write`), which `log.into` does not capture.
+//! 2. A log line never waits: at a full channel or a closed one the line
+//!    is lost and the run's exit status says so (tests/log_plain_writes.rs).
 //! 3. The checker: arguments that are not `Channel<str>` and the wrong
 //!    count are compile errors.
 //! 4. On node (`--target node`) the same programs print the same text:
-//!    the captures, the refusals, a nested narrowing, a leaf callee, and
-//!    writes through an interface, a generator and a block call.
+//!    the captures, a nested narrowing, a leaf callee, and writes through
+//!    an interface, a generator and a block call.
 //! 5. A program with no `log.into` passing `log` as no value, as before,
 //!    is compiler/lsc/log_into.test.lsc's (the hidden parameters' counts).
 
@@ -97,45 +97,36 @@ fn drain[log](label: str, ch: Channel<str>):
 "#;
 
 const CAPTURES: &str = r#"
-fn inner[log](who: str) -> null | IoError:
-  await log.out(f'inner ${who}')!
-  null
+fn inner[log](who: str):
+  log(f'inner ${who}')
 
-fn note[log, task](who: str) -> null | IoError:
-  await log.out(f'out ${who}')!
-  await log.err(f'err ${who}')!
-  await log.debug(42)!
-  await log.outBytes("raw".bytes())!
-  await log.errBytes("rawerr".bytes())!
-  await log.out("")!
-  r <= inner(who)
-  r!
+fn note[log, task](who: str):
+  log(f'out ${who}')
+  log.error(f'err ${who}')
+  log.debug(42)
+  log("")
+  inner(who)
   h = task inner("task")
-  t <= h
-  t!
-  null
+  await h
 
-fn main[log, task]() -> null | IoError:
+fn main[log, task]():
   out = Channel<str>(capacity: 16)
   err = Channel<str>(capacity: 16)
-  r <= note[log.into(out, err), task]("eve")
-  r!
+  await note[log.into(out, err), task]("eve")
   log("-- real")
   await drain("out", out)
   await drain("err", err)
   both = Channel<str>(capacity: 16)
-  m <= note[log.into(both, both), task]("ada")
-  m!
+  await note[log.into(both, both), task]("ada")
   log("-- merged")
   await drain("both", both)
-  null
 "#;
 
 const CAPTURES_OUT: &str = "-- real\n\
-     out: out eve\nout: raw\nout: \nout: inner eve\nout: inner task\n\
-     err: err eve\nerr: 42\nerr: rawerr\n\
+     out: out eve\nout: \nout: inner eve\nout: inner task\n\
+     err: err eve\nerr: 42\n\
      -- merged\n\
-     both: out ada\nboth: err ada\nboth: 42\nboth: raw\nboth: rawerr\nboth: \nboth: inner ada\nboth: inner task\n";
+     both: out ada\nboth: err ada\nboth: 42\nboth: \nboth: inner ada\nboth: inner task\n";
 
 #[test]
 fn the_writes_go_to_the_channels() {
@@ -151,74 +142,19 @@ fn the_writes_go_to_the_channels_on_node() {
     assert_eq!(err, "", "nothing reaches the real stderr");
 }
 
-const REFUSALS: &str = r#"
-fn said(r: null | IoError) -> str:
-  if r is IoError: return r.message
-  "sent"
-
-fn two[log]() -> str:
-  a <= log.out("one")
-  b <= log.out("two")
-  f'${said(a)} / ${said(b)}'
-
-fn bad[log]() -> str:
-  mut b = Bytes.withCapacity(1)
-  now b.push(255)
-  r <= log.outBytes(b)
-  said(r)
-
-fn secret[log]() -> str:
-  r <= log.outSecret(Secret("hunter2"))
-  said(r)
-
-fn main[log]():
-  small = Channel<str>(capacity: 1)
-  big = Channel<str>(capacity: 4)
-  log(f'full: ${two[log.into(small, big)]().await}')
-  let closed = Channel<str>(capacity: 4)
-  now closed.close()
-  log(f'closed: ${two[log.into(closed, big)]().await}')
-  log(f'bytes: ${bad[log.into(big, big)]().await}')
-  log(f'secret: ${secret[log.into(big, big)]().await}')
-  await drain("small", small)
-  await drain("big", big)
-"#;
-
-const REFUSALS_OUT: &str = "full: sent / log.into: channel full\n\
-     closed: log.into: channel closed / log.into: channel closed\n\
-     bytes: log.into: bytes are not UTF-8\n\
-     secret: log.into: a secret's write is not captured\n\
-     small: one\n";
-
-#[test]
-fn a_write_that_cannot_send_gives_its_error() {
-    let (out, err) = ran("refusals", &format!("{REFUSALS}{DRAIN}"));
-    assert_eq!(out, REFUSALS_OUT);
-    assert!(!out.contains("hunter2") && !err.contains("hunter2"));
-    assert_eq!(err, "");
-}
-
-#[test]
-fn a_write_that_cannot_send_gives_its_error_on_node() {
-    let (out, err) = ran_node("refusals-node", &format!("{REFUSALS}{DRAIN}"));
-    assert_eq!(out, REFUSALS_OUT);
-    assert!(!out.contains("hunter2") && !err.contains("hunter2"));
-    assert_eq!(err, "");
-}
-
 const NESTED: &str = r#"
 fn leaf[log]():
   log("leaf")
 
 fn middle[log](inner: Channel<str>):
   log("middle")
-  await leaf[log.into(inner, inner)]()
+  leaf[log.into(inner, inner)]()
 
 fn main[log]():
   outer = Channel<str>(capacity: 4)
   inner = Channel<str>(capacity: 4)
-  await middle[log.into(outer, outer)](inner)
-  await leaf[log]()
+  middle[log.into(outer, outer)](inner)
+  leaf[log]()
   await drain("outer", outer)
   await drain("inner", inner)
 "#;
@@ -263,19 +199,16 @@ fn the_checker_refuses_a_wrong_narrowing() {
 /// call's region).
 const PATHS: &str = r#"
 interface Speaker:
-  fn speak[log](self, x: str) -> null | IoError
+  fn speak[log](self, x: str)
 
 struct Loud impl Speaker:
   prefix: str
 
-  fn speak[log](self, x: str) -> null | IoError:
-    await log.out(f'${self.prefix} ${x}')!
-    null
+  fn speak[log](self, x: str):
+    log(f'${self.prefix} ${x}')
 
-fn viaInterface[log](s: Speaker) -> null | IoError:
-  r = s.speak("hi")
-  r!
-  null
+fn viaInterface[log](s: Speaker):
+  s.speak("hi")
 
 fn counted[log](n: int in 0..10) -> Seq<int>:
   let i = 0
@@ -297,14 +230,14 @@ fn eachLine[log](xs: List<str>, body: (str) -> unit):
     body(x)
 
 fn blocked[log]():
-  await eachLine(["a", "b"]): x => say(x).await
+  eachLine(["a", "b"]): x => say(x)
 
 fn main[log]():
   out = Channel<str>(capacity: 16)
   err = Channel<str>(capacity: 16)
-  _ = viaInterface[log.into(out, err)](Loud(prefix: "iface") as Speaker)
-  await gen[log.into(out, err)]()
-  await blocked[log.into(out, err)]()
+  viaInterface[log.into(out, err)](Loud(prefix: "iface") as Speaker)
+  gen[log.into(out, err)]()
+  blocked[log.into(out, err)]()
   log("-- real")
   await drain("out", out)
   await drain("err", err)
@@ -339,8 +272,8 @@ fn loud[log.stdout](who: str):
 fn main[log]():
   out = Channel<str>(capacity: 8)
   err = Channel<str>(capacity: 8)
-  await quiet[log.into(out, err)]("a")
-  await loud[log.into(out, err)]("b")
+  quiet[log.into(out, err)]("a")
+  loud[log.into(out, err)]("b")
   await drain("out", out)
   await drain("err", err)
 "#;
@@ -367,7 +300,7 @@ fn a_leaf_callee_writes_to_its_channel_on_node() {
 fn a_program_without_log_into_writes_as_before_on_node() {
     let (out, err) = ran_node(
         "plain-node",
-        "fn say[log](x: str):\n  log(x)\n  log.error(x)\n\nfn main[log]():\n  await say[log](\"hi\")\n",
+        "fn say[log](x: str):\n  log(x)\n  log.error(x)\n\nfn main[log]():\n  say[log](\"hi\")\n",
     );
     assert_eq!((out.as_str(), err.as_str()), ("hi\n", "hi\n"));
 }
@@ -377,16 +310,16 @@ fn shout[log](x: str):
   log(f'[${x}]')
 
 fn each[log](xs: List<str>):
-  say = x => shout(x).await
+  say = x => shout(x)
   for x in xs:
     say(x)
 
 fn split[log, mem](xs: List<str>):
-  await each[log](xs)
+  each[log](xs)
 
 fn main[log, mem]():
   out = Channel<str>(capacity: 8)
-  await split[log.into(out, out), mem.split(1000000)](["x", "y"])
+  split[log.into(out, out), mem.split(1000000)](["x", "y"])
   await drain("out", out)
 "#;
 
@@ -419,7 +352,7 @@ fn note[log](who: str):
 
 fn main[stdio, log]() -> int in 0..255:
   err = Channel<str>(capacity: 4)
-  await note[log.into(err, err)]("eve")
+  note[log.into(err, err)]("eve")
   v <= err.tryReceive()
   if v is str: log.error(f'captured: ${v}')
   s = stdio.output
@@ -461,7 +394,7 @@ fn main[stdio, log]() -> null | IoError:
   w = stdio.output.writer()
   await w.writeLine("held until exit")!
   err = Channel<str>(capacity: 4)
-  await note[log.into(err, err)]("eve")
+  note[log.into(err, err)]("eve")
   await drain("err", err)
   null
 "#;

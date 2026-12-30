@@ -15,6 +15,8 @@
 //! (compiler/lsc/carried/fs_listing.lsc) whose warnings would point into the program. The
 //! compile errors for misusing each are here too.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/comments.rs"]
 mod comments;
 
@@ -32,20 +34,13 @@ mod seccomp_filter;
 #[path = "support/syscall_numbers.rs"]
 mod syscall_numbers;
 
+use ci::node_available;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 /// node's full path: each run clears the environment, `PATH` included.
 fn node() -> PathBuf {
@@ -1060,7 +1055,9 @@ fn main[fs, args, log]():
 /// with every field given; one that leaves out `modifiedNs` is an error
 /// that names it (no default of 0 since the release after 2026-11). Its
 /// `modifiedMs` (friction log, docs item 7) is derived from `modified`,
-/// as the real one would read.
+/// as the real one would read. One that leaves out `allocatedBytes`, as
+/// every literal written before it came does, compiles and gives null,
+/// not 0; one that gives it keeps it.
 #[test]
 fn a_file_info_literal_gives_every_field() {
     if !node_available() {
@@ -1077,6 +1074,14 @@ fn main[log]():
   print(old == fake(3))
   print(old == given)
   print(old)
+  print(old.allocatedBytes == null)
+  print(old.allocatedBytes ?: -1)
+  held = FileInfo(kind: \"file\", mode: 0o644, mine: true, size: 3, modified: 5, device: 1, inode: 2, rootOwned: false, modifiedNs: 5000000000, uid: 1000, gid: 1000, links: 1, changedNs: 0, allocatedBytes: 4096)
+  print(held.allocatedBytes ?: -1)
+  print(held == old)
+  empty = FileInfo(kind: \"file\", mode: 0o644, mine: true, size: 0, modified: 5, device: 1, inode: 2, rootOwned: false, modifiedNs: 5000000000, uid: 1000, gid: 1000, links: 1, changedNs: 0, allocatedBytes: 0)
+  print(empty.allocatedBytes == null)
+  print(empty.allocatedBytes ?: -1)
 ";
     let b = build("file-info-literal", source);
     let expected = lines(&[
@@ -1084,7 +1089,13 @@ fn main[log]():
         "dir 7 true",
         "true",
         "false",
-        "FileInfo(kind: \"file\", mode: 420, mine: true, size: 3, modified: 5, device: 1, inode: 2, rootOwned: false, modifiedNs: 5000000000, modifiedMs: 5000, uid: 1000, gid: 1000, links: 1, changedNs: 0)",
+        "FileInfo(kind: \"file\", mode: 420, mine: true, size: 3, modified: 5, device: 1, inode: 2, rootOwned: false, modifiedNs: 5000000000, modifiedMs: 5000, uid: 1000, gid: 1000, links: 1, changedNs: 0, allocatedBytes: null)",
+        "true",
+        "-1",
+        "4096",
+        "false",
+        "false",
+        "0",
     ]);
     same("file-info-literal", &b, |_| {}, &expected, |_, _| {});
     let stderr = rejected(
@@ -1099,6 +1110,113 @@ fn main[log]():
     );
     assert!(stderr.contains("error: `FileInfo` needs field `uid`"), "{stderr}");
     assert!(stderr.contains("help: a `FileInfo` gives the owner and group ids"), "{stderr}");
+}
+
+/// The three files `allocated_bytes_is_st_blocks_times_512` reads: `empty`,
+/// with no bytes; `regular`, 64 KiB written; and `sparse`, one byte
+/// written 64 MiB in, after a seek over a hole. Each is synced, so its
+/// st_blocks no longer moves (ext4's delayed allocation, XFS's speculative
+/// preallocation) between the program's read and the test's.
+fn allocated_tree(root: &Path) {
+    use std::io::{Seek, SeekFrom, Write};
+    let empty = std::fs::File::create(root.join("empty")).unwrap();
+    empty.sync_all().unwrap();
+    let mut regular = std::fs::File::create(root.join("regular")).unwrap();
+    regular.write_all(&vec![b'r'; 65536]).unwrap();
+    regular.sync_all().unwrap();
+    let mut sparse = std::fs::File::create(root.join("sparse")).unwrap();
+    sparse.seek(SeekFrom::Start(64 << 20)).unwrap();
+    sparse.write_all(b"s").unwrap();
+    sparse.sync_all().unwrap();
+}
+
+/// `FileInfo.allocatedBytes` is st_blocks times 512, the same from
+/// `fs.info` (lstat), `fs.info(follow: true)` (stat), `fs.listInfo`
+/// (fstatat) and a held file's `f.info()` (fstat), natively, on node and
+/// on node poisoned: each is the test's own `st_blocks * 512` of the same
+/// file, read after the run. An empty file gives 0, not null; a regular
+/// file of 64 KiB gives more than 0; and a sparse file, where the file
+/// system holds the hole, gives less than its size (a file system without
+/// holes is said on standard error, and its sparse file is checked only
+/// against st_blocks).
+#[test]
+fn allocated_bytes_is_st_blocks_times_512() {
+    use std::os::unix::fs::MetadataExt;
+    if !node_available() {
+        return;
+    }
+    let source = r#"fn rootOf[args]() -> str:
+  let root = ""
+  for a in args.list():
+    now root = a
+  root
+
+fn shown(label: str, found: FileInfo | IoError) -> str:
+  if found is IoError: return label + " error " + found.message
+  if found.allocatedBytes == null: return label + " null"
+  label + " " + (found.allocatedBytes ?: -1).text()
+
+fn main[fs, args, log]():
+  root = rootOf()
+  listed <= fs.listInfo(root)
+  for name in ["empty", "regular", "sparse"]:
+    path = root + "/" + name
+    info <= fs.info(path)
+    if info is FileInfo: print(name + " size " + info.size.text())
+    print(name + " " + shown("info", info))
+    followed <= fs.info(path, follow: true)
+    print(name + " " + shown("follow", followed))
+    if listed is IoError:
+      print(name + " listInfo error " + listed.message)
+    else:
+      for entry in listed:
+        if entry.name == name: print(name + " " + shown("listInfo", entry.info))
+    f <= fs.open(path)
+    if f is IoError:
+      print(name + " open error " + f.message)
+    else:
+      held <= f.info()
+      print(name + " " + shown("handle", held))
+      _ <= now f.close()
+"#;
+    let b = build("allocated-bytes", source);
+    let node = node();
+    for (label, program) in [
+        ("native", vec![b.native.as_path()]),
+        ("node", vec![node.as_path(), b.node.as_path()]),
+        ("poisoned", vec![node.as_path(), b.poisoned.as_path()]),
+    ] {
+        let root = fresh(&format!("allocated-bytes-{label}"));
+        allocated_tree(&root);
+        let out = run(&program, &root);
+        assert!(out.status.success(), "{label}: {:?}: {}", out.status, text(&out.stderr));
+        let mut expected = Vec::new();
+        let mut allocated = std::collections::HashMap::new();
+        for name in ["empty", "regular", "sparse"] {
+            let m = std::fs::symlink_metadata(root.join(name)).unwrap();
+            let bytes = m.blocks() * 512;
+            allocated.insert(name, (bytes, m.len()));
+            expected.push(format!("{name} size {}", m.len()));
+            for how in ["info", "follow", "listInfo", "handle"] {
+                expected.push(format!("{name} {how} {bytes}"));
+            }
+        }
+        assert_eq!(
+            text(&out.stdout).lines().collect::<Vec<_>>(),
+            expected,
+            "{label}: standard output (stderr: {})",
+            text(&out.stderr)
+        );
+        assert_eq!(allocated["empty"], (0, 0), "{label}: the empty file");
+        assert!(allocated["regular"].0 > 0, "{label}: the regular file: {:?}", allocated["regular"]);
+        let (sparse, size) = allocated["sparse"];
+        assert_eq!(size, (64 << 20) + 1, "{label}: the sparse file's size");
+        if sparse < size {
+            assert!(sparse > 0, "{label}: the sparse file holds a byte: {sparse}");
+        } else {
+            eprintln!("{label}: the file system holds no hole: the sparse file gives {sparse} of {size}");
+        }
+    }
 }
 
 /// A local value named `fs`, as a parameter or a binding, whose own type
@@ -1411,7 +1529,7 @@ fn own[fs.read](path: str) -> str:
 ///    device as Rust's `std::fs::metadata` (stat, following) gives them in
 ///    this process, which shares the namespaces, in two reads of `net`;
 /// 2. `/proc/self/fd/1`, the pipe `run` gives as standard output
-///    (`pipe:[N]`): kind `other`, the same object as `/dev/stdout`, and
+///    (`pipe:[N]`): kind `pipe`, the same object as `/dev/stdout`, and
 ///    the other way round;
 /// 3. paths that reach such a link through ordinary links: `alias`, a
 ///    link to `/proc/self/ns/net`, and `chain`, a relative link to
@@ -1493,9 +1611,9 @@ fn main[fs, args, log]():
     };
     namespaces("plain", &mut expected);
     expected.extend(lines(&[
-        "plain fd1 other own link",
+        "plain fd1 pipe own link",
         "plain fd1 same as /dev/stdout yes",
-        "plain stdout other own link",
+        "plain stdout pipe own link",
         "plain stdout same as /proc/self/fd/1 yes",
     ]));
     expected.push(format!("plain alias {net_kind} own link"));
@@ -1511,7 +1629,7 @@ fn main[fs, args, log]():
         "plain nsx error not found",
     ]));
     namespaces("under", &mut expected);
-    expected.extend(lines(&["under fd1 other own link", "under fd1 same as /proc/self/fd/1 yes"]));
+    expected.extend(lines(&["under fd1 pipe own link", "under fd1 same as /proc/self/fd/1 yes"]));
     let fixture = |root: &Path| {
         symlink("/proc/self/ns/net", &root.join("alias"));
         symlink("alias", &root.join("chain"));

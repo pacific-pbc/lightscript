@@ -13,9 +13,12 @@
 //! A deadline that a wait meets early stops its timer: each program runs
 //! with 60-second deadlines met at once, and must end well within them.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "bounded_waits/support.rs"]
 mod support;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -24,14 +27,6 @@ use support::*;
 /// How `support::build` builds a program natively: with the Rust lsc.
 fn native_build(source: &Path, exe: &Path) -> Output {
     lsc_build(source, exe)
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 /// A raw string constant from `tests/golden_node.rs`, so that this test

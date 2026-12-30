@@ -47,7 +47,7 @@ fn lsc_fix_adds_to_a_list_that_ends_in_a_comma() {
     let cases: [(&str, &str, &[&str]); 2] = [
         (
             "import",
-            "import lsc/regex.{compile,}\n\nfn main[log]():\n  r = compile(\"a+\")!\n  _ <= log.out(r.matches(\"aa\"))\n",
+            "import lsc/regex.{compile,}\n\nfn main[log]():\n  r = compile(\"a+\")!\n  log(r.matches(\"aa\"))\n",
             &["import lsc/regex.{compile, RegexError}", "fn main[log]() -> null | RegexError:"],
         ),
         (

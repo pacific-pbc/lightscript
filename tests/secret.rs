@@ -8,20 +8,15 @@
 //! tests/programs/secret.lsc holds each text form's line, which lsc's
 //! compare test holds lsc to, and tests/errors/secret-*.lsc the misuses.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 fn lsc(dir: &Path, args: &[&str]) -> Output {
     Command::new(lsc_test_compiler::path()).current_dir(dir).args(args).output().unwrap()
@@ -100,7 +95,6 @@ error struct Refused:
 fn shown<T: Text>(value: T) -> str:
   f'${value}'
 
-
 fn main[log]() -> null | Refused | json.JsonError:
   number = Secret("CANARY-7f3a")
   code: Secret<int> = Secret(731731)
@@ -115,12 +109,12 @@ fn main[log]() -> null | Refused | json.JsonError:
   print(number)
   print(card)
   print(shelf)
-  _ <= log.debug(shelf)
-  _ <= log.out(debugText(held))
-  if pin := wallet.pins.get("CANARY-key"): _ <= log.out(f'number ${number} pin ${pin}')
-  _ <= log.out(number.text() + " " + shown(number))
-  _ <= log.out(json.encode<Wallet>(wallet))
-  _ <= log.out(json.encode<Card>(card))
+  log.debug(shelf)
+  log(debugText(held))
+  if pin := wallet.pins.get("CANARY-key"): log(f'number ${number} pin ${pin}')
+  log(number.text() + " " + shown(number))
+  log(json.encode<Wallet>(wallet))
+  log(json.encode<Card>(card))
   Refused(message: "declined", token: number, wallet: wallet)
 "#;
 
@@ -167,7 +161,7 @@ fn a_programs_own_secret_is_renamed_by_lsc_fix() {
     let source = "struct Secret:\n  reference: str\n  value: str\n\n\
                   fn main[log]():\n  \
                   s = Secret(reference: \"token\", value: \"literal\")\n  \
-                  _ <= log.out(s.value)\n  \
+                  log(s.value)\n  \
                   print(s)\n";
     let dir = workspace("own", source);
     let check = lsc(&dir, &["check", "--dev", "main.lsc"]);
@@ -197,45 +191,35 @@ fn the_secret_module_is_formatted() {
     }
 }
 
-/// `log.outSecret(s)` writes a
-/// `Secret<String>`'s value and a line feed to standard output on purpose,
-/// as `log.out` writes a String, and `stdio.output.writeSecret(s)` a
-/// `Secret<Bytes>`'s bytes, as `log.outBytes` does; the same on node. With
-/// scrub-on-write on, both go through the scan's permit, so a
-/// registered value is written, not refused (tests/secret_scan.rs, the
-/// switch-on canaries). A credential helper's line is one `Secret`, built with
-/// `${x.reveal()}` inside `Secret(...)`.
+/// `stdio.output.writeSecret(s)` writes a `Secret<Bytes>`'s bytes to
+/// standard output on purpose, as `stdio.output.write` writes bytes; the
+/// same on node. With scrub-on-write on, it goes through the scan's
+/// permit, so a registered value is written, not refused
+/// (tests/secret_scan.rs, the switch-on canaries). A line that holds a
+/// secret is one `Secret`, built with `${x.reveal()}` inside `Secret(...)`.
+/// `log.outSecret`, which wrote a `Secret<str>` and a line feed, is gone
+/// since step B of the infallible-log-writes design.
 #[test]
-fn out_secret_and_write_secret_write_the_value_on_purpose() {
-    let source = "fn main[log, stdio]():\n  \
+fn write_secret_writes_the_value_on_purpose() {
+    let source = "fn main[stdio]():\n  \
                   key = Secret(\"made-up-value\")\n  \
-                  _ <= log.outSecret(key)\n  \
-                  _ <= log.outSecret(Secret(f'password=${key.reveal()}'))\n  \
+                  _ <= stdio.output.writeSecret(Secret((key.reveal() + \"\\n\").bytes()))\n  \
+                  _ <= stdio.output.writeSecret(Secret(f'password=${key.reveal()}\\n'.bytes()))\n  \
                   raw: Secret<Bytes> = Secret(\"raw bytes\\n\".bytes())\n  \
                   _ <= stdio.output.writeSecret(raw)\n";
-    let (stdout, stderr, status) = run("out-secret", source);
+    let (stdout, stderr, status) = run("write-secret", source);
     assert_eq!(status, Some(0), "{stderr}");
     assert_eq!(stdout, "made-up-value\npassword=made-up-value\nraw bytes\n");
     assert_eq!(stderr, "");
 }
 
-/// `log.outSecret` takes a `Secret<String>` and `writeSecret` a
-/// `Secret<Bytes>`: a plain value, or a secret of the other kind, is a
-/// compile error. `writeSecret` is standard output's alone: `stdio.error`
-/// has none, since no secret goes to standard error on purpose.
+/// `writeSecret` takes a `Secret<Bytes>`: a secret of another kind is a
+/// compile error. It is standard output's alone: `stdio.error` has none,
+/// since no secret goes to standard error on purpose. `log.outSecret` is
+/// an error that names `writeSecret`.
 #[test]
-fn out_secret_and_write_secret_take_only_their_secret() {
-    let cases: [(&str, &str, &str); 4] = [
-        (
-            "plain",
-            "fn main[log]():\n  _ <= log.outSecret(\"plain\")\n",
-            "expected `Secret<str>`, found `str`",
-        ),
-        (
-            "bytes",
-            "fn main[log]():\n  _ <= log.outSecret(Secret(\"b\".bytes()))\n",
-            "expected `Secret<str>`, found `Secret<Bytes>`",
-        ),
+fn write_secret_takes_only_secret_bytes() {
+    let cases: [(&str, &str, &str); 3] = [
         (
             "string",
             "fn main[stdio]():\n  _ <= stdio.output.writeSecret(Secret(\"s\"))\n",
@@ -246,44 +230,34 @@ fn out_secret_and_write_secret_take_only_their_secret() {
             "fn main[stdio]():\n  _ <= stdio.error.writeSecret(Secret(\"s\".bytes()))\n",
             "unknown method `writeSecret` for `Stream`",
         ),
+        (
+            "out-secret-gone",
+            "fn main[log]():\n  _ <= log.outSecret(Secret(\"s\"))\n",
+            "`log.outSecret` is gone: write the secret's bytes with `_ <= stdio.output.writeSecret(...)`, which takes a `Secret<Bytes>`",
+        ),
     ];
     for (name, source, error) in cases {
-        let dir = workspace(&format!("out-secret-{name}"), source);
-        let check = lsc(&dir, &["check", "main.lsc"]);
+        let dir = workspace(&format!("write-secret-{name}"), source);
+        let check = lsc(&dir, &["check", "--no-fix", "main.lsc"]);
         assert!(!check.status.success(), "{name}: checks:\n{}", text(&check.stderr));
         assert!(text(&check.stderr).contains(error), "{name}: {}", text(&check.stderr));
     }
 }
 
-/// Each call waits, as the write in it does, and needs the capability of
-/// that write: `log.outSecret` `log.stdout` and `stdio.output.writeSecret`
-/// `stdio.output`. Their errors name the calls as written, not the hidden
-/// `secret` module's functions behind them.
+/// The call waits, as the write in it does, and needs `stdio.output`. Its
+/// errors name the call as written, not the hidden `secret` module's
+/// function behind it.
 #[test]
-fn out_secret_and_write_secret_wait_and_need_their_capability() {
+fn write_secret_waits_and_needs_its_capability() {
     // Each case: the program, its error, and the program as the error
     // says to write it, which checks and writes the secret.
-    let cases: [(&str, &str, &str, &str, &str); 4] = [
-        (
-            "out-wait",
-            "fn main[log]():\n  key = Secret(\"made-up-value\")\n  wrote = log.outSecret(key)\n",
-            "`log.outSecret` waits for I/O; write `x <= log.outSecret(...)`",
-            "fn main[log]():\n  key = Secret(\"made-up-value\")\n  wrote <= log.outSecret(key)\n",
-            "made-up-value\n",
-        ),
+    let cases: [(&str, &str, &str, &str, &str); 2] = [
         (
             "write-wait",
             "fn main[stdio]():\n  key = Secret(\"made-up\\n\".bytes())\n  wrote = stdio.output.writeSecret(key)\n",
             "`stdio.output.writeSecret` waits for I/O; write `x <= stdio.output.writeSecret(...)`",
             "fn main[stdio]():\n  key = Secret(\"made-up\\n\".bytes())\n  wrote <= stdio.output.writeSecret(key)\n",
             "made-up\n",
-        ),
-        (
-            "out-capability",
-            "fn main():\n  key = Secret(\"made-up-value\")\n  _ <= log.outSecret(key)\n",
-            "`log.outSecret` needs `log.stdout`; `main` does not hold it\n  help: list it in `main`'s declaration: `fn main[log.stdout]():`",
-            "fn main[log.stdout]():\n  key = Secret(\"made-up-value\")\n  _ <= log.outSecret(key)\n",
-            "made-up-value\n",
         ),
         (
             "write-capability",
@@ -328,10 +302,10 @@ fn a_local_named_log_or_stdio_keeps_its_own_secret_methods() {
                   fn paramStdio(stdio: Io) -> str:\n  \
                   stdio.output.writeSecret(Secret(\"made-up\".bytes()))\n\n\
                   fn main[log]():\n  \
-                  _ <= log.out(localLog())\n  \
-                  _ <= log.out(paramLog(Own(tag: \"a parameter log\")))\n  \
-                  _ <= log.out(localStdio())\n  \
-                  _ <= log.out(paramStdio(Io(output: Out(tag: \"a parameter stdio\"))))\n";
+                  log(localLog())\n  \
+                  log(paramLog(Own(tag: \"a parameter log\")))\n  \
+                  log(localStdio())\n  \
+                  log(paramStdio(Io(output: Out(tag: \"a parameter stdio\"))))\n";
     let (stdout, stderr, status) = run("own-secret-methods", source);
     assert_eq!(status, Some(0), "{stderr}");
     assert_eq!(
@@ -361,7 +335,7 @@ fn a_program_of_modules_keeps_secret_write_for_another_modules_call() {
                 stdio = Io(output: Out(tag: \"a local stdio\"))\n  \
                 stdio.output.writeSecret(Secret(\"made-up\".bytes()))\n\n\
                 fn main[log, stdio]():\n  \
-                _ <= log.out(localStdio())\n  \
+                log(localStdio())\n  \
                 _ <= shout.say[stdio]()\n";
     let dir = workspace("modules-mixed", main);
     std::fs::create_dir_all(dir.join("shout")).unwrap();
@@ -388,93 +362,44 @@ fn a_program_of_modules_keeps_secret_write_for_another_modules_call() {
     assert!(text(&build.stderr).contains("StackCheck"), "{}", text(&build.stderr));
 }
 
-/// `lsc fix`'s `reveal-out-secret` writes
-/// `log.out(x.reveal())` of a `Secret<String>` `x` as `log.outSecret(x)`, which
-/// writes the same line, and the program then checks and runs.
+/// A revealed secret passed straight to a log line, in any shape of the
+/// call (a trailing `,`, parentheses around the argument, which make no
+/// node, or the call's own capability list), or to the error line or a
+/// raw write, keeps its error, whose help says what to write: `lsc fix`
+/// fails and leaves the file as it was. Its `reveal-out-secret` rule, which
+/// wrote `log.outSecret(x)`, is retired with `log.outSecret`; the help
+/// names `stdio.output.writeSecret`, and an f-string or a raw write may
+/// mean the value to show as `(secret)`. (`print` is refused before this in
+/// the prod build that `lsc fix` checks; tests/help/secret-reveal-print.lsc
+/// holds its error.)
 #[test]
-fn lsc_fix_writes_log_out_secret_for_a_revealed_log_out() {
-    let source = "struct Login:\n  user: str\n  password: Secret<str>\n\n\
-                  fn main[log]():\n  \
-                  key = Secret(\"made-up-value\")\n  \
-                  login = Login(user: \"ada\", password: Secret(\"pw-made-up\"))\n  \
-                  _ <= log.out(key.reveal())\n  \
-                  _ <= log.out(login.password.reveal())\n";
-    let dir = workspace("fix-out-secret", source);
-    let check = lsc(&dir, &["check", "main.lsc"]);
-    assert!(!check.status.success(), "{}", text(&check.stderr));
-    assert!(text(&check.stderr).contains("`log.out` is given `key.reveal()`"), "{}", text(&check.stderr));
-    let fix = lsc(&dir, &["fix", "main.lsc"]);
-    assert!(fix.status.success(), "{}{}", text(&fix.stdout), text(&fix.stderr));
-    assert!(text(&fix.stderr).contains("reveal-out-secret"), "{}", text(&fix.stderr));
-    let fixed = std::fs::read_to_string(dir.join("main.lsc")).unwrap();
-    assert_eq!(
-        fixed,
-        source
-            .replace("log.out(key.reveal())", "log.outSecret(key)")
-            .replace("log.out(login.password.reveal())", "log.outSecret(login.password)")
-    );
-    let (stdout, stderr, status) = run("fix-out-secret-fixed", &fixed);
-    assert_eq!(status, Some(0), "{stderr}");
-    assert_eq!(stdout, "made-up-value\npw-made-up\n");
-}
-
-/// The same call written another way that the check refuses as well:
-/// with a trailing `,`, with parentheses around the argument, which make
-/// no node, and with the call's own capability list. `lsc fix` writes each
-/// as `log.outSecret`, keeping the rest of what was written, and the
-/// program then checks and runs.
-#[test]
-fn lsc_fix_writes_log_out_secret_for_each_shape_of_the_call() {
-    let cases: [(&str, &str, &str); 4] = [
-        ("comma", "_ <= log.out(key.reveal(),)", "_ <= log.outSecret(key,)"),
-        ("parens", "_ <= log.out((key.reveal()))", "_ <= log.outSecret((key))"),
-        ("parens-comma", "_ <= log.out(((key.reveal())),)", "_ <= log.outSecret(((key)),)"),
-        ("capabilities", "_ <= log.out[log.stdout](key.reveal())", "_ <= log.outSecret[log.stdout](key)"),
-    ];
-    for (name, call, fixed_call) in cases {
-        let source = format!("fn main[log]():\n  key = Secret(\"made-up-value\")\n  {call}\n");
-        let dir = workspace(&format!("fix-shape-{name}"), &source);
-        let check = lsc(&dir, &["check", "main.lsc"]);
-        assert!(!check.status.success(), "{name}: checks:\n{}", text(&check.stderr));
-        assert!(
-            text(&check.stderr).contains("`log.out` is given `key.reveal()`"),
-            "{name}: {}",
-            text(&check.stderr)
-        );
-        let fix = lsc(&dir, &["fix", "main.lsc"]);
-        assert!(fix.status.success(), "{name}: {}{}", text(&fix.stdout), text(&fix.stderr));
-        assert!(text(&fix.stderr).contains("reveal-out-secret"), "{name}: {}", text(&fix.stderr));
-        let fixed = std::fs::read_to_string(dir.join("main.lsc")).unwrap();
-        assert_eq!(fixed, source.replace(call, fixed_call), "{name}");
-        let (stdout, stderr, status) = run(&format!("fix-shape-{name}-fixed"), &fixed);
-        assert_eq!(status, Some(0), "{name}: {stderr}");
-        assert_eq!(stdout, "made-up-value\n", "{name}");
-    }
-}
-
-/// Every other refused form keeps its error, whose help says what to
-/// write: `lsc fix` fails and leaves the file as it was. `log.outSecret`
-/// takes only a `Secret<String>`, the writes to standard error have no
-/// `outSecret` twin, and an f-string or a raw write may mean the value to
-/// show as `(secret)`. (`print` is refused before this in the prod build
-/// that `lsc fix` checks; tests/help/secret-reveal-print.lsc holds its
-/// error.)
-#[test]
-fn lsc_fix_leaves_each_other_revealed_write() {
-    let cases: [(&str, &str, &str); 4] = [
+fn lsc_fix_leaves_each_revealed_write() {
+    let help = "`_ <= stdio.output.writeSecret(Secret((key.reveal() + \"\\n\").bytes()))`";
+    let cases: [(&str, &str, &str); 7] = [
+        ("log", "fn main[log]():\n  key = Secret(\"made-up-value\")\n  log(key.reveal())\n", help),
         (
-            "int",
-            "fn main[log]():\n  pin: Secret<int in 0..9999> = Secret(7)\n  _ <= log.out(pin.reveal())\n",
-            "`log.out` is given `pin.reveal()`",
+            "comma",
+            "fn main[log]():\n  key = Secret(\"made-up-value\")\n  log(key.reveal(),)\n",
+            "is given `key.reveal()`",
         ),
         (
-            "err",
-            "fn main[log]():\n  key = Secret(\"v\")\n  _ <= log.err(key.reveal())\n",
-            "`log.err` is given",
+            "parens",
+            "fn main[log]():\n  key = Secret(\"made-up-value\")\n  log((key.reveal()))\n",
+            "is given `key.reveal()`",
+        ),
+        (
+            "int",
+            "fn main[log]():\n  pin: Secret<int in 0..9999> = Secret(7)\n  log(pin.reveal())\n",
+            "is given `pin.reveal()`",
+        ),
+        (
+            "error",
+            "fn main[log]():\n  key = Secret(\"v\")\n  log.error(key.reveal())\n",
+            "`log.error` is given",
         ),
         (
             "f-string",
-            "fn main[log]():\n  key = Secret(\"v\")\n  _ <= log.out(f'k=${key.reveal()}')\n",
+            "fn main[log]():\n  key = Secret(\"v\")\n  log(f'k=${key.reveal()}')\n",
             "an f-string that holds `key.reveal()`",
         ),
         (

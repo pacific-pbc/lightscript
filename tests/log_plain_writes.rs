@@ -1,13 +1,14 @@
 //! Plain log calls: the levels `log.info(x)` (and `log(x)`, the same),
 //! `log.warn(x)` and `log.error(x)`, and a plain `log.debug(x)`, are
-//! statements like `print(x)`, with no value and no wait. The old names keep their wait
-//! until they move to the levels.
+//! statements like `print(x)`, with no value and no wait. The old names
+//! are compile errors since step B of the infallible-log-writes design, each
+//! with what to write, and `lsc fix` writes the line plain (tests/secret.rs
+//! and compiler/lsc/log_lines_fix.test.lsc test those).
 //!
 //! 1. Natively and on node (`--target node`) each level and `log.debug` go
 //!    to their stream (info to stdout; warn, error and debug to stderr), a
-//!    function that only logs is called with no `await`, and the waited
-//!    forms (`_ <= log.out(x)`, `log.out(x).await`, `await log.err(x)!`,
-//!    the byte writes) still run beside them.
+//!    function that only logs is called with no `await`, and the Stream
+//!    writes of bytes (`_ <= stdio.output.write(b)`) run beside them.
 //! 2. Under `log.into`, plain calls reach the channels. A line that a full
 //!    or closed channel can't take is lost, the program goes on, and at its
 //!    end the exit status is 1, with one note on stderr that counts the
@@ -80,7 +81,7 @@ fn ran_node(name: &str, source: &str) -> (String, String) {
 }
 
 /// Each plain call, a function that only logs called with no `await`, and
-/// the waited forms beside them.
+/// the Stream writes of bytes beside them.
 const WRITES: &str = r#"
 fn note[log](n: int):
   log.info(f'info ${n}')
@@ -89,21 +90,18 @@ fn note[log](n: int):
   log.error("error")
   log.debug([n, n])
 
-fn waited[log]() -> null | IoError:
-  _ <= log.out("dropped")
-  if log.out("awaited").await is IoError: return null
-  await log.err("passed")!
-  _ <= log.outBytes("outBytes\n".bytes())
-  _ <= log.errBytes("errBytes\n".bytes())
+fn written[stdio]() -> null | IoError:
+  _ <= stdio.output.write("outBytes\n".bytes())
+  _ <= stdio.error.write("errBytes\n".bytes())
   null
 
-fn main[log]():
+fn main[log, stdio]():
   note(1)
-  _ <= waited()
+  _ <= written()
 "#;
 
-const WRITES_OUT: &str = "info 1\nlog 1\ndropped\nawaited\noutBytes\n";
-const WRITES_ERR: &str = "warn\nerror\n[1, 1]\npassed\nerrBytes\n";
+const WRITES_OUT: &str = "info 1\nlog 1\noutBytes\n";
+const WRITES_ERR: &str = "warn\nerror\n[1, 1]\nerrBytes\n";
 
 #[test]
 fn each_write_goes_to_its_stream() {

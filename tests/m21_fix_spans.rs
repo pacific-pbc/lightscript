@@ -286,11 +286,11 @@ fn files_of_a_linked_program_change_only_at_their_fixes() {
     workspace.assert_files(&fixed);
 }
 
-/// `--prod` rewrites each `print` token to `log.out`, and nothing else.
+/// `--prod` rewrites each `print` token to `log`, and nothing else.
 #[test]
 fn prod_changes_only_each_print() {
     let source = "fn main[log]()  {\n    print( 1 )   // print stays\n  print(\"print\")}";
-    let fixed = "fn main[log]()  {\n    _ <= log.out( 1 )   // print stays\n  _ <= log.out(\"print\")}";
+    let fixed = "fn main[log]()  {\n    log( 1 )   // print stays\n  log(\"print\")}";
     let workspace = Workspace::new("prod", &[("main.lsc", source)]);
     workspace.fix(&["main.lsc"], &[("main.lsc", source)]);
     workspace.fix(&["--prod", "main.lsc"], &[("main.lsc", fixed)]);

@@ -1,0 +1,1084 @@
+// Body-free per-file header extraction (`FileHeader`) and canonical directory
+// header index (`ModuleHeaderIndex`) for module interface compilation.
+//
+// Hard invariant: `extractFileHeader(file_path, ast)` inspects ONLY top-level
+// declarations of one parsed file, reading zero function bodies (neither
+// ordinary bodies nor `@inline`/generic bodies) and zero other files. Every
+// node lookup inside `extractFileHeaderWithVisited` goes through `fhReadNode`
+// so unit tests can structurally prove that zero body nodes are ever read.
+//
+// Canonical digests (`FileHeader.header_digest` and `ModuleHeaderIndex.digest`)
+// exclude file paths, source line/column numbers, doc comments, and global
+// sequential IDs.
+
+fn fhHeaderVersion() -> str:
+  "lsc-file-header-v2"
+
+fn fhModuleIndexVersion() -> str:
+  "lsc-module-header-index-v2"
+
+struct FileHeaderBound:
+  param: str
+  structural: bool
+  target_type: str
+
+struct FileHeaderParam:
+  name: str
+  modifier: str
+  ty: str
+  has_default: bool
+  default_digest: str
+
+struct FileHeaderAnnotation:
+  name: str
+  args_digest: str
+
+struct FileHeaderFnSig:
+  name: str
+  kind: str
+  visibility: str
+  type_params: List<str>
+  bounds: List<FileHeaderBound>
+  capabilities: List<str>
+  params: List<FileHeaderParam>
+  return_type: str
+  waits: bool
+  is_inline: bool
+  is_gpu: bool
+  is_generic: bool
+  takes_block: bool
+  returns_seq: bool
+  annotations: List<FileHeaderAnnotation>
+
+struct FileHeaderField:
+  name: str
+  is_mut: bool
+  ty: str
+  has_default: bool
+  default_digest: str
+  annotations: List<FileHeaderAnnotation>
+
+struct FileHeaderStruct:
+  name: str
+  is_error: bool
+  visibility: str
+  type_params: List<str>
+  bounds: List<FileHeaderBound>
+  implements: List<str>
+  fields: List<FileHeaderField>
+  annotations: List<FileHeaderAnnotation>
+
+struct FileHeaderInterface:
+  name: str
+  is_error: bool
+  visibility: str
+  type_params: List<str>
+  fields: List<FileHeaderField>
+  methods: List<FileHeaderFnSig>
+  annotations: List<FileHeaderAnnotation>
+
+struct FileHeaderAlias:
+  name: str
+  kind: str
+  visibility: str
+  target_type: str
+  cases: List<str>
+  annotations: List<FileHeaderAnnotation>
+
+struct FileHeaderConst:
+  name: str
+  visibility: str
+  has_type: bool
+  declared_type: str
+  is_literal: bool
+  value_digest: str
+  // Conservative untyped literal payload; empty for typed, annotated or
+  // computed initializers. Integers fit `int`; floats/bools remain cold
+  // in check_file because literal AST identity affects contextual flow.
+  literal_kind: str = ""
+  literal_int: int = 0
+  annotations: List<FileHeaderAnnotation>
+
+struct FileHeaderServiceField:
+  name: str
+  flags: int
+  ty: str
+  init_digest: str
+
+struct FileHeaderService:
+  name: str
+  visibility: str
+  fields: List<FileHeaderServiceField>
+  methods: List<FileHeaderFnSig>
+
+struct FileHeaderScope:
+  name: str
+  scope_class: str
+
+struct FileHeaderUnit:
+  name: str
+  expr_digest: str
+
+struct FileHeaderImport:
+  path: str
+  alias: str
+  names: List<str>
+
+struct FileHeaderDeclSummary:
+  name: str
+  kind: str
+  visibility: str
+
+struct FileHeader:
+  file_path: str
+  imports: List<FileHeaderImport>
+  decls: List<FileHeaderDeclSummary>
+  functions: List<FileHeaderFnSig>
+  structs: List<FileHeaderStruct>
+  interfaces: List<FileHeaderInterface>
+  aliases: List<FileHeaderAlias>
+  consts: List<FileHeaderConst>
+  services: List<FileHeaderService>
+  scopes: List<FileHeaderScope>
+  units: List<FileHeaderUnit>
+  negative_lookup_names: List<str>
+  header_digest: str
+
+struct ModuleHeaderIndex:
+  file_paths: List<str>
+  headers: List<FileHeader>
+  decls: List<FileHeaderDeclSummary>
+  functions: List<FileHeaderFnSig>
+  structs: List<FileHeaderStruct>
+  interfaces: List<FileHeaderInterface>
+  aliases: List<FileHeaderAlias>
+  consts: List<FileHeaderConst>
+  services: List<FileHeaderService>
+  scopes: List<FileHeaderScope>
+  units: List<FileHeaderUnit>
+  negative_lookup_names: List<str>
+  digest: str
+
+// Single node accessor for header extraction so every visited node ID is
+// recorded in `visited` when tracing is enabled.
+fn fhReadNode(ast: Program, id: int, mut visited: Map<int, bool>) -> Node | null:
+  if id < 0 or id >= ast.nodes.length(): return null
+  now visited[id] = true
+  ast.nodes.get(id)
+
+// Visibility lookup maps built from `ast.public`.
+fn fhVisibilityMaps(ast: Program) -> (Map<str, bool>, Map<str, bool>):
+  mut pub_map = Map<str, bool>()
+  mut pkg_map = Map<str, bool>()
+  for entry in ast.public:
+    if isPackageMark(entry):
+      now pkg_map[packageMarkName(entry)] = true
+    else:
+      now pub_map[entry] = true
+  (pub_map, pkg_map)
+
+fn fhVisibilityOf(pub_map: Map<str, bool>, pkg_map: Map<str, bool>, name: str) -> str:
+  if pub_map.has(name): return "pub"
+  if pkg_map.has(name): return "pub(package)"
+  "private"
+
+// Visibility of a function or struct method `S.m`: a method inherits its
+// owning struct's visibility when not marked on its own.
+fn fhFnVisibility(pub_map: Map<str, bool>, pkg_map: Map<str, bool>, name: str) -> str:
+  direct = fhVisibilityOf(pub_map, pkg_map, name)
+  if direct != "private": return direct
+  owner = ifaceOwnerOf(name)
+  if owner != "": return fhVisibilityOf(pub_map, pkg_map, owner)
+  "private"
+
+fn fhIsExportedVisibility(visibility: str) -> bool:
+  visibility == "pub" or visibility == "pub(package)"
+
+// Canonical digest of the AST subtree rooted at `root` via the shared
+// `ifacePutTreeVisited` serializer (`interfaces.lsc`), excluding doc comments,
+// line/column numbers, `const` `data` (`line:col` of `:`), and global node IDs,
+// while recording every visited node in `visited` for zero-body-read proofs.
+fn fhSubtreeDigest(ast: Program, root: int, mut visited: Map<int, bool>) -> str:
+  if root < 0: return ""
+  mut out = Bytes.withCapacity(128)
+  mut names_out = Map<str, bool>()
+  ifacePutTreeVisited(mut out, ast, root, Map<int, bool>(), mut names_out, false, mut visited)
+  hash.sha256(out).finish().hex()
+
+// Canonical deterministic text spelling of a `type` AST node, excluding all
+// source positions. A function type (`->`) whose node carries the `waits`
+// bit (`fnWaits(node.value)`, the bit a `fn` node uses) is spelled with
+// ` waits` before its arrow, `(int) waits -> str`, as `typeRefDebug`
+// (type_ref.lsc) spells it, so header text and digests tell it from
+// `(int) -> str`.
+fn fhTypeText(ast: Program, type_id: int, mut visited: Map<int, bool>) -> str:
+  if type_id < 0: return "unit"
+  node = fhReadNode(ast, type_id, mut visited) ?: return "unit"
+  if node.kind != "type": return node.kind + ":" + node.text
+  name = subsetType(node.text)
+  range_text = if node.data.length() > 0: " in " + node.data.textLossy() else: ""
+  if name == "|":
+    mut parts: List<str> = []
+    for kid in node.kids:
+      now parts.push(fhTypeText(ast, kid, mut visited))
+    return "(" + parts.join(" | ") + ")" + range_text
+  if name == ",":
+    mut parts: List<str> = []
+    for kid in node.kids:
+      now parts.push(fhTypeText(ast, kid, mut visited))
+    return "(" + parts.join(", ") + ")" + range_text
+  if name == "->":
+    arrow = if fnWaits(node.value): " waits -> " else: " -> "
+    count = node.kids.length()
+    if count == 0: return "()" + arrow + "unit"
+    ret_id = node.kids.get(count.sub(1, saturate)) ?: -1
+    mut params: List<str> = []
+    let i = 0
+    while i < count.sub(1, saturate):
+      now params.push(fhTypeText(ast, node.kids.get(i) ?: -1, mut visited))
+      now i = i.add(1, saturate)
+    return "(" + params.join(", ") + ")" + arrow + fhTypeText(ast, ret_id, mut visited)
+  if name == "$receiver":
+    inner = node.kids.get(0) ?: -1
+    return "." + fhTypeText(ast, inner, mut visited)
+  if node.kids.length() == 0: return name + range_text
+  mut args: List<str> = []
+  for kid in node.kids:
+    now args.push(fhTypeText(ast, kid, mut visited))
+  name + "<" + args.join(", ") + ">" + range_text
+
+fn fhExtractAnnotation(
+  ast: Program
+  ann_id: int
+  mut visited: Map<int, bool>
+) -> FileHeaderAnnotation:
+  node = fhReadNode(ast, ann_id, mut visited) ?: noNode()
+  mut out = Bytes.withCapacity(64)
+  mut names_out = Map<str, bool>()
+  csText(mut out, node.text)
+  putInt(mut out, node.kids.length())
+  for kid in node.kids:
+    ifacePutTreeVisited(mut out, ast, kid, Map<int, bool>(), mut names_out, false, mut visited)
+  FileHeaderAnnotation(name: node.text, args_digest: hash.sha256(out).finish().hex())
+
+fn fhExtractBound(ast: Program, bound_id: int, mut visited: Map<int, bool>) -> FileHeaderBound:
+  node = fhReadNode(ast, bound_id, mut visited) ?: noNode()
+  target = fhTypeText(ast, node.kids.get(0) ?: -1, mut visited)
+  FileHeaderBound(param: node.text, structural: node.value == 1, target_type: target)
+
+fn fhParamModifier(flags: int) -> str:
+  if flags == 2: return "rest"
+  if flags == 1: return "mut"
+  ""
+
+fn fhExtractParam(ast: Program, param_id: int, mut visited: Map<int, bool>) -> FileHeaderParam:
+  node = fhReadNode(ast, param_id, mut visited) ?: noNode()
+  ty_id = node.kids.get(0) ?: -1
+  ty = fhTypeText(ast, ty_id, mut visited)
+  let has_default = false
+  let default_digest = ""
+  if def_id := ast.defaults.get(param_id):
+    now has_default = true
+    now default_digest = fhSubtreeDigest(ast, def_id, mut visited)
+  FileHeaderParam(
+    name: node.text
+    modifier: fhParamModifier(node.value)
+    ty: ty
+    has_default: has_default
+    default_digest: default_digest
+  )
+
+fn fhIsSeqTypeNode(ast: Program, type_id: int, mut visited: Map<int, bool>) -> bool:
+  if type_id < 0: return false
+  node = fhReadNode(ast, type_id, mut visited) ?: return false
+  node.kind == "type" and node.text == "Seq"
+
+fn fhIsBlockTypeNode(ast: Program, type_id: int, mut visited: Map<int, bool>) -> bool:
+  if type_id < 0: return false
+  node = fhReadNode(ast, type_id, mut visited) ?: return false
+  node.kind == "type" and node.text == "->"
+
+// Extracts a function, method, interface method, or service method signature
+// WITHOUT reading its body (`block`, always the last kid of a `fn` node per
+// parser.lsc:6497).
+fn fhExtractFnSig(
+  ast: Program
+  fn_id: int
+  kind: str
+  visibility: str
+  owner_type_params: List<str>
+  mut visited: Map<int, bool>
+) -> FileHeaderFnSig:
+  node = fhReadNode(ast, fn_id, mut visited) ?: noNode()
+  type_params = ast.names.get(fn_id) ?: []
+  capabilities = ast.more.get(fn_id) ?: []
+  mut annotations: List<FileHeaderAnnotation> = []
+  mut bounds: List<FileHeaderBound> = []
+  mut params: List<FileHeaderParam> = []
+  let return_type = "unit"
+  let is_inline = false
+  let last_param_type_id = -1
+  let ret_type_id = -1
+  // Every `fn` node's last kid is its body `block` (parser.lsc:6497).
+  // Stop strictly before `sig_end` so the body node is never even indexed.
+  sig_end = if node.kids.length() > 0: node.kids.length().sub(1, saturate) else: 0
+  let i = 0
+  while i < sig_end:
+    kid_id = node.kids.get(i) ?: -1
+    kid = fhReadNode(ast, kid_id, mut visited) ?: noNode()
+    if kid.kind == "doc":
+      // Doc comments are excluded from canonical headers and digests.
+      pass
+    elif kid.kind == "annotation":
+      ann = fhExtractAnnotation(ast, kid_id, mut visited)
+      if ann.name == "inline": now is_inline = true
+      now annotations.push(ann)
+    elif kid.kind == "bound":
+      now bounds.push(fhExtractBound(ast, kid_id, mut visited))
+    elif kid.kind == "param":
+      now last_param_type_id = kid.kids.get(0) ?: -1
+      now params.push(fhExtractParam(ast, kid_id, mut visited))
+    elif kid.kind == "type":
+      now ret_type_id = kid_id
+      now return_type = fhTypeText(ast, kid_id, mut visited)
+    now i = i.add(1, saturate)
+  is_generic = type_params.length() > 0 or owner_type_params.length() > 0
+  takes_block = fhIsBlockTypeNode(ast, last_param_type_id, mut visited)
+  returns_seq = fhIsSeqTypeNode(ast, ret_type_id, mut visited)
+  FileHeaderFnSig(
+    name: node.text
+    kind: kind
+    visibility: visibility
+    type_params: type_params
+    bounds: bounds
+    capabilities: capabilities
+    params: params
+    return_type: return_type
+    waits: fnWaits(node.value)
+    is_inline: is_inline
+    is_gpu: fnIsGpu(node.value)
+    is_generic: is_generic
+    takes_block: takes_block
+    returns_seq: returns_seq
+    annotations: annotations
+  )
+
+fn fhExtractField(ast: Program, field_id: int, mut visited: Map<int, bool>) -> FileHeaderField:
+  node = fhReadNode(ast, field_id, mut visited) ?: noNode()
+  mut annotations: List<FileHeaderAnnotation> = []
+  let ty_id = -1
+  for kid_id in node.kids:
+    kid = fhReadNode(ast, kid_id, mut visited) ?: continue
+    if kid.kind == "doc":
+      continue
+    elif kid.kind == "annotation":
+      now annotations.push(fhExtractAnnotation(ast, kid_id, mut visited))
+    elif kid.kind == "type":
+      now ty_id = kid_id
+  ty = fhTypeText(ast, ty_id, mut visited)
+  let has_default = false
+  let default_digest = ""
+  if def_id := ast.defaults.get(field_id):
+    now has_default = true
+    now default_digest = fhSubtreeDigest(ast, def_id, mut visited)
+  FileHeaderField(
+    name: node.text
+    is_mut: node.value == 1
+    ty: ty
+    has_default: has_default
+    default_digest: default_digest
+    annotations: annotations
+  )
+
+fn fhExtractStruct(
+  ast: Program
+  struct_id: int
+  visibility: str
+  mut visited: Map<int, bool>
+) -> FileHeaderStruct:
+  node = fhReadNode(ast, struct_id, mut visited) ?: noNode()
+  type_params = ast.names.get(struct_id) ?: []
+  mut annotations: List<FileHeaderAnnotation> = []
+  mut bounds: List<FileHeaderBound> = []
+  mut implements: List<str> = []
+  mut fields: List<FileHeaderField> = []
+  for kid_id in node.kids:
+    kid = fhReadNode(ast, kid_id, mut visited) ?: continue
+    if kid.kind == "doc":
+      continue
+    elif kid.kind == "annotation":
+      now annotations.push(fhExtractAnnotation(ast, kid_id, mut visited))
+    elif kid.kind == "bound":
+      now bounds.push(fhExtractBound(ast, kid_id, mut visited))
+    elif kid.kind == "type":
+      now implements.push(fhTypeText(ast, kid_id, mut visited))
+    elif kid.kind == "field-decl":
+      now fields.push(fhExtractField(ast, kid_id, mut visited))
+  FileHeaderStruct(
+    name: node.text
+    is_error: node.value == 1
+    visibility: visibility
+    type_params: type_params
+    bounds: bounds
+    implements: implements
+    fields: fields
+    annotations: annotations
+  )
+
+fn fhExtractInterface(
+  ast: Program
+  iface_id: int
+  visibility: str
+  mut visited: Map<int, bool>
+) -> FileHeaderInterface:
+  node = fhReadNode(ast, iface_id, mut visited) ?: noNode()
+  type_params = ast.names.get(iface_id) ?: []
+  mut annotations: List<FileHeaderAnnotation> = []
+  mut fields: List<FileHeaderField> = []
+  mut methods: List<FileHeaderFnSig> = []
+  for kid_id in node.kids:
+    kid = fhReadNode(ast, kid_id, mut visited) ?: continue
+    if kid.kind == "doc":
+      continue
+    elif kid.kind == "annotation":
+      now annotations.push(fhExtractAnnotation(ast, kid_id, mut visited))
+    elif kid.kind == "field-decl":
+      now fields.push(fhExtractField(ast, kid_id, mut visited))
+    elif kid.kind == "fn":
+      now methods.push(
+        fhExtractFnSig(ast, kid_id, "interface_method", visibility, type_params, mut visited)
+      )
+  FileHeaderInterface(
+    name: node.text
+    is_error: node.value == 1
+    visibility: visibility
+    type_params: type_params
+    fields: fields
+    methods: methods
+    annotations: annotations
+  )
+
+// Extracts case names from a `type` node (e.g. `.read | .write`) and whether
+// every member is a `.case` (closed enum-style case union).
+fn fhAliasCases(ast: Program, type_id: int, mut visited: Map<int, bool>) -> (List<str>, bool):
+  node = fhReadNode(ast, type_id, mut visited) ?: return ([], false)
+  if node.kind != "type": return ([], false)
+  if node.text.startsWith("."): return ([node.text.stripPrefix(".") ?: node.text], true)
+  if node.text != "|": return ([], false)
+  mut cases: List<str> = []
+  let all_cases = node.kids.length() > 0
+  for kid_id in node.kids:
+    kid = fhReadNode(ast, kid_id, mut visited) ?: continue
+    if kid.kind == "type" and kid.text.startsWith("."):
+      now cases.push(kid.text.stripPrefix(".") ?: kid.text)
+    else:
+      now all_cases = false
+  (cases, all_cases)
+
+fn fhExtractAlias(
+  ast: Program
+  alias_id: int
+  visibility: str
+  mut visited: Map<int, bool>
+) -> FileHeaderAlias:
+  node = fhReadNode(ast, alias_id, mut visited) ?: noNode()
+  mut annotations: List<FileHeaderAnnotation> = []
+  let ty_id = -1
+  for kid_id in node.kids:
+    kid = fhReadNode(ast, kid_id, mut visited) ?: continue
+    if kid.kind == "doc":
+      continue
+    elif kid.kind == "annotation":
+      now annotations.push(fhExtractAnnotation(ast, kid_id, mut visited))
+    elif kid.kind == "type":
+      now ty_id = kid_id
+  target = fhTypeText(ast, ty_id, mut visited)
+  (cases, all_cases) = fhAliasCases(ast, ty_id, mut visited)
+  kind = if all_cases and cases.length() > 0: "enum" else: "type"
+  FileHeaderAlias(
+    name: node.text
+    kind: kind
+    visibility: visibility
+    target_type: target
+    cases: cases
+    annotations: annotations
+  )
+
+// Whether expression node `id` is a simple syntactic literal (including a
+// unary `-` on a numeric literal).
+fn fhIsLiteralExpr(ast: Program, id: int, mut visited: Map<int, bool>) -> bool:
+  node = fhReadNode(ast, id, mut visited) ?: return false
+  k = node.kind
+  if (
+    k == "int"
+    or k == "bigint"
+    or k == "hugeint"
+    or k == "float"
+    or k == "string"
+    or k == "bool"
+    or k == "null"
+    or k == "dot-name"
+  ):
+    return true
+  if k == "neg":
+    inner = node.kids.get(0) ?: -1
+    inner_node = fhReadNode(ast, inner, mut visited) ?: return false
+    ik = inner_node.kind
+    return ik == "int" or ik == "bigint" or ik == "hugeint" or ik == "float"
+  false
+
+// The exact small literal subset, never an evaluated expression. Keep
+// the integer's signed value (`-0` normalizes to 0 as the linker does),
+// without retaining unused literal text. Large integer nodes stay cold.
+fn fhConstLiteral(ast: Program, id: int, mut visited: Map<int, bool>) -> (str, int):
+  n = fhReadNode(ast, id, mut visited) ?: return ("", 0)
+  if n.kind == "int": return ("int", n.value)
+  if n.kind == "string": return ("string", 0)
+  if n.kind == "neg":
+    kid = fhReadNode(ast, n.kids.get(0) ?: -1, mut visited) ?: return ("", 0)
+    // The linker normalizes integer -0 to 0; -0.0 stays an unhandled float.
+    if kid.kind == "int" and kid.value >= 0:
+      return ("int", 0.sub(kid.value, saturate))
+  ("", 0)
+
+fn fhExtractConst(
+  ast: Program
+  const_id: int
+  visibility: str
+  mut visited: Map<int, bool>
+) -> FileHeaderConst:
+  node = fhReadNode(ast, const_id, mut visited) ?: noNode()
+  mut annotations: List<FileHeaderAnnotation> = []
+  has_type = node.value == 1
+  count = node.kids.length()
+  val_index = if count > 0: count.sub(1, saturate) else: -1
+  ty_index = if has_type and count >= 2: count.sub(2, saturate) else: -1
+  let i = 0
+  while i < count:
+    if i == val_index or i == ty_index:
+      now i = i.add(1, saturate)
+      continue
+    kid_id = node.kids.get(i) ?: -1
+    kid = fhReadNode(ast, kid_id, mut visited) ?: noNode()
+    if kid.kind == "annotation": now annotations.push(fhExtractAnnotation(ast, kid_id, mut visited))
+    now i = i.add(1, saturate)
+  let declared_type = ""
+  if ty_index >= 0: now declared_type = fhTypeText(ast, node.kids.get(ty_index) ?: -1, mut visited)
+  val_id = if val_index >= 0: node.kids.get(val_index) ?: -1 else: -1
+  // Untyped consts are always compile-time constant expressions (folded at
+  // use sites); typed consts with a non-literal initializer are computed
+  // `.init` symbols whose initializer body is excluded from canonical headers.
+  let is_literal = not has_type
+  if has_type: now is_literal = fhIsLiteralExpr(ast, val_id, mut visited)
+  let value_digest = ""
+  if is_literal: now value_digest = fhSubtreeDigest(ast, val_id, mut visited)
+  (
+    literal_kind,
+    literal_int,
+  ) = if not has_type and annotations.length() == 0:
+    fhConstLiteral(ast, val_id, mut visited)
+  else:
+    ("", 0)
+  FileHeaderConst(
+    name: node.text
+    visibility: visibility
+    has_type: has_type
+    declared_type: declared_type
+    is_literal: is_literal
+    value_digest: value_digest
+    literal_kind: literal_kind
+    literal_int: literal_int
+    annotations: annotations
+  )
+
+fn fhExtractService(
+  ast: Program
+  svc_id: int
+  visibility: str
+  mut visited: Map<int, bool>
+) -> FileHeaderService:
+  node = fhReadNode(ast, svc_id, mut visited) ?: noNode()
+  mut fields: List<FileHeaderServiceField> = []
+  mut methods: List<FileHeaderFnSig> = []
+  for kid_id in node.kids:
+    kid = fhReadNode(ast, kid_id, mut visited) ?: continue
+    if kid.kind == "service-field":
+      ty_id = kid.kids.get(0) ?: -1
+      val_id = kid.kids.get(1) ?: -1
+      let ty = ""
+      let init_digest = ""
+      if ty_id >= 0:
+        now ty = fhTypeText(ast, ty_id, mut visited)
+      else:
+        now init_digest = fhSubtreeDigest(ast, val_id, mut visited)
+      now fields.push(
+        FileHeaderServiceField(name: kid.text, flags: kid.value, ty: ty, init_digest: init_digest)
+      )
+    elif kid.kind == "fn":
+      now methods.push(fhExtractFnSig(ast, kid_id, "service_method", visibility, [], mut visited))
+  FileHeaderService(name: node.text, visibility: visibility, fields: fields, methods: methods)
+
+fn fhExtractScope(ast: Program, scope_id: int, mut visited: Map<int, bool>) -> FileHeaderScope:
+  node = fhReadNode(ast, scope_id, mut visited) ?: noNode()
+  cls = (ast.names.get(scope_id) ?: []).get(0) ?: ""
+  FileHeaderScope(name: node.text, scope_class: cls)
+
+fn fhExtractUnit(ast: Program, unit_id: int, mut visited: Map<int, bool>) -> FileHeaderUnit:
+  node = fhReadNode(ast, unit_id, mut visited) ?: noNode()
+  expr_id = node.kids.get(0) ?: -1
+  let expr_digest = ""
+  if expr_id >= 0: now expr_digest = fhSubtreeDigest(ast, expr_id, mut visited)
+  FileHeaderUnit(name: node.text, expr_digest: expr_digest)
+
+fn fhExtractImport(ast: Program, imp_id: int, mut visited: Map<int, bool>) -> FileHeaderImport:
+  node = fhReadNode(ast, imp_id, mut visited) ?: noNode()
+  parts = ast.names.get(imp_id) ?: []
+  path = parts.join("/")
+  alias = (if node.value == 1: node.text else: (parts.get(parts.length().sub(1, saturate)) ?: ""))
+  mut names: List<str> = []
+  for kid_id in node.kids:
+    kid = fhReadNode(ast, kid_id, mut visited) ?: continue
+    if kid.kind == "import-name": now names.push(kid.text)
+  FileHeaderImport(path: path, alias: alias, names: names.sorted())
+
+// ---- Canonical serialization for digests ----
+
+fn fhPutAnnotations(mut out: Bytes, annotations: List<FileHeaderAnnotation>):
+  putInt(mut out, annotations.length())
+  for ann in annotations:
+    csText(mut out, ann.name)
+    csText(mut out, ann.args_digest)
+
+fn fhPutBounds(mut out: Bytes, bounds: List<FileHeaderBound>):
+  putInt(mut out, bounds.length())
+  for b in bounds:
+    csText(mut out, b.param)
+    putBool(mut out, b.structural)
+    csText(mut out, b.target_type)
+
+fn fhPutTextList(mut out: Bytes, items: List<str>):
+  putInt(mut out, items.length())
+  for item in items:
+    csText(mut out, item)
+
+fn fhPutFnSig(mut out: Bytes, sig: FileHeaderFnSig):
+  csText(mut out, sig.name)
+  csText(mut out, sig.kind)
+  csText(mut out, sig.visibility)
+  fhPutTextList(mut out, sig.type_params)
+  fhPutBounds(mut out, sig.bounds)
+  fhPutTextList(mut out, sig.capabilities)
+  putInt(mut out, sig.params.length())
+  for p in sig.params:
+    csText(mut out, p.name)
+    csText(mut out, p.modifier)
+    csText(mut out, p.ty)
+    putBool(mut out, p.has_default)
+    csText(mut out, p.default_digest)
+  csText(mut out, sig.return_type)
+  putBool(mut out, sig.waits)
+  putBool(mut out, sig.is_inline)
+  putBool(mut out, sig.is_gpu)
+  putBool(mut out, sig.is_generic)
+  putBool(mut out, sig.takes_block)
+  putBool(mut out, sig.returns_seq)
+  fhPutAnnotations(mut out, sig.annotations)
+
+fn fhPutField(mut out: Bytes, f: FileHeaderField):
+  csText(mut out, f.name)
+  putBool(mut out, f.is_mut)
+  csText(mut out, f.ty)
+  putBool(mut out, f.has_default)
+  csText(mut out, f.default_digest)
+  fhPutAnnotations(mut out, f.annotations)
+
+fn fhPutStruct(mut out: Bytes, s: FileHeaderStruct):
+  csText(mut out, s.name)
+  putBool(mut out, s.is_error)
+  csText(mut out, s.visibility)
+  fhPutTextList(mut out, s.type_params)
+  fhPutBounds(mut out, s.bounds)
+  fhPutTextList(mut out, s.implements)
+  putInt(mut out, s.fields.length())
+  for f in s.fields:
+    fhPutField(mut out, f)
+  fhPutAnnotations(mut out, s.annotations)
+
+fn fhPutInterface(mut out: Bytes, iface: FileHeaderInterface):
+  csText(mut out, iface.name)
+  putBool(mut out, iface.is_error)
+  csText(mut out, iface.visibility)
+  fhPutTextList(mut out, iface.type_params)
+  putInt(mut out, iface.fields.length())
+  for f in iface.fields:
+    fhPutField(mut out, f)
+  putInt(mut out, iface.methods.length())
+  for m in iface.methods:
+    fhPutFnSig(mut out, m)
+  fhPutAnnotations(mut out, iface.annotations)
+
+fn fhPutAlias(mut out: Bytes, a: FileHeaderAlias):
+  csText(mut out, a.name)
+  csText(mut out, a.kind)
+  csText(mut out, a.visibility)
+  csText(mut out, a.target_type)
+  fhPutTextList(mut out, a.cases)
+  fhPutAnnotations(mut out, a.annotations)
+
+fn fhPutConst(mut out: Bytes, c: FileHeaderConst):
+  csText(mut out, c.name)
+  csText(mut out, c.visibility)
+  putBool(mut out, c.has_type)
+  csText(mut out, c.declared_type)
+  putBool(mut out, c.is_literal)
+  csText(mut out, c.value_digest)
+  csText(mut out, c.literal_kind)
+  putInt(mut out, c.literal_int)
+  fhPutAnnotations(mut out, c.annotations)
+
+fn fhPutService(mut out: Bytes, svc: FileHeaderService, include_fields: bool):
+  csText(mut out, svc.name)
+  csText(mut out, svc.visibility)
+  if include_fields:
+    putInt(mut out, svc.fields.length())
+    for f in svc.fields:
+      csText(mut out, f.name)
+      putInt(mut out, f.flags)
+      csText(mut out, f.ty)
+      csText(mut out, f.init_digest)
+  putInt(mut out, svc.methods.length())
+  for m in svc.methods:
+    fhPutFnSig(mut out, m)
+
+fn fhPutScope(mut out: Bytes, sc: FileHeaderScope):
+  csText(mut out, sc.name)
+  csText(mut out, sc.scope_class)
+
+fn fhPutUnit(mut out: Bytes, u: FileHeaderUnit):
+  csText(mut out, u.name)
+  csText(mut out, u.expr_digest)
+
+fn fhComputeHeaderBytes(
+  mut out: Bytes
+  version: str
+  functions: List<FileHeaderFnSig>
+  structs: List<FileHeaderStruct>
+  interfaces: List<FileHeaderInterface>
+  aliases: List<FileHeaderAlias>
+  consts: List<FileHeaderConst>
+  services: List<FileHeaderService>
+  scopes: List<FileHeaderScope>
+  units: List<FileHeaderUnit>
+  negative_lookup_names: List<str>
+):
+  csText(mut out, version)
+  putInt(mut out, functions.length())
+  for f in functions:
+    fhPutFnSig(mut out, f)
+  putInt(mut out, structs.length())
+  for s in structs:
+    fhPutStruct(mut out, s)
+  putInt(mut out, interfaces.length())
+  for iface in interfaces:
+    fhPutInterface(mut out, iface)
+  putInt(mut out, aliases.length())
+  for a in aliases:
+    fhPutAlias(mut out, a)
+  putInt(mut out, consts.length())
+  for c in consts:
+    fhPutConst(mut out, c)
+  putInt(mut out, services.length())
+  for svc in services:
+    fhPutService(mut out, svc, true)
+  putInt(mut out, scopes.length())
+  for sc in scopes:
+    fhPutScope(mut out, sc)
+  putInt(mut out, units.length())
+  for u in units:
+    fhPutUnit(mut out, u)
+  fhPutTextList(mut out, negative_lookup_names)
+
+fn fhSortDecls(decls: List<FileHeaderDeclSummary>) -> List<FileHeaderDeclSummary>:
+  decls.sortedBy(d => d.name + "\n" + d.kind + "\n" + d.visibility)
+
+fn fhSortFunctions(functions: List<FileHeaderFnSig>) -> List<FileHeaderFnSig>:
+  functions.sortedBy(f => f.kind + "\n" + f.name)
+
+fn fhSortStructs(structs: List<FileHeaderStruct>) -> List<FileHeaderStruct>:
+  structs.sortedBy(s => s.name)
+
+fn fhSortInterfaces(interfaces: List<FileHeaderInterface>) -> List<FileHeaderInterface>:
+  interfaces.sortedBy(i => i.name)
+
+fn fhSortAliases(aliases: List<FileHeaderAlias>) -> List<FileHeaderAlias>:
+  aliases.sortedBy(a => a.name)
+
+fn fhSortConsts(consts: List<FileHeaderConst>) -> List<FileHeaderConst>:
+  consts.sortedBy(c => c.name)
+
+fn fhSortServices(services: List<FileHeaderService>) -> List<FileHeaderService>:
+  services.sortedBy(s => s.name)
+
+fn fhSortScopes(scopes: List<FileHeaderScope>) -> List<FileHeaderScope>:
+  scopes.sortedBy(s => s.name)
+
+fn fhSortUnits(units: List<FileHeaderUnit>) -> List<FileHeaderUnit>:
+  units.sortedBy(u => u.name)
+
+// Extracts the body-free `FileHeader` of one parsed file `ast` and returns
+// both the header and the sorted list of every node ID touched in `ast.nodes`.
+fn extractFileHeaderWithVisited(file_path: str, ast: Program) -> (FileHeader, List<int>):
+  mut visited = Map<int, bool>()
+  (pub_map, pkg_map) = fhVisibilityMaps(ast)
+  mut imports: List<FileHeaderImport> = []
+  for imp_id in ast.imports:
+    now imports.push(fhExtractImport(ast, imp_id, mut visited))
+  mut decls: List<FileHeaderDeclSummary> = []
+  mut neg_names = Map<str, bool>()
+  mut struct_type_params = Map<str, List<str>>()
+  mut structs: List<FileHeaderStruct> = []
+  for sid in ast.structs:
+    snode = fhReadNode(ast, sid, mut visited) ?: continue
+    vis = fhVisibilityOf(pub_map, pkg_map, snode.text)
+    extracted = fhExtractStruct(ast, sid, vis, mut visited)
+    now struct_type_params[extracted.name] = extracted.type_params
+    now structs.push(extracted)
+    kind = if extracted.is_error: "error" else: "struct"
+    now decls.push(FileHeaderDeclSummary(name: extracted.name, kind: kind, visibility: vis))
+    now neg_names[extracted.name] = true
+  mut functions: List<FileHeaderFnSig> = []
+  for fid in ast.functions:
+    fnode = fhReadNode(ast, fid, mut visited) ?: continue
+    owner = ifaceOwnerOf(fnode.text)
+    kind = if owner != "": "method" else: "fn"
+    vis = fhFnVisibility(pub_map, pkg_map, fnode.text)
+    owner_tp = if owner != "": struct_type_params.get(owner) ?: [] else: []
+    sig = fhExtractFnSig(ast, fid, kind, vis, owner_tp, mut visited)
+    now functions.push(sig)
+    now decls.push(FileHeaderDeclSummary(name: sig.name, kind: kind, visibility: vis))
+    now neg_names[sig.name] = true
+  mut interfaces: List<FileHeaderInterface> = []
+  for iid in ast.interfaces:
+    inode = fhReadNode(ast, iid, mut visited) ?: continue
+    vis = fhVisibilityOf(pub_map, pkg_map, inode.text)
+    extracted = fhExtractInterface(ast, iid, vis, mut visited)
+    now interfaces.push(extracted)
+    kind = if extracted.is_error: "error_interface" else: "interface"
+    now decls.push(FileHeaderDeclSummary(name: extracted.name, kind: kind, visibility: vis))
+    now neg_names[extracted.name] = true
+  mut aliases: List<FileHeaderAlias> = []
+  for aid in ast.aliases:
+    anode = fhReadNode(ast, aid, mut visited) ?: continue
+    vis = fhVisibilityOf(pub_map, pkg_map, anode.text)
+    extracted = fhExtractAlias(ast, aid, vis, mut visited)
+    now aliases.push(extracted)
+    now decls.push(
+      FileHeaderDeclSummary(name: extracted.name, kind: extracted.kind, visibility: vis)
+    )
+    now neg_names[extracted.name] = true
+  mut consts: List<FileHeaderConst> = []
+  for cid in ast.consts:
+    cnode = fhReadNode(ast, cid, mut visited) ?: continue
+    vis = fhVisibilityOf(pub_map, pkg_map, cnode.text)
+    extracted = fhExtractConst(ast, cid, vis, mut visited)
+    now consts.push(extracted)
+    now decls.push(FileHeaderDeclSummary(name: extracted.name, kind: "const", visibility: vis))
+    now neg_names[extracted.name] = true
+  mut services: List<FileHeaderService> = []
+  for svid in ast.services:
+    svnode = fhReadNode(ast, svid, mut visited) ?: continue
+    vis = fhVisibilityOf(pub_map, pkg_map, svnode.text)
+    extracted = fhExtractService(ast, svid, vis, mut visited)
+    now services.push(extracted)
+    now decls.push(FileHeaderDeclSummary(name: extracted.name, kind: "service", visibility: vis))
+    now neg_names[extracted.name] = true
+    for m in extracted.methods:
+      now neg_names[m.name] = true
+  mut scopes: List<FileHeaderScope> = []
+  for scid in ast.scopes:
+    extracted = fhExtractScope(ast, scid, mut visited)
+    now scopes.push(extracted)
+    now decls.push(
+      FileHeaderDeclSummary(name: extracted.name, kind: "scope", visibility: "private")
+    )
+    now neg_names[extracted.name] = true
+  mut units: List<FileHeaderUnit> = []
+  for uid in ast.units:
+    extracted = fhExtractUnit(ast, uid, mut visited)
+    now units.push(extracted)
+    now decls.push(FileHeaderDeclSummary(name: extracted.name, kind: "unit", visibility: "private"))
+    now neg_names[extracted.name] = true
+  sorted_decls = fhSortDecls(decls)
+  sorted_functions = fhSortFunctions(functions)
+  sorted_structs = fhSortStructs(structs)
+  sorted_interfaces = fhSortInterfaces(interfaces)
+  sorted_aliases = fhSortAliases(aliases)
+  sorted_consts = fhSortConsts(consts)
+  sorted_services = fhSortServices(services)
+  sorted_scopes = fhSortScopes(scopes)
+  sorted_units = fhSortUnits(units)
+  sorted_neg = neg_names.keys().sorted()
+  mut buf = Bytes.withCapacity(512)
+  fhComputeHeaderBytes(
+    mut buf
+    fhHeaderVersion()
+    sorted_functions
+    sorted_structs
+    sorted_interfaces
+    sorted_aliases
+    sorted_consts
+    sorted_services
+    sorted_scopes
+    sorted_units
+    sorted_neg
+  )
+  header = FileHeader(
+    file_path: file_path
+    imports: imports.sortedBy(imp => imp.path + "\n" + imp.alias)
+    decls: sorted_decls
+    functions: sorted_functions
+    structs: sorted_structs
+    interfaces: sorted_interfaces
+    aliases: sorted_aliases
+    consts: sorted_consts
+    services: sorted_services
+    scopes: sorted_scopes
+    units: sorted_units
+    negative_lookup_names: sorted_neg
+    header_digest: hash.sha256(buf).finish().hex()
+  )
+  (header, visited.keys().sorted())
+
+// Extracts the body-free `FileHeader` of one parsed file. Reads zero function
+// bodies and zero other files.
+fn extractFileHeader(file_path: str, ast: Program) -> FileHeader:
+  (header, _) = extractFileHeaderWithVisited(file_path, ast)
+  header
+
+// Merges all `FileHeader`s in a directory sorted lexicographically by
+// repo-relative UTF-8 path (never dependent on filesystem iteration order) and
+// computes canonical deterministic `ModuleHeaderIndexDigest(M)`.
+//
+// Cross-file methods (`S.m` in `b.lsc` for `struct S<T>` in `a.lsc`) inherit
+// their owning struct's visibility and generic status once all headers of the
+// directory are merged.
+fn buildModuleHeaderIndex(headers: List<FileHeader>) -> ModuleHeaderIndex:
+  ordered = headers.sortedBy(h => h.file_path)
+  mut file_paths: List<str> = []
+  mut raw_decls: List<FileHeaderDeclSummary> = []
+  mut raw_functions: List<FileHeaderFnSig> = []
+  mut structs: List<FileHeaderStruct> = []
+  mut interfaces: List<FileHeaderInterface> = []
+  mut aliases: List<FileHeaderAlias> = []
+  mut consts: List<FileHeaderConst> = []
+  mut services: List<FileHeaderService> = []
+  mut scopes: List<FileHeaderScope> = []
+  mut units: List<FileHeaderUnit> = []
+  mut neg_names = Map<str, bool>()
+  mut struct_vis = Map<str, str>()
+  mut struct_generic = Map<str, bool>()
+  for h in ordered:
+    now file_paths.push(h.file_path)
+    for d in h.decls:
+      now raw_decls.push(d)
+    for f in h.functions:
+      now raw_functions.push(f)
+    for s in h.structs:
+      now structs.push(s)
+      now struct_vis[s.name] = s.visibility
+      if s.type_params.length() > 0: now struct_generic[s.name] = true
+    for i in h.interfaces:
+      now interfaces.push(i)
+    for a in h.aliases:
+      now aliases.push(a)
+    for c in h.consts:
+      now consts.push(c)
+    for svc in h.services:
+      now services.push(svc)
+    for sc in h.scopes:
+      now scopes.push(sc)
+    for u in h.units:
+      now units.push(u)
+    for n in h.negative_lookup_names:
+      now neg_names[n] = true
+  // Resolve cross-file method owner visibility and genericness.
+  mut resolved_fn_vis = Map<str, str>()
+  mut functions: List<FileHeaderFnSig> = []
+  for f in raw_functions:
+    owner = ifaceOwnerOf(f.name)
+    vis = (
+      if f.visibility == "private" and owner != "":
+        struct_vis.get(owner) ?: f.visibility
+      else:
+        f.visibility
+    )
+    gen = f.is_generic or (owner != "" and (struct_generic.get(owner) ?: false))
+    now resolved_fn_vis[f.name] = vis
+    if vis != f.visibility or gen != f.is_generic:
+      now functions.push(
+        FileHeaderFnSig(
+          name: f.name
+          kind: f.kind
+          visibility: vis
+          type_params: f.type_params
+          bounds: f.bounds
+          capabilities: f.capabilities
+          params: f.params
+          return_type: f.return_type
+          waits: f.waits
+          is_inline: f.is_inline
+          is_gpu: f.is_gpu
+          is_generic: gen
+          takes_block: f.takes_block
+          returns_seq: f.returns_seq
+          annotations: f.annotations
+        )
+      )
+    else:
+      now functions.push(f)
+  mut decls: List<FileHeaderDeclSummary> = []
+  for d in raw_decls:
+    if d.kind == "method":
+      if rv := resolved_fn_vis.get(d.name):
+        now decls.push(FileHeaderDeclSummary(name: d.name, kind: d.kind, visibility: rv))
+        continue
+    now decls.push(d)
+  sorted_decls = fhSortDecls(decls)
+  sorted_functions = fhSortFunctions(functions)
+  sorted_structs = fhSortStructs(structs)
+  sorted_interfaces = fhSortInterfaces(interfaces)
+  sorted_aliases = fhSortAliases(aliases)
+  sorted_consts = fhSortConsts(consts)
+  sorted_services = fhSortServices(services)
+  sorted_scopes = fhSortScopes(scopes)
+  sorted_units = fhSortUnits(units)
+  sorted_neg = neg_names.keys().sorted()
+  mut buf = Bytes.withCapacity(1024)
+  fhComputeHeaderBytes(
+    mut buf
+    fhModuleIndexVersion()
+    sorted_functions
+    sorted_structs
+    sorted_interfaces
+    sorted_aliases
+    sorted_consts
+    sorted_services
+    sorted_scopes
+    sorted_units
+    sorted_neg
+  )
+  ModuleHeaderIndex(
+    file_paths: file_paths
+    headers: ordered
+    decls: sorted_decls
+    functions: sorted_functions
+    structs: sorted_structs
+    interfaces: sorted_interfaces
+    aliases: sorted_aliases
+    consts: sorted_consts
+    services: sorted_services
+    scopes: sorted_scopes
+    units: sorted_units
+    negative_lookup_names: sorted_neg
+    digest: hash.sha256(buf).finish().hex()
+  )

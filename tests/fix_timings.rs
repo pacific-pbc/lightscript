@@ -81,15 +81,18 @@ fn lsc_fix_times_each_pass_when_asked() {
     assert!(!said.contains("lsc fix: timing:"), "{said}");
 }
 
-/// A fix whose pass changes the text, here by giving `main` the `clock` it
-/// calls through `items.nowMs`, links again and checks after, each step
-/// timed.
+/// A fix whose rewrite changes the text after `fxPrepare` (here renaming an
+/// old built-in spelling `bit_and` -> `bitAnd`), links again and checks after,
+/// each step timed.
 #[test]
 fn lsc_fix_times_its_link_again_and_check_after_when_it_changes_text() {
     let dir = workspace("changed");
     std::fs::create_dir_all(dir.join("app/items")).unwrap();
-    std::fs::write(dir.join("app/main.lsc"), "import items\n\nfn main():\n  print(items.nowMs() > 0)\n")
-        .unwrap();
+    std::fs::write(
+        dir.join("app/main.lsc"),
+        "import items\n\nfn main():\n  print(items.nowMs().bit_and(1) > 0)\n",
+    )
+    .unwrap();
     std::fs::write(dir.join("app/items/item.lsc"), "pub fn nowMs[clock]() -> int:\n  clock.monoMs()\n")
         .unwrap();
     let timed = fix(&dir, true);
@@ -110,13 +113,103 @@ fn lsc_fix_times_its_link_again_and_check_after_when_it_changes_text() {
     assert!(round.contains(", epochs "), "{round}");
     assert!(round.contains(" bytes, rss "), "{round}");
     assert!(
-        said.lines().any(|l| l == "lsc fix: timing: edits by rule: held-capability=1"),
+        said.lines().any(|l| {
+            l.starts_with("lsc fix: timing: edits by rule: ") && l.contains("held-capability=1")
+        }),
         "no edits-by-rule line in:\n{said}"
     );
     // Off, it says nothing of them.
     let plain = fix(&dir, false);
     let quiet = String::from_utf8_lossy(&plain.stderr).to_string();
     assert!(!quiet.contains("timing:"), "{quiet}");
+}
+
+/// When `fxPrepare` repairs the text (here adding `[clock]` to `main`) and
+/// `fxRewrite` makes no further change, `fxPrepare`'s final link and check
+/// already proved the repaired text clean, so the pass reuses them and skips
+/// the redundant whole-program guard check.
+#[test]
+fn lsc_fix_reuses_prepared_check_when_only_repairs_change_text() {
+    let dir = workspace("repaired-reused");
+    std::fs::create_dir_all(dir.join("app/items")).unwrap();
+    std::fs::write(dir.join("app/main.lsc"), "import items\n\nfn main():\n  print(items.nowMs() > 0)\n")
+        .unwrap();
+    std::fs::write(dir.join("app/items/item.lsc"), "pub fn nowMs[clock]() -> int:\n  clock.monoMs()\n")
+        .unwrap();
+    let timed = fix(&dir, true);
+    let said = String::from_utf8_lossy(&timed.stderr).to_string();
+    assert!(timed.status.success(), "{said}");
+    assert!(
+        said.lines().any(|l| {
+            l.starts_with("lsc fix: timing: root: pass: link again and check after: as the pass's: ")
+        }),
+        "expected reused link/check after repair in:\n{said}"
+    );
+    assert!(
+        said.lines().any(|l| {
+            l.starts_with("lsc fix: timing: guard: the fixed program checked whole: reused from pass: ")
+        }),
+        "expected reused guard check after repair in:\n{said}"
+    );
+    let round = said.lines().find(|l| l.starts_with("lsc fix: timing: round 1: text "));
+    let round = round.unwrap_or_else(|| panic!("no round 1 line in:\n{said}"));
+    assert!(round.contains(" ms, rule held-capability, in "), "{round}");
+    assert!(
+        said.lines().any(|l| l == "lsc fix: timing: edits by rule: held-capability=1"),
+        "no edits-by-rule line in:\n{said}"
+    );
+    let main = std::fs::read_to_string(dir.join("app/main.lsc")).unwrap();
+    assert!(main.contains("fn main[clock]():"), "{main}");
+}
+
+/// Under `--errors-only --root-only`, multiple functions missing an error type
+/// in the same module are batched into a single `fxPrepare` round, and the
+/// clean prepared check and guard check are reused.
+#[test]
+fn lsc_fix_errors_only_batches_main_signature_repairs_in_one_round() {
+    let dir = workspace("batched-main-sig");
+    std::fs::create_dir_all(dir.join("app/items")).unwrap();
+    std::fs::write(
+        dir.join("app/main.lsc"),
+        "import items\n\nfn first(s: str) -> int:\n  int.parse(s)!\n\nfn second(s: str) -> int:\n  int.parse(s)!\n\nfn main():\n  _ = items.twice(first(\"1\") catch 0)\n  _ = second(\"2\") catch 0\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("app/items/item.lsc"), "pub fn twice(n: int) -> int:\n  n.add(n, saturate)\n")
+        .unwrap();
+    let mut command = Command::new(lsc_test_compiler::path());
+    let timed = command
+        .current_dir(&dir)
+        .args(["fix", "--errors-only", "--root-only", "app/"])
+        .env("LSC_DIAGNOSTICS_LOG", "off")
+        .env("LSC_CHECK_CACHE", "off")
+        .env("LSC_FIX_TIMINGS", "on")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&timed.stderr).to_string();
+    assert!(timed.status.success(), "{said}");
+    assert!(
+        said.lines().any(|l| l == "lsc fix: timing: edits by rule: main-signature=2"),
+        "expected both main-signature edits in:\n{said}"
+    );
+    assert!(
+        !said.lines().any(|l| l.starts_with("lsc fix: timing: round 2:")),
+        "expected both main-signature edits batched in round 1:\n{said}"
+    );
+    assert!(
+        said.lines().any(|l| {
+            l.starts_with("lsc fix: timing: root: pass: link again and check after: as the pass's: ")
+        }),
+        "expected reused link/check after batched repair in:\n{said}"
+    );
+    assert!(
+        said.lines().any(|l| {
+            l.starts_with("lsc fix: timing: guard: the fixed program checked whole: reused from pass: ")
+        }),
+        "expected reused guard check after batched repair in:\n{said}"
+    );
+    let main = std::fs::read_to_string(dir.join("app/main.lsc")).unwrap();
+    assert!(main.contains("fn first(s: str) -> int | ParseError:"), "{main}");
+    assert!(main.contains("fn second(s: str) -> int | ParseError:"), "{main}");
 }
 
 /// Any value but `on` is refused before a source is read, so a timing
@@ -336,10 +429,10 @@ fn lsc_fix_times_a_round_of_the_saturate_path_too() {
 
 /// The bytes the epochs keep in the last round line, with
 /// `LSC_FIX_SHARE_EPOCHS` set to `share` (or unset). A program of two
-/// files whose `both` lacks two capabilities takes two edit rounds, and
-/// the file that does not change is the same text in every epoch: shared
-/// by default, copied under `off` (the switch reaches every rule set of
-/// the run through `fxShareEpochs`, fix.lsc).
+/// files whose `main` lacks the two capabilities `both` holds takes two
+/// edit rounds, and the file that does not change is the same text in
+/// every epoch: shared by default, copied under `off` (the switch
+/// reaches every rule set of the run through `fxShareEpochs`, fix.lsc).
 fn epochs_kept(name: &str, share: Option<&str>) -> (u64, String) {
     let dir = workspace(name);
     std::fs::create_dir_all(dir.join("app/items")).unwrap();
@@ -401,7 +494,7 @@ fn lsc_fix_says_what_each_rounds_check_reported() {
         .unwrap();
     std::fs::write(
         dir.join("app/items/item.lsc"),
-        "pub fn both[clock, log]() -> int:\n  _ <= log.err(\"x\")\n  clock.monoMs()\n",
+        "pub fn both[clock, log]() -> int:\n  log.error(\"x\")\n  await clock.sleepMs(0)\n  clock.monoMs()\n",
     )
     .unwrap();
     let out = fix(&dir, true);
@@ -533,8 +626,10 @@ fn run_fix_at(
 }
 
 /// `lsc fix` of a chain of capabilities that only pass `fs.read` on, with
-/// `LSC_FIX_REUSE_DROP_CHECK` set to `reuse` (or unset), one removal per
-/// round (`LSC_FIX_TRANSITIVE_DROP=off`).
+/// `LSC_FIX_REUSE_DROP_CHECK` set to `reuse` (unset where it is `None`),
+/// one removal per round (`LSC_FIX_TRANSITIVE_DROP=off`): the file it
+/// writes, how many whole checks the run made (`pass: checks: N`) and its
+/// `drop round` timing lines.
 fn chain_checks(name: &str, reuse: Option<&str>) -> (String, u64, Vec<String>) {
     run_fix(name, CHAIN, reuse, Some("off"))
 }
@@ -948,4 +1043,108 @@ fn lsc_fix_edits_dead_tests_of_several_files_in_one_round() {
     assert!(on_files.iter().all(|f| !f.contains("JsonError")), "{on_files:?}");
     assert_eq!(off.len(), 12, "{off:?}");
     assert_eq!(on, ["1", "2"], "one test of each of the six functions in a round, then the six left");
+}
+
+/// Multi-round root edits (`held-capability`, `missing-waits`, `main-signature`)
+/// in a multi-module program incrementally relink in `fxReread` (`(patched)`),
+/// verify bit-for-bit identical against full links under `LSC_LINK_PATCH=verify`,
+/// and match `LSC_LINK_PATCH=off` byte-for-byte.
+#[test]
+fn lsc_fix_reread_incrementally_relinks_root_edits_and_matches_verify() {
+    let run_mode = |name: &str, mode: Option<&str>| -> (String, String) {
+        let dir = workspace(name);
+        std::fs::create_dir_all(dir.join("app/items")).unwrap();
+        std::fs::write(
+            dir.join("app/main.lsc"),
+            "import items\n\nfn parseNum(s: str) -> int:\n  int.parse(s)!\n\nfn main():\n  n = parseNum(\"42\") catch 0\n  print(items.both(n) > 0)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("app/items/item.lsc"),
+            "pub struct Opt:\n  step: int = 1\n\npub fn both[clock, log](n: int, step: int = 1) -> int:\n  log.error(\"x\")\n  await clock.sleepMs(0)\n  clock.monoMs().add(n, saturate).add(step, saturate)\n",
+        )
+        .unwrap();
+        let mut command = Command::new(lsc_test_compiler::path());
+        command
+            .current_dir(&dir)
+            .args(["fix", "--errors-only", "--root-only", "app/"])
+            .env("LSC_DIAGNOSTICS_LOG", "off")
+            .env("LSC_CHECK_CACHE", "off")
+            .env("LSC_FIX_TIMINGS", "on");
+        match mode {
+            Some(v) => command.env("LSC_LINK_PATCH", v),
+            None => command.env_remove("LSC_LINK_PATCH"),
+        };
+        let out = command.output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(out.status.success(), "{mode:?}:\n{said}");
+        let main = std::fs::read_to_string(dir.join("app/main.lsc")).unwrap();
+        (main, said)
+    };
+    let (on_main, on_said) = run_mode("reread-patch-on", None);
+    let (verify_main, verify_said) = run_mode("reread-patch-verify", Some("verify"));
+    let (off_main, off_said) = run_mode("reread-patch-off", Some("off"));
+    assert_eq!(on_main, off_main);
+    assert_eq!(verify_main, off_main);
+    assert!(on_main.contains("fn parseNum(s: str) -> int | ParseError:"), "{on_main}");
+    assert!(on_main.contains("fn main[clock, log]():"), "{on_main}");
+    let on_rereads: Vec<&str> =
+        on_said.lines().filter(|l| l.starts_with("lsc fix: timing: reread: ")).collect();
+    let verify_rereads: Vec<&str> =
+        verify_said.lines().filter(|l| l.starts_with("lsc fix: timing: reread: ")).collect();
+    let off_rereads: Vec<&str> =
+        off_said.lines().filter(|l| l.starts_with("lsc fix: timing: reread: ")).collect();
+    assert!(on_rereads.len() >= 3, "{on_said}");
+    assert!(
+        on_rereads.iter().all(|l| l.contains(" (patched), ")),
+        "expected every root reread to patch:\n{on_said}"
+    );
+    assert!(
+        verify_rereads.iter().all(|l| l.contains(" (patched), ")),
+        "expected verify mode to patch and match full link:\n{verify_said}"
+    );
+    assert!(
+        off_rereads.iter().all(|l| l.contains(" (full), ")),
+        "expected LSC_LINK_PATCH=off to run full links:\n{off_said}"
+    );
+}
+
+/// When a root edit changes the root module's line count (`needless-catch`
+/// drops a line, moving later modules' `first_line`), `fxReread` cleanly falls
+/// back to a full link and matches `LSC_LINK_PATCH=off` byte-for-byte.
+#[test]
+fn lsc_fix_reread_falls_back_cleanly_when_root_line_count_shifts() {
+    let run_mode = |name: &str, mode: &str| -> (String, String) {
+        let dir = workspace(name);
+        std::fs::create_dir_all(dir.join("app/items")).unwrap();
+        std::fs::write(
+            dir.join("app/main.lsc"),
+            "import items\nimport lsc/json\n\nstruct R:\n  x: int\n\nfn main():\n  s = json.encode<R>(\n    R(x: items.one())\n  ) catch\n  \"\"\n  print(s)\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("app/items/item.lsc"), "pub fn one(n: int = 1) -> int:\n  n\n").unwrap();
+        let out = Command::new(lsc_test_compiler::path())
+            .current_dir(&dir)
+            .args(["fix", "app/"])
+            .env("LSC_DIAGNOSTICS_LOG", "off")
+            .env("LSC_CHECK_CACHE", "off")
+            .env("LSC_FIX_TIMINGS", "on")
+            .env("LSC_LINK_PATCH", mode)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(out.status.success(), "{mode}:\n{said}");
+        let main = std::fs::read_to_string(dir.join("app/main.lsc")).unwrap();
+        (main, said)
+    };
+    let (verify_main, verify_said) = run_mode("reread-shift-verify", "verify");
+    let (off_main, _) = run_mode("reread-shift-off", "off");
+    assert_eq!(verify_main, off_main);
+    let rereads: Vec<&str> =
+        verify_said.lines().filter(|l| l.starts_with("lsc fix: timing: reread: ")).collect();
+    assert!(!rereads.is_empty(), "{verify_said}");
+    assert!(
+        rereads.iter().any(|l| l.contains(" (full: unit 1's place changed), ")),
+        "expected line-shift fallback:\n{verify_said}"
+    );
 }

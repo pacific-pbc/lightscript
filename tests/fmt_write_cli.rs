@@ -221,3 +221,55 @@ fn write_formats_one_file_of_a_package_with_imports() {
     assert_eq!(read(&dir.join("geometry/package.lsc")), manifest);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A plain `"..."` containing `${` (such as literal shell parameter expansion)
+/// is a compile error, not a safe formatter rewrite: `lsc fmt`, `lsc fmt
+/// --check`, and `lsc fmt --write` must refuse it and leave the file bytes
+/// untouched rather than turning it into an `f'...'` or altering bytes inside
+/// `${...}`.
+#[test]
+fn write_refuses_plain_string_dollar_brace_without_rewriting_to_f_string() {
+    let source = "fn main():\n  a = \"case \\\"${ORIGIN#https://}\\\" in x\"\n  b = \"x ${ORIGIN#https://} y\"\n  c = \"x ${T}op y\"\n  print(a + b + c)\n";
+    let file = SourceFile::new("plain-dollar-brace", source);
+    for mode in ["", "--check", "--write"] {
+        let output = file.format(mode);
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "mode `{mode}` should refuse");
+        assert!(err.contains("a plain `\"...\"` does not interpolate"), "mode `{mode}`: {err}");
+        assert!(!err.contains("lsc fmt --write"), "mode `{mode}`: {err}");
+        assert_eq!(std::fs::read(&file.path).unwrap(), source.as_bytes(), "mode `{mode}`");
+        assert_eq!(std::fs::read_dir(&file.directory).unwrap().count(), 1, "mode `{mode}`");
+    }
+
+    let escaped = "fn main():\n  a = \"case \\\"\\${ORIGIN#https://}\\\" in x\"\n  b = \"x \\${ORIGIN#https://} y\"\n  c = \"x \\${T}op y\"\n  print(a + b + c)\n";
+    let file = SourceFile::new("escaped-dollar-brace", escaped);
+    let output = file.format("--write");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(std::fs::read(&file.path).unwrap(), escaped.as_bytes());
+    assert!(file.format("--check").status.success());
+}
+
+/// Real `f'...'` strings containing comments (`#`, `//`, `###`, `'''`, `#!`)
+/// inside `${...}` must be refused rather than having `lsc fmt --write`
+/// rewrite `${a#b}` to `${a  #b}` while the syntax-tree check discards the
+/// comment.
+#[test]
+fn write_refuses_comments_inside_f_string_interpolations() {
+    for (name, source) in [
+        ("hash-comment", "fn main():\n  a = \"x\"\n  print(f'${a#b}')\n"),
+        ("slash-comment", "fn main():\n  x = 10\n  print(f'${x // 2}')\n"),
+        ("block-comment-after-code", "fn main():\n  a = \"x\"\n  print(f'${a ### b ###}')\n"),
+        ("docstring-comment", "fn main():\n  print(f'${'''doc'''}')\n"),
+        ("shebang-comment", "fn main():\n  a = \"x\"\n  print(f'${a#!b}')\n"),
+    ] {
+        let file = SourceFile::new(name, source);
+        for mode in ["", "--check", "--write"] {
+            let output = file.format(mode);
+            let err = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{name} mode `{mode}` should refuse");
+            assert!(err.contains("comments are not allowed inside `${...}`"), "{name} mode `{mode}`: {err}");
+            assert_eq!(std::fs::read(&file.path).unwrap(), source.as_bytes(), "{name} mode `{mode}`");
+            assert_eq!(std::fs::read_dir(&file.directory).unwrap().count(), 1, "{name} mode `{mode}`");
+        }
+    }
+}

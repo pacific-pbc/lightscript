@@ -3,6 +3,8 @@
 //! No routed IPv6 address or network-interface configuration is needed.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/patched_runtime.rs"]
 mod patched_runtime;
 #[path = "support/lsc.rs"]
@@ -160,9 +162,7 @@ fn native_sockaddr_formatting_is_canonical_and_scope_is_link_local_only() {
 /// interface metadata. Real CI interfaces need not have a link-local address.
 #[test]
 fn node_scopes_are_numeric_link_local_only_and_never_invented() {
-    let available = Command::new("node").arg("--version").output().is_ok();
-    assert!(available || std::env::var_os("CI").is_none(), "CI needs Node");
-    if !available {
+    if !ci::node_available() {
         return;
     }
     let source = include_str!("../compiler/lsc/carried/jsgen-runtime-net.js");

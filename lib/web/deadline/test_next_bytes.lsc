@@ -1,0 +1,272 @@
+// What `Connection.next` writes, byte for byte, and what `ended` says, for
+// the requests it reads: two pipelined on one kept-alive connection, a
+// `100 Continue`, a declared length and a chunked body past the limit, a
+// head with no Host, a connection that closes inside its head or inside
+// its body, one that closes before a request, and two that wait for
+// `100 Continue` but get none (an empty body; a declared length past the
+// limit). Most cases run with no
+// deadline and no gate (the plain read); the pipelined pair runs again
+// with a deadline and a gate that lets every head on. It uses no name of
+// the two-phase read (`nextHead`, `readBody`, `answerHead`), so it
+// passes on the code before `next` was built on them and after: that
+// pins `next`'s bytes across the change.
+//
+// lsc test lib/web/deadline/test_next_bytes.lsc
+// targets: native
+
+import http
+import web
+
+error struct PinFailure:
+  message: str
+
+fn pinCheck(ok: bool, what: str) -> null | PinFailure:
+  if ok: null else: PinFailure(message: what)
+
+// Lets every head on, as no gate would.
+struct PassGate impl web.HeadGate:
+  fn check(self, head: http.RequestHead) -> web.HeadAnswer | web.HeadAdmit | null:
+    null
+
+struct Pair:
+  server: Stream
+  client: Stream
+
+fn loopbackPair[net, listen]() waits -> Pair | IoError:
+  listener <= listen.tcp(Port(0))
+  l = listener!
+  connected <= net.connect("127.0.0.1", l.port(), timeout_ms: 5000)
+  if connected is IoError:
+    now l.close()
+    return connected
+  accepted <= l.accept(timeout_ms: 5000)
+  now l.close()
+  if accepted is IoError:
+    now connected.close()
+    return accepted
+  Pair(server: accepted, client: connected)
+
+fn readToEnd(s: Stream, first: Bytes) waits -> Bytes:
+  mut answer = first
+  while true:
+    got <= s.read(max: 65536, timeout_ms: 5000)
+    if got is Bytes: now answer.append(got) else: return answer
+  answer
+
+// Writes `sent`, shuts its write side when `shut`, and reads to the end.
+fn plainClient(s: Stream, sent: Bytes, shut: bool) waits -> Bytes:
+  let link = s
+  if sent.length() > 0: _ <= link.write(sent, timeout_ms: 5000)
+  if shut: _ = now link.closeWrite()
+  await readToEnd(link, Bytes())
+
+// Sends `head`; after a `100 Continue` sends `body`; reads to the end.
+fn continueClient(s: Stream, head: Bytes, body: Bytes) waits -> Bytes:
+  _ <= s.write(head, timeout_ms: 5000)
+  first <= s.read(max: 65536, timeout_ms: 5000)
+  if first is Bytes:
+    if first.textLossy() == "HTTP/1.1 100 Continue\r\n\r\n": _ <= s.write(body, timeout_ms: 5000)
+    return await readToEnd(s, first)
+  Bytes()
+
+// How many requests `next` gave, its `ended` after the last, and the
+// bytes the client read.
+struct Pinned:
+  served: int
+  ended: str
+  bytes: Bytes
+
+// Answers each request `next` gives with 200 `got <body>`, until it gives
+// null.
+fn serveAll[clock](mut conn: web.Connection) waits -> Pinned:
+  let served = 0
+  while true:
+    got <= now conn.next()
+    if got is web.Request:
+      now served = served + 1
+      _ <= now conn.send(got, web.textReply(200, "got " + got.body.textLossy()))
+    else:
+      return Pinned(served: served, ended: conn.ended, bytes: Bytes())
+  Pinned(served: served, ended: conn.ended, bytes: Bytes())
+
+// One case, on a connection with a 16-byte body limit and a 1 s per-read
+// timeout: `timed` gives it the default 10 s request deadline and a gate
+// that lets every head on, else neither. `kind` "continue" sends `sent`,
+// then `body` after a `100 Continue`; "shut" sends `sent` and shuts its
+// write side; "plain" sends `sent`.
+fn pinCase[net, listen, clock, task](
+  timed: bool
+  kind: str
+  sent: str
+  body: str
+) waits -> Pinned | IoError:
+  pair <= loopbackPair()!
+  limits = http.RequestLimits(...http.requestLimits(), body_bytes: 16, read_timeout_ms: 1000)
+  mut conn = if timed:
+    web.connectionWith(pair.server, limits, head_gate: PassGate() as web.HeadGate)
+  else:
+    web.connectionWith(pair.server, limits, request_timeout_ms: null)
+  client = if kind == "continue":
+    task continueClient(pair.client, sent.bytes(), body.bytes())
+  else:
+    task plainClient(pair.client, sent.bytes(), kind == "shut")
+  served <= serveAll(mut conn)
+  now conn.close()
+  answer <= client
+  now pair.client.close()
+  Pinned(...served, bytes: answer)
+
+fn escaped(b: Bytes) -> str:
+  b.textLossy().replace("\r", "\\r").replace("\n", "\\n").replace("\"", "\\\"")
+
+// lsc/web's problem answer to a refused request, as its bytes go out.
+fn problemBytes(status: int, title: str, detail: str, code: str, extra: str) -> str:
+  json = f'{"type":"about:blank","title":"${title}","status":${status},"detail":"${detail}","code":"${code}"${extra}}'
+  f'HTTP/1.1 ${status} ${title}\r\nConnection: close\r\nContent-Type: application/problem+json\r\nContent-Length: ${json.bytes().length()}\r\n\r\n${json}'
+
+fn tooLarge() -> str:
+  problemBytes(
+    413
+    "Content Too Large"
+    "the body is longer than 16 bytes"
+    "content_too_large"
+    ",\"limit\":16"
+  )
+
+fn badRequest(detail: str) -> str:
+  problemBytes(400, "Bad Request", detail, "malformed_request", "")
+
+fn ok(body: str, close: bool) -> str:
+  shut = if close: "Connection: close\r\n" else: ""
+  f'HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n${shut}Content-Length: ${body.bytes().length()}\r\n\r\n${body}'
+
+fn pinned(got: Pinned, served: int, ended: str, bytes: str, what: str) -> null | PinFailure:
+  pinCheck(got.served == served, f'${what}: served ${got.served}, not ${served}')!
+  pinCheck(got.ended == ended, f'${what}: ended "${got.ended}", not "${ended}"')!
+  pinCheck(got.bytes.textLossy() == bytes, f'${what}: the client read "${escaped(got.bytes)}"')!
+  null
+
+fn main[net, listen, clock, task]() waits -> null | IoError | PinFailure:
+  pair_sent = "GET /a HTTP/1.1\r\nHost: a\r\n\r\nPOST /b HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+  waits = "Expect: 100-continue\r\nConnection: close\r\n"
+  plain_pair = task pinCase(false, "plain", pair_sent, "")
+  timed_pair = task pinCase(true, "plain", pair_sent, "")
+  continued = task pinCase(
+    false
+    "continue"
+    "POST /ok HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n" + waits + "\r\n"
+    "hello"
+  )
+  declared = task pinCase(
+    false
+    "plain"
+    "POST /big HTTP/1.1\r\nHost: a\r\nContent-Length: 40\r\nConnection: close\r\n\r\n"
+    ""
+  )
+  chunked = task pinCase(
+    false
+    "plain",
+    (
+      "POST /c HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n14\r\n"
+      + "x".repeat(20)
+      + "\r\n0\r\n\r\n"
+    )
+    ""
+  )
+  hostless = task pinCase(false, "plain", "GET / HTTP/1.1\r\n\r\n", "")
+  cut_head = task pinCase(false, "shut", "GET / HTTP/1.1\r\nHo", "")
+  cut_body = task pinCase(
+    false
+    "shut"
+    "POST /b HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabc"
+    ""
+  )
+  empty = task pinCase(false, "shut", "", "")
+  empty_continue = task pinCase(
+    false
+    "plain"
+    "POST /e HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n" + waits + "\r\n"
+    ""
+  )
+  big_continue = task pinCase(
+    false
+    "plain"
+    "POST /big HTTP/1.1\r\nHost: a\r\nContent-Length: 40\r\n" + waits + "\r\n"
+    ""
+  )
+
+  a <= plain_pair
+  b <= timed_pair
+  c <= continued
+  d <= declared
+  e <= chunked
+  f <= hostless
+  g <= cut_head
+  h <= cut_body
+  i <= empty
+  j <= empty_continue
+  k <= big_continue
+
+  two = ok("got ", false) + ok("got hello", true)
+  // (1) Two pipelined requests, read with no deadline and no gate: the
+  // second starts in the bytes read with the first.
+  pinned(a!, 2, "", two, "the pipelined pair")!
+  // (2) The same with the request deadline and a gate that lets them on.
+  pinned(b!, 2, "", two, "the pipelined pair with a deadline and a gate")!
+  // (3) `100 Continue`, then the reply.
+  pinned(c!, 1, "", "HTTP/1.1 100 Continue\r\n\r\n" + ok("got hello", true), "the continued body")!
+  // (4) A declared length past the limit: the 413 problem from the head.
+  pinned(
+    d!
+    0
+    "refused: 413 the body is longer than 16 bytes"
+    tooLarge()
+    "the declared length past the limit"
+  )!
+  // (5) A chunked body past the limit: the same 413 at its chunk-size line.
+  pinned(
+    e!
+    0
+    "refused: 413 the body is longer than 16 bytes"
+    tooLarge()
+    "the chunked body past the limit"
+  )!
+  // (6) A malformed head: the 400 problem.
+  pinned(
+    f!
+    0
+    "refused: 400 an HTTP/1.1 request needs a Host header"
+    badRequest("an HTTP/1.1 request needs a Host header")
+    "the head with no Host"
+  )!
+  // (7) Closed inside the head.
+  pinned(
+    g!
+    0
+    "refused: 400 the connection closed before the request head ended"
+    badRequest("the connection closed before the request head ended")
+    "the head cut short"
+  )!
+  // (8) Closed inside the body.
+  pinned(
+    h!
+    0
+    "refused: 400 the connection closed after 3 of 10 body bytes"
+    badRequest("the connection closed after 3 of 10 body bytes")
+    "the body cut short"
+  )!
+  // (9) Closed before a request: nothing written, and `ended` empty.
+  pinned(i!, 0, "", "", "the empty connection")!
+  // (10) A client that waits for `100 Continue` with an empty body: no
+  // `100 Continue`, only the reply.
+  pinned(j!, 1, "", ok("got ", true), "the empty body that expects 100 Continue")!
+  // (11) A client that waits for `100 Continue` with a declared length past
+  // the limit: the 413 problem, with no `100 Continue` before it.
+  pinned(
+    k!
+    0
+    "refused: 413 the body is longer than 16 bytes"
+    tooLarge()
+    "the declared length past the limit that expects 100 Continue"
+  )!
+  null

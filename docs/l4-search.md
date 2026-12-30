@@ -29,7 +29,7 @@ literal's occurrences, it took 761 to 2,408 ms (Nov 5 2026). See
    `search.search(...)`; `import search.{search}` drops the repeated word.
 3. Globs.
    1. `search.glob(pattern) -> Glob | GlobError`. `GlobError` has
-      `at: int` (the byte offset in the pattern) and `message: String`.
+      `at: int` (the byte offset in the pattern) and `message: str`.
    2. `g.matches(path) -> bool`: the glob matches the whole path.
    3. One `glob` call serves any number of `matches` calls.
 4. The walk.
@@ -37,7 +37,7 @@ literal's occurrences, it took 761 to 2,408 ms (Nov 5 2026). See
    2. `search.walkOptions() -> WalkOptions` gives the defaults; change a
       field on a `mut` copy: `mut o = search.walkOptions()`, then
       `now o.hidden = true`.
-   3. `SearchError` has `path: String` and `message: String`.
+   3. `SearchError` has `path: str` and `message: str`.
 5. The search.
    1. `search.search[fs.read, task](root, pattern, options) -> List<Hit> | IoError | SearchError`.
    2. `search.searchOptions() -> SearchOptions` gives the defaults.
@@ -82,7 +82,7 @@ literal's occurrences, it took 761 to 2,408 ms (Nov 5 2026). See
 2. An `Entry`:
    1. `path`: the root, `/`, and the relative path;
    2. `relative`: the path below the root, with `/` between components;
-   3. `kind`: `file`, `dir`, `link`, `loop`, `socket` or `other`. `link` is
+   3. `kind`: `file`, `dir`, `link`, `loop`, `socket`, `pipe` or `other`. `link` is
       a link that was not followed, or a broken one. `loop` is a followed
       link that leads back to a directory above it; it is listed and not
       entered;
@@ -214,7 +214,7 @@ literal's occurrences, it took 761 to 2,408 ms (Nov 5 2026). See
    with `i`, or under `ignore_case`. A fixed pattern is its own literal.
 4. The test reads it back as `matcher(pattern, options).literal`.
 5. Inside a file, the search jumps from one occurrence of the literal to
-   the next with `String.indexOf(literal, from:)`, and runs the regex
+   the next with `str.indexOf(literal, from:)`, and runs the regex
    only for a match that starts on that occurrence's line, with L2's
    `findStartingIn(text, lineStart, lineEnd)`. A match that started on an
    earlier line would run onto this one, and matches never span lines;
@@ -406,7 +406,7 @@ made the glob-kind table a struct list.
 2. Fixed in S1-02: `fs.readText` gives an `IoError` of kind
    `"invalidData"` for a file that is not UTF-8, and `fs.readTextLossy` replaces each bad sequence with
    U+FFFD, on both targets. Before, native `fs.readText` copied the bytes,
-   so a `String` could hold bytes that were not UTF-8, and `caf\xe9 needle`
+   so a `str` could hold bytes that were not UTF-8, and `caf\xe9 needle`
    gave no hit for `needle`, because `\xe9` read as the lead of a
    three-byte sequence and swallowed ` n`. Still wanted:
    `fs.readBytes(path)` on node, so that columns can be the file's, as
@@ -428,14 +428,14 @@ made the glob-kind table a struct list.
    them from `fs.list` and `fs.info`, so they save the code and not the
    `lstat` per entry. Still wanted: a listing from `d_type` alone. It is
    part of the no-match floor in "Measurements".
-6. Fixed since: `String.indexOf(needle, from:)`. The search jumps between
+6. Fixed since: `str.indexOf(needle, from:)`. The search jumps between
    the literal's occurrences and finds each line's end with it.
 7. Fixed since: `fs.symlink` and `fs.makeFifo`. The `.gitignore` link
    cases build their own tree with them; the shared tree is still built
    by the Rust harness.
 8. `lsc fmt` wraps an `if` with no `else` in parentheses when it is the
    whole body of an outer `if` that has an `else`. The walk tests the
-   `List<String>` case first to avoid it.
+   `List<str>` case first to avoid it.
 9. Code on a task's stack can run several times slower depending on where
    a call falls. The same `Matcher.lines` ran up to 4 times slower inside
    the function that ran in each task than when called from a small

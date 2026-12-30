@@ -7,6 +7,9 @@
 //! `gzip`'s read by it; and a script that imports the embedded `lsc/gzip`
 //! with no manifest, the friction log's item 7 as it was found. The help
 //! for compression names from other languages is in tests/help/gzip-*.lsc.
+
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
@@ -14,6 +17,7 @@ mod lsc_test_compiler;
 #[path = "support/kind_of.rs"]
 mod kind_of;
 
+use ci::node_available;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -40,13 +44,6 @@ fn succeeded(output: Output) -> Vec<u8> {
 
 fn available(program: &str) -> bool {
     Command::new(program).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok()
-}
-
-fn node_available() -> bool {
-    let found = available("node");
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -111,7 +108,7 @@ fn built(directory: &Path, program: &str) -> Built {
         ));
         node = vec![poisoned(&script), script];
     } else {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
     }
     Built { directory: directory.to_path_buf(), native, node }
 }

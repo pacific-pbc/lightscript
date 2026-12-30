@@ -74,8 +74,9 @@ for `T | ...`; the unit test
 `generic_instance_symbols_keep_the_ranges_a_union_needs` in
 src/codegen.rs for `List<T> | ...`). lsc2 tells apart the instances
 whose arguments differ in nested ranges, as in `T | ...` with
-`T = Box<int in 0..5>`, but not yet by an argument's own range, as in
-`wrap(3)` against `wrap(n)` for `List<T> | List<int>`.
+`T = Box<int in 0..5>`, and by an argument's own range, as in
+`wrap(3)` against `wrap(n)` for `List<T> | List<int>`
+(tests/programs/generic-instance-ranges.lsc, `count`).
 
 Not loud: ☑️ the old build was wrong at run time, not at compile time,
 and the program that compiled before compiles unchanged now, so there

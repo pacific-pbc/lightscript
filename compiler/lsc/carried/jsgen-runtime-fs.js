@@ -187,8 +187,9 @@ const $fsBigStats = $ObjectFreeze({ __proto__: null, bigint: true });
 const $fsAsBuffer = $ObjectFreeze({ __proto__: null, encoding: "buffer" });
 
 // A stat result, as the runtime reads it: a null-prototype record of the
-// six fields it uses, each taken only as an own data property of node's
-// stats object. Node sets each field by assignment (`this.mode = mode`),
+// fields it uses, each taken only as an own data property of node's
+// stats object (`blocks`, which node may leave out, through
+// `$statOptional`). Node sets each field by assignment (`this.mode = mode`),
 // so a setter on `Object.prototype` can take the write and a getter there
 // can answer the read: a symbolic link would then pass for a file, and
 // `chmod` by name would follow it out of an `fs.under` narrowing. A field
@@ -220,7 +221,18 @@ function $statOf(st) {
     mtimeNs: $statField(st, "mtimeNs"),
     atimeNs: $statField(st, "atimeNs"),
     ctimeNs: $statField(st, "ctimeNs"),
+    blocks: $statOptional(st, "blocks"),
   };
+}
+
+// A field node may leave out, as `blocks`: its own `bigint`
+// value, read as `$statField` reads one, or `undefined` where it is not an
+// own data property holding a `bigint` (`$fsAllocated` then gives null).
+// A getter or a setter on `Object.prototype` can't answer it.
+function $statOptional(st, name) {
+  const d = st === null || typeof st !== "object" ? undefined : $getOwnPropertyDescriptor(st, name);
+  if (d === undefined || !$hasOwn(d, "value") || typeof d.value !== "bigint") return undefined;
+  return d.value;
 }
 
 // The callback of an asynchronous stat, given the record or the refusal.
@@ -478,56 +490,12 @@ function $fsKindText(code) {
 
 // Native's `failNumbered`: "I/O failed:
 // invalid argument (EINVAL)", words first, the form and words of
-// `$ioKindTexts` (jsgen-runtime.js), so a code that table has a row for
-// gets that row's kind; a code with no words reads "I/O failed: errno <n>", its number
-// from node's own table, as native's does.
-const $errnoWords = {
-  __proto__: null,
-  ESRCH: "no such process",
-  EINTR: "interrupted system call",
-  EIO: "input/output error",
-  ENXIO: "no such device or address",
-  E2BIG: "argument list too long",
-  ENOEXEC: "exec format error",
-  EBADF: "bad file descriptor",
-  ECHILD: "no child processes",
-  EAGAIN: "resource temporarily unavailable",
-  EDEADLK: "resource deadlock avoided",
-  ENOMEM: "cannot allocate memory",
-  EFAULT: "bad address",
-  ENOTBLK: "block device required",
-  EBUSY: "device or resource busy",
-  EXDEV: "invalid cross-device link",
-  ENODEV: "no such device",
-  EINVAL: "invalid argument",
-  ENFILE: "too many open files in system",
-  EMFILE: "too many open files",
-  ENOTTY: "inappropriate ioctl for device",
-  ETXTBSY: "text file busy",
-  EFBIG: "file too large",
-  ENOSPC: "no space left on device",
-  ESPIPE: "illegal seek",
-  EROFS: "read-only file system",
-  EMLINK: "too many links",
-  EPIPE: "broken pipe",
-  EDOM: "numerical argument out of domain",
-  ERANGE: "numerical result out of range",
-  ENAMETOOLONG: "file name too long",
-  ENOLCK: "no locks available",
-  ENOSYS: "function not implemented",
-  ENOTEMPTY: "directory not empty",
-  ELOOP: "too many levels of symbolic links",
-  EOVERFLOW: "value too large for defined data type",
-  ENOTSUP: "operation not supported",
-  EOPNOTSUPP: "operation not supported on socket",
-  ESTALE: "stale file handle",
-  EDQUOT: "disk quota exceeded",
-  ECANCELED: "operation canceled",
-  ETIMEDOUT: "connection timed out",
-  ECONNRESET: "connection reset by peer",
-  ECONNREFUSED: "connection refused",
-  EADDRINUSE: "address already in use",
-};
+// `$ioKindTexts` (`js.lsc`, `jsIoErrorTables`), so a code that table has a
+// row for gets that row's kind; a code with no words reads "I/O failed:
+// errno <n>", its number from node's own table, as native's does.
+// `$errnoWords` is emitted right after this file from
+// compiler/lsc/io_kinds.lsc (`ioErrnoWords`, via `js.lsc`'s
+// `jsErrnoWordsTable`) so native and JS share one authoritative source.
 function $fsNamedFailure(code) {
   if (code.length > 6 && $cut(code, 0, 6) === "ERRNO_") return $errnoNumberText(-$cut(code, 6, code.length));
   // `$noErrno` and `$eilseq`'s "UTF8" are no errnos: with no words and no
@@ -1775,7 +1743,7 @@ function $signed64(v) {
 function $fileInfo(st) {
   const type = st.mode & 0o170000n;
   const kind =
-    type === 0o100000n ? "file" : type === 0o040000n ? "dir" : type === 0o120000n ? "link" : type === 0o140000n ? "socket" : "other";
+    type === 0o100000n ? "file" : type === 0o040000n ? "dir" : type === 0o120000n ? "link" : type === 0o140000n ? "socket" : type === 0o010000n ? "pipe" : "other";
   const o = new $Struct("FileInfo");
   o.kind = kind;
   o.mode = st.mode & 0o7777n;
@@ -1801,7 +1769,25 @@ function $fileInfo(st) {
   o.gid = st.gid;
   o.links = st.nlink;
   o.changedNs = $fsClampNs(st.ctimeNs);
+  // st_blocks times 512, or null (native's `allocatedOf`).
+  o.allocatedBytes = $fsAllocated(st.blocks);
   return $ObjectFreeze(o);
+}
+
+// `FileInfo.allocatedBytes` from node's `blocks`, st_blocks: times 512
+// where it is a whole number of 0 or more, as a bigint from a
+// `{ bigint: true }` stat or a `number`, as native's `allocatedOf`; null
+// where node gives none (undefined), one that is not
+// finite or whole, a negative one, or one whose bytes would pass an
+// int's range (above 2**54 - 1 blocks).
+function $fsAllocated(blocks) {
+  let b = blocks;
+  if (typeof b === "number") {
+    if (!(b >= 0 && b <= 9007199254740991 && $MathTrunc(b) === b)) return null;
+    b = $BigInt(b);
+  }
+  if (typeof b !== "bigint" || b < 0n || b > 18014398509481983n) return null;
+  return b * 512n;
 }
 
 // `n / d` rounded down, for a positive `d`.
@@ -2621,12 +2607,13 @@ function* $fsListChecked(op, c, path, step, act) {
 // under a narrowing they are synchronous inside the walk that entered the
 // directory, as its `readdir` is, and the call ends a turn later
 // (`$fsListChecked`). The result is native's bytes: for each name its
-// UTF-8 length (8 bytes), the bytes, then fourteen words, all
+// UTF-8 length (8 bytes), the bytes, then fifteen words, all
 // little-endian: 0 for an info, 1 for a name not found, 2 for another
 // error (fs_listing.lsc then asks `fs.info` for it); the kind
 // (`$fsKindCodes`); then the info's mode, mine, size, modified, device,
-// inode, rootOwned, modifiedNs, uid, gid, links and changedNs.
-const $fsKindCodes = { __proto__: null, file: 0n, dir: 1n, link: 2n, socket: 3n, other: 4n };
+// inode, rootOwned, modifiedNs, uid, gid, links, changedNs and
+// allocatedBytes (-1 for null).
+const $fsKindCodes = { __proto__: null, file: 0n, dir: 1n, link: 2n, socket: 3n, other: 4n, pipe: 5n };
 
 // A word, little-endian. A value from 0 to 2**53 is written as a `number`,
 // with no `bigint` arithmetic; any other as its 64-bit pattern.
@@ -2762,7 +2749,7 @@ function $fsStatsBytes(sorted, infos) {
   for (let i = 0; i < n; i++) {
     const bytes = $teEncode($utf8Lossy(sorted[i], $byteLength(sorted[i])));
     $listSet(names, i, bytes);
-    total += 120 + $byteLength(bytes);
+    total += 128 + $byteLength(bytes);
   }
   if (total > $bytesMax) $bytesTooLong();
   const buf = $bytesBuffer(total, total);
@@ -2774,7 +2761,7 @@ function $fsStatsBytes(sorted, infos) {
     $fsPutWord(u8, at, len);
     for (let j = 0; j < len; j++) u8[at + 8 + j] = bytes[j];
     const words = at + 8 + len;
-    for (let j = 0; j < 112; j++) u8[words + j] = 0;
+    for (let j = 0; j < 120; j++) u8[words + j] = 0;
     const info = infos[i];
     if ($isIoError(info)) {
       $fsPutWord(u8, words, $stampKindOf(info) === "NotFoundError" ? 1n : 2n);
@@ -2785,8 +2772,9 @@ function $fsStatsBytes(sorted, infos) {
       for (let j = 0; j < 5; j++) $fsPutWord(u8, words + 8 + 8 * j, fields[j]);
       for (let j = 0; j < 4; j++) $fsPutWord(u8, words + 48 + 8 * j, rest[j]);
       for (let j = 0; j < 4; j++) $fsPutWord(u8, words + 80 + 8 * j, identity[j]);
+      $fsPutWord(u8, words + 112, info.allocatedBytes === null ? -1n : info.allocatedBytes);
     }
-    at = words + 112;
+    at = words + 120;
   }
   return $bytesMake(buf, total);
 }

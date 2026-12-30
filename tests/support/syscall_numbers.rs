@@ -77,6 +77,14 @@ pub const fn renameat2() -> u32 {
     pick(276, 316)
 }
 
+pub const fn fchmod() -> u32 {
+    pick(52, 91)
+}
+
+pub const fn fchmodat2() -> u32 {
+    452
+}
+
 pub const fn read() -> u32 {
     pick(63, 0)
 }

@@ -15,7 +15,8 @@
 // 4. No cycle, and rules 8 and 9, over the call graph the check found
 //    (`computedReach`): the calls written in each function and the
 //    closures written there, and the calls no call expression shows
-//    (`implicitCalls`).
+//    (`implicitCalls`), read from each function's `ComputedSummary`,
+//    made once from its callees' own.
 // 5. A range bound or a default: the linker (modules.lsc, `computedBound`).
 // 6. `[irq]` code and a `gpu fn` read none (irq.lsc, gpu.lsc).
 // 7. No change: the linker (modules.lsc, `computedChanged`).
@@ -66,21 +67,10 @@ fn defaultSignatures(program: Program, body_waits: Map<str, bool>) -> null | Dia
     if body_waits.get(f.text) ?: false: return diagnostic(f.line, f.col, defaultWaits())
   null
 
-// The wait rule for a default whose wait only a method call shows, as
-// `computedResolvedWaits`.
-fn defaultResolvedWaits(
-  program: Program
-  body_waits: Map<str, bool>
-  calls: List<CallSite>
-  mut once: WaitsOnce
-) -> null | Diagnostic:
-  defaults = defaultFunctionIds(program)
-  if defaults.length() == 0: return null
-  waiting = waitsOnce(mut once, body_waits, calls)
-  for fid in defaults:
-    f = program.nodes.get(fid) ?: continue
-    if waiting.get(f.text) ?: false: return diagnostic(f.line, f.col, defaultWaits())
-  null
+// The wait rule for a default over the complete effect closure, including
+// implicit dispatch, as `computedResolvedWaits`.
+fn defaultResolvedWaits(typer: Typer, env: Env, waiting: Map<str, bool>) -> null | Diagnostic:
+  nonWaitingFunctionsCheck(typer, env, waiting, defaultFunctionIds(typer.program), defaultWaits())
 
 // The error for a default that can fail, from the checker's error for
 // the hidden function `name`'s body, whose type holds an error the
@@ -149,72 +139,709 @@ fn computedSignatures(
     if body_waits.get(f.text) ?: false: return diagnostic(f.line, f.col, computedWaits())
   null
 
-// Rule 2 for a value whose wait only a method call shows (step 2 of the
-// wait scan, `resolvedWaits`), before `decideWaits` would name a reader's
-// call.
-fn computedResolvedWaits(
-  program: Program
-  body_waits: Map<str, bool>
-  calls: List<CallSite>
-  mut once: WaitsOnce
+// Rule 2 over the complete effect closure (`nonWaitingResolvedWaits`),
+// before `decideWaits` would name a reader's call. Synthetic value
+// functions cannot declare waits, so they need this closure in every mode.
+fn computedResolvedWaits(typer: Typer, env: Env, waiting: Map<str, bool>) -> null | Diagnostic:
+  nonWaitingFunctionsCheck(typer, env, waiting, computedFunctionIds(typer.program), computedWaits())
+
+// A closure catches implicit dispatch, but not a direct await with no waiting
+// callee (such as Channel.send). Use the same body scan as service fields in
+// every mode, including when declared-only mode omitted the legacy wait scan.
+fn nonWaitingFunctionsCheck(
+  typer: Typer
+  env: Env
+  waiting: Map<str, bool>
+  functions: List<int>
+  message: str
 ) -> null | Diagnostic:
-  constants = computedFunctionIds(program)
-  if constants.length() == 0: return null
-  waiting = waitsOnce(mut once, body_waits, calls)
-  for fid in constants:
+  if functions.length() == 0: return null
+  // The effect maps use node ids from the rewritten typed AST, not CheckStart.
+  program = typer.program
+  splits_mem = splitsMemory(program)
+  mut task_memo = Map<int, bool>()
+  for fid in functions:
     f = program.nodes.get(fid) ?: continue
-    if waiting.get(f.text) ?: false: return diagnostic(f.line, f.col, computedWaits())
+    if waiting.get(f.text) ?: false: return diagnostic(f.line, f.col, message)
+    (_, _, reason) = nonWaitingBodyReason(typer, env, waiting, fid, splits_mem, mut task_memo)
+    if reason != "": return diagnostic(f.line, f.col, message)
   null
 
 // Rules 4, 8 and 9 over the call graph `edges`, with the method each
-// method call resolved to, `methods` (`Typer.resolved_methods`).
+// method call resolved to, `methods` (`Typer.resolved_methods`), by
+// `mode` (`LSC_COMPUTED_SUMMARY`, lsc_switches.lsc's
+// `computedSummaryMode`): "on", the default, from each function's
+// `ComputedSummary`, made once from its callees' own
+// (`computedReadSummaries`, `computedFormSummaries`); "off", the kill
+// switch, by a walk of the call graph from each constant
+// (`computedWalkReads`, `computedWalkReaches`), as before; and "verify"
+// both, refusing where they find anything different. The two find the
+// same reads in the same order and the same nearest form, so the same
+// error.
 fn computedReach(
   program: Program
   methods: Map<int, str>
   edges: List<CallSite>
+  mode: str = "on"
 ) -> null | Diagnostic:
+  // For tests alone: the mode a route passed, read back as this refusal
+  // (start_tasks.lsc's "probe" likewise).
+  if mode == "probe":
+    return aside("computed summaries: mode probe")
   constants = computedFunctionIds(program)
   if constants.length() == 0: return null
-  mut callees = Map<str, List<str>>()
-  for site in edges:
-    mut listed = callees.get(site.caller) ?: []
-    if not listed.contains(site.call.name):
-      now listed.push(site.call.name)
-      now callees[site.caller] = listed
+  callees = computedCallees(edges)
+  mut nodes: List<Node> = []
+  mut names: List<str> = []
+  for fid in constants:
+    f = program.nodes.get(fid) ?: continue
+    now nodes.push(f)
+    now names.push(f.text)
+  // For tests alone: "verify" with the summaries' reads, reached
+  // functions or nearest form changed before the comparison, so that each
+  // comparison is seen to refuse (start_tasks.lsc's `tamper` likewise).
+  tamper = if mode.startsWith("verify-"): mode.slice(7, mode.length()) ?: "" else: ""
+  walk = mode == "off" or mode == "verify" or tamper != ""
+  summed = mode != "off"
   // Rule 4: the constants each value reads, through any functions but
   // another constant's.
-  mut reads = Map<str, List<str>>()
-  for fid in constants:
-    f = program.nodes.get(fid) ?: continue
-    mut read: List<str> = []
-    for callee in callees.get(f.text) ?: []:
-      for name in computedReached(callees, callee, true):
-        if computedConstOf(name) is str and not read.contains(name): now read.push(name)
-    now reads[f.text] = read
-  for fid in constants:
-    f = program.nodes.get(fid) ?: continue
+  let sccs: List<List<str>> = []
+  let summaries = Map<str, ComputedSummary>()
+  let reads = Map<str, List<str>>()
+  if summed:
+    now sccs = computedSccs(names, callees)
+    now summaries = computedReadSummaries(sccs, callees)
+    now reads = computedSummaryReads(names, callees, summaries)
+    if tamper == "reads": now reads = computedTamperedReads(reads, names.get(0) ?: "")
+  if walk:
+    walked = computedWalkReads(names, callees)
+    if summed:
+      if differs := computedReadsDiffer(nodes, reads, walked): return differs
+    now reads = walked
+  for f in nodes:
     chain = computedCycle(f.text, reads)
     if chain.length() > 0: return diagnostic(f.line, f.col, computedCycleMessage(chain))
   // Rules 8 and 9: the first refused form, nearest the value first. Only
   // the functions a constant reaches are read, so only theirs are walked
   // (`computedWanted`): walking every function's body was about 235 ms
   // of a large program's check (Nov 26), for facts no constant read.
-  // Each constant's reach is walked once, for the wanted names and for
-  // the facts read after.
-  // Each kept beside its constant's node, so a constant reads its own.
-  mut reaches: List<(Node, List<str>)> = []
-  mut lists: List<List<str>> = []
-  for fid in constants:
-    f = program.nodes.get(fid) ?: continue
-    reached = computedReached(callees, f.text, false)
-    now reaches.push((f, reached))
-    now lists.push(reached)
-  facts = computedFacts(program, methods, computedWanted(lists))
-  for (f, reached) in reaches:
+  let wanted = Map<str, bool>()
+  let reaches: List<List<str>> = []
+  if walk:
+    now reaches = computedWalkReaches(names, callees)
+    now wanted = computedWanted(reaches)
+  if summed:
+    reached = computedTamperedWanted(computedSccWanted(sccs), tamper == "wanted")
+    if walk:
+      if differs := computedWantedDiffer(nodes, reached, wanted): return differs
+    now wanted = reached
+  facts = computedFacts(program, methods, wanted)
+  let nearest: List<str> = []
+  if summed:
+    now summaries = computedFormSummaries(sccs, callees, facts, summaries)
+    now nearest = computedSummaryNearest(names, summaries)
+    if tamper == "nearest":
+      now nearest = ["tampered"].concat(nearest.slice(1, nearest.length()) ?: [])
+  if walk:
+    walked = computedWalkNearest(reaches, facts)
+    if summed:
+      if differs := computedNearestDiffer(nodes, nearest, walked): return differs
+    now nearest = walked
+  for i, f in nodes.enumerate():
+    name = nearest.get(i) ?: ""
+    if name == "": continue
+    form = facts.get(name) ?: continue
+    shown = computedConstOf(name) ?: name
+    return diagnostic(f.line, f.col, computedFactMessage(form, shown))
+  null
+
+// For tests alone (`computedReach`'s "verify-reads"): `reads` with a
+// made-up read added to `first`'s.
+fn computedTamperedReads(reads: Map<str, List<str>>, first: str) -> Map<str, List<str>>:
+  mut out = reads
+  mut changed = out.get(first) ?: []
+  now out[first] = []
+  now changed.push("tampered")
+  now out[first] = changed
+  out
+
+// For tests alone (`computedReach`'s "verify-wanted"): `wanted`, with a
+// made-up function added where `tamper` holds.
+fn computedTamperedWanted(wanted: Map<str, bool>, tamper: bool) -> Map<str, bool>:
+  if not tamper: return wanted
+  mut out = wanted
+  now out["tampered"] = true
+  out
+
+// Each function's calls in `edges`, by its name, in order, a callee once
+// for each call: a call's index here is its place in a way's order
+// (`ComputedSummary`).
+fn computedCallees(edges: List<CallSite>) -> Map<str, List<str>>:
+  mut callees = Map<str, List<str>>()
+  let ei = 0
+  while ei < edges.length():
+    caller = edges[ei].caller
+    callee = edges[ei].call.name
+    mut listed = callees.get(caller) ?: []
+    now callees[caller] = []
+    now listed.push(callee)
+    now callees[caller] = listed
+    now ei = ei.add(1, saturate)
+  callees
+
+// Rule 4 by the walk (`LSC_COMPUTED_SUMMARY=off`): the constants each of
+// the constants' hidden functions `names` reads, by its name, through any
+// functions but another constant's, in the order its calls' walks
+// (`computedReached`) meet them.
+fn computedWalkReads(names: List<str>, callees: Map<str, List<str>>) -> Map<str, List<str>>:
+  mut reads = Map<str, List<str>>()
+  for from in names:
+    mut read: List<str> = []
+    mut seen_read = Map<str, bool>()
+    mut seen_callee = Map<str, bool>()
+    for callee in callees.get(from) ?: []:
+      if seen_callee.has(callee): continue
+      now seen_callee[callee] = true
+      for name in computedReached(callees, callee, true):
+        if computedConstOf(name) is str and not seen_read.has(name):
+          now seen_read[name] = true
+          now read.push(name)
+    now reads[from] = read
+  reads
+
+// Rules 8 and 9's walks (`LSC_COMPUTED_SUMMARY=off`): beside each of
+// `names`, every function it reaches, itself first, nearest first.
+fn computedWalkReaches(names: List<str>, callees: Map<str, List<str>>) -> List<List<str>>:
+  mut out: List<List<str>> = []
+  for from in names:
+    now out.push(computedReached(callees, from, false))
+  out
+
+// Beside each walk of `reaches`, the first function in it that `facts`
+// holds a form for, "" for none.
+fn computedWalkNearest(reaches: List<List<str>>, facts: Map<str, str>) -> List<str>:
+  mut out: List<str> = []
+  for reached in reaches:
+    let found = ""
     for name in reached:
-      form = facts.get(name) ?: continue
-      shown = computedConstOf(name) ?: name
-      return diagnostic(f.line, f.col, computedFactMessage(form, shown))
+      if facts.has(name):
+        now found = name
+        break
+    now out.push(found)
+  out
+
+// One function's part in rules 4, 8 and 9, made from its callees' own, so
+// that no walk from each constant crosses the whole program. Each is what
+// the walk from this function (`computedReached`) would meet first: the
+// nearest, and of two as near, the one whose way leaves by the earlier
+// call (its index in `computedCallees`), then by the earlier call after
+// that, and so on. So a function's is the best of its calls' own, each one
+// call further, and within a cycle of calls each is settled nearest first
+// (`computedSccReads`, `computedSccForms`).
+struct ComputedSummary:
+  // Rule 4: the constants' hidden functions the walk meets through no
+  // other constant's, in the order it meets them; a constant's own alone
+  // for a constant's hidden function, as its walk stops there.
+  reads: List<str>
+  // Beside each of `reads`, how many calls away it is.
+  read_dists: List<int>
+  // Each of `reads`, by name: its place in `reads`.
+  read_at: Map<str, int>
+  // Rules 8 and 9: the nearest function, through any function, that
+  // writes a refused form (`computedFacts`), "" for none; how many calls
+  // away it is; and the index of the first call on the way, -1 where it is
+  // this function.
+  form_in: str = ""
+  form_dist: int = 0
+  form_first: int = -1
+
+// The strongly connected components of the call graph `callees` that the
+// constants' hidden functions `names` reach, each after every component it
+// calls into (Tarjan's order), so a component's callees outside it are
+// summed before it.
+fn computedSccs(names: List<str>, callees: Map<str, List<str>>) -> List<List<str>>:
+  mut index = Map<str, int>()
+  mut low = Map<str, int>()
+  mut on_stack = Map<str, bool>()
+  mut stack: List<str> = []
+  mut out: List<List<str>> = []
+  let count = 0
+  for root in names:
+    if index.has(root): continue
+    // The walk's path: each function, and the index of its next call.
+    mut frames: List<str> = [root]
+    mut nexts: List<int> = [0]
+    now index[root] = count
+    now low[root] = count
+    now count = count.add(1, saturate)
+    now stack.push(root)
+    now on_stack[root] = true
+    while frames.length() > 0:
+      top = frames.length().sub(1, saturate)
+      here = frames.get(top) ?: break
+      at = nexts.get(top) ?: 0
+      if callee := (callees.get(here) ?: []).get(at):
+        if top < nexts.length(): now nexts[top] = at.add(1, saturate)
+        if not index.has(callee):
+          now index[callee] = count
+          now low[callee] = count
+          now count = count.add(1, saturate)
+          now stack.push(callee)
+          now on_stack[callee] = true
+          now frames.push(callee)
+          now nexts.push(0)
+        elif on_stack.get(callee) ?: false:
+          seen = index.get(callee) ?: 0
+          if seen < (low.get(here) ?: 0): now low[here] = seen
+        continue
+      // Every call of `here` is followed: it closes a component where its
+      // low is its own index.
+      now frames.pop()
+      now nexts.pop()
+      here_low = low.get(here) ?: 0
+      if parent := frames.last():
+        if here_low < (low.get(parent) ?: 0): now low[parent] = here_low
+      if here_low == (index.get(here) ?: 0):
+        mut scc: List<str> = []
+        while true:
+          member = now stack.pop() ?: break
+          now on_stack[member] = false
+          now scc.push(member)
+          if member == here: break
+        now out.push(scc)
+  out
+
+// Every function in the components `sccs`: those the constants reach.
+fn computedSccWanted(sccs: List<List<str>>) -> Map<str, bool>:
+  mut wanted = Map<str, bool>()
+  for scc in sccs:
+    for name in scc:
+      now wanted[name] = true
+  wanted
+
+// The calls into each function of the component `scc` from within it, by
+// the callee: each caller with the call's index.
+fn computedSccCallers(
+  scc: List<str>
+  callees: Map<str, List<str>>
+  in_scc: Map<str, bool>
+) -> Map<str, List<(str, int)>>:
+  mut out = Map<str, List<(str, int)>>()
+  for g in scc:
+    for i, c in (callees.get(g) ?: []).enumerate():
+      if not in_scc.has(c): continue
+      mut listed = out.get(c) ?: []
+      now out[c] = []
+      now listed.push((g, i))
+      now out[c] = listed
+  out
+
+// The key of the function `g` and a constant `v` it reads, in
+// `computedSccReads`' maps.
+fn computedPairKey(g: str, v: str) -> str:
+  g + "\n" + v
+
+// Rule 4's summaries (`ComputedSummary.reads`) of every function in the
+// components `sccs`, each after the components it calls into.
+fn computedReadSummaries(
+  sccs: List<List<str>>
+  callees: Map<str, List<str>>
+) -> Map<str, ComputedSummary>:
+  mut done = Map<str, ComputedSummary>()
+  for scc in sccs:
+    g = scc.get(0) ?: continue
+    if scc.length() == 1 and not (callees.get(g) ?: []).contains(g):
+      now done[g] = computedLoneReads(g, callees, done)
+      continue
+    computedSccReads(scc, callees, mut done)
+  done
+
+// Rule 4's summary of `g`, a component of its own that does not call
+// itself, from its callees' settled summaries in `done`: with no cycle to
+// settle, the walk from `g` meets, at each distance, its calls' reads one
+// call further, the earlier call's first and each in that callee's own
+// order, and a constant met again later is met already. So each distance's
+// reads are put in call order, then the distances one after another,
+// without the pairs, keys and sort `computedSccReads` needs for a cycle.
+fn computedLoneReads(
+  g: str
+  callees: Map<str, List<str>>
+  done: Map<str, ComputedSummary>
+) -> ComputedSummary:
+  if computedConstOf(g) is str:
+    mut at = Map<str, int>()
+    now at[g] = 0
+    return ComputedSummary(reads: [g], read_dists: [0], read_at: at)
+  mut by_dist = Map<int, List<str>>()
+  let most = 0
+  for c in callees.get(g) ?: []:
+    s = done.get(c) ?: continue
+    for k, v in s.reads.enumerate():
+      dist = (s.read_dists.get(k) ?: 0).add(1, saturate)
+      if dist > most: now most = dist
+      mut listed = by_dist.get(dist) ?: []
+      now by_dist[dist] = []
+      now listed.push(v)
+      now by_dist[dist] = listed
+  mut reads: List<str> = []
+  mut read_dists: List<int> = []
+  mut read_at = Map<str, int>()
+  let d = 1
+  while d <= most:
+    for v in by_dist.get(d) ?: []:
+      if read_at.has(v): continue
+      now read_at[v] = reads.length()
+      now reads.push(v)
+      now read_dists.push(d)
+    now d = d.add(1, saturate)
+  ComputedSummary(reads: reads, read_dists: read_dists, read_at: read_at)
+
+// Puts `g` reading `v` at `dist` calls by its call `first` where that is
+// nearer, or as near by an earlier call, than what `dists` and `firsts`
+// hold, and lists the pair in `buckets` at `dist`; whether it did.
+fn computedReadRelax(
+  mut dists: Map<str, int>
+  mut firsts: Map<str, int>
+  mut buckets: Map<int, List<(str, str)>>
+  g: str
+  v: str
+  dist: int
+  first: int
+) -> bool:
+  key = computedPairKey(g, v)
+  old = dists.get(key) ?: -1
+  if old >= 0:
+    if dist > old: return false
+    if dist == old and first >= (firsts.get(key) ?: -1): return false
+  now dists[key] = dist
+  now firsts[key] = first
+  mut listed = buckets.get(dist) ?: []
+  now buckets[dist] = []
+  now listed.push((g, v))
+  now buckets[dist] = listed
+  true
+
+// Rule 4's summaries of the component `scc` into `done`, which holds every
+// component it calls into. A constant's hidden function reads itself
+// alone; any other function reads, one call further, what each call's
+// callee reads, each by the call that reaches it nearest, the earliest of
+// those as near. A callee outside the component is settled; within it, the
+// pairs settle nearest first, so each is settled before it is passed on.
+fn computedSccReads(
+  scc: List<str>
+  callees: Map<str, List<str>>
+  mut done: Map<str, ComputedSummary>
+):
+  mut in_scc = Map<str, bool>()
+  for g in scc:
+    now in_scc[g] = true
+  callers = computedSccCallers(scc, callees, in_scc)
+  mut dists = Map<str, int>()
+  mut firsts = Map<str, int>()
+  mut buckets = Map<int, List<(str, str)>>()
+  let most = 0
+  for g in scc:
+    if computedConstOf(g) is str:
+      _ = computedReadRelax(mut dists, mut firsts, mut buckets, g, g, 0, -1)
+      continue
+    for i, c in (callees.get(g) ?: []).enumerate():
+      if in_scc.has(c): continue
+      s = done.get(c) ?: continue
+      for k, v in s.reads.enumerate():
+        dist = (s.read_dists.get(k) ?: 0).add(1, saturate)
+        _ = computedReadRelax(mut dists, mut firsts, mut buckets, g, v, dist, i)
+        if dist > most: now most = dist
+  mut settled = Map<str, bool>()
+  mut met = Map<str, List<str>>()
+  let d = 0
+  while d <= most:
+    for (g, v) in buckets.get(d) ?: []:
+      key = computedPairKey(g, v)
+      if settled.has(key) or (dists.get(key) ?: -1) != d: continue
+      now settled[key] = true
+      mut listed = met.get(g) ?: []
+      now met[g] = []
+      now listed.push(v)
+      now met[g] = listed
+      next = d.add(1, saturate)
+      for (p, j) in callers.get(g) ?: []:
+        // A constant's walk stops at it: it passes on no callee's reads.
+        if computedConstOf(p) is str:
+          continue
+        _ = computedReadRelax(mut dists, mut firsts, mut buckets, p, v, next, j)
+        if next > most: now most = next
+    now d = d.add(1, saturate)
+  mut made = Map<str, ComputedSummary>()
+  for g in scc:
+    order = computedSortReads(g, met.get(g) ?: [], callees, in_scc, dists, firsts, done)
+    mut read_dists: List<int> = []
+    mut read_at = Map<str, int>()
+    for k, v in order.enumerate():
+      now read_dists.push(dists.get(computedPairKey(g, v)) ?: 0)
+      now read_at[v] = k
+    now made[g] = ComputedSummary(reads: order, read_dists: read_dists, read_at: read_at)
+  for g, s in made:
+    now done[g] = s
+
+// Whether the walk from `g` meets the constant `a` before `b`: the nearer
+// first, then the one whose way leaves by the earlier call, and where both
+// leave by the same call, as that callee's walk meets them, from its
+// settled summary in `done` once it is outside the component.
+fn computedReadBefore(
+  g: str
+  a: str
+  b: str
+  callees: Map<str, List<str>>
+  in_scc: Map<str, bool>
+  dists: Map<str, int>
+  firsts: Map<str, int>
+  done: Map<str, ComputedSummary>
+) -> bool:
+  let at = g
+  while true:
+    if not in_scc.has(at):
+      s = done.get(at) ?: return false
+      return (s.read_at.get(a) ?: 0) < (s.read_at.get(b) ?: 0)
+    ka = computedPairKey(at, a)
+    kb = computedPairKey(at, b)
+    da = dists.get(ka) ?: 0
+    db = dists.get(kb) ?: 0
+    if da != db: return da < db
+    fa = firsts.get(ka) ?: -1
+    fb = firsts.get(kb) ?: -1
+    if fa != fb: return fa < fb
+    if fa < 0: return false
+    now at = (callees.get(at) ?: []).get(fa) ?: return false
+  false
+
+// `items`, the constants `g` reads, in the order its walk meets them
+// (`computedReadBefore`), by a merge sort that keeps the order of two the
+// walk cannot tell apart.
+fn computedSortReads(
+  g: str
+  items: List<str>
+  callees: Map<str, List<str>>
+  in_scc: Map<str, bool>
+  dists: Map<str, int>
+  firsts: Map<str, int>
+  done: Map<str, ComputedSummary>
+) -> List<str>:
+  n = items.length()
+  let run = items
+  let width = 1
+  while width < n:
+    mut merged: List<str> = []
+    let lo = 0
+    while lo < n:
+      mid = if lo.add(width, saturate) < n: lo.add(width, saturate) else: n
+      span = width.add(width, saturate)
+      hi = if lo.add(span, saturate) < n: lo.add(span, saturate) else: n
+      let i = lo
+      let j = mid
+      while i < mid and j < hi:
+        a = run.get(i) ?: ""
+        b = run.get(j) ?: ""
+        if computedReadBefore(g, b, a, callees, in_scc, dists, firsts, done):
+          now merged.push(b)
+          now j = j.add(1, saturate)
+        else:
+          now merged.push(a)
+          now i = i.add(1, saturate)
+      while i < mid:
+        now merged.push(run.get(i) ?: "")
+        now i = i.add(1, saturate)
+      while j < hi:
+        now merged.push(run.get(j) ?: "")
+        now j = j.add(1, saturate)
+      now lo = hi
+    now run = merged
+    now width = width.add(width, saturate)
+  run
+
+// Rule 4 from the summaries: the constants each of the constants' hidden
+// functions `names` reads, by its name, in the order its calls' walks meet
+// them, as `computedWalkReads` gives them.
+fn computedSummaryReads(
+  names: List<str>
+  callees: Map<str, List<str>>
+  summaries: Map<str, ComputedSummary>
+) -> Map<str, List<str>>:
+  mut reads = Map<str, List<str>>()
+  for from in names:
+    mut read: List<str> = []
+    mut seen_read = Map<str, bool>()
+    mut seen_callee = Map<str, bool>()
+    for callee in callees.get(from) ?: []:
+      if seen_callee.has(callee): continue
+      now seen_callee[callee] = true
+      s = summaries.get(callee) ?: continue
+      for name in s.reads:
+        if not seen_read.has(name):
+          now seen_read[name] = true
+          now read.push(name)
+    now reads[from] = read
+  reads
+
+// Puts `g`'s nearest form in `held` at `dist` calls by its call `first`
+// where that is nearer, or as near by an earlier call, than what `dists`
+// and `firsts` hold, and lists `g` in `buckets` at `dist`; whether it did.
+fn computedFormRelax(
+  mut dists: Map<str, int>
+  mut firsts: Map<str, int>
+  mut helds: Map<str, str>
+  mut buckets: Map<int, List<str>>
+  g: str
+  held: str
+  dist: int
+  first: int
+) -> bool:
+  old = dists.get(g) ?: -1
+  if old >= 0:
+    if dist > old: return false
+    if dist == old and first >= (firsts.get(g) ?: -1): return false
+  now dists[g] = dist
+  now firsts[g] = first
+  now helds[g] = held
+  mut listed = buckets.get(dist) ?: []
+  now buckets[dist] = []
+  now listed.push(g)
+  now buckets[dist] = listed
+  true
+
+// Rules 8 and 9's part of `summaries` (`ComputedSummary.form_in`), for
+// every function in the components `sccs`, each after the components it
+// calls into, from the first form each function writes, `facts`.
+fn computedFormSummaries(
+  sccs: List<List<str>>
+  callees: Map<str, List<str>>
+  facts: Map<str, str>
+  summaries: Map<str, ComputedSummary>
+) -> Map<str, ComputedSummary>:
+  mut done = summaries
+  for scc in sccs:
+    computedSccForms(scc, callees, facts, mut done)
+  done
+
+// Rules 8 and 9's part of the summaries of the component `scc`, into
+// `done`, which holds every component it calls into: a function that
+// writes a form holds its own; any other the nearest its calls' callees
+// hold, one call further, by the earliest call of those as near, settled
+// nearest first within the component, as `computedSccReads`.
+fn computedSccForms(
+  scc: List<str>
+  callees: Map<str, List<str>>
+  facts: Map<str, str>
+  mut done: Map<str, ComputedSummary>
+):
+  mut in_scc = Map<str, bool>()
+  for g in scc:
+    now in_scc[g] = true
+  callers = computedSccCallers(scc, callees, in_scc)
+  mut dists = Map<str, int>()
+  mut firsts = Map<str, int>()
+  mut helds = Map<str, str>()
+  mut buckets = Map<int, List<str>>()
+  let most = 0
+  for g in scc:
+    if facts.has(g):
+      _ = computedFormRelax(mut dists, mut firsts, mut helds, mut buckets, g, g, 0, -1)
+      continue
+    for i, c in (callees.get(g) ?: []).enumerate():
+      if in_scc.has(c): continue
+      s = done.get(c) ?: continue
+      if s.form_in == "": continue
+      dist = s.form_dist.add(1, saturate)
+      _ = computedFormRelax(mut dists, mut firsts, mut helds, mut buckets, g, s.form_in, dist, i)
+      if dist > most: now most = dist
+  mut settled = Map<str, bool>()
+  let d = 0
+  while d <= most:
+    for g in buckets.get(d) ?: []:
+      if settled.has(g) or (dists.get(g) ?: -1) != d: continue
+      now settled[g] = true
+      held = helds.get(g) ?: ""
+      next = d.add(1, saturate)
+      for (p, j) in callers.get(g) ?: []:
+        _ = computedFormRelax(mut dists, mut firsts, mut helds, mut buckets, p, held, next, j)
+        if next > most: now most = next
+    now d = d.add(1, saturate)
+  for g in scc:
+    held = helds.get(g) ?: continue
+    s = done.get(g) ?: continue
+    now done[g] = ComputedSummary(
+      ...s
+      form_in: held
+      form_dist: dists.get(g) ?: 0
+      form_first: firsts.get(g) ?: -1
+    )
+
+// Beside each of the constants' hidden functions `names`, the nearest
+// function its value reaches that writes a refused form, from the
+// summaries, as `computedWalkNearest` gives it; "" for none.
+fn computedSummaryNearest(names: List<str>, summaries: Map<str, ComputedSummary>) -> List<str>:
+  mut out: List<str> = []
+  for from in names:
+    s = summaries.get(from)
+    now out.push(if found := s: found.form_in else: "")
+  out
+
+// `LSC_COMPUTED_SUMMARY=verify`'s error, at the constant `f`, where the
+// summaries and the walk find something different (`what`).
+fn computedVerifyFailed(f: Node, what: str) -> Diagnostic:
+  diagnostic(
+    f.line
+    f.col
+    f'LSC_COMPUTED_SUMMARY=verify: the call summaries and the walk differ: ${what}; `LSC_COMPUTED_SUMMARY=off` checks by the walk alone'
+  )
+
+// Where rule 4's reads by the summaries (`summed`) and by the walk
+// (`walked`) differ for a constant of `nodes`, the error for the first.
+fn computedReadsDiffer(
+  nodes: List<Node>
+  summed: Map<str, List<str>>
+  walked: Map<str, List<str>>
+) -> null | Diagnostic:
+  for f in nodes:
+    a = joinTexts(summed.get(f.text) ?: [], ", ")
+    b = joinTexts(walked.get(f.text) ?: [], ", ")
+    if a != b:
+      return computedVerifyFailed(
+        f
+        f'`${f.text}` reads [${a}] by the summaries and [${b}] by the walk'
+      )
+  null
+
+// Where the functions the constants reach differ, by the components
+// (`summed`) and by the walk (`walked`), the error at the first constant
+// of `nodes`.
+fn computedWantedDiffer(
+  nodes: List<Node>
+  summed: Map<str, bool>
+  walked: Map<str, bool>
+) -> null | Diagnostic:
+  f = nodes.get(0) ?: return null
+  for name, _ in summed:
+    if not walked.has(name): return computedVerifyFailed(f, f'only the summaries reach `${name}`')
+  for name, _ in walked:
+    if not summed.has(name): return computedVerifyFailed(f, f'only the walk reaches `${name}`')
+  null
+
+// Where the nearest form's function by the summaries (`summed`) and by the
+// walk (`walked`) differ for a constant of `nodes`, the error for the
+// first.
+fn computedNearestDiffer(
+  nodes: List<Node>
+  summed: List<str>
+  walked: List<str>
+) -> null | Diagnostic:
+  for i, f in nodes.enumerate():
+    a = summed.get(i) ?: ""
+    b = walked.get(i) ?: ""
+    if a != b:
+      return computedVerifyFailed(
+        f
+        f'`${f.text}` meets its nearest form in `${a}` by the summaries and in `${b}` by the walk'
+      )
   null
 
 // Each function `from` reaches by `callees`, itself first, nearest first;
@@ -291,25 +918,29 @@ fn computedForm(method: str) -> str:
 // Only the functions `wanted` names are walked; the others' facts are
 // left out, as no reader asks for them.
 fn computedFacts(program: Program, methods: Map<int, str>, wanted: Map<str, bool>) -> Map<str, str>:
+  nodes = program.nodes
   mut fids = program.functions
   for sid in program.services:
-    for kid in (program.nodes.get(sid) ?: noNode()).kids:
-      if (program.nodes.get(kid) ?: noNode()).kind == "fn": now fids.push(kid)
+    if sid < 0 or sid >= nodes.length(): continue
+    for kid in nodes[sid].kids:
+      if kid >= 0 and kid < nodes.length() and nodes[kid].kind == "fn": now fids.push(kid)
   mut found = Map<str, str>()
   for fid in fids:
-    f = program.nodes.get(fid) ?: continue
-    if not wanted.has(f.text): continue
+    if fid < 0 or fid >= nodes.length(): continue
+    fname = nodes[fid].text
+    if not wanted.has(fname): continue
+    f = nodes[fid]
     mut order: List<int> = []
     preorder(program, f.kids.get(f.kids.length().sub(1, saturate)) ?: -1, mut order)
     for id in order:
-      n = program.nodes.get(id) ?: continue
+      n = nodes.get(id) ?: continue
       let form = ""
       if n.kind == "call" and n.text == "print":
         now form = "print"
       elif n.kind == "method" or n.kind == "optional-method-call":
         now form = computedForm(methods.get(id) ?: "")
       if form != "":
-        now found[f.text] = form
+        now found[fname] = form
         break
   found
 

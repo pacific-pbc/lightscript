@@ -10,7 +10,7 @@ package replaces that loop.
 1. The package: `lib/which/package.lsc`, name `lsc/which`, version
    `0.2.0`, capability `fs.read`. Code imports it as `which`, with
    `Dep(name: "which", path: ..., grant: [fs.read])`.
-2. `which.which(name: String, path: String) -> String | null` waits for
+2. `which.which(name: str, path: str) -> str | null` waits for
    I/O, as `fs.info` does: `found <= which.which("jq", path)`.
    1. `path` is a PATH-style string: entries separated by `:`. The caller
       passes it, so the caller decides which environment it means:

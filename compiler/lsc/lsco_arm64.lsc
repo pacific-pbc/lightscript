@@ -1,0 +1,298 @@
+// The `.lsco` object of arm64 Linux and arm64 macOS code: what the code
+// generator writes for each part of a program it encodes in parts, and
+// lsc's linker (lsc_link.lsc, `lscLinkArm64` for an ELF, `lscLinkArm64Macos`
+// for a Mach-O) links into one executable, as x86_64's objects are
+// (lsco_x86_64.lsc, whose magic, version, numbers and readers these
+// share). Every native arm64 Linux and arm64 macOS build goes through it:
+// one object for the program's start (`lscoOfArmStart`: the preamble's
+// code, the data and the thread-local image, and on macOS the libraries
+// the program loads and the symbols it imports), then one for each part
+// (`lscoOfArmPart`, a `codegen.Arm64Part`), in the program's order. The
+// arch text says which: `arm64-linux` or `arm64-macos`; a part's object is
+// the same for both but that text, and each link refuses an object for the
+// other, so the objects of one link are all for one.
+//
+// Symbols are numbers, as x86_64's are: a *global* is one of the labels
+// every part shares (`codegen.Arm64Start`'s: the functions' entries, the
+// ops' labels, the data's, the preamble's routines'), by its number; a
+// *local* is a label a part made for itself, by its number less the first
+// such one.
+//
+// A relocation is one of the five fixups the code generator's labels make
+// (compiler/arm64/labels.lsc, `Fixup`), on the instruction word at
+// `field`, a multiple of 4, filled for its symbol's address as
+// `arm64.link` fills it (`arm64.filledWord`): `branch26` (B, BL), `cond19`
+// (B.cond, CBZ, CBNZ), `page21` (ADRP, which counts in pages from its own,
+// so its word depends on where the text loads), `lo12` (ADD's immediate)
+// and `adr21` (ADR). A fixup made inside an `asm` block carries the
+// block's name, which `arm64.relax` gives in its refusal of a B from the
+// block it cannot rewrite through x16: an object holds each name once, and
+// a relocation the name's place in that list. Thread-locals need no
+// relocation: their offsets from the thread pointer are final when the
+// code is encoded, and the code reaches the thread pointer's block through
+// the global the linker defines.
+//
+// No addend, pin or padding: every instruction is one word with its
+// target's own address, and the code generator joins its parts end to end
+// (`codegen.arm64Joined`), so each object's text follows the one before.
+// That join relaxes the whole code once (`arm64.relax`): a branch whose
+// label is beyond its reach gets more words. The linker asks each
+// relocation the same (`arm64.beyondReach`); where none is, the join's
+// relaxation changes nothing, and each object's text is patched on its
+// own; where one is, the linker joins the objects' code and labels and
+// relaxes and links them as the code generator does (lsc_link.lsc).
+//
+// The file, every number an unsigned LEB128 in its one shortest form, at
+// most 2^31 - 1, unless it says otherwise:
+//
+//   "LSCO", u32 little-endian version 1, the arch "arm64-linux" or
+//     "arm64-macos" as a text
+//   globals
+//   root: 0, or 1 for the start object, which then holds:
+//     funcs (globals 0 to funcs - 1 are the functions' entries)
+//     the data, as bytes, less its thread-local block
+//     tls: 0, or 1 and the thread-local image, as bytes, and the global
+//       the linker defines as the main thread's pointer into its block
+//     on "arm64-macos" only (`codegen.Arm64Start`'s `libraries` and
+//       `imports`, compiler/macho's `Import`):
+//       libraries: a count, then each one's path, as a text: the libraries
+//         past libSystem the program loads, ordinals 2 on
+//       imports: a count, then each one's name, as a text, its library's
+//         ordinal (1 for libSystem, up to the count of libraries plus 1)
+//         and its word's offset in the data, on 8 bytes and inside the
+//         data before its thread-local block
+//   the text, as bytes
+//   defs: a count, then each one's id, as its distance past the one
+//     before less 1 (ids ascend), its section (1 text, 2 data) and its
+//     offset there
+//   asm blocks: a count, then each one's name, as a text
+//   locals: a count, then each one's offset in the text plus 1, or 0 for
+//     one the part did not place
+//   relocations: a count, then each one's field, as its distance in words
+//     past the word after the one before (fields ascend, a word apart at
+//     least), its kind (0 `branch26`, 1 `cond19`, 2 `page21`, 3 `lo12`,
+//     4 `adr21`) plus 5 times its asm block's place in the list plus 1 (0
+//     outside a block), and its symbol: 2n for local n, 2n + 1 for global
+//     n
+//
+// where bytes are a length, then that many bytes, and a text the bytes of
+// its UTF-8. The linker fails closed as it does on x86_64's objects. An
+// "arm64-linux" object is as it was before "arm64-macos" came; only the
+// macOS start object holds the libraries and imports.
+
+import arm64
+import codegen
+import macho
+
+const lsco_arm64_arch = "arm64-linux"
+
+const lsco_arm64_macos_arch = "arm64-macos"
+
+// The arch text of an arm64 object, for macOS if `macos`, else for Linux.
+fn lscoArmArch(macos: bool) -> str:
+  if macos: lsco_arm64_macos_arch else: lsco_arm64_arch
+
+// A relocation's kind and asm block in one number: `kind` plus 5 times
+// the block's place in the object's list plus 1, or 0 outside a block.
+fn lscoArmKinds() -> int:
+  5
+
+// The names of the `asm` blocks `labels`' fixups were made in, each once,
+// in the order they first come, and each one's place in that list.
+struct LscoAsmNames:
+  names: List<str>
+  index: Map<str, int>
+
+fn lscoAsmNamesOf(labels: arm64.Labels) -> LscoAsmNames:
+  mut names: List<str> = []
+  mut index = Map<str, int>()
+  for fixup in labels.fixups:
+    if fixup.asm != "" and not index.has(fixup.asm):
+      now index[fixup.asm] = names.length()
+      now names.push(fixup.asm)
+  LscoAsmNames(names: names, index: index)
+
+// The asm blocks' names, the locals (labels `globals` on, `locals` of
+// them) and the relocations of an object whose text's labels are
+// `labels`. Fixups are made as their words are emitted, so their fields
+// ascend, each on a word; one that does not is the code generator's bug,
+// refused here.
+fn lscoPushArmTail(
+  mut out: Bytes
+  labels: arm64.Labels
+  globals: int
+  locals: int
+) -> null | LscoError:
+  asm = lscoAsmNamesOf(labels)
+  lscoPush(mut out, asm.names.length())
+  for name in asm.names:
+    lscoPushBytes(mut out, name.bytes())
+  lscoPush(mut out, locals)
+  let n = 0
+  while n < locals:
+    at = labels.offset(arm64.Label(id: globals.add(n, saturate))) ?: -1
+    lscoPush(mut out, at.add(1, saturate))
+    now n = n.add(1, saturate)
+  fixups = labels.fixups
+  lscoPush(mut out, fixups.length())
+  let next = 0
+  for fixup in fixups:
+    if fixup.field < next:
+      return LscoError(
+        message: f'the fixup at ${fixup.field} comes before the word after the one before it, ${next}'
+      )
+    if fixup.field % 4 != 0:
+      return LscoError(message: f'the fixup at ${fixup.field} is not on a word')
+    let block = 0
+    if fixup.asm != "": now block = (asm.index.get(fixup.asm) ?: 0).add(1, saturate)
+    id = fixup.label.id
+    ref = if id < globals:
+      id.mul(2, saturate).add(1, saturate)
+    else:
+      id.sub(globals, saturate).mul(2, saturate)
+    lscoPush(mut out, fixup.field.sub(next, saturate) / 4)
+    lscoPush(mut out, fixup.kind.add(block.mul(lscoArmKinds(), saturate), saturate))
+    lscoPush(mut out, ref)
+    now next = fixup.field.add(4, saturate)
+  null
+
+// The start object of `start`, an arm64 Linux or arm64 macOS program's:
+// its preamble's code, which places and names only global labels; the
+// data, less the thread-local block, which the linker lays out again from
+// the image (`codegen.arm64TlsMainBlockInto`), checked here to be that
+// layout; on macOS, the libraries and imports (`lscoPushArmImports`); each
+// label the preamble placed and each the data holds, as a global
+// definition, but the thread pointer's, which the linker defines; and the
+// program's function count.
+fn lscoOfArmStart(start: codegen.Arm64Start) -> Bytes | LscoError:
+  if start.g.bare:
+    return LscoError(message: "lsc writes arm64 objects for arm64 Linux and arm64 macOS only")
+  macos = start.g.macos
+  if not macos and (start.imports.length() > 0 or start.libraries.length() > 0):
+    return LscoError(message: "an arm64 Linux start imports nothing")
+  labels = start.labels
+  globals = arm64.labelCount(labels)
+  mut out = Bytes.withCapacity(
+    start.code.length().add(
+      start.data.length()
+      saturate
+    ).add(labels.fixups.length().mul(4, saturate), saturate).add(256, saturate)
+  )
+  lscoHeaderOf(mut out, lscoArmArch(macos), globals)
+  lscoPushFlag(mut out, true)
+  lscoPush(mut out, start.g.entries.length())
+  let data = start.data
+  let image = Bytes()
+  let tcb = -1
+  if tls := start.tls:
+    pointer = (
+      start.g.tcb
+      ?: return LscoError(message: "the start has thread-local storage and no thread pointer")
+    )
+    now tcb = pointer.id
+    now data = (
+      start.data.slice(0, tls.offset)
+      ?: return LscoError(message: "the thread-local image lies outside the data")
+    )
+    now image = (
+      start.data.slice(tls.offset, tls.offset.add(tls.size, saturate))
+      ?: return LscoError(message: "the thread-local image lies outside the data")
+    )
+    // The linker lays the block out again from `data` and the image: it
+    // must come out as the start's own, the pointer where the start put it.
+    let pointer_at = -1
+    for label, offset in start.placements:
+      if label.id == tcb: now pointer_at = offset
+    mut again = data
+    block = codegen.arm64TlsMainBlockInto(mut again, image)
+    if (
+      again != start.data
+      or block.pointer != pointer_at
+      or block.tls.offset != tls.offset
+      or block.tls.size != tls.size
+      or block.tls.align != tls.align
+    ):
+      return LscoError(
+        message: "the start's thread-local block is not laid out as the linker lays it out"
+      )
+  lscoPushBytes(mut out, data)
+  if start.tls is null:
+    lscoPushFlag(mut out, false)
+  else:
+    lscoPushFlag(mut out, true)
+    lscoPushBytes(mut out, image)
+    lscoPush(mut out, tcb)
+  if macos: lscoPushArmImports(mut out, start.libraries, start.imports, data.length())!
+  lscoPushBytes(mut out, start.code)
+  mut defs: List<LscoDef> = []
+  let id = 0
+  while id < globals:
+    if at := labels.offset(arm64.Label(id: id)):
+      now defs.push(LscoDef(id: id, tag: lscoInText(), offset: at))
+    now id = id.add(1, saturate)
+  for label, offset in start.placements:
+    if label.id != tcb: now defs.push(LscoDef(id: label.id, tag: lscoInData(), offset: offset))
+  lscoPushDefs(mut out, defs)
+  // No locals: every label of the start's is global.
+  lscoPushArmTail(mut out, labels, globals, 0)!
+  out
+
+// A macOS start's `libraries` and `imports`, its data before the
+// thread-local block `data_size` bytes: each import's library one the file
+// loads (1, libSystem, to the count of `libraries` plus 1), and its word
+// on 8 bytes inside that data, as compiler/macho needs it
+// (`checkImports`), so what the code generator never makes is refused
+// here as the linker refuses it.
+fn lscoPushArmImports(
+  mut out: Bytes
+  libraries: List<str>
+  imports: List<macho.Import>
+  data_size: int
+) -> null | LscoError:
+  lscoPush(mut out, libraries.length())
+  for path in libraries:
+    lscoPushBytes(mut out, path.bytes())
+  most = libraries.length().add(1, saturate)
+  lscoPush(mut out, imports.length())
+  for one in imports:
+    if one.library < 1 or one.library > most:
+      return LscoError(
+        message: f'the import `${one.name}` names library ${one.library}, not 1 to ${most}'
+      )
+    if one.word < 0 or one.word % 8 != 0 or one.word.add(8, saturate) > data_size:
+      return LscoError(
+        message: f'the import `${one.name}`\'s word at ${one.word} is not on 8 bytes inside its ${data_size} bytes of data'
+      )
+    lscoPushBytes(mut out, one.name.bytes())
+    lscoPush(mut out, one.library)
+    lscoPush(mut out, one.word)
+  null
+
+// The object of `part`, for arm64 macOS if `macos`, else for arm64 Linux,
+// encoded from a start whose labels number `globals`: its code; each
+// global label it placed (a function's entry, an op's label), as a
+// definition in its text; each label it made for itself, as a local; and
+// its fixups, as relocations.
+fn lscoOfArmPart(part: codegen.Arm64Part, globals: int, macos: bool) -> Bytes | LscoError:
+  labels = part.labels
+  if labels.from != globals:
+    return LscoError(
+      message: f'the part\'s own labels start at ${labels.from}, not after the ${globals} it shares'
+    )
+  locals = arm64.labelCount(labels).sub(globals, saturate)
+  mut out = Bytes.withCapacity(
+    part.code.length().add(
+      labels.fixups.length().mul(4, saturate)
+      saturate
+    ).add(locals.mul(3, saturate), saturate).add(64, saturate)
+  )
+  lscoHeaderOf(mut out, lscoArmArch(macos), globals)
+  lscoPushFlag(mut out, false)
+  lscoPushBytes(mut out, part.code)
+  mut defs: List<LscoDef> = []
+  now defs.reserve(labels.below.length())
+  for id, offset in labels.below:
+    now defs.push(LscoDef(id: id, tag: lscoInText(), offset: offset))
+  lscoPushDefs(mut out, defs)
+  lscoPushArmTail(mut out, labels, globals, locals)!
+  out

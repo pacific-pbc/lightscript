@@ -1,10 +1,76 @@
 # LightScript
 
-LightScript is a compiled programming language with Python-like indented blocks, built around security and predictability. The compiler proves that integer arithmetic cannot overflow and every list index is in bounds, so arithmetic and indexing cannot fail at run time, while each function declares the capabilities it uses and every wait, error, and mutation shows at the call site. `lsc` compiles LightScript directly to native x86_64 and arm64 code with no LLVM, clang, or C toolchain, and to JavaScript for Node and the browser.
+LightScript is a compiled language for code that is easy to read and hard to misread. It combines Python-like indented blocks with static types, capability security, and compile-time proofs for integer arithmetic and list indexing. Its self-hosted compiler emits native x86_64 and arm64 machine code directly—no LLVM, clang, or C toolchain—and JavaScript for Node and browsers.
 
-Save the program below as `main.lsc` and run `lsc run main.lsc`.
+## Why LightScript, why now?
 
-```lsc
+Python makes business logic approachable. Go makes the edit-build-run loop quick. Rust makes native speed and memory safety compatible. We want those properties together, with a different emphasis: **a reader should be able to see a function's authority and a line's effects without following the whole call graph.**
+
+That matters more when humans and coding agents produce, review, and run much more code. A parser should not gain access to the network because a dependency happens to have it. A small refactor should not hide a new suspension point or a discarded error. Reading a helper's signature should tell you whether it can touch files, environment variables, or other processes.
+
+LightScript makes that contract part of the language:
+
+- **Authority is explicit.** `fn parse(text: str)` has no I/O capabilities. `fn save[fs.write](...)` can write files; its caller must supply that authority and can narrow it to a directory.
+- **Effects are local.** `now` marks mutation, `await` marks suspension, and `!` propagates errors while `catch` handles them. Logging is an infallible statement, not an exception disguised as a print call.
+- **Safety is checked before running.** Ordinary integer arithmetic must be proven not to overflow; direct list indexing must be proven in bounds. When a proof is unavailable, choose an explicit arithmetic policy or an optional lookup rather than a runtime overflow panic or out-of-bounds crash.
+
+The aim is not fewer keystrokes at any cost. Rote code is cheap; understanding what it can do is not. Range annotations and explicit effects spend a little source text to make programs easier to audit and compilers less dependent on expensive inference and optimization.
+
+## Design principles
+
+1. **Readable business logic, explicit machinery.** Immutable bindings are the default. Rebinding and in-place mutation are separate choices, and both require `now` at each change. Errors are typed union values, not hidden control flow.
+2. **Least authority, all the way down.** Functions declare capabilities, callers pass them, and callees can receive less than their callers hold. There is no FFI or `unsafe` escape hatch for bypassing this model.
+3. **Prove it or name the alternative.** `int in 0..100` communicates an invariant the compiler can use. Unbounded addition chooses `saturate`, `wrap`, or `checked`; a lookup that might miss returns `T | null`.
+4. **Fast programs and fast feedback.** Native code and short builds are both design goals. The compiler and runtime are implemented in LightScript, giving us control of the whole path. This is not a claim that every program already builds faster than Go or runs faster than Rust; see the [build measurements](docs/compile-speed.md) and [runtime measurements](docs/runtime-speed.md).
+5. **A small core with useful batteries.** One formatter, UTF-8 strings, collections, structured concurrency, and standard-library packages for everyday work such as JSON, HTTP, and command-line parsing. Prefer ordinary names and methods to new syntax.
+6. **Change loudly, not silently.** The language is evolving. Breaking changes should fail with a useful migration message; `lsc fix` performs mechanical rewrites where it can. Compatibility is not a reason to preserve a bad design.
+
+## A taste of LightScript
+
+These are complete programs. Save any one as `main.lsc` and run `lsc run main.lsc`. Comments explain the parts that differ from familiar languages. The TypeScript highlighting is an approximation; these examples are LightScript, not TypeScript.
+
+### Put invariants in types
+
+A range type includes both endpoints. Here the compiler knows the multiplication fits in `int`; it needs no runtime overflow check.
+
+```ts lsc
+fn doubleScore(score: int in 0..100) -> int:
+  // The result is in 0..200, well inside a signed 64-bit int.
+  score * 2
+
+fn main[log]():
+  log(doubleScore(42))
+  largest: int = 9_223_372_036_854_775_807
+  // This addition cannot be proven safe, so choose its behavior.
+  log(largest.add(1, saturate))
+  // checked returns null on overflow; ?: supplies the fallback.
+  log(largest.add(1, checked) ?: -1)
+```
+
+```output
+84
+9223372036854775807
+-1
+```
+
+Removing the bound does not turn a proof into a runtime check. It makes the program fail to compile:
+
+```ts lsc-error
+// build: prod
+fn doubleScore(score: int) -> int:
+  score * 2
+
+fn main[log]():
+  log(doubleScore(42))
+// error: cannot prove that `*` does not overflow `int`
+// fix: bound score with `int in 0..100`, or write `score.mul(2, checked)` and handle null.
+```
+
+### Model choices and failures as values
+
+Structs are nominal types. A union can combine structs and named tags; testing a member narrows its type inside that branch. Errors are ordinary values too, but a dropped error is a compile error.
+
+```ts lsc
 struct PercentOff:
   rate: int in 0..100
 
@@ -12,132 +78,87 @@ struct FlatOff:
   cents: int in 0..1000
 
 type Discount = PercentOff | FlatOff | .regular
+error struct MissingProduct {}
 
-struct Item:
-  sku: str
-  qty: int in 1..100
-  price: int in 0..1000
-  discount: Discount
+fn quote(product: str, discount: Discount) -> int | MissingProduct:
+  if product != "tea": return MissingProduct()
+  gross = 500
+  // Each branch can read only the fields of the matching type.
+  if discount:
+    | is PercentOff: gross * (100 - discount.rate) / 100
+    | is FlatOff: (gross - discount.cents).max(0)
+    | == .regular: gross
+
+fn main[log]() -> null | MissingProduct:
   buyer: str | null = null
-
-  fn totalCents(self) -> int:
-    gross = self.qty * self.price
-    d = self.discount
-    if d:
-      | is PercentOff: gross * (100 - d.rate) / 100
-      | is FlatOff: (gross - d.cents).max(0)
-      | == .regular: gross
-
-error struct UnknownSku:
-  sku: str
-
-fn tallyBatch(items: List<Item>, catalog: Map<str, str>) -> Map<str, int> | UnknownSku:
-  mut totals = Map<str, int>()
-  for item in items:
-    category = catalog.get(item.sku) ?: return UnknownSku(sku: item.sku)
-    prev = totals.get(category) ?: 0
-    // Unbounded sums must name their overflow behavior.
-    now totals[category] = prev.add(item.totalCents(), saturate)
-  totals
-
-fn printSummary[log](label: str, totals: Map<str, int>):
-  for category, cents in totals:
-    log(f'${label} ${category}: ${cents} cents')
-
-fn main[log, task]() -> null | UnknownSku:
-  catalog = Map("tea": "drinks", "coffee": "drinks", "mug": "goods")
-  online = [
-    Item(sku: "tea", qty: 3, price: 450, discount: PercentOff(rate: 10), buyer: "ada"),
-    Item(sku: "coffee", qty: 1, price: 600, discount: .regular, buyer: "lin"),
-    Item(sku: "mug", qty: 2, price: 900, discount: FlatOff(cents: 150))
-  ]
-  store = [
-    Item(sku: "coffee", qty: 2, price: 600, discount: .regular),
-    Item(sku: "mug", qty: 1, price: 900, discount: .regular, buyer: "sam")
-  ]
-  // Tally both batches concurrently, then wait for each result.
-  online_task = task tallyBatch(online, catalog)
-  store_task = task tallyBatch(store, catalog)
-  online_res <= online_task
-  store_res <= store_task
-  await printSummary("online", online_res!)
-  await printSummary("store", store_res!)
-  buyers = online.concat(store).map(item => item.buyer ?: "guest")
-  log("buyers: " + buyers.join(", "))
+  // ?: handles null. catch handles an error. Neither is implicit.
+  log("buyer: " + (buyer ?: "guest"))
+  // ! returns any MissingProduct to our caller; otherwise it gives int.
+  log(quote("tea", PercentOff(rate: 10))!)
+  log(quote("absent", .regular) catch 0)
   null
 ```
 
 ```output
-online drinks: 1815 cents
-online goods: 1650 cents
-store drinks: 1200 cents
-store goods: 900 cents
-buyers: ada, lin, guest, guest, sam
+buyer: guest
+450
+0
 ```
 
-### What to notice
+There is no implicit string-number conversion: `"a" + 1` is a compile error; `"a" + 1.text()` produces `"a1"`. Interpolation uses `f'hello ${name}'`; raw strings use `raw'...'`.
 
-- Functions declare the exact [capabilities](docs/lightscript.md#capabilities-and-files) they need, so `printSummary[log]` can write output without access to tasks, files, or the network.
-- The checker uses range types such as `int in 0..1000` to prove that arithmetic cannot overflow, while a sum it cannot bound names its overflow rule with `.add(..., saturate)` in [integers and ranges](docs/lightscript.md#integers-and-ranges).
-- `Discount` is a [union](docs/lightscript.md#unions) handled by an exhaustive pipe-case `if` that narrows each member inside its branch.
-- `UnknownSku` is a typed [error](docs/lightscript.md#errors) returned in a union, and `!` passes it up to `main`.
-- Optional values use `T | null` with `?:` for a fallback in [optional values](docs/lightscript.md#optional-values), while `mut` and `now` mark every mutation.
-- `Item` is a value [struct with a method](docs/lightscript.md#structs-and-methods) and default field values.
-- `task` starts concurrent work, `<=` waits and binds a result, and `await` waits on a call that does I/O and drops its result in [tasks, channels and services](docs/lightscript.md#tasks-channels-and-services).
+### Concurrency without ambient authority
 
-Read the whole language on one page in [docs/lightscript.md](docs/lightscript.md), or consult the full reference in [docs/reference.md](docs/reference.md).
+Starting work and waiting for it are distinct operations. Tasks have structured lifetimes: a function's scope joins the tasks it starts rather than leaving detached work behind.
 
-## Getting lsc
+```ts lsc
+fn doubleScore(score: int in 0..100) -> int:
+  // No capabilities: this helper cannot read files or use the network.
+  score * 2
 
-Public binary releases are not published yet. Once public releases exist, binaries will be published for Apple silicon Macs (`aarch64-apple-darwin`) and Linux on arm64 or x86_64 (`aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-gnu`), and `lsc update` will keep an installed `lsc` on the newest one. See [docs/install.md](docs/install.md) for installation details.
+fn report[log.stdout](label: str, score: int):
+  // Only stdout: not stderr, files, the environment, or new tasks.
+  log(f'${label}: ${score}')
 
-Building from source also requires an existing `lsc` release as a seed.
+fn main[log, task]() waits:
+  online_task = task doubleScore(42)
+  store_task = task doubleScore(17)
+  // Suspension is visible here and declared with waits above.
+  online_score = online_task.await
+  store_score = store_task.await
+  // Pass only the stdout portion of our broader log capability.
+  report[log.stdout]("online", online_score)
+  report[log.stdout]("store", store_score)
+```
 
-## Commands
+```output
+online: 84
+store: 34
+```
+
+`log(x)` itself never waits or returns an error; a lost stdout/stderr write still makes the run fail. Use `stdio.output.write(b)` when the program needs to handle an `IoError` explicitly.
+
+## Where LightScript is today
+
+LightScript is young, changing quickly, and used to build its own compiler and applications. Native and JavaScript targets exist, but platform and library coverage are not interchangeable, and compiler bugs remain possible. Compile-time proofs are not a claim that the operating system cannot kill a process or refuse memory.
+
+There are deliberate costs: explicit effects and bounds take more writing, there is no direct C-library interop, and the ecosystem is much smaller than those of established languages. We are optimizing for readable, auditable programs and a fast development loop, not drop-in compatibility with an existing stack.
+
+Public binary releases are not published yet. Building from source requires an existing `lsc` seed release. See [installation](docs/install.md) for the current setup and bootstrap details.
+
+Once `lsc` is available:
 
 ```sh
-lsc run main.lsc          # compile and run, caching unchanged builds
-lsc check main.lsc        # parse and type-check without building
-lsc build main.lsc -o app # build a native binary (--target node --main for a Node program)
-lsc test                  # run *.test.lsc files, test_*.lsc programs and tests/ folders
-lsc fmt --write main.lsc  # format source files
-lsc migrate               # after moving to a newer lsc: record it, or name a due migration
-lsc fix main.lsc          # apply the rewrites compile errors suggest
-lsc doc                   # print the reference (lsc doc guide for the one-page guide)
-lsc --help                # list all commands and flags
+lsc run main.lsc          # compile and run
+lsc check main.lsc        # type-check without building
+lsc build main.lsc -o app # produce a native executable
+lsc test                 # run the project's tests
+lsc fmt --write main.lsc  # use the standard formatter
+lsc doc guide            # read LightScript by example in your terminal
 ```
 
-`lsc run` caches native builds in `${XDG_CACHE_HOME:-$HOME/.cache}/lsc/run/`, so running an unchanged program again skips compilation. A `.lsc` file starting with `#!/usr/bin/env -S lsc run` can also be marked executable and run directly, as described in [docs/script-mode.md](docs/script-mode.md). For breaking changes across releases, see [docs/upgrading/](docs/upgrading/): each breaking change produces a compile error that says what to write, and `lsc fix` applies what it can; `lsc migrate` records the lsc your project has moved to.
-
-## Building from source
-
-Building `lsc` from this checkout uses an existing `lsc` release as `<seed>`. The release named in `release-hashes/bootstrap.pin` is the seed the project keeps able to build this checkout, and a recent release usually works too.
-
-```sh
-<seed> build compiler/lsc -o stage1
-./stage1 --write-home --commit $(git rev-parse HEAD) -o home
-./stage1 build --home home compiler/lsc -o lsc
-./lsc --version     # lsc <the commit>
-```
-
-The `--write-home` step packs `lib/`, `runtime/`, and the other support files into the final binary so it reports `lsc <commit>`. Release builds run this same chain for each target and verify that stage 2 rebuilds itself byte for byte.
-
-## Tests
-
-To test LightScript code, run `lsc test`. It runs the `it` blocks in `*.test.lsc` files beside your code, plus `test_*.lsc` programs and `tests/` folders, in parallel (`lsc doc testing`).
-
-To run the compiler's own test suites in `tests/*.rs`, run `cargo nextest run`. Every program in `tests/programs/` is compiled, executed, and checked against its `// expect:` lines, while every program in `tests/errors/` must fail with its `// error:` message. By default, the suite builds and tests the `lsc` binary from this checkout using `LSC_TEST_SEED` or the `lsc` on `PATH` as the seed. Set `LSC_TEST_COMPILER` to test an existing `lsc` binary instead.
-
-## Documentation
-
-- [docs/lightscript.md](docs/lightscript.md) walks through the whole language by example on a single page.
-- [docs/reference.md](docs/reference.md) is the complete reference covering the language, capabilities, standard library, and commands.
-- [docs/install.md](docs/install.md) explains how to get and update `lsc`.
-- [docs/upgrading/](docs/upgrading/) collects migration notes for breaking changes across releases.
-- [docs/script-mode.md](docs/script-mode.md) covers executable `#!` scripts and the `lsc run` build cache.
-- [editors/README.md](editors/README.md) provides syntax highlighting setup for VS Code.
-- [examples/](examples/) contains runnable LightScript programs.
+Start with **[LightScript by Example](docs/lightscript.md)** for a runnable tour. The **[reference](docs/reference.md)** covers syntax, capabilities, the standard library, and commands; **[examples/](examples/)** contains larger programs. See [editor support](editors/README.md) for syntax highlighting and [upgrading](docs/upgrading/) for language migrations.
 
 ## License
 
-LightScript is licensed under the Apache License 2.0. See [LICENSE](LICENSE) for the full text and [NOTICE](NOTICE) for third-party notices.
+LightScript is licensed under the Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

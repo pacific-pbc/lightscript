@@ -5,6 +5,10 @@
 // wrong>`, and the last line is `done`.
 (() => {
   const mode = globalThis.lscTestMode;
+  let doneResolve = null;
+  globalThis.lscDone = new Promise((r) => {
+    doneResolve = r;
+  });
   const report = document.getElementById("report");
   const lines = [];
   const say = (line) => {
@@ -150,8 +154,9 @@
     check("nothing mounted", root().textContent === "server paint", "root: " + root().textContent);
   }
 
-  // The first race: "hi", Enter, then "x" in one task, before the loop takes
-  // any of them; the send's render resets the field and replays "x".
+  // The first race: "hi", Enter, then "x" in one task. Enter's keydown has
+  // the loop take "h" and "hi" first ($pageCatchUp), so Enter and "x" wait
+  // together; the send's render resets the field and replays "x".
   async function composer() {
     check("mount", await until(() => el("draft") !== null && text("model") === "model ", 2000), "the first view never showed");
     const d = el("draft");
@@ -167,6 +172,19 @@
     check("x kept after the reset", await until(() => text("model") === "model x" && d.value === "x", 4000), "field " + JSON.stringify(d.value) + ", " + text("model"));
     check("sent hi", await untilReplied(() => text("sent") === "sent hi", 4000), text("sent"));
     check("field and model agree", d.value === "x" && text("model") === "model x", "field " + JSON.stringify(d.value) + ", " + text("model"));
+    // The caret read through lsc/page's loop (the caret design's Q1, Q3
+    // and Q5): the draft's input event reaches the app with its
+    // selection in UTF-8 bytes of the value (x, an emoji of 4 bytes and 2
+    // UTF-16 units, an é of 2 bytes and 1 unit), its direction and its
+    // inputType, through `$pageTake`'s record and lsc/page's `recordOf`.
+    check("the typed caret", text("caret") === "caret 1-1 forward insertText", text("caret"));
+    d.value = "x😀é";
+    d.setSelectionRange(1, 3, "backward");
+    d.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertFromPaste" }));
+    check("a backward range over an emoji, in bytes", await until(() => text("caret") === "caret 1-5 backward insertFromPaste", 2000), text("caret"));
+    d.setSelectionRange(4, 4);
+    d.dispatchEvent(new Event("input", { bubbles: true }));
+    check("a caret after the é, in bytes, and no inputType", await until(() => text("caret") === "caret 7-7 forward ", 2000), text("caret"));
     // The second race: both clicks name row 3's button; the second's message comes
     // from the tree the user clicked, where it removes r3, not r4.
     const buttons = el("rows").querySelectorAll("button");
@@ -189,6 +207,46 @@
     // The click checks B at once; the app's list checks A again.
     el("rb").click();
     check("rejected radio", await until(() => el("ra").checked && !el("rb").checked, 2000), "A " + el("ra").checked + ", B " + el("rb").checked);
+    // The third race (an address field's): ArrowDown then Enter
+    // in one task, before the loop takes the ArrowDown whose render binds
+    // Enter. Each key's default is decided in its dispatch, so Enter must
+    // see the binding the ArrowDown's state gives, and ArrowUp then Enter
+    // must see it gone: Enter with no option active stays the browser's.
+    const q = el("q");
+    const keydown = (key) => q.dispatchEvent(new KeyboardEvent("keydown", { key, code: key, bubbles: true, cancelable: true }));
+    const down = keydown("ArrowDown");
+    const enter = keydown("Enter");
+    check("ArrowDown then Enter at once: Enter is the binding's", !down && !enter, "ArrowDown's default kept " + down + ", Enter's " + enter);
+    check("Enter picks the option ArrowDown made active", await until(() => text("picked") === "picked 0", 2000), text("picked"));
+    const up = keydown("ArrowUp");
+    const plain = keydown("Enter");
+    check("ArrowUp then Enter at once: Enter is the browser's", !up && plain, "ArrowUp's default kept " + up + ", Enter's " + plain);
+    // Nothing more: a stale Enter binding would pick again in this time.
+    await sleep(100);
+    check("and picks nothing", text("picked") === "picked 0", text("picked"));
+    // Again with a background task waiting to run: the click's message
+    // starts it, and ArrowDown then Enter come in the same task. A key's
+    // dispatch runs only the listener's and the loop's steps, so Enter is
+    // still the binding's, the loop has drawn "running", and the
+    // background task has taken no step: its first step sends a message
+    // that wakes the loop, which the dispatch would then draw ("at 0").
+    el("start").click();
+    const down2 = keydown("ArrowDown");
+    const enter2 = keydown("Enter");
+    const busy = text("busy");
+    check("with a background task waiting: Enter is the binding's", !down2 && !enter2, "ArrowDown's default kept " + down2 + ", Enter's " + enter2);
+    check("and the background task took no step in the keys' dispatch", busy === "busy running", busy);
+    check("Enter picks again", await until(() => text("picked") === "picked 00", 2000), text("picked"));
+    check("the background task ends after", await until(() => text("busy") === "busy at 100", 2000), text("busy"));
+    // A color or month input the user changed goes back to the model's value on the next redraw.
+    check("color and month start at the model's", el("hue").value === "#336699" && el("mon").value === "2026-11", el("hue").value + " " + el("mon").value);
+    el("hue").value = "#ff0000";
+    el("hue").dispatchEvent(new Event("change", { bubbles: true }));
+    check("the app is told of the changed color", await until(() => text("chose") === "chose hue=#ff0000", 2000), text("chose"));
+    check("a changed color goes back at the redraw", await until(() => el("hue").value === "#336699", 2000), el("hue").value);
+    el("mon").value = "2027-01";
+    el("mon").dispatchEvent(new Event("change", { bubbles: true }));
+    check("a changed month goes back at the redraw", await until(() => el("mon").value === "2026-11" && text("chose") === "chose mon=2027-01", 2000), el("mon").value + ", " + text("chose"));
   }
 
   // F27: the browser's side of the status page, set before the
@@ -245,6 +303,12 @@
     check("typed text refused", await until(() => text("refused") === "refused sandbox", 2000) && document.title === clipped, text("refused") + ", title of " + document.title.length);
     const said = globalThis.lscConsole;
     check("the refusal says why, not the text", said.some((l) => l.includes("not from the page's own server")) && !said.some((l) => l.includes("typed secret")), "console: " + JSON.stringify(said));
+    // The page grants a clipboard too, so the reply's 5,000-unit text is kept for a
+    // copy; a title still refuses it.
+    const refusals = () => said.filter((l) => l.includes("not from the page's own server")).length;
+    const before = refusals();
+    click("huge");
+    check("a held text over 4,096 units is no title", await until(() => refusals() > before, 2000) && document.title === clipped, "console: " + JSON.stringify(said.slice(-3)));
     click("held");
     check("text a reply held", await until(() => document.title === "Ada Lovelace", 2000), "title " + JSON.stringify(document.title));
     click("show");
@@ -299,12 +363,561 @@
     check("no notification", fake.asks === 0 && fake.shown.length === 0, "asks " + fake.asks + ", shown " + fake.shown.length);
   }
 
+  // `dom.rtc` stand-ins: set before the module loads, as jsgen-runtime-rtc.js
+  // captures each built-in prototype method, getter, and setter then.
+  const fakeRtc = {
+    gumCalls: 0,
+    micTracks: [],
+    pcs: [],
+    dcs: [],
+    dcSent: [],
+    audios: [],
+    plays: 0,
+    pauses: 0,
+    stallIce: false,
+    abortFirstPlay: true,
+    gumReject: null,
+  };
+  if (mode === "rtc" || mode === "rtcnogrant" || mode === "rtcbadgrant" || mode === "rtcunposted" || mode === "rtcdomwhole") {
+    class FakeTrack {
+      constructor() {
+        this._enabled = true;
+        this.stopped = false;
+      }
+      get enabled() {
+        return this._enabled;
+      }
+      set enabled(v) {
+        this._enabled = Boolean(v);
+      }
+      stop() {
+        this.stopped = true;
+      }
+    }
+    class FakeStream {
+      constructor(tracks) {
+        this._tracks = tracks ? tracks.slice() : [];
+      }
+      getAudioTracks() {
+        return this._tracks.slice();
+      }
+      getTracks() {
+        return this._tracks.slice();
+      }
+    }
+    class FakeDesc {
+      constructor(sdp) {
+        this._sdp = sdp;
+      }
+      get sdp() {
+        return this._sdp;
+      }
+    }
+    class FakeDc extends EventTarget {
+      constructor(label) {
+        super();
+        this.label = label;
+        this._readyState = "connecting";
+        this.closed = false;
+      }
+      get readyState() {
+        return this._readyState;
+      }
+      send(text) {
+        fakeRtc.dcSent.push(text);
+      }
+      close() {
+        this._readyState = "closed";
+        this.closed = true;
+      }
+    }
+    class FakeTrackEvent extends Event {
+      constructor(streams, track) {
+        super("track");
+        this._streams = streams;
+        this._track = track;
+      }
+      get streams() {
+        return this._streams;
+      }
+      get track() {
+        return this._track;
+      }
+    }
+    class FakePc extends EventTarget {
+      constructor() {
+        super();
+        this._connState = "new";
+        this._iceState = "new";
+        this._localDesc = null;
+        this.remoteDesc = null;
+        this.addedTracks = [];
+        this.transceivers = [];
+        this.dc = null;
+        this.closed = false;
+        fakeRtc.pcs.push(this);
+      }
+      get connectionState() {
+        return this._connState;
+      }
+      get iceGatheringState() {
+        return this._iceState;
+      }
+      get localDescription() {
+        return this._localDesc;
+      }
+      addTrack(track, stream) {
+        this.addedTracks.push({ track, stream });
+      }
+      addTransceiver(kind, init) {
+        this.transceivers.push({ kind, direction: init && init.direction });
+      }
+      createDataChannel(label) {
+        const dc = new FakeDc(label);
+        this.dc = dc;
+        fakeRtc.dcs.push(dc);
+        return dc;
+      }
+      createOffer() {
+        const kind = this.addedTracks.length > 0 ? "sendrecv" : "recvonly";
+        return Promise.resolve({
+          type: "offer",
+          sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=" + kind + "\r\n",
+        });
+      }
+      setLocalDescription(desc) {
+        this._iceState = "gathering";
+        this._localDesc = new FakeDesc(desc.sdp);
+        if (!fakeRtc.stallIce) {
+          setTimeout(() => {
+            if (this.closed) return;
+            this._localDesc._sdp += "a=candidate:1 1 udp 2122260223 192.0.2.1 54321 typ host\r\n";
+            this._iceState = "complete";
+            this.dispatchEvent(new Event("icegatheringstatechange"));
+          }, 20);
+        }
+        return Promise.resolve();
+      }
+      setRemoteDescription(desc) {
+        this.remoteDesc = desc;
+        return Promise.resolve();
+      }
+      close() {
+        this._connState = "closed";
+        this.closed = true;
+      }
+    }
+    globalThis.MediaStreamTrack = FakeTrack;
+    globalThis.MediaStream = FakeStream;
+    globalThis.RTCSessionDescription = FakeDesc;
+    globalThis.RTCDataChannel = FakeDc;
+    globalThis.RTCTrackEvent = FakeTrackEvent;
+    globalThis.RTCPeerConnection = FakePc;
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia(constraints) {
+          fakeRtc.gumCalls++;
+          if (fakeRtc.gumReject !== null) {
+            const err = fakeRtc.gumReject;
+            fakeRtc.gumReject = null;
+            return Promise.reject(err);
+          }
+          const tr = new FakeTrack();
+          fakeRtc.micTracks.push(tr);
+          return Promise.resolve(new FakeStream([tr]));
+        },
+      },
+    });
+    const origCreate = Document.prototype.createElement;
+    Document.prototype.createElement = function (tag, opts) {
+      const el = origCreate.call(this, tag, opts);
+      if (typeof tag === "string" && tag.toLowerCase() === "audio") {
+        fakeRtc.audios.push(el);
+      }
+      return el;
+    };
+    Object.defineProperty(HTMLMediaElement.prototype, "srcObject", {
+      configurable: true,
+      get() {
+        return this._fakeSrcObject === undefined ? null : this._fakeSrcObject;
+      },
+      set(v) {
+        this._fakeSrcObject = v;
+      },
+    });
+    HTMLMediaElement.prototype.play = function () {
+      fakeRtc.plays++;
+      if (fakeRtc.abortFirstPlay) {
+        fakeRtc.abortFirstPlay = false;
+        return Promise.reject(new DOMException("The play() request was interrupted", "AbortError"));
+      }
+      return Promise.resolve();
+    };
+    HTMLMediaElement.prototype.pause = function () {
+      fakeRtc.pauses++;
+    };
+  }
+
+  async function rtcPage() {
+    check("mount", await until(() => text("early") !== null, 4000), "the first view never showed");
+    check("no openMic before click", text("early") === "early sandbox" && fakeRtc.gumCalls === 0, text("early") + ", gum " + fakeRtc.gumCalls);
+    check("initial state closed", text("stateval") === "state closed", text("stateval"));
+
+    // Send with no PC, empty setAnswer, forged setAnswer, unpinned-post setAnswer, pinned setAnswer before createOffer.
+    click("prechecks");
+    check(
+      "pre-session and pinning refusals",
+      await untilReplied(() => text("checksval") === "checks invalid,invalid,sandbox,sandbox,invalid", 4000),
+      text("checksval")
+    );
+
+    // getUserMedia rejection mappings: NotAllowedError -> permission, NotFoundError -> notfound, NotSupportedError -> unsupported.
+    fakeRtc.gumReject = new DOMException("denied", "NotAllowedError");
+    click("micerr");
+    check("gum NotAllowedError maps to permission", await until(() => text("mic") === "mic err:permission", 2000), text("mic"));
+    fakeRtc.gumReject = new DOMException("no mic", "NotFoundError");
+    click("micerr");
+    check("gum NotFoundError maps to notfound", await until(() => text("mic") === "mic err:notfound", 2000), text("mic"));
+    fakeRtc.gumReject = new DOMException("no support", "NotSupportedError");
+    click("micerr");
+    check("gum NotSupportedError maps to unsupported", await until(() => text("mic") === "mic err:unsupported", 2000), text("mic"));
+
+    // Create offer without mic: adds recvonly audio transceiver, gathers ICE, and refuses send with no DC.
+    click("recvonly");
+    check(
+      "recvonly offer gathers ICE and send without dc fails",
+      await until(() => text("offerval").includes("a=candidate:") && text("offerval").includes("a=recvonly") && text("sentval") === "sent nodc:invalid", 2000) &&
+        fakeRtc.pcs.length === 1 &&
+        fakeRtc.pcs[0].transceivers.length === 1 &&
+        fakeRtc.pcs[0].transceivers[0].kind === "audio" &&
+        fakeRtc.pcs[0].transceivers[0].direction === "recvonly",
+      text("offerval") + ", " + text("sentval") + ", transceivers " + JSON.stringify(fakeRtc.pcs[0] && fakeRtc.pcs[0].transceivers)
+    );
+
+    // Gesture openMic works once per click; second call in same click is refused.
+    const gumBefore = fakeRtc.gumCalls;
+    click("openmic");
+    check("openMic once a click", await until(() => text("mic") === "mic ok,sandbox", 2000) && fakeRtc.gumCalls === gumBefore + 1, text("mic") + ", gum " + fakeRtc.gumCalls);
+    click("mute");
+    check("setMicMuted true", await until(() => text("mic") === "mic muted:ok", 2000) && fakeRtc.micTracks[0].enabled === false, text("mic") + ", enabled " + fakeRtc.micTracks[0].enabled);
+    click("unmute");
+    check("setMicMuted false", await until(() => text("mic") === "mic unmuted:ok", 2000) && fakeRtc.micTracks[0].enabled === true, text("mic") + ", enabled " + fakeRtc.micTracks[0].enabled);
+    click("stopmic");
+    check("stopMic stops track", await until(() => text("mic") === "mic stopped:other", 2000) && fakeRtc.micTracks[0].stopped === true, text("mic") + ", stopped " + fakeRtc.micTracks[0].stopped);
+
+    // Re-open mic and create offer with data channel "oai-events".
+    click("openmic");
+    check("openMic again", await until(() => text("mic") === "mic ok,sandbox", 2000) && fakeRtc.gumCalls === gumBefore + 2, text("mic") + ", gum " + fakeRtc.gumCalls);
+    click("offer");
+    check(
+      "createOffer with mic and dc gathers ICE",
+      await until(() => text("offerval").includes("a=sendrecv") && text("offerval").includes("a=candidate:"), 2000) &&
+        fakeRtc.pcs.length === 2 &&
+        fakeRtc.pcs[1].addedTracks.length === 1 &&
+        fakeRtc.pcs[1].transceivers.length === 0 &&
+        fakeRtc.pcs[1].dc !== null &&
+        fakeRtc.pcs[1].dc.label === "oai-events",
+      text("offerval")
+    );
+
+    const pc = fakeRtc.pcs[1];
+    const dc = pc.dc;
+    // send() before data channel opens must fail with invalid.
+    click("sendearly");
+    check("send before dc open fails", await until(() => text("sentval") === "sent early:invalid", 2000), text("sentval"));
+
+    // Pinned raw SDP reply from `/rtc/sdp` succeeds in setAnswer.
+    click("answer");
+    check(
+      "setAnswer applies pinned raw SDP",
+      await untilReplied(() => text("answerval") === "answer ok", 4000) &&
+        pc.remoteDesc !== null &&
+        pc.remoteDesc.type === "answer" &&
+        pc.remoteDesc.sdp === "v=0\r\na=answer-ok\r\n",
+      text("answerval") + ", remote " + JSON.stringify(pc.remoteDesc)
+    );
+
+    // Drive connectionState transitions.
+    pc._connState = "connecting";
+    pc.dispatchEvent(new Event("connectionstatechange"));
+    pc._connState = "connected";
+    pc.dispatchEvent(new Event("connectionstatechange"));
+    check(
+      "state transitions via next",
+      await until(() => text("eventsval").includes("state:connecting") && text("eventsval").includes("state:connected") && text("stateval") === "state connected", 2000),
+      text("eventsval") + ", " + text("stateval")
+    );
+
+    // Drive remote ontrack -> detached <audio> gets srcObject, autoplay, playsInline, play().
+    const remoteTrack = new globalThis.MediaStreamTrack();
+    const remoteStream = new globalThis.MediaStream([remoteTrack]);
+    pc.dispatchEvent(new globalThis.RTCTrackEvent([remoteStream], remoteTrack));
+    check(
+      "remote audio binds detached audio element",
+      await until(() => text("eventsval").includes("remote:ready"), 2000) &&
+        fakeRtc.audios.length === 1 &&
+        !fakeRtc.audios[0].isConnected &&
+        fakeRtc.audios[0].autoplay === true &&
+        fakeRtc.audios[0].playsInline === true &&
+        fakeRtc.audios[0].srcObject === remoteStream &&
+        fakeRtc.plays === 1,
+      "audios " + fakeRtc.audios.length + ", plays " + fakeRtc.plays + ", events " + text("eventsval")
+    );
+
+    // Volume & audio mute controls (valid + out-of-range invalid).
+    click("audio");
+    check(
+      "setVolume and setAudioMuted",
+      await until(() => text("audioval") === "audio ok,invalid,invalid,ok,ok", 2000) &&
+        Math.abs(fakeRtc.audios[0].volume - 0.5) < 0.001 &&
+        fakeRtc.audios[0].muted === false,
+      text("audioval") + ", vol " + fakeRtc.audios[0].volume + ", muted " + fakeRtc.audios[0].muted
+    );
+
+    // Data channel open, send, string message, binary message notice, close.
+    dc._readyState = "open";
+    dc.dispatchEvent(new Event("open"));
+    await until(() => text("eventsval").includes("dc:open"), 2000);
+    click("send");
+    await until(() => text("sentval") === "sent ok", 2000);
+    dc.dispatchEvent(new MessageEvent("message", { data: '{"type":"pong"}' }));
+    dc.dispatchEvent(new MessageEvent("message", { data: new ArrayBuffer(4) }));
+    dc._readyState = "closed";
+    dc.dispatchEvent(new Event("close"));
+    check(
+      "data channel send, text, binary and close",
+      await until(
+        () =>
+          text("eventsval").includes('dc:msg:{"type":"pong"}') &&
+          text("eventsval").includes("dc:binary:4") &&
+          text("eventsval").includes("dc:close"),
+        2000
+      ) &&
+        fakeRtc.dcSent.length === 1 &&
+        fakeRtc.dcSent[0] === '{"type":"ping"}',
+      text("eventsval") + ", sent " + JSON.stringify(fakeRtc.dcSent)
+    );
+
+    // Explicit close(): closes PC/DC, stops mic tracks, clears audio srcObject, ends feed with null.
+    click("close");
+    check(
+      "close tears down and ends feed",
+      await until(() => text("endedval") === "ended yes" && text("stateval") === "state closed", 2000) &&
+        pc.closed === true &&
+        dc.closed === true &&
+        fakeRtc.micTracks[1].stopped === true &&
+        fakeRtc.audios[0].srcObject === null,
+      text("endedval") + ", " + text("stateval") + ", pc.closed " + pc.closed + ", mic " + fakeRtc.micTracks[1].stopped + ", src " + fakeRtc.audios[0].srcObject
+    );
+
+    // Pinned JSON SDP reply from `/rtc/sdp-json` succeeds in setAnswer too.
+    click("answerjson");
+    check(
+      "setAnswer accepts pinned JSON SDP",
+      await untilReplied(() => text("answerval") === "answer json:got:ok", 4000) &&
+        fakeRtc.pcs.length === 3 &&
+        fakeRtc.pcs[2].remoteDesc !== null &&
+        fakeRtc.pcs[2].remoteDesc.sdp === "v=0\r\na=answer-json\r\n",
+      text("answerval")
+    );
+
+    // Burst above the 256-event queue bound reports dc:dropped:<n> instead of dropping silently.
+    click("burstoffer");
+    await until(() => fakeRtc.pcs.length === 4 && text("burstval") === "burst ready", 2000);
+    const burstDc = fakeRtc.pcs[3].dc;
+    burstDc._readyState = "open";
+    burstDc.dispatchEvent(new Event("open"));
+    click("drainopen");
+    await until(() => text("burstval") === "burst open:dc:open", 2000);
+    for (let i = 0; i < 260; i++) {
+      burstDc.dispatchEvent(new MessageEvent("message", { data: "burst-" + i }));
+    }
+    click("drainburst");
+    check(
+      "burst overflow reports dc:dropped",
+      await until(() => text("burstval") === "burst dc:dropped:4|dc:msg:burst-4|dc:msg:burst-259|null", 4000),
+      text("burstval")
+    );
+
+    // ICE gathering stall fallback (~2000 ms): returns current localDescription.sdp without hanging.
+    fakeRtc.stallIce = true;
+    click("stalloffer");
+    check(
+      "ICE fallback returns SDP on timeout",
+      await until(() => text("offerval").includes("a=recvonly") && !text("offerval").includes("a=candidate:"), 4000) &&
+        fakeRtc.pcs.length === 5 &&
+        fakeRtc.pcs[4].closed === true,
+      text("offerval")
+    );
+    fakeRtc.stallIce = false;
+
+    // Island unmount (`$islandOnEnd`) stops active mic, closes PC/DC, and clears remote audio srcObject.
+    click("teardown");
+    await until(() => fakeRtc.pcs.length === 6 && text("offerval") === "offer ready", 2000);
+    const pc6 = fakeRtc.pcs[5];
+    const remote2 = new globalThis.MediaStream([new globalThis.MediaStreamTrack()]);
+    pc6.dispatchEvent(new globalThis.RTCTrackEvent([remote2], null));
+    await until(() => fakeRtc.audios[0].srcObject === remote2, 2000);
+    const modScript = document.querySelector('script[type="module"]');
+    modScript.dispatchEvent(new Event("lsc-unmount"));
+    check(
+      "island unmount cleans up rtc",
+      await until(() => pc6.closed === true && fakeRtc.micTracks[2].stopped === true && fakeRtc.audios[0].srcObject === null, 2000) &&
+        pc6.dc !== null &&
+        pc6.dc.closed === true,
+      "pc6.closed " + pc6.closed + ", mic " + fakeRtc.micTracks[2].stopped + ", src " + fakeRtc.audios[0].srcObject
+    );
+  }
+
+  async function rtcDomWhole() {
+    check("mount", await until(() => text("summary") !== null, 4000), "summary never showed");
+    check(
+      "dom whole without grant refuses 7 ops and returns closed/null",
+      text("summary") === "sandbox,sandbox,sandbox,sandbox,sandbox,sandbox,sandbox,closed,null",
+      text("summary")
+    );
+    check("no rtc calls", fakeRtc.gumCalls === 0 && fakeRtc.pcs.length === 0, "gum " + fakeRtc.gumCalls + ", pcs " + fakeRtc.pcs.length);
+  }
+
+  async function rtcReal() {
+    check("mount", await until(() => text("recvonlyval") !== null, 6000), "the first view never showed");
+    // 1. Real Chrome createOffer("") without mic: must include m=audio, a=recvonly, and gathered host candidate.
+    click("recvonly");
+    check(
+      "real recvonly offer with host ICE candidate",
+      await until(
+        () =>
+          text("recvonlyval").includes("m=audio") &&
+          text("recvonlyval").includes("a=recvonly") &&
+          text("recvonlyval").includes("a=candidate:"),
+        10000
+      ),
+      "offer: " + text("recvonlyval").slice(0, 300)
+    );
+
+    // 2. Real Chrome RTCPeerConnection answerer over loopback HTTP SDP exchange.
+    let answerPc = null;
+    let answerStream = null;
+    let answerDcReceived = "";
+    const waitAnswerIce = (pc) =>
+      new Promise((resolve) => {
+        if (pc.iceGatheringState === "complete") {
+          resolve();
+          return;
+        }
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          pc.removeEventListener("icegatheringstatechange", onState);
+          pc.removeEventListener("icecandidate", onCand);
+          resolve();
+        };
+        const onState = () => {
+          if (pc.iceGatheringState === "complete") finish();
+        };
+        const onCand = (ev) => {
+          if (!ev || ev.candidate === null) finish();
+        };
+        pc.addEventListener("icegatheringstatechange", onState);
+        pc.addEventListener("icecandidate", onCand);
+        const timer = setTimeout(finish, 4000);
+      });
+
+    const answerer = (async () => {
+      const offerRes = await fetch("/rtc/real-offer", { cache: "no-store" });
+      const offerSdp = await offerRes.text();
+      answerStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      answerPc = new RTCPeerConnection();
+      for (const tr of answerStream.getAudioTracks()) answerPc.addTrack(tr, answerStream);
+      answerPc.addEventListener("datachannel", (ev) => {
+        const dc = ev.channel;
+        dc.addEventListener("message", (m) => {
+          answerDcReceived = String(m.data);
+          dc.send("echo:" + answerDcReceived);
+          dc.send(new Uint8Array([1, 2, 3, 4]));
+        });
+      });
+      await answerPc.setRemoteDescription({ type: "offer", sdp: offerSdp });
+      const ans = await answerPc.createAnswer();
+      await answerPc.setLocalDescription(ans);
+      await waitAnswerIce(answerPc);
+      await fetch("/rtc/real-answer", {
+        method: "POST",
+        headers: { "content-type": "application/sdp" },
+        body: answerPc.localDescription.sdp,
+      });
+    })();
+
+    try {
+      click("start");
+      check(
+        "real openMic, offer, forged refusal and pinned setAnswer",
+        await until(() => text("answerval") !== "", 12000) &&
+          text("micval") === "ok" &&
+          text("offerval").includes("m=audio") &&
+          text("offerval").includes("m=application") &&
+          text("offerval").includes("a=candidate:") &&
+          (text("offerval").includes(" 127.0.0.1 ") || text("offerval").includes(" ::1 ")) &&
+          text("forgedval") === "sandbox" &&
+          text("answerval") === "ok",
+        "mic=" + text("micval") + " forged=" + text("forgedval") + " answer=" + text("answerval") + " offer=" + text("offerval").slice(0, 400)
+      );
+      await answerer;
+      check(
+        "real remote:ready via ontrack",
+        await until(() => text("eventsval").includes("remote:ready"), 10000),
+        text("eventsval")
+      );
+      check(
+        "real dc:open and connected state",
+        await until(() => text("eventsval").includes("dc:open") && text("stateval") === "connected", 10000),
+        text("eventsval") + ", state=" + text("stateval")
+      );
+      click("send");
+      check(
+        "real dc text round trip and binary notice",
+        await until(
+          () =>
+            text("sentval") === "ok" &&
+            text("eventsval").includes("dc:msg:echo:hello-real-rtc") &&
+            text("eventsval").includes("dc:binary:4"),
+          10000
+        ) && answerDcReceived === "hello-real-rtc",
+        "sent=" + text("sentval") + " got=" + answerDcReceived + " events=" + text("eventsval")
+      );
+      click("audio");
+      check("real audio volume and mute controls", await until(() => text("audioval") === "ok,ok", 4000), text("audioval"));
+      click("close");
+      check(
+        "real close teardown",
+        await until(() => text("endedval") === "yes" && text("stateval") === "closed", 6000),
+        "ended=" + text("endedval") + " state=" + text("stateval")
+      );
+    } finally {
+      if (answerPc !== null) answerPc.close();
+      if (answerStream !== null) {
+        for (const tr of answerStream.getTracks()) tr.stop();
+      }
+    }
+  }
+
+  async function rtcRefused(why) {
+    const failed = await until(() => root().getAttribute("data-lsc-host") === "failed", 20000);
+    check("not started", failed, "root: " + root().getAttribute("data-lsc-host"));
+    check("says why", globalThis.lscConsole.some((l) => l.includes(why)), "console: " + JSON.stringify(globalThis.lscConsole));
+    check("no rtc calls", fakeRtc.gumCalls === 0 && fakeRtc.pcs.length === 0, "gum " + fakeRtc.gumCalls + ", pcs " + fakeRtc.pcs.length);
+  }
+
   // F19: the browser's clipboard, set before the module loads, as
   // it captures `navigator.clipboard` and its `writeText` then: each write
-  // records its text and whether a click was being dispatched as it came,
-  // and rejects when the driver says. A capturing listener on the window
-  // marks the dispatch, and `copyClick` clears the mark once `click()`
-  // returns. `copybare` is a browser with no async clipboard.
+  // records its text and whether a click or a key press was being
+  // dispatched as it came, and rejects when the driver says. A capturing
+  // listener on the window marks the dispatch, and `copyClick` and `press`
+  // clear the mark once the event returns. `copybare` is a browser with no
+  // async clipboard.
   const board = { inClick: false, reject: false, writes: [] };
   if (mode === "copy" || mode === "copyposts" || mode === "copynogrant") {
     const clipboard = {
@@ -318,17 +931,27 @@
     Object.defineProperty(Navigator.prototype, "clipboard", { configurable: true, get: () => undefined });
   }
   if (mode.startsWith("copy")) {
-    window.addEventListener(
-      "click",
-      () => {
-        board.inClick = true;
-      },
-      true
-    );
+    for (const type of ["click", "keydown"]) {
+      window.addEventListener(
+        type,
+        () => {
+          board.inClick = true;
+        },
+        true
+      );
+    }
   }
   const copyClick = (id) => {
     click(id);
     board.inClick = false;
+  };
+  // A key press on `id`, as the user's: the chord's modifier is Meta on an Apple platform and Ctrl elsewhere.
+  const apple = /Mac|iPhone|iPad/.test(navigator.platform);
+  const press = (id, init) => {
+    const e = new KeyboardEvent("keydown", { key: "c", code: "KeyC", bubbles: true, cancelable: true, ctrlKey: !apple, metaKey: apple, ...init });
+    el(id).dispatchEvent(e);
+    board.inClick = false;
+    return e;
   };
   const address = "fwd-7@in.readygo.test";
 
@@ -368,6 +991,82 @@
       shown += " " + id + ":sandbox";
       check(name, await until(() => text("copies") === shown, 2000) && board.writes.length === writes, text("copies") + ", writes " + JSON.stringify(board.writes));
     }
+    // A reply's text over the 4,096 the title and notifications take is
+    // written whole, up to the 65,536 a copy may hold; typed text of that
+    // size is not.
+    for (const [id, len, ch, name] of [["long", 5000, "a", "a held text over 4,096 units is written"], ["max", 65536, "c", "a held text of 65,536 units is written"]]) {
+      const n = board.writes.length;
+      copyClick(id);
+      shown += " " + id + ":copied";
+      const w = board.writes[n];
+      check(name, await until(() => text("copies") === shown, 2000) && board.writes.length === n + 1 && w.text === ch.repeat(len) && w.inClick === true, text("copies") + ", writes " + board.writes.length);
+    }
+    const old = board.writes.length;
+    copyClick("old");
+    shown += " old:sandbox";
+    check("the 33rd newest long text is no longer held", await until(() => text("copies") === shown, 2000) && board.writes.length === old, text("copies") + ", writes " + board.writes.length);
+    const n = board.writes.length;
+    copyClick("longtyped");
+    shown += " longtyped:sandbox";
+    check("typed text over 4,096 units is refused", await until(() => text("copies") === shown, 2000) && board.writes.length === n, text("copies") + ", writes " + board.writes.length);
+    await keyCopy(shown);
+  }
+
+  // `ui.onKeyCopy`: the chord writes the row's text inside the key press and
+  // takes the key; a field in the row, a selection, a held key, plain `c` and
+  // a modifier that is not the chord's leave the browser's copy alone.
+  async function keyCopy(before) {
+    const base = board.writes.length;
+    const none = () => board.writes.length === base;
+    const plain = press("row", { ctrlKey: false, metaKey: false });
+    check("plain c fires nothing", none() && !plain.defaultPrevented, JSON.stringify(board.writes));
+    const shifted = press("row", { shiftKey: true });
+    check("Shift with the chord fires nothing", none() && !shifted.defaultPrevented, JSON.stringify(board.writes));
+    const held = press("row", { repeat: true });
+    check("a held key fires nothing", none() && !held.defaultPrevented, JSON.stringify(board.writes));
+    const typing = press("name");
+    check("a field keeps the chord", none() && !typing.defaultPrevented, JSON.stringify(board.writes));
+    const sel = getSelection();
+    sel.selectAllChildren(el("row"));
+    const selected = press("row");
+    check("a selection keeps the chord", sel.isCollapsed === false && none() && !selected.defaultPrevented, JSON.stringify(board.writes));
+    sel.removeAllRanges();
+    el("row").focus();
+    const row = press("row");
+    const first = board.writes[base];
+    check("the chord writes the row's text inside the key", board.writes.length === base + 1 && first.text === "Code 7" && first.inClick === true, JSON.stringify(board.writes));
+    check("the chord takes the key", row.defaultPrevented === true, "not prevented");
+    check("the row's message, copied", await until(() => text("copies") === before + " row:copied", 2000), text("copies"));
+    check("focus stays", document.activeElement === el("row"), String(document.activeElement && document.activeElement.id));
+    // A press from the field inside the row never fires the row's copy (checked above).
+    board.reject = true;
+    press("row");
+    check("refused", await until(() => text("copies") === before + " row:copied row:refused", 2000) && board.writes.length === base + 2, text("copies"));
+    board.reject = false;
+    press("other");
+    check("a template", await until(() => text("copies") === before + " row:copied row:refused other:copied", 2000) && board.writes.length === base + 3 && board.writes[base + 2].text === "Code 42", text("copies") + ", writes " + JSON.stringify(board.writes));
+    check("a ui.onKey of the same chord still gets its message", await until(() => text("clicks").endsWith(" other"), 2000), text("clicks"));
+    // The nearest element whose chord matches writes: the inner element's own chord is Mod+Shift+c.
+    press("inner");
+    check("the outer chord from an inner element", await until(() => text("copies").endsWith(" row:copied") && board.writes.length === base + 4 && board.writes[base + 3].text === "Code 7", 2000), text("copies") + ", writes " + JSON.stringify(board.writes));
+    press("inner", { shiftKey: true });
+    check("the inner chord", await until(() => text("copies").endsWith(" inner:copied") && board.writes.length === base + 5 && board.writes[base + 4].text === "Code 42", 2000), text("copies") + ", writes " + JSON.stringify(board.writes));
+    // Removing ui.onKeyCopy on re-render sends unlisten lsc-keycopy "": the
+    // membrane must accept it, update the DOM, and stop the chord from copying,
+    // and re-adding ui.onKeyCopy must restore it.
+    click("toggle-keycopy");
+    check("removing ui.onKeyCopy updates the DOM", await until(() => text("row-copy") === "row-copy off", 2000), text("row-copy") + ", console: " + JSON.stringify(globalThis.lscConsole));
+    check("removing ui.onKeyCopy logs no membrane refusal", !globalThis.lscConsole.some((l) => l.includes("membrane refused")), JSON.stringify(globalThis.lscConsole));
+    const afterOff = board.writes.length;
+    const offCopies = text("copies");
+    const afterRemove = press("row");
+    check("the removed key copy fires nothing", board.writes.length === afterOff && !afterRemove.defaultPrevented && text("copies") === offCopies, JSON.stringify(board.writes) + ", prevented=" + afterRemove.defaultPrevented);
+    const fromInner = press("inner");
+    check("the removed outer chord no longer fires from an inner element", board.writes.length === afterOff && !fromInner.defaultPrevented, JSON.stringify(board.writes));
+    click("toggle-keycopy");
+    check("re-adding ui.onKeyCopy updates the DOM", await until(() => text("row-copy") === "row-copy on", 2000), text("row-copy"));
+    const restored = press("row");
+    check("the re-added key copy writes again", restored.defaultPrevented === true && board.writes.length === afterOff + 1 && board.writes[afterOff].text === "Code 7" && await until(() => text("copies") === offCopies + " row:copied", 2000), text("copies") + ", writes " + JSON.stringify(board.writes));
   }
 
   // A text-from-posts path the page posts nothing to.
@@ -384,7 +1083,12 @@
     check("mount", await untilReplied(() => text("copies") !== null, 4000), "the first view never showed");
     copyClick("held");
     check(want, await until(() => text("copies") === "copies held:" + want, 2000) && board.writes.length === 0, text("copies") + ", writes " + board.writes.length);
-    if (says !== "") check("says why", globalThis.lscConsole.some((l) => l.includes(says)), "console: " + JSON.stringify(globalThis.lscConsole));
+    press("row");
+    check(want + " for a key", await until(() => text("copies") === "copies held:" + want + " row:" + want, 2000) && board.writes.length === 0, text("copies") + ", writes " + board.writes.length);
+    if (says !== "") {
+      check("says why", globalThis.lscConsole.some((l) => l.includes(says)), "console: " + JSON.stringify(globalThis.lscConsole));
+      check("says why for a key", globalThis.lscConsole.some((l) => l.includes(says.replace("ui.onCopy", "ui.onKeyCopy"))), "console: " + JSON.stringify(globalThis.lscConsole));
+    }
   }
 
   // F23: a full load would leave this page and its report, and
@@ -746,6 +1450,96 @@
     check("and the poller it left running stops", polledAfter === polled, "polls asked " + polled + " then " + polledAfter);
   }
 
+  // page.media: the browser's side, set before the module loads, as it
+  // captures `matchMedia` and MediaQueryList's `matches` then. `media`
+  // keeps each list the page asked for `(min-width: 64rem)` and answers
+  // for them with `media.wide`, which the driver turns, firing each list's
+  // own `change`; every other list answers as the browser does.
+  // `medianone` is a browser with no `matchMedia`. On a kept list, the
+  // driver counts the page's reads of `matches` (`reads`), and keeps each
+  // `change` listener the page holds (`heard`), through EventTarget's own
+  // methods, which the module captures as it loads too.
+  const media = { wide: true, lists: [], reads: 0, heard: new Set() };
+  if (mode === "media") {
+    const real = globalThis.matchMedia;
+    const matches = Object.getOwnPropertyDescriptor(MediaQueryList.prototype, "matches").get;
+    globalThis.matchMedia = function (query) {
+      const list = real.call(this, query);
+      if (query === "(min-width: 64rem)") media.lists.push(list);
+      return list;
+    };
+    Object.defineProperty(MediaQueryList.prototype, "matches", {
+      configurable: true,
+      get() {
+        if (!media.lists.includes(this)) return matches.call(this);
+        media.reads++;
+        return media.wide;
+      },
+    });
+    const listen = EventTarget.prototype.addEventListener;
+    const unlisten = EventTarget.prototype.removeEventListener;
+    EventTarget.prototype.addEventListener = function (type, fn, ...rest) {
+      if (type === "change" && media.lists.includes(this)) media.heard.add(fn);
+      return listen.call(this, type, fn, ...rest);
+    };
+    EventTarget.prototype.removeEventListener = function (type, fn, ...rest) {
+      if (type === "change" && media.lists.includes(this)) media.heard.delete(fn);
+      return unlisten.call(this, type, fn, ...rest);
+    };
+  } else if (mode === "medianone") {
+    Object.defineProperty(globalThis, "matchMedia", { configurable: true, writable: true, value: undefined });
+  }
+  const shownMedia = () => text("wide") + ", " + text("also") + ", " + text("portrait");
+
+  async function mediaChanges() {
+    // The real answer, from a list the page did not ask for.
+    const portrait = String(matchMedia("(orientation: portrait)").matches);
+    const both = (answer, n) => () => text("wide") === "wide " + answer + " " + n && text("also") === "also " + answer + " " + n;
+    check("each subscription sends once as it starts", await until(both(true, 1), 4000), shownMedia());
+    check("the other query as the browser answers it", await until(() => text("portrait") === "portrait " + portrait + " 1", 2000), shownMedia());
+    check("one list for a query two tasks follow", media.lists.length === 1, "lists for (min-width: 64rem): " + media.lists.length);
+    const turn = (wide) => {
+      media.wide = wide;
+      for (const l of media.lists) l.dispatchEvent(new Event("change"));
+    };
+    turn(false);
+    check("a change reaches both", await until(both(false, 2), 2000), shownMedia());
+    turn(false);
+    // Nothing more: a message for it would come in this time.
+    await sleep(100);
+    check("a change event with no change sends nothing", both(false, 2)(), shownMedia());
+    turn(true);
+    check("and back", await until(both(true, 3), 2000), shownMedia());
+    check("the other query sent nothing more", text("portrait") === "portrait " + portrait + " 1", shownMedia());
+    const said = globalThis.lscConsole.filter((l) => l.includes("page.media"));
+    check("nothing on the console", said.length === 0, "console: " + JSON.stringify(said));
+    check("the loop runs on", root().getAttribute("data-lsc-host") === "running", "root: " + root().getAttribute("data-lsc-host"));
+    // The page unmounts the island: the list's `change` listener comes
+    // off with it (item 6, step 3), and a change after it reads nothing
+    // and sends nothing.
+    check("one change listener on the list", media.heard.size === 1, "change listeners: " + media.heard.size);
+    document.querySelector('script[src="/media.mjs"]').dispatchEvent(new Event("lsc-unmount"));
+    const unmounted = () => root().getAttribute("data-lsc-host") === "unmounted" && media.heard.size === 0;
+    check("the unmount takes the listener off", await until(unmounted, 2000), "root: " + root().getAttribute("data-lsc-host") + ", change listeners: " + media.heard.size);
+    const reads = media.reads;
+    const lines = globalThis.lscConsole.length;
+    const shown = shownMedia();
+    turn(false);
+    // Nothing more: with the listener off, nothing reads the list or sends in this time.
+    await sleep(100);
+    const quiet = media.reads === reads && shownMedia() === shown && globalThis.lscConsole.length === lines && root().getAttribute("data-lsc-host") === "unmounted";
+    check("a change after the unmount reads and sends nothing", quiet, "reads " + reads + " then " + media.reads + ", " + shown + " then " + shownMedia() + ", console: " + JSON.stringify(globalThis.lscConsole.slice(lines)));
+  }
+
+  async function mediaNone() {
+    const none = () => text("wide") === "wide false 1" && text("also") === "also false 1" && text("portrait") === "portrait false 1";
+    check("every query matches nothing, sent once", await until(none, 4000), shownMedia());
+    const said = globalThis.lscConsole.filter((l) => l.includes("this browser has no matchMedia"));
+    const once = said.length === 2 && said.some((l) => l.includes("(min-width: 64rem) matches nothing")) && said.some((l) => l.includes("(orientation: portrait) matches nothing"));
+    check("says so once a query", once, "console: " + JSON.stringify(globalThis.lscConsole));
+    check("the loop runs on", root().getAttribute("data-lsc-host") === "running", "root: " + root().getAttribute("data-lsc-host"));
+  }
+
   async function run() {
     try {
       if (mode === "components") {
@@ -797,11 +1591,28 @@
         await escaped();
       } else if (mode === "nogrant") {
         await refused();
+      } else if (mode === "media") {
+        await mediaChanges();
+      } else if (mode === "medianone") {
+        await mediaNone();
+      } else if (mode === "rtc") {
+        await rtcPage();
+      } else if (mode === "rtcnogrant") {
+        await rtcRefused("`main` lists `dom.rtc`, and the page grants it none");
+      } else if (mode === "rtcbadgrant") {
+        await rtcRefused("data-lsc-rtc names no path");
+      } else if (mode === "rtcunposted") {
+        await rtcRefused('data-lsc-rtc holds "/rtc/unposted", which data-lsc-posts does not grant');
+      } else if (mode === "rtcdomwhole") {
+        await rtcDomWhole();
+      } else if (mode === "rtcreal") {
+        await rtcReal();
       }
     } catch (e) {
       say("driver: " + e);
     }
     say("done");
+    if (doneResolve !== null) doneResolve(report.textContent);
   }
   run();
 })();

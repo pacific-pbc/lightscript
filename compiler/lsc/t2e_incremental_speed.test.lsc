@@ -1,0 +1,625 @@
+// Unit tests for T2e incremental compile speedups:
+// 1. `NodeTypes.distinctTypes` (plain, retyped override, over-only, out-of-range).
+// 2. `programExports` multi-chunk fused node scan + `programExportTypeFlags`
+//    equivalence against whole-program walks (`wantedExports`, `capabilityExports`,
+//    `handleExports`, `selectLookExports`, `ed25519Exports`, `cryptoExports`,
+//    `traceExports`), with every branch non-empty (including `pipe-if` compare,
+//    `ed25519`, `crypto`, `select-arm`, and `log.into`).
+// 3. `startLowerScan` + `startLowerStrings` multi-chunk equivalence against
+//    serial walks (`narrowsIn`, `envValues`, `splitsMemory`, and ascending
+//    print-string extraction in both typed and untyped modes) with all flags
+//    exercised as both true and false.
+// 4. `parentsScanOf` and `tracesOf` element-by-element content equivalence.
+// 5. `waitingOf` (`closureWaitFacts` multi-chunk) and `addWaitingMethod` /
+//    `waitsCallee` O(1) suffix matching.
+
+error struct T2eCheck:
+  message: str
+
+struct T2eBuilt:
+  program: Program
+  bindings: Bindings
+
+fn t2eExpect(cond: bool, msg: str) -> null | T2eCheck:
+  if cond: return null
+  T2eCheck(message: msg)
+
+fn t2eSameList(what: str, actual: List<str>, expected: List<str>) -> null | T2eCheck:
+  if actual.join(" ") == expected.join(" "): return null
+  T2eCheck(message: f'${what}: expected [${expected.join(" ")}], got [${actual.join(" ")}]')
+
+fn t2eSameIntList(what: str, actual: List<int>, expected: List<int>) -> null | T2eCheck:
+  if actual.length() != expected.length():
+    return T2eCheck(
+      message: f'${what}: expected length ${expected.length()}, got ${actual.length()}'
+    )
+  let i = 0
+  while i < actual.length():
+    a = actual.get(i) ?: -999999
+    e = expected.get(i) ?: -999999
+    if a != e: return T2eCheck(message: f'${what}[${i}]: expected ${e}, got ${a}')
+    now i = i.add(1, saturate)
+  null
+
+fn t2eBuild[args, fs.read, task](name: str, source: str) waits -> T2eBuilt | T2eCheck:
+  bound <= testBindProgram(source, file: name)
+  if bound is LowerPipelineError: return T2eCheck(message: f'${name}: ${bound.message}')
+  T2eBuilt(program: bound.program, bindings: bound.bindings)
+
+// Pads `program.nodes` past `nodeChunkThreshold()` so `nodeChunkRanges`
+// produces multiple chunks; it appends only empty nodes (`noNode()`), so
+// every real node stays in chunk 0.
+fn padProgramNodes(program: Program, min_nodes: int) -> Program:
+  mut nodes = program.nodes
+  while nodes.length() < min_nodes:
+    now nodes.push(noNode())
+  Program(...program, nodes: nodes)
+
+// Reference serial extraction of print strings and indexes (mirrors main's
+// `startLowering` before `startLowerScan`).
+fn serialStartStrings(program: Program, typed: bool, checked: Checked) -> StartLowerStrings:
+  mut strings: List<Bytes> = []
+  mut indexes = Map<int, int>()
+  if typed:
+    mut printed = Map<int, bool>()
+    for node in program.nodes:
+      if node.kind == "call" and node.text == "print":
+        if arg := node.kids.get(0): now printed[arg] = true
+    let id = 0
+    for node in program.nodes:
+      if node.kind == "string" and printed.has(id):
+        now indexes[id] = strings.length()
+        mut text = node.data
+        now text.push(10)
+        now strings.push(text)
+      now id = id.add(1, saturate)
+  else:
+    let id = 0
+    for node in program.nodes:
+      if node.kind == "string" and (checked.types.get(id) ?: "") == "string":
+        now indexes[id] = strings.length()
+        mut text = node.data
+        now text.push(10)
+        now strings.push(text)
+      now id = id.add(1, saturate)
+  StartLowerStrings(strings: strings, indexes: indexes)
+
+// Reference serial `parentsScanOf`.
+fn serialParentsScan(nodes: List<Node>) -> ParentsScan:
+  mut parents: List<int> = []
+  for _ in nodes:
+    now parents.push(-1)
+  mut field_decls: List<int> = []
+  mut element_decls: List<int> = []
+  let i = 0
+  for node in nodes:
+    for kid in node.kids:
+      if 0 <= kid and kid < parents.length(): now parents[kid] = i
+    if node.kind == "decl" and node.value == 0:
+      value_kind = (nodes.get(node.kids.get(1) ?: -1) ?: noNode()).kind
+      if value_kind == "field":
+        now field_decls.push(i)
+      elif value_kind == "coalesce":
+        now element_decls.push(i)
+    now i = i.add(1, saturate)
+  ParentsScan(parents: parents, field_decls: field_decls, element_decls: element_decls)
+
+// Reference serial `tracesOf`.
+fn serialTracesOf(program: Program, places: SourcePlaces) -> Traces:
+  if program.runtime_unit: return noTraces()
+  mut owners: List<str> = []
+  for _ in program.nodes:
+    now owners.push("")
+  mut builtin = Map<int, bool>()
+  codecs = Set(program.codec_functions)
+  let index = 0
+  for func in program.funcs:
+    if func.name.startsWith(builtinPrefix()): now builtin[index] = true
+    now index = index.add(1, saturate)
+    shown = tracedNameIn(program, codecs, func.name)
+    if shown == "": continue
+    mut stack = [func.body]
+    while stack.length() > 0:
+      id = now stack.pop() ?: break
+      node = program.nodes.get(id) ?: continue
+      if id >= 0 and id < owners.length(): now owners[id] = shown
+      for kid in node.kids:
+        now stack.push(kid)
+  none = noTraces()
+  Traces(...none, places: places, owners: owners, builtin: builtin)
+
+// Reference serial `waitingOf` (mirrors main's single closure walk + `waitsAs`).
+fn serialWaitingOf(
+  program: Program
+  facts: TypeFacts
+  checked: Checked
+  returns: List<int>
+) -> Waiting:
+  mut units: List<WaitFacts> = []
+  let index = 0
+  for func in program.funcs:
+    now units.push(waitFacts(program.nodes, facts, checked, f'f${index}', func.name, func.body))
+    now index = index.add(1, saturate)
+  let id = 0
+  for node in program.nodes:
+    if node.kind == "closure":
+      key = closureUnit(facts, id)
+      now units.push(
+        waitFacts(program.nodes, facts, checked, f'c${key}', "", node.kids.get(0) ?: -1)
+      )
+    now id = id.add(1, saturate)
+  mut waiting = Map<str, bool>()
+  mut names: List<str> = []
+  for unit in units:
+    if unit.direct:
+      now waiting[unit.key] = true
+      if unit.name != "": now names.push(unit.name)
+  let changed = true
+  while changed:
+    now changed = false
+    for unit in units:
+      if waiting.has(unit.key): continue
+      for callee in unit.callees:
+        waits = if callee.startsWith("."):
+          waitsAs(names, callee.slice(1, callee.length()) ?: "")
+        else:
+          waiting.has(callee)
+        if waits:
+          now waiting[unit.key] = true
+          if unit.name != "": now names.push(unit.name)
+          now changed = true
+          break
+  mut functions = Map<int, bool>()
+  mut closures = Map<int, bool>()
+  let generators = false
+  now index = 0
+  for func in program.funcs:
+    if waiting.has(f'f${index}'):
+      now functions[index] = true
+      if isGenerator(program, func, kindOf(facts, returns.get(index) ?: tyNever())):
+        now generators = true
+    now index = index.add(1, saturate)
+  now id = 0
+  for node in program.nodes:
+    if node.kind == "closure":
+      key = closureUnit(facts, id)
+      if waiting.has(f'c${key}'): now closures[key] = true
+    now id = id.add(1, saturate)
+  Waiting(functions: functions, closures: closures, names: names, generators: generators)
+
+describe "T2e incremental compile speedups":
+  it "NodeTypes.distinctTypes handles plain, retyped override, over-only, and out-of-range ids":
+    base = Map(0: 2, 1: 5, 2: 2, 99: 7)
+    plain = NodeTypes(base: base)
+    d_plain = plain.distinctTypes(10, 10)
+    t2eSameIntList("plain all", d_plain.all.sorted(), [2, 5, 7])!
+    t2eSameIntList("plain in_range", d_plain.in_range.sorted(), [2, 5])!
+    // Retype node 1 from 5 -> 3 (so 5 disappears!), add over-only node 3 -> 12
+    // (outside type_count=10, uses fallback map) and out-of-range node 50 -> 4.
+    retyped = plain.retyped(1, 3).retyped(3, 12).retyped(50, 4)
+    d_retyped = retyped.distinctTypes(10, 10)
+    t2eSameIntList("retyped all", d_retyped.all.sorted(), [2, 3, 4, 7, 12])!
+    t2eSameIntList("retyped in_range", d_retyped.in_range.sorted(), [2, 3, 12])!
+
+  it "programExports multi-chunk matches serial walks with every branch non-empty" [
+    args
+    fs.read
+    task
+  ]:
+    src = (
+      "error struct Fail:\n"
+      + "  msg: str\n\n"
+      + "struct Pair impl Key:\n"
+      + "  a: int\n"
+      + "  b: str\n\n"
+      + "fn logWorker[log](msg: str):\n"
+      + "  log(msg)\n\n"
+      + "fn runChecks[signals, clock, log, task](xs: List<Pair>, seed: Bytes, pubk: Bytes, msg: Bytes) -> null | Fail:\n"
+      + "  out = Channel<str>(capacity: 4)\n"
+      + "  err = Channel<str>(capacity: 4)\n"
+      + "  logWorker[log.into(out, err)](\"hi\")\n"
+      + "  m = Map(\"k\": 1)\n"
+      + "  u = xs.unique()\n"
+      + "  print(m)\n"
+      + "  y = math.sin(1.0)\n"
+      + "  if y > 2.0: return Fail(msg: \"big\")\n"
+      + "  k = ed25519.key(seed)\n"
+      + "  if k is Ed25519Key:\n"
+      + "    sig = k.sign(msg)\n"
+      + "    if sig.length() == 0: return Fail(msg: \"empty\")\n"
+      + "  shared = crypto.x25519(seed, pubk)\n"
+      + "  if shared is Bytes:\n"
+      + "    if shared.length() == 0: return Fail(msg: \"zero\")\n"
+      + "  select:\n"
+      + "    sig <= signals.next():\n"
+      + "      print(sig ?: \"\")\n"
+      + "    await clock.sleepMs(1):\n"
+      + "      print(\"timeout\")\n"
+      + "  if u.length() > 10:\n"
+      + "    f = Fail(msg: \"many\")\n"
+      + "    if f.trace().length() > 0: return f\n"
+      + "  null\n\n"
+      + "fn main[signals, clock, log, task]():\n"
+      + "  b = \"01234567890123456789012345678901\".bytes()\n"
+      + "  r <= runChecks([Pair(a: 1, b: \"x\")], b, b, b)\n"
+      + "  if r is Fail: print(r.msg)\n"
+    )
+    built <= t2eBuild("exports-full.lsc", src)
+    b = built!
+    padded = padProgramNodes(b.program, nodeChunkThreshold().add(5000, saturate))
+    t2eExpect(
+      nodeChunkRanges(padded.nodes.length()).length() > 1
+      "programExports test must span multiple chunks"
+    )!
+    actual <= programExports(padded, b.bindings)
+    facts = b.bindings.facts
+    checked = b.bindings.checked
+    // Verify EVERY branch is non-empty and hits its expected symbol.
+    let math_idx = -1
+    let maps_idx = -1
+    let stdio_idx = -1
+    let ui = 0
+    for uname in unitNames():
+      if uname == "math": now math_idx = ui
+      if uname == "maps": now maps_idx = ui
+      if uname == "stdio-status": now stdio_idx = ui
+      actual_unit = actual.wanted.get(ui) ?: []
+      expected_unit = wantedExports(padded, facts, uname)
+      t2eSameList(f'unit ${uname}', actual_unit, expected_unit)!
+      now ui = ui.add(1, saturate)
+    t2eExpect((actual.wanted.get(math_idx) ?: []).contains("sin"), "math exports must contain sin")!
+    t2eExpect(
+      (actual.wanted.get(maps_idx) ?: []).contains("lsc_hasher_add")
+      "maps exports must contain lsc_hasher_add"
+    )!
+    t2eExpect(
+      (actual.wanted.get(stdio_idx) ?: []).contains(logIntoLostExport())
+      "stdio-status exports must contain logIntoLostExport()"
+    )!
+    t2eExpect(
+      actual.looks.contains("lsc_signals_next_timeout")
+      "looks must contain lsc_signals_next_timeout"
+    )!
+    t2eExpect(
+      (
+        actual.ed25519.contains("lsc_ed25519_key")
+        and actual.ed25519.contains("lsc_ed25519_sign")
+        and actual.ed25519.contains("lsc_system_call")
+        and actual.ed25519.contains("lsc.ed25519.key.drop")
+      )
+      f'ed25519 exports incomplete: [${actual.ed25519.join(" ")}]'
+    )!
+    t2eExpect(
+      actual.crypto.contains("lsc_crypto_x25519") and actual.crypto.contains("lsc_system_call")
+      f'crypto exports incomplete: [${actual.crypto.join(" ")}]'
+    )!
+    t2eExpect(
+      (
+        actual.traces.contains(traceAddExport())
+        and actual.traces.contains(mainTraceExport())
+        and actual.traces.contains(traceListExport())
+      )
+      f'traces exports incomplete: [${actual.traces.join(" ")}]'
+    )!
+    t2eSameList("capability", actual.capability, capabilityExports(padded, checked, facts))!
+    t2eSameList("handles", actual.handles, handleExports(padded, facts, checked))!
+    t2eSameList("looks", actual.looks, selectLookExports(padded, facts, checked))!
+    t2eSameList("ed25519", actual.ed25519, ed25519Exports(padded, facts))!
+    t2eSameList("crypto", actual.crypto, cryptoExports(padded, facts))!
+    t2eSameList("traces", actual.traces, traceExports(padded, facts))!
+
+  it "programExports multi-chunk catches pipe-if structural equality on its own" [
+    args
+    fs.read
+    task
+  ]:
+    // No Map, no Set, no binary ==, no .equals/.contains/.indexOf: ONLY a
+    // pipe-if `| ==` on a struct triggers `equalityExports`.
+    src = (
+      "struct Box:\n"
+      + "  v: int\n\n"
+      + "fn matchBox(x: Box, target: Box) -> int:\n"
+      + "  if x:\n"
+      + "    | == target: 1\n"
+      + "    | else: 0\n\n"
+      + "fn main():\n"
+      + "  _ = matchBox(Box(v: 1), Box(v: 2))\n"
+    )
+    built <= t2eBuild("pipe-if-eq.lsc", src)
+    b = built!
+    padded = padProgramNodes(b.program, nodeChunkThreshold().add(5000, saturate))
+    actual <= programExports(padded, b.bindings)
+    facts = b.bindings.facts
+    let maps_idx = -1
+    let ui = 0
+    for uname in unitNames():
+      if uname == "maps": now maps_idx = ui
+      t2eSameList(
+        f'pipe-if unit ${uname}'
+        actual.wanted.get(ui) ?: []
+        wantedExports(padded, facts, uname)
+      )!
+      now ui = ui.add(1, saturate)
+    maps_got = actual.wanted.get(maps_idx) ?: []
+    t2eExpect(maps_got.length() > 0, "pipe-if structural compare must link equality exports")!
+    for sym in equalityExports():
+      t2eExpect(maps_got.contains(sym), f'pipe-if maps exports missing ${sym}')!
+
+  it "startLowerScan and startLowerStrings match serial walks with all flags true and false" [
+    args
+    fs.read
+    task
+  ]:
+    // Positive fixture: print literals, fs.read.under narrowing, env.with,
+    // log.into, and mem.split ALL present.
+    pos_src = (
+      "fn reader[fs.read](p: str) -> int:\n"
+      + "  _ = p\n"
+      + "  1\n\n"
+      + "fn envReader[env]() -> str:\n"
+      + "  env.getRaw(\"K\")?.textLossy() ?: \"\"\n\n"
+      + "fn logger[log](m: str):\n"
+      + "  log(m)\n\n"
+      + "fn memWorker[mem]() -> int:\n"
+      + "  1\n\n"
+      + "fn main[fs, env, log, mem]():\n"
+      + "  print(\"before\")\n"
+      + "  _ <= reader[fs.under(\"/tmp\")](\"a\")\n"
+      + "  _ = envReader[env.with([\"K=V\"])]()\n"
+      + "  out = Channel<str>(capacity: 4)\n"
+      + "  err = Channel<str>(capacity: 4)\n"
+      + "  logger[log.into(out, err)](\"x\")\n"
+      + "  _ = memWorker[mem.split(1024)]()\n"
+      + "  print(\"after\")\n"
+    )
+    built <= t2eBuild("start-pos.lsc", pos_src)
+    b = built!
+    // Place copies of a string node + print call past the chunk threshold so
+    // multiple chunks contribute printed_args and string_ids (including a
+    // duplicate printed_arg to verify dedup).
+    base_count = b.program.nodes.length()
+    mut nodes = b.program.nodes
+    while nodes.length() < nodeChunkThreshold().add(4000, saturate):
+      now nodes.push(noNode())
+    late_str_id = nodes.length()
+    now nodes.push(Node(...noNode(), kind: "string", data: "late".bytes()))
+    // Two print calls pointing at `late_str_id` (duplicate!).
+    now nodes.push(Node(...noNode(), kind: "call", text: "print", kids: [late_str_id]))
+    now nodes.push(Node(...noNode(), kind: "call", text: "print", kids: [late_str_id]))
+    padded = Program(...b.program, nodes: nodes)
+    t2eExpect(base_count < nodeChunkThreshold(), "base fixture fits in chunk 0")!
+    t2eExpect(
+      nodeChunkRanges(padded.nodes.length()).length() > 1
+      "startLowerScan positive test must span multiple chunks"
+    )!
+    scan <= startLowerScan(padded, true, b.bindings.checked)
+    t2eExpect(scan.narrows, "positive fixture must set narrows=true")!
+    t2eExpect(scan.has_env_with, "positive fixture must set has_env_with=true")!
+    t2eExpect(scan.has_log_into, "positive fixture must set has_log_into=true")!
+    t2eExpect(scan.splits_mem, "positive fixture must set splits_mem=true")!
+    t2eExpect(scan.narrows == narrowsIn(padded.nodes, padded.names), "narrows matches narrowsIn")!
+    t2eExpect(
+      envValuesOf(scan.has_env_with, scan.has_log_into) == envValues(padded)
+      "envValuesOf matches envValues"
+    )!
+    t2eExpect(scan.splits_mem == splitsMemory(padded), "splits_mem matches splitsMemory")!
+    // Typed strings + indexes: compare against serial walk, verifying non-empty
+    // and deduplicated ascending order.
+    got_typed = startLowerStrings(padded, true, scan)
+    want_typed = serialStartStrings(padded, true, b.bindings.checked)
+    t2eExpect(
+      got_typed.strings.length() >= 3
+      f'expected >= 3 typed print strings, got ${got_typed.strings.length()}'
+    )!
+    t2eExpect(
+      got_typed.strings.length() == want_typed.strings.length()
+      "typed strings length matches serial"
+    )!
+    let si = 0
+    while si < got_typed.strings.length():
+      t2eExpect(
+        got_typed.strings.get(si) == want_typed.strings.get(si)
+        f'typed string ${si} matches serial'
+      )!
+      now si = si.add(1, saturate)
+    t2eExpect(
+      got_typed.indexes.length() == want_typed.indexes.length()
+      "typed indexes length matches serial"
+    )!
+    for k, v in want_typed.indexes:
+      t2eExpect((got_typed.indexes.get(k) ?: -1) == v, f'typed index for node ${k} matches serial')!
+    // Untyped path (`typed: false`) with checked.types marking late_str_id.
+    mut untyped_types = b.bindings.checked.types
+    now untyped_types[late_str_id] = "string"
+    checked_untyped = Checked(...b.bindings.checked, types: untyped_types)
+    scan_untyped <= startLowerScan(padded, false, checked_untyped)
+    got_untyped = startLowerStrings(padded, false, scan_untyped)
+    want_untyped = serialStartStrings(padded, false, checked_untyped)
+    t2eExpect(got_untyped.strings.length() >= 1, "untyped strings must be non-empty")!
+    t2eExpect(
+      got_untyped.strings.length() == want_untyped.strings.length()
+      "untyped strings length matches serial"
+    )!
+    now si = 0
+    while si < got_untyped.strings.length():
+      t2eExpect(
+        got_untyped.strings.get(si) == want_untyped.strings.get(si)
+        f'untyped string ${si} matches serial'
+      )!
+      now si = si.add(1, saturate)
+    for k, v in want_untyped.indexes:
+      t2eExpect(
+        (got_untyped.indexes.get(k) ?: -1) == v
+        f'untyped index for node ${k} matches serial'
+      )!
+    // Negative fixture: none of narrows/env.with/log.into/mem.split present.
+    neg_src = "fn main():\n  x = 1\n  _ = x\n"
+    neg_built <= t2eBuild("start-neg.lsc", neg_src)
+    nb = neg_built!
+    neg_padded = padProgramNodes(nb.program, nodeChunkThreshold().add(5000, saturate))
+    neg_scan <= startLowerScan(neg_padded, true, nb.bindings.checked)
+    t2eExpect(not neg_scan.narrows, "negative fixture narrows=false")!
+    t2eExpect(not neg_scan.has_env_with, "negative fixture has_env_with=false")!
+    t2eExpect(not neg_scan.has_log_into, "negative fixture has_log_into=false")!
+    t2eExpect(not neg_scan.splits_mem, "negative fixture splits_mem=false")!
+    t2eExpect(
+      (
+        neg_scan.narrows == narrowsIn(neg_padded.nodes, neg_padded.names)
+        and envValuesOf(neg_scan.has_env_with, neg_scan.has_log_into) == envValues(neg_padded)
+        and neg_scan.splits_mem == splitsMemory(neg_padded)
+      )
+      "negative fixture matches serial oracles"
+    )!
+
+  it "parentsScanOf and tracesOf match serial walks element-by-element" [args, fs.read, task]:
+    src = (
+      "struct Item:\n"
+      + "  value: int\n\n"
+      + "fn helper(it: Item, xs: List<int>) -> int:\n"
+      + "  v = it.value\n"
+      + "  e = xs.get(0) ?: 0\n"
+      + "  v.add(e, saturate)\n\n"
+      + "fn main():\n"
+      + "  _ = helper(Item(value: 7), [1, 2])\n"
+    )
+    built <= t2eBuild("parents-traces.lsc", src)
+    b = built!
+    ps = parentsScanOf(b.program.nodes)
+    want_ps = serialParentsScan(b.program.nodes)
+    t2eExpect(ps.field_decls.length() > 0, "parentsScanOf must find field_decls")!
+    t2eExpect(ps.element_decls.length() > 0, "parentsScanOf must find element_decls")!
+    t2eSameIntList("parents", ps.parents, want_ps.parents)!
+    t2eSameIntList("field_decls", ps.field_decls, want_ps.field_decls)!
+    t2eSameIntList("element_decls", ps.element_decls, want_ps.element_decls)!
+    places = SourcePlaces(files: ["parents-traces.lsc"], starts: [1])
+    tr = tracesOf(b.program, places)
+    want_tr = serialTracesOf(b.program, places)
+    t2eExpect(
+      tr.owners.length() == want_tr.owners.length()
+      "tracesOf owners length matches serial"
+    )!
+    let helper_owned = 0
+    let main_owned = 0
+    let ti = 0
+    while ti < tr.owners.length():
+      got_o = tr.owners.get(ti) ?: ""
+      want_o = want_tr.owners.get(ti) ?: ""
+      t2eExpect(got_o == want_o, f'tracesOf owner[${ti}]: expected "${want_o}", got "${got_o}"')!
+      if got_o == "helper": now helper_owned = helper_owned.add(1, saturate)
+      if got_o == "main": now main_owned = main_owned.add(1, saturate)
+      now ti = ti.add(1, saturate)
+    t2eExpect(helper_owned > 0 and main_owned > 0, "tracesOf must populate owners for both funcs")!
+    t2eExpect(
+      tr.builtin.length() == want_tr.builtin.length()
+      "tracesOf builtin map length matches serial"
+    )!
+    for k, v in want_tr.builtin:
+      t2eExpect((tr.builtin.get(k) ?: false) == v, f'tracesOf builtin[${k}] matches serial')!
+
+  it "waitingOf (closureWaitFacts multi-chunk) and O(1) waitsCallee match serial behavior" [
+    args
+    fs.read
+    task
+  ]:
+    src = (
+      "fn slowEcho[clock](x: int) -> int:\n"
+      + "  await clock.sleepMs(1)\n"
+      + "  x\n\n"
+      + "fn fastEcho(x: int) -> int:\n"
+      + "  x\n\n"
+      + "fn genWait[clock]() -> Seq<int>:\n"
+      + "  await clock.sleepMs(1)\n"
+      + "  yield 1\n\n"
+      + "fn main[clock]():\n"
+      + "  ys = [1, 2].map(x => slowEcho(x).await)\n"
+      + "  zs = [1, 2].map(x => fastEcho(x))\n"
+      + "  for v in genWait():\n"
+      + "    _ = v\n"
+      + "  _ = ys\n"
+      + "  _ = zs\n"
+    )
+    built <= t2eBuild("waits.lsc", src)
+    b = built!
+    // Identify one real waiting closure node and one real non-waiting closure
+    // node in chunk 0, then append copies of BOTH past `nodeChunkThreshold()`
+    // so chunk 0 and the last chunk each hold waiting and non-waiting closures.
+    base_serial = serialWaitingOf(
+      b.program
+      b.bindings.facts
+      b.bindings.checked
+      b.bindings.returns
+    )
+    let wait_cl_id = -1
+    let pure_cl_id = -1
+    let cid = 0
+    for node in b.program.nodes:
+      if node.kind == "closure":
+        key = closureUnit(b.bindings.facts, cid)
+        if base_serial.closures.has(key):
+          if wait_cl_id < 0: now wait_cl_id = cid
+        elif pure_cl_id < 0:
+          now pure_cl_id = cid
+      now cid = cid.add(1, saturate)
+    t2eExpect(
+      wait_cl_id >= 0 and pure_cl_id >= 0
+      "fixture must have both waiting and non-waiting closures"
+    )!
+    wait_cl = b.program.nodes.get(wait_cl_id) ?: noNode()
+    pure_cl = b.program.nodes.get(pure_cl_id) ?: noNode()
+    mut nodes = b.program.nodes
+    while nodes.length() < nodeChunkThreshold().add(4000, saturate):
+      now nodes.push(noNode())
+    late_wait_id = nodes.length()
+    now nodes.push(wait_cl)
+    late_pure_id = nodes.length()
+    now nodes.push(pure_cl)
+    padded = Program(...b.program, nodes: nodes)
+    t2eExpect(
+      nodeChunkRanges(padded.nodes.length()).length() > 1
+      "waitingOf test must span multiple chunks"
+    )!
+    // Check `closureWaitFacts` preserves exact ascending node order across chunks.
+    cw <= closureWaitFacts(padded, b.bindings.facts, b.bindings.checked)
+    mut expected_keys: List<int> = []
+    let kid = 0
+    for node in padded.nodes:
+      if node.kind == "closure": now expected_keys.push(closureUnit(b.bindings.facts, kid))
+      now kid = kid.add(1, saturate)
+    t2eSameIntList("closureWaitFacts keys order", cw.keys, expected_keys)!
+    // Compare full `Waiting` (`functions`, `closures`, `names`, `generators`)
+    // against main's serial reference walk.
+    w <= waitingOf(padded, b.bindings.facts, b.bindings.checked, b.bindings.returns)
+    want = serialWaitingOf(padded, b.bindings.facts, b.bindings.checked, b.bindings.returns)
+    t2eExpect(w.closures.has(late_wait_id), "late-chunk waiting closure must be marked waiting")!
+    t2eExpect(
+      not w.closures.has(late_pure_id)
+      "late-chunk non-waiting closure must not be marked waiting"
+    )!
+    t2eExpect(w.generators and w.generators == want.generators, "generators matches serial (true)")!
+    t2eExpect(
+      w.functions.length() == want.functions.length()
+      "waiting functions length matches serial"
+    )!
+    for k, _ in want.functions:
+      t2eExpect(w.functions.has(k), f'waiting function ${k} matches serial')!
+    t2eExpect(
+      w.closures.length() == want.closures.length()
+      "waiting closures length matches serial"
+    )!
+    for k, _ in want.closures:
+      t2eExpect(w.closures.has(k), f'waiting closure ${k} matches serial')!
+    t2eSameList("waiting names", w.names, want.names)!
+    mut methods = Map<str, bool>()
+    addWaitingMethod(mut methods, "a.b.step")
+    addWaitingMethod(mut methods, "plain")
+    t2eExpect(waitsCallee(Map<str, bool>(), methods, ".step"), "suffix after last dot matches")!
+    t2eExpect(
+      waitsCallee(Map<str, bool>(), methods, ".b.step")
+      "multi-segment suffix after dot matches"
+    )!
+    t2eExpect(waitsCallee(Map<str, bool>(), methods, ".a.b.step"), "full name matches")!
+    t2eExpect(waitsCallee(Map<str, bool>(), methods, ".plain"), "plain name matches")!
+    t2eExpect(not waitsCallee(Map<str, bool>(), methods, ".other"), "unrelated name misses")!
+    t2eExpect(not waitsCallee(Map<str, bool>(), methods, ".tep"), "partial suffix misses")!
+    t2eExpect(waitsCallee(Map("f0": true), methods, "f0"), "direct unit key lookup matches")!
+    t2eExpect(not waitsCallee(Map("f0": true), methods, "f1"), "missing unit key misses")!

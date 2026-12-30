@@ -6,9 +6,12 @@
 //! dependency, and the program then prints what it printed with the
 //! package.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -61,13 +64,6 @@ fn workspace(name: &str, files: &[(&str, &str)]) -> PathBuf {
         std::fs::write(path, body).unwrap();
     }
     dir
-}
-
-fn node_available() -> bool {
-    let found = Command::new("node").arg("--version").output().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 /// `lsc run` of `target` in `dir`, natively and on node: each must succeed

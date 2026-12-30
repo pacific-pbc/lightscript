@@ -1,0 +1,349 @@
+// Shared driver for opt-in contract-annotation codemods (`lsc fix --waits` in
+// fix_waits_sig.lsc, `lsc fix --inline-contracts` in
+// fix_inline_contracts.lsc and `lsc fix --generic-bounds` in
+// fix_generic_bounds.lsc): insertion-site / unplaced types, token lex cache,
+// placement and deterministic `(file, line, col)` sorting, format-preserving
+// rewriting with parse verification, unplaced reporting, and the `--check` /
+// write / fix-log / exit-code driver.
+
+// One owned `fn` declaration candidate passed to `fcaPlaceAndSort`. A tool
+// that places more than one thing per declaration says which in `param`
+// and `bounds` (`--generic-bounds`: the type parameter and the bounds it
+// gains), and in `what`, the site's `FcaSite.what`.
+struct FcaCandidate:
+  node: int
+  name: str
+  kind: str
+  param: str = ""
+  bounds: List<str> = []
+  what: str = ""
+
+// Result of placing one contract annotation: byte offset and text to insert.
+// `offset == -2` means the annotation is already present in source tokens and
+// the candidate should be skipped without an unplaced error.
+struct FcaPlaced:
+  offset: int
+  insert: str
+
+// One placed insertion site in an owned source file.
+struct FcaSite:
+  node: int
+  name: str
+  file: int
+  line: int
+  col: int
+  insert_at: int
+  insert_text: str
+  kind: str
+  // What the note under `--check` says the declaration would gain, where
+  // it is not the tool's one annotation (`FcaToolSpec.annotation`), as
+  // `--generic-bounds`' `T: Key`.
+  what: str = ""
+  // The candidate's `param` (`FcaCandidate.param`).
+  param: str = ""
+
+// One eligible declaration whose contract annotation could not be placed.
+struct FcaUnplaced:
+  node: int
+  name: str
+  file: int
+  line: int
+  col: int
+  why: str
+  // The candidate's `param` (`FcaCandidate.param`).
+  param: str = ""
+
+// Placed sites and unplaced declarations returned by `fcaPlaceAndSort`.
+struct FcaScanResult:
+  sites: List<FcaSite>
+  unplaced: List<FcaUnplaced>
+
+// Per-codemod labels for `fcaRunTool`.
+struct FcaToolSpec:
+  flag: str
+  rule_name: str
+  annotation: str
+  summary_desc: str
+
+// Tokens of one source file as the parser reads them (`lex`, without comments
+// or interpolated string expansion), indexed by `line:col` via `rfIndexTokens`.
+fn fcaTokens(source: str) -> RfTokens | Diagnostic:
+  list = lex(source)!
+  rfIndexTokens(list)
+
+// Whether node `id` belongs to one of the owned node ranges.
+fn fcaOwnedNode(owned: List<(int, int)>, id: int) -> bool:
+  for range in owned:
+    (from, to) = range
+    if id >= from and id < to: return true
+  false
+
+// Whether function `name` is compiler-generated rather than a source `fn`.
+fn fcaSyntheticName(name: str) -> bool:
+  (
+    name.startsWith("lsc-builtin")
+    or isTestFunction(name)
+    or computedConstOf(name) is str
+    or isDefaultFunction(name)
+    or isSpreadHelper(name)
+  )
+
+// Maps global program line `line` to `(file_index, local_line)`.
+fn fcaPlaceOf(loaded: Loaded | null, line: int) -> (int, int):
+  found = loaded ?: return (0, line)
+  placeAt(found, line)
+
+// Sort key for `(file, line, col)` order, breaking ties deterministically.
+fn fcaSortKey(file: int, line: int, col: int, keyed: Map<int, int>) -> int:
+  col_clamped = if col < 9999: col else: 9999
+  base = file.mul(
+    10000000000
+    saturate
+  ).add(line.mul(10000, saturate), saturate).add(col_clamped, saturate)
+  let unique = base.mul(1000, saturate)
+  while keyed.has(unique):
+    now unique = unique.add(1, saturate)
+  unique
+
+// Display name of a declaration in notes and diagnostics.
+fn fcaShownName(linked: Linked | null, name: str) -> str:
+  raw = if name == programMain(): "main" else: name
+  if names := linked: return shownMessage(names, raw)
+  raw
+
+// Lexes each touched owned file once, runs `place_at` on each candidate
+// (with the candidate, for its `param` and `bounds`),
+// deduplicates identical `(file, offset)` insertions, and sorts sites and
+// unplaced declarations deterministically by `(file, line, col)`.
+fn fcaPlaceAndSort(
+  program: Program
+  candidates: List<FcaCandidate>
+  files: List<FlFile>
+  loaded: Loaded | null
+  place_at: (RfTokens, Bytes, List<int>, int, int, FcaCandidate) -> FcaPlaced | str
+) -> FcaScanResult:
+  if candidates.length() == 0: return FcaScanResult(sites: [], unplaced: [])
+  mut file_tokens = Map<int, RfTokens>()
+  mut file_lex_err = Map<int, str>()
+  mut raw_sites: List<FcaSite> = []
+  mut raw_unplaced: List<FcaUnplaced> = []
+  mut seen_at = Map<str, bool>()
+  for cand in candidates:
+    n = program.nodes.get(cand.node) ?: continue
+    if n.line >= writtenLines():
+      // Compiler-written test runner helpers and `main` stand from
+      // `writtenLines()` down (test_blocks.lsc) and correspond to no source `fn`.
+      continue
+    (file_idx, local_line) = fcaPlaceOf(loaded, n.line)
+    file = files.get(file_idx) ?: continue
+    if not file.own: continue
+    if not file_tokens.has(file_idx) and not file_lex_err.has(file_idx):
+      lexed = fcaTokens(file.text)
+      if lexed is Diagnostic:
+        now file_lex_err[file_idx] = f'file failed to lex: ${lexed.message}'
+      else:
+        now file_tokens[file_idx] = lexed
+    if lex_why := file_lex_err.get(file_idx):
+      now raw_unplaced.push(
+        FcaUnplaced(
+          node: cand.node
+          name: cand.name
+          file: file_idx
+          line: local_line
+          col: n.col
+          why: lex_why
+        )
+      )
+      continue
+    tokens = file_tokens.get(file_idx) ?: continue
+    placed = place_at(tokens, file.bytes, file.starts, local_line, n.col, cand)
+    if placed is str:
+      now raw_unplaced.push(
+        FcaUnplaced(
+          node: cand.node
+          name: cand.name
+          file: file_idx
+          line: local_line
+          col: n.col
+          why: placed
+          param: cand.param
+        )
+      )
+      continue
+    if placed.offset == -2: continue
+    pos_key = f'${file_idx}:${placed.offset}'
+    if seen_at.has(pos_key): continue
+    now seen_at[pos_key] = true
+    now raw_sites.push(
+      FcaSite(
+        node: cand.node
+        name: cand.name
+        file: file_idx
+        line: local_line
+        col: n.col
+        insert_at: placed.offset
+        insert_text: placed.insert
+        kind: cand.kind
+        what: cand.what
+        param: cand.param
+      )
+    )
+  // Sort sites deterministically by `(file, line, col)`.
+  mut site_keyed = Map<int, int>()
+  mut site_keys: List<int> = []
+  let idx = 0
+  for s in raw_sites:
+    key = fcaSortKey(s.file, s.line, s.col, site_keyed)
+    now site_keyed[key] = idx
+    now site_keys.push(key)
+    now idx = idx.add(1, saturate)
+  mut sorted_sites: List<FcaSite> = []
+  for key in site_keys.sorted():
+    if s := raw_sites.get(site_keyed.get(key) ?: -1): now sorted_sites.push(s)
+  // Sort unplaced declarations deterministically by `(file, line, col)`.
+  mut unplaced_keyed = Map<int, int>()
+  mut unplaced_keys: List<int> = []
+  let uidx = 0
+  for u in raw_unplaced:
+    key = fcaSortKey(u.file, u.line, u.col, unplaced_keyed)
+    now unplaced_keyed[key] = uidx
+    now unplaced_keys.push(key)
+    now uidx = uidx.add(1, saturate)
+  mut sorted_unplaced: List<FcaUnplaced> = []
+  for key in unplaced_keys.sorted():
+    if u := raw_unplaced.get(unplaced_keyed.get(key) ?: -1): now sorted_unplaced.push(u)
+  FcaScanResult(sites: sorted_sites, unplaced: sorted_unplaced)
+
+// Rewrites `text` by inserting each site's `insert_text` at `insert_at`,
+// preserving canonical formatting when `text` was already formatted
+// (`lsc fmt`), and verifying the resulting source still lexes and parses
+// cleanly.
+fn fcaRewriteText(text: str, sites: List<FcaSite>) -> str | Diagnostic:
+  if sites.length() == 0: return text
+  mut spans: List<FxSpan> = []
+  for s in sites:
+    now spans.push(FxSpan(start: s.insert_at, end: s.insert_at, text: s.insert_text))
+  rewritten = fxApplySpans(text, spans)
+  let output = rewritten
+  was = format(text)
+  if was is str and was == text:
+    formatted = format(rewritten)
+    if formatted is str: now output = formatted
+  // Safety check: never emit source that fails to lex or parse.
+  tokens = lex(output)!
+  _ = parse(tokens)!
+  output
+
+// Prints each unplaced declaration to standard error.
+fn fcaReportUnplaced[log](
+  files: List<FlFile>
+  linked: Linked | null
+  annotation: str
+  unplaced: List<FcaUnplaced>
+):
+  for u in unplaced:
+    file = files.get(u.file) ?: continue
+    shown = shownPath(file.path)
+    display = fcaShownName(linked, u.name)
+    log.error(
+      f'${shown}:${u.line}:${u.col}: not repaired: cannot place `${annotation}` on `${display}`: ${u.why}'
+    )
+
+// Shared `--check` and write driver for opt-in contract-annotation codemods.
+// Emits per-site notes under `--check`, optional `extra_notes`, unplaced
+// diagnostics, fix logs/summary on write, and canonical exit codes (1 on
+// failure or unplaced sites, 3 on `--check` with sites > 0 or write with
+// `--exit-changed`, else 0). When `transactional` is true, no files are
+// written if any site is unplaced or any file rewrite fails to reparse.
+fn fcaRunTool[env, fs.read, fs.write, log](
+  spec: FcaToolSpec
+  given: List<str>
+  deps: List<(str, str)>
+  files: List<FlFile>
+  linked: Linked | null
+  scan: FcaScanResult
+  check: bool
+  exit_changed: bool
+  extra_notes: List<str> = []
+  transactional: bool = false
+) waits -> int in 0..255:
+  sites = scan.sites
+  unplaced = scan.unplaced
+  if check:
+    for s in sites:
+      file = files.get(s.file) ?: continue
+      shown = shownPath(file.path)
+      display = fcaShownName(linked, s.name)
+      gained = if s.what != "": s.what else: spec.annotation
+      log.error(f'${shown}:${s.line}: note: `${display}` would gain `${gained}`')
+    for note in extra_notes:
+      log.error(note)
+    fcaReportUnplaced(files, linked, spec.annotation, unplaced)
+    log.error(f'lsc fix ${spec.flag}: ${sites.length()} would be annotated')
+    if unplaced.length() > 0: return 1
+    if sites.length() > 0: return 3
+    return 0
+  if transactional and unplaced.length() > 0:
+    fcaReportUnplaced(files, linked, spec.annotation, unplaced)
+    log.error(f'lsc fix ${spec.flag}: 0 annotated (no files written; unplaced sites remain)')
+    return 1
+  // Precompute and validate every file rewrite before touching disk when
+  // `transactional` is true.
+  mut pending: List<(str, str, str, str, int)> = []
+  let failed = false
+  let file_idx = 0
+  for file in files:
+    mut file_sites: List<FcaSite> = []
+    for s in sites:
+      if s.file == file_idx: now file_sites.push(s)
+    now file_idx = file_idx.add(1, saturate)
+    if file_sites.length() == 0: continue
+    shown = shownPath(file.path)
+    rewritten = fcaRewriteText(file.text, file_sites)
+    if rewritten is Diagnostic:
+      log.error(
+        f'lsc fix ${spec.flag}: ${shown}: rewritten file failed to parse: ${rewritten.message}'
+      )
+      now failed = true
+      continue
+    if rewritten == file.text: continue
+    now pending.push((file.path, shown, file.text, rewritten, file_sites.length()))
+  if transactional and failed:
+    fcaReportUnplaced(files, linked, spec.annotation, unplaced)
+    log.error(f'lsc fix ${spec.flag}: 0 annotated (no files written; rewrite validation failed)')
+    return 1
+  // Write each validated file, keeping logs and summary aligned with `lsc fix`.
+  log_off = fxLogOff()
+  let log_dir = ""
+  if not log_off: now log_dir <= fxLogDir(given)
+  mut report = fixReport(false, false, false, log_dir, 0, log_off)
+  let changed = false
+  let annotated = 0
+  for (path, shown, before, rewritten, count) in pending:
+    mut rules = FixRules(...fixRules([]), track: true)
+    now rules.atFiles([(shown, before)])
+    now rules.wroteAll(spec.rule_name)
+    now rules.atFiles([(shown, rewritten)])
+    fxKeepRuleNotes(mut report, mut rules)
+    replaced <= fxReplaceFile(report, path, rewritten)
+    if failure := replaced:
+      log.error(f'lsc fix ${spec.flag}: ${failure}')
+      now failed = true
+      continue
+    fxNoteFile(mut report, shown, "fixed", before, rewritten, true, false)
+    now annotated = annotated.add(count, saturate)
+    now changed = true
+  for note in extra_notes:
+    log.error(note)
+  fcaReportUnplaced(files, linked, spec.annotation, unplaced)
+  now report.edits = annotated
+  mut summary: List<str> = []
+  if annotated > 0:
+    now summary.push(
+      f'lsc fix: ${spec.rule_name} at ${fxPlural(annotated, "place")}: ${spec.summary_desc}'
+    )
+  await fxFinishWith(report, given, deps, summary)
+  log.error(f'lsc fix ${spec.flag}: ${annotated} annotated')
+  if failed or unplaced.length() > 0: return 1
+  if changed and exit_changed: return 3
+  0

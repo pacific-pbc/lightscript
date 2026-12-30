@@ -24,9 +24,10 @@ pr: 16023
    `isWhitespace` are `s.length() > 0 and s.codePoints().all(cp =>
    cp.isLetter())` and so on, where the receiver is a name and the result
    is used (the empty string is false, as in Python; `isWhitespace` is
-   Unicode White_Space, as Rust's `is_whitespace` and Kotlin's are;
-   Python's `isspace` also counts U+001C to U+001F, and Java's leaves
-   out the no-break spaces and counts those four). On a union, as `String | null`, nothing is written. The error's help now says that `lsc fix` makes the edit.
+   Unicode White_Space, as Rust's `is_whitespace` is; Python's `isspace`
+   also counts U+001C to U+001F, Kotlin's counts those four and leaves out
+   U+0085, and Java's leaves out U+0085 and the no-break spaces and counts
+   those four). On a union, as `String | null`, nothing is written. The error's help now says that `lsc fix` makes the edit.
 2. What they see. The same error from `lsc check` and `lsc build`, with
    one more help line; `lsc fix` reports the rule `foreign-method-names`.
 3. Who it hits. Nobody's working program: each call it writes was an

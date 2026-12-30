@@ -44,10 +44,18 @@
 //!
 //! Its comparisons with the Rust lsc went with the Rust lsc's sources.
 
+#[path = "support/base64.rs"]
+mod base64;
+#[path = "support/cache_seal.rs"]
+mod cache_seal;
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/comments.rs"]
 mod comments;
 #[path = "support/docstrings.rs"]
 mod docstrings;
+#[path = "support/json.rs"]
+mod json;
 #[path = "support/sha256.rs"]
 mod sha256;
 #[path = "support/lsc.rs"]
@@ -110,13 +118,17 @@ fn build_with(compiler: &Path, directory: &Path, args: &[&str]) -> Output {
             // tests here count on the entries a build keeps.
             .env_remove("LSC_RUN_CACHE_MAX_BYTES")
             .env_remove("LSC_BUILD_CACHE_MAX_BYTES")
+            // `--timings`' lines as a plain build prints them, whatever the
+            // caller's shell sets (timings.lsc, `timingsAtOn`).
+            .env_remove("LSC_TIMINGS_AT")
             .args(args),
     )
 }
 
-/// `build_with` with `LSC_OUTPUT_LINK=off`, for a test that changes the
-/// entry or `-o` in place: where no clone can be made (ext4) `-o` is
-/// otherwise a read-only hard link of the entry, which refuses the write
+/// `build_with` with `LSC_OUTPUT_LINK=off` (its default, set so a caller's
+/// `on` can't reach it), for a test that changes the entry or `-o` in
+/// place: where no clone can be made (ext4) `LSC_OUTPUT_LINK=on` makes
+/// `-o` a read-only hard link of the entry, which refuses the write
 /// (tests/build_cache.rs covers a change made through that link).
 fn build_copied(compiler: &Path, directory: &Path, args: &[&str]) -> Output {
     output_of(
@@ -260,6 +272,58 @@ fn an_outside_dep_built_in_another_folder_hits_the_cache() {
         "the hit gave other bytes"
     );
     assert_eq!(said(&build(&z)), "miss", "a dependency of the same name with another text");
+}
+
+/// A warm build must recheck a sibling/dependency collision when an
+/// import changes, or when the sibling appears without any source edit.
+#[test]
+fn a_warm_build_rechecks_flat_transitive_dependency_clashes() {
+    let compiler = lsc_unbound();
+    for change in ["import", "directory"] {
+        let dir = scratch(&format!("flat-transitive-clash-{change}"));
+        let write = |name: &str, source: &str| {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, source).unwrap();
+        };
+        let indirect = "import p2land\n\nfn main() -> int in 0..255:\n  if p2land.answer() == 7:\n    0\n  else:\n    1\n";
+        let direct = "import p2land\nimport testrunner\n\nfn main() -> int in 0..255:\n  if p2land.answer() == testrunner.answer():\n    0\n  else:\n    1\n";
+        write("fixture_app/deps.lsc", "[]\n");
+        write("fixture_app/main.lsc", if change == "import" { indirect } else { direct });
+        write(
+            "external/p2land/lib.lsc",
+            "import testrunner\n\npub fn answer() -> int: testrunner.answer()\n",
+        );
+        write("external/testrunner/lib.lsc", "pub fn answer() -> int: 7\n");
+        if change == "import" {
+            write("fixture_app/testrunner/local.lsc", "pub fn local() -> int: 99\n");
+        }
+        let args = [
+            "build",
+            "fixture_app/main.lsc",
+            "--dep",
+            "p2land=external/p2land",
+            "--dep",
+            "testrunner=external/testrunner",
+            "-o",
+            "out",
+        ];
+        assert_eq!(said(&build_with(compiler, &dir, &args)), "miss");
+        assert_eq!(said(&build_with(compiler, &dir, &args)), "hit");
+        if change == "import" {
+            write("fixture_app/main.lsc", direct);
+        } else {
+            write("fixture_app/testrunner/local.lsc", "pub fn local() -> int: 99\n");
+        }
+        let output = build_with(compiler, &dir, &args);
+        let err = text(&output.stderr);
+        assert!(!output.status.success(), "{change}: expected a dependency clash");
+        assert!(
+            err.contains("the directory `testrunner/` and the dependency `testrunner` share a name: rename the directory or the dependency"),
+            "{change}: {err}"
+        );
+        assert!(!err.contains("lsc build: cache hit\n"), "{change}: {err}");
+    }
 }
 
 /// One program in two checkouts, each its own repository, built by its
@@ -886,12 +950,32 @@ fn a_damaged_entry_is_a_miss() {
             }),
         ),
         ("a missing meta file", Box::new(|| std::fs::remove_file(&meta).unwrap())),
-        ("a garbage meta file", Box::new(|| std::fs::write(&meta, b"\xff\xfe garbage").unwrap())),
+        // The meta file's seal, `<key>.id`, removed: what an older lsc kept.
+        ("a missing seal", Box::new(|| std::fs::remove_file(cache_seal::meta_seal_path(&meta)).unwrap())),
+        // A meta file written in place with no new seal: what a confined
+        // child could write through a descriptor it holds.
+        (
+            "a meta file changed since its seal",
+            Box::new(|| {
+                let kept = std::fs::read_to_string(&meta).unwrap();
+                std::fs::write(&meta, format!("{kept}a warning\u{0}")).unwrap();
+            }),
+        ),
+        // The next two seal what they write, so the meta file's own checks,
+        // not its seal, make them a miss.
+        (
+            "a garbage meta file",
+            Box::new(|| {
+                std::fs::write(&meta, b"\xff\xfe garbage").unwrap();
+                cache_seal::reseal_meta(&meta);
+            }),
+        ),
         (
             "another cache's meta file",
             Box::new(|| {
                 let kept = std::fs::read_to_string(&meta).unwrap();
                 std::fs::write(&meta, kept.replacen("lsc2-build-cache 1", "lsc2-run-cache 2", 1)).unwrap();
+                cache_seal::reseal_meta(&meta);
             }),
         ),
         (
@@ -941,6 +1025,8 @@ fn a_hit_prints_the_entry_warnings() {
     // Two warnings, as a build that warns stores them.
     let warned = format!("{kept}main.lsc:3:1: warning: first\u{0}main.lsc:4:1: warning: second\u{0}");
     std::fs::write(&meta, warned).unwrap();
+    // Sealed again, as lsc seals what it writes (cache.lsc, `cacheSealedWrite`).
+    cache_seal::reseal_meta(&meta);
     let quiet = output_of(
         Command::new(lsc_unbound())
             .current_dir(&directory)
@@ -1376,10 +1462,14 @@ fn a_copy_of_a_run_entry_adds_its_bytes_to_the_ledger() {
     .unwrap();
     let ran = build_with(lsc_unbound(), &directory, &["run", "main.lsc"]);
     assert!(ran.status.success(), "{}", text(&ran.stderr));
+    // `lsc run`'s native build child populates `lsc/build/` incremental caches
+    // and records those bytes in the ledger; the following `lsc build` copies
+    // the run entry and appends one more ledger line rather than walking.
+    let before_copy = lines();
     assert_eq!(said(&build_with(lsc_unbound(), &directory, &["build", "main.lsc", "-o", "out"])), "hit");
     let after = lines();
-    assert_eq!(after.len(), 2, "the copy's store: {after:?}");
-    assert!(after[1].parse::<u64>().unwrap() > 0, "the copy's line counts nothing: {after:?}");
+    assert_eq!(after.len(), before_copy.len() + 1, "the copy's store: {after:?} (before {before_copy:?})");
+    assert!(after.last().unwrap().parse::<u64>().unwrap() > 0, "the copy's line counts nothing: {after:?}");
 }
 
 /// The loading of named files, built from the cache: a named file that a module holds
@@ -1508,11 +1598,18 @@ fn a_no_op_parses_no_module() {
     let dropped = build();
     assert_eq!(said(&dropped), "hit", "c's first text, whose entry is kept");
     assert_eq!(parsed_of(&dropped), (0, modules), "c's first text is in the memo");
-    // A memo that is not one the loader writes is passed over.
+    // A memo that is not one the loader writes is passed over. Each memo
+    // written here is sealed again (cache.lsc, `cacheRecordText`), so its
+    // lines' own checks are what pass it over; one changed since its seal
+    // is passed over whole.
     let memo = directory.join("cache/lsc/build/imports-memo-2");
     assert!(memo.exists(), "no memo");
     let kept = std::fs::read_to_string(&memo).unwrap();
+    std::fs::write(&memo, format!("{kept}zz\t1,2,a\n")).unwrap();
+    check(&build(), "hit", modules, "a memo changed since its seal");
+    check(&build(), "hit", 0, "the memo written again after its change");
     std::fs::write(&memo, "not a memo\n\t\nzz\t1,2,a\n").unwrap();
+    cache_seal::reseal_record(&memo);
     check(&build(), "hit", modules, "a damaged memo");
     check(&build(), "hit", 0, "the memo written again");
     // A line cut short, even right after its key, is passed over: a's line, which names c, cut after the tab.
@@ -1520,6 +1617,7 @@ fn a_no_op_parses_no_module() {
         kept.lines().find(|line| line.split('\t').nth(1).is_some_and(|i| i.ends_with(",c"))).unwrap();
     let key = a_line.split('\t').next().unwrap();
     std::fs::write(&memo, format!("{key}\t")).unwrap();
+    cache_seal::reseal_record(&memo);
     check(&build(), "hit", modules, "a's line cut short");
     // A whole, sealed line that names other imports than a's text (none,
     // where a imports c) leaves out c: the load misses, its parse of a
@@ -1528,6 +1626,7 @@ fn a_no_op_parses_no_module() {
     let body = format!("{key}\t");
     let forged = format!("{body}\t{}\n", sha256::hex(&sha256::digest(body.as_bytes())));
     std::fs::write(&memo, &forged).unwrap();
+    cache_seal::reseal_record(&memo);
     let again = build();
     assert!(
         text(&again.stderr)
@@ -1636,12 +1735,15 @@ fn an_unchanged_output_is_not_written_again() {
     assert_ne!(code, Some(0), "an output through `real/` built: {err}");
 }
 
-/// `an_unchanged_output_is_not_written_again` with `LSC_OUTPUT_LINK` on,
-/// the default: where no clone can be made (ext4) `-o` is a read-only hard
+/// `an_unchanged_output_is_not_written_again` with `LSC_OUTPUT_LINK=on`
+/// (off by default): where no clone can be made (ext4) `-o` is a read-only hard
 /// link of the entry, so a change to `out` is a change to the entry. A
-/// write (after a chmod) or a new mtime makes the next build a miss; a
-/// `chmod 700` keeps it a hit, which links `out` again, and a file moved
-/// over `out` leaves the entry whole, a hit that links it again. Each ends
+/// write (after a chmod), a new mtime, a `chmod 700` or a file moved over
+/// `out` (which takes the entry's second name away) each set the entry's
+/// status change time, which a hit checks (compiler/lsc/cache.lsc,
+/// `programIdentity`), so the next build is a miss, which stores the entry
+/// again and links `out` to it. (Before, the chmod and the move kept a hit,
+/// as the identity left the status change time out.) Each ends
 /// with `out` the fresh program, 0555, current on the next build, and no
 /// temporary left beside it, with the swap and with the rename
 /// (`LSC_OUTPUT_EXCHANGE=off`: a rename of two names of one file does
@@ -1703,10 +1805,10 @@ fn an_unchanged_linked_output_is_not_written_again() {
                 file.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(86_400))
                     .unwrap();
             }),
-            ("its mode", "hit", &|| {
+            ("its mode", "miss", &|| {
                 std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o700)).unwrap()
             }),
-            ("a file moved over it", "hit", &|| {
+            ("a file moved over it", "miss", &|| {
                 std::fs::copy(&out, directory.join("copy")).unwrap();
                 std::fs::rename(directory.join("copy"), &out).unwrap();
             }),
@@ -1764,8 +1866,9 @@ fn a_changed_input_after_a_store_gives_the_fresh_outcome() {
     std::fs::remove_dir(directory.join("catalog-read-overrides.toml")).unwrap();
     assert_eq!(said(&build_with(lsc_unbound(), &directory, &args)), "hit");
 
-    // A file that imports nothing, with `--dep`: a folder named like the
-    // dependency is refused, though an entry was stored without it.
+    // A file that imports nothing, with `--dep`: an empty folder named like
+    // the dependency does not clash, while a folder with `.lsc` module sources
+    // is refused, though an entry was stored without it.
     std::fs::write(directory.join("a.lsc"), "fn main[log]():\n  log(\"a\")\n").unwrap();
     std::fs::create_dir_all(directory.join("dep")).unwrap();
     std::fs::write(directory.join("dep/d.lsc"), "pub fn one() -> int:\n  1\n").unwrap();
@@ -1773,6 +1876,9 @@ fn a_changed_input_after_a_store_gives_the_fresh_outcome() {
     assert_eq!(said(&build_with(lsc_unbound(), &directory, &dep_args)), "miss");
     assert_eq!(said(&build_with(lsc_unbound(), &directory, &dep_args)), "hit");
     std::fs::create_dir_all(directory.join("d")).unwrap();
+    let (code, _, err) = same_with_and_without(&directory, &dep_args);
+    assert_eq!(code, Some(0), "{err}");
+    std::fs::write(directory.join("d/local.lsc"), "pub fn two() -> int:\n  2\n").unwrap();
     let (code, _, err) = same_with_and_without(&directory, &dep_args);
     assert_eq!(code, Some(1), "{err}");
 
@@ -1985,11 +2091,17 @@ fn a_damaged_units_entry_is_a_miss() {
         let meta = entry.with_extension("meta");
         let kept = std::fs::read_to_string(&meta).unwrap();
         let info = std::fs::metadata(entry).unwrap();
-        let named =
-            format!("{} {} {}", info.size(), info.ino(), info.mtime() * 1_000_000_000 + info.mtime_nsec());
+        let named = format!(
+            "{} {} {} {}",
+            info.size(),
+            info.ino(),
+            info.mtime() * 1_000_000_000 + info.mtime_nsec(),
+            info.ctime() * 1_000_000_000 + info.ctime_nsec()
+        );
         let mut lines: Vec<&str> = kept.split('\n').collect();
         lines[1] = &named;
         std::fs::write(&meta, lines.join("\n")).unwrap();
+        cache_seal::reseal_meta(&meta);
         std::fs::write(directory.join("main.lsc"), format!("{main}\n// {i}\n")).unwrap();
         let output = build_with(lsc_unbound(), &directory, &args);
         assert_eq!(both_said(&output), ("miss", expected), "{what}");
@@ -2042,6 +2154,122 @@ fn every_units_ops_come_back_from_an_entry() {
         let out = text(&output.stdout);
         assert!(output.status.success(), "{target}: {}{out}", text(&output.stderr));
         assert!(out.starts_with(&format!("{target}: ")) && out.ends_with(" come back the same\n"), "{out}");
+    }
+}
+
+/// The variables lsc reads as "this is CI" (fix_on_build.lsc, `fixInCiOf`),
+/// under which an unset `LSC_BORROW_CHAINED` is `check`.
+const CI_VARIABLES: [&str; 4] = ["CI", "JENKINS_URL", "TF_BUILD", "TEAMCITY_VERSION"];
+
+/// The quoted strings of `text`, in order.
+fn quoted(text: &str) -> Vec<String> {
+    text.split('"').skip(1).step_by(2).map(str::to_string).collect()
+}
+
+/// The body lines of top-level function `header` in `text`: the lines after
+/// it up to the next line at column 0 that is not blank.
+fn body_of<'a>(text: &'a str, header: &str) -> Vec<&'a str> {
+    let mut lines = text.lines().skip_while(|line| *line != header);
+    assert!(lines.next().is_some(), "compiler/lsc/lsc_switches.lsc has no `{header}`");
+    lines.take_while(|line| line.is_empty() || line.starts_with(' ')).collect()
+}
+
+/// Every output-changing lowering switch in compiler/lsc/lsc_switches.lsc,
+/// read from its text as tools/switch-docs.lsc reads it: each row of
+/// `lscSwitches()` whose `what` is "lowering" and whose name is not in
+/// `loweringOutputNeutralSwitches()`, with the values it takes other than
+/// its default (the first word of its `unset`).
+fn output_changing_lowering_switches() -> Vec<(String, Vec<String>)> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("compiler/lsc/lsc_switches.lsc");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let neutral = quoted(&body_of(&text, "fn loweringOutputNeutralSwitches() -> List<str>:").join("\n"));
+    let body = body_of(&text, "fn lscSwitches() -> List<LscSwitch>:");
+    let mut lists = std::collections::HashMap::new();
+    let mut rows = Vec::new();
+    let mut lines =
+        body.iter().map(|line| line.trim()).filter(|line| !line.is_empty() && !line.starts_with("//"));
+    while let Some(line) = lines.next() {
+        if let Some((name, list)) = line.split_once(" = [") {
+            lists.insert(name.to_string(), quoted(list));
+            continue;
+        }
+        if line != "lscSwitchOf(" {
+            continue;
+        }
+        let args: Vec<&str> = lines.by_ref().take_while(|line| *line != ")").collect();
+        assert_eq!(args.len(), 5, "a row of `lscSwitches()` this test does not read: {args:?}");
+        let field = |i: usize| quoted(args[i]).into_iter().next().unwrap_or_default();
+        let (name, what, unset) = (field(0), field(1), field(3));
+        let values = if args[2].starts_with('[') {
+            quoted(args[2])
+        } else {
+            let list = args[2].trim_end_matches(',');
+            lists
+                .get(list)
+                .cloned()
+                .unwrap_or_else(|| panic!("{name}: values `{list}` this test does not read"))
+        };
+        if what != "lowering" || neutral.contains(&name) {
+            continue;
+        }
+        let default = unset.split(',').next().unwrap().trim().to_string();
+        let others: Vec<String> = values.into_iter().filter(|value| *value != default).collect();
+        assert!(!others.is_empty(), "{name}: no value other than its default `{default}`");
+        rows.push((name, others));
+    }
+    rows
+}
+
+/// `lsc --units-round-trip` lowers its units under the default lowering,
+/// never the environment's switches (units_cache.lsc, `unitsRoundTrip`):
+/// it tests the units entry's format and no build reads what it lowers, so
+/// it counts the same units, ops and bytes as a run outside CI with no
+/// switch set, in CI (whose unset `LSC_BORROW_CHAINED` is `check`) and
+/// with every output-changing lowering switch of the registry
+/// (`output_changing_lowering_switches`) set to each value other than its
+/// default. `lsc build` reads them (lsc_switches.lsc,
+/// `withLoweringSwitchesFromEnv`).
+#[test]
+fn the_units_round_trip_ignores_the_lowering_switches() {
+    let target = "x86_64-linux";
+    let switches = output_changing_lowering_switches();
+    for name in ["LSC_BORROW_CHAINED", "LSC_BORROW_FIELDS", "LSC_INLINE_INTRA_FILE", "LSC_ZERO_AREAS"] {
+        assert!(switches.iter().any(|(row, _)| row == name), "{name} is missing from {switches:?}");
+    }
+    let run = |ci: bool, pick: Option<usize>| {
+        let mut command = Command::new(lsc_unbound());
+        command.current_dir(env!("CARGO_MANIFEST_DIR")).args(["--units-round-trip", target]);
+        for name in CI_VARIABLES {
+            command.env_remove(name);
+        }
+        if ci {
+            command.env("CI", "true");
+        }
+        let mut set = Vec::new();
+        for (name, others) in &switches {
+            match pick {
+                Some(k) => {
+                    let value = &others[k.min(others.len() - 1)];
+                    command.env(name, value);
+                    set.push(format!("{name}={value}"));
+                }
+                None => {
+                    command.env_remove(name);
+                }
+            }
+        }
+        let output = output_of(&mut command);
+        let out = text(&output.stdout);
+        assert!(output.status.success(), "CI {ci}, {set:?}: {}{out}", text(&output.stderr));
+        (out, set)
+    };
+    let (plain, _) = run(false, None);
+    let (in_ci, _) = run(true, None);
+    assert_eq!(in_ci, plain, "the round trip lowered other ops in CI");
+    let most = switches.iter().map(|(_, others)| others.len()).max().unwrap();
+    for k in 0..most {
+        let (flipped, set) = run(true, Some(k));
+        assert_eq!(flipped, plain, "the round trip lowered other ops under {set:?}");
     }
 }
 
@@ -2597,6 +2825,7 @@ fn the_summary_line_says_what_the_caches_gave() {
             "LSC_CHECK_CACHE",
             "LSC_LOWER_CACHE",
             "LSC_LINK_CACHE",
+            "LSC_TIMINGS_AT",
         ] {
             command.env_remove(name);
         }
@@ -2795,12 +3024,16 @@ fn a_read_layer_this_user_can_write_is_not_used_with_one_warning() {
 }
 
 /// A front end at or over `LSC_FRONT_DROP_NODES` nodes is freed in
-/// a task while lower runs, and one under it is kept, as before; the
-/// program's bytes are the same either way, and the cache's log says which.
+/// a task while lower runs, and one under it is kept, as before; so is what
+/// bind, the units and lower made that the encode never reads (build.lsc,
+/// `LowerSpent`), freed in a task beside the encode; the program's bytes are
+/// the same either way, and the cache's log says which.
 #[test]
 fn a_front_end_freed_in_a_task_builds_the_same_bytes() {
     let mut built = vec![];
-    for (nodes, said_front) in [("0", "freed in a task"), ("1000000000", "kept")] {
+    for (nodes, said_front, said_spent) in
+        [("0", "freed in a task", "freed in a task beside the encode"), ("1000000000", "kept", "kept")]
+    {
         let directory = scratch(&format!("front-{nodes}"));
         program(&directory);
         let output = output_of(
@@ -2810,6 +3043,7 @@ fn a_front_end_freed_in_a_task_builds_the_same_bytes() {
                 .env("LSC_BUILD_CACHE_LOG", "1")
                 .env("LSC_FRONT_DROP_NODES", nodes)
                 .env_remove("LSC_BUILD_CACHE")
+                .env_remove("LSC_FREE_OFF_PATH")
                 .args(["build", "main.lsc", "-o", "out"]),
         );
         let err = text(&output.stderr);
@@ -2818,9 +3052,581 @@ fn a_front_end_freed_in_a_task_builds_the_same_bytes() {
             err.lines().any(|line| line.contains("front: ") && line.ends_with(said_front)),
             "LSC_FRONT_DROP_NODES={nodes}: no `front: ... {said_front}` line in: {err}"
         );
+        assert!(
+            err.lines().any(|line| line.ends_with(&format!("lower spent: {said_spent}"))),
+            "LSC_FRONT_DROP_NODES={nodes}: no `lower spent: {said_spent}` line in: {err}"
+        );
         built.push(std::fs::read(directory.join("out")).unwrap());
     }
     assert!(built[0] == built[1], "a front end freed in a task gave other bytes");
+}
+
+/// A large front end (`LSC_FRONT_DROP_NODES=0` makes any front end large)
+/// has instantiate take the native program's node list, unless
+/// `LSC_INSTANTIATE_TAKING=off` copies it, as before (build.lsc,
+/// `instantiateTakingOn`; instances.lsc, `instantiateTaking`). The cache's
+/// log says which way ran, and the executables are the same bytes: the
+/// program has instances of a struct, of a list and of a closure type.
+#[test]
+fn instantiate_taking_its_input_builds_the_same_bytes() {
+    let mut built = vec![];
+    for (switch, said_way) in [("on", "took"), ("off", "copied")] {
+        let directory = scratch(&format!("instantiate-taking-{switch}"));
+        // An import, so the build takes the linked program's path
+        // (`buildLinked`), where the switch is read.
+        std::fs::write(
+            directory.join("main.lsc"),
+            concat!(
+                "import util\n\n",
+                "fn main[log]():\n",
+                "  p = util.keep(util.Point(x: 1, y: 2))\n",
+                "  inc = n => n.add(p.x, saturate)\n",
+                "  f = util.keep(inc)\n",
+                "  log(f(util.keep([4, 5]).length()))\n",
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(directory.join("util")).unwrap();
+        std::fs::write(
+            directory.join("util/util.lsc"),
+            "pub struct Point:\n  x: int\n  y: int\n\npub fn keep<T>(x: T) -> T:\n  x\n",
+        )
+        .unwrap();
+        let output = output_of(
+            Command::new(lsc_unbound())
+                .current_dir(&directory)
+                .env("XDG_CACHE_HOME", directory.join("cache"))
+                .env("LSC_BUILD_CACHE_LOG", "1")
+                .env("LSC_FRONT_DROP_NODES", "0")
+                .env("LSC_INSTANTIATE_TAKING", switch)
+                .env_remove("LSC_BUILD_CACHE")
+                .env_remove("LSC_FRONT_EARLY")
+                .args(["build", "main.lsc", "-o", "out"]),
+        );
+        let err = text(&output.stderr);
+        assert!(output.status.success(), "LSC_INSTANTIATE_TAKING={switch}: the build failed: {err}");
+        assert!(
+            err.lines().any(|line| line.contains("instantiate call ")
+                && line.ends_with(&format!("{said_way} the native program's nodes"))),
+            "LSC_INSTANTIATE_TAKING={switch}: no `instantiate call ... {said_way}` line in: {err}"
+        );
+        let ran = output_of(Command::new(directory.join("out")).current_dir(&directory));
+        assert_eq!(
+            text(&ran.stdout),
+            "3\n",
+            "LSC_INSTANTIATE_TAKING={switch}: the program printed other output"
+        );
+        built.push(std::fs::read(directory.join("out")).unwrap());
+    }
+    assert!(built[0] == built[1], "instantiate taking its input gave other bytes");
+}
+
+/// `LSC_INSTANTIATE_MAPS`, unset, has a build whose instantiate takes the
+/// native program's list take the typed maps the copying adds to and the
+/// program's names too, and `off` copies each on its first write, as
+/// before (build.lsc, `instantiateMapsOn`; instances.lsc,
+/// `instantiateTakingAll`). The cache's log says which way ran, and the
+/// executables are the same bytes.
+#[test]
+fn instantiate_taking_the_typed_maps_builds_the_same_bytes() {
+    let mut built = vec![];
+    for (switch, said_way) in [("on", "took the typed maps and the names"), ("off", "copied on first write")]
+    {
+        let directory = scratch(&format!("instantiate-maps-{switch}"));
+        // An import, so the build takes the linked program's path
+        // (`buildLinked`), where the switch is read.
+        std::fs::write(
+            directory.join("main.lsc"),
+            concat!(
+                "import util\n\n",
+                "fn main[log]():\n",
+                "  p = util.keep(util.Point(x: 1, y: 2))\n",
+                "  inc = n => n.add(p.x, saturate)\n",
+                "  f = util.keep(inc)\n",
+                "  log(f(util.keep([4, 5]).length()))\n",
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(directory.join("util")).unwrap();
+        std::fs::write(
+            directory.join("util/util.lsc"),
+            "pub struct Point:\n  x: int\n  y: int\n\npub fn keep<T>(x: T) -> T:\n  x\n",
+        )
+        .unwrap();
+        let output = output_of(
+            Command::new(lsc_unbound())
+                .current_dir(&directory)
+                .env("XDG_CACHE_HOME", directory.join("cache"))
+                .env("LSC_BUILD_CACHE_LOG", "1")
+                .env("LSC_FRONT_DROP_NODES", "0")
+                .env("LSC_INSTANTIATE_MAPS", switch)
+                .env_remove("LSC_BUILD_CACHE")
+                .env_remove("LSC_FRONT_EARLY")
+                .env_remove("LSC_INSTANTIATE_TAKING")
+                .args(["build", "main.lsc", "-o", "out"]),
+        );
+        let err = text(&output.stderr);
+        assert!(output.status.success(), "LSC_INSTANTIATE_MAPS={switch}: the build failed: {err}");
+        assert!(
+            err.lines().any(|line| line.ends_with(&format!("instantiate maps: {said_way}"))),
+            "LSC_INSTANTIATE_MAPS={switch}: no `instantiate maps: {said_way}` line in: {err}"
+        );
+        let ran = output_of(Command::new(directory.join("out")).current_dir(&directory));
+        assert_eq!(
+            text(&ran.stdout),
+            "3\n",
+            "LSC_INSTANTIATE_MAPS={switch}: the program printed other output"
+        );
+        built.push(std::fs::read(directory.join("out")).unwrap());
+    }
+    assert!(built[0] == built[1], "instantiate taking the typed maps gave other bytes");
+}
+/// `LSC_LOWER_JOIN_LATE`, unset, joins a large build's program ops into one
+/// list only once the lowering's inputs are freed, and `off` joins them in
+/// the lowering, as before (drop_later.lsc, `lowerJoinLateOn`; units.lsc,
+/// `lowerDone`). The cache's log says which way ran, and the executables
+/// are the same bytes, with a symbol table and without (the names lsc
+/// made are read before the join).
+#[test]
+fn the_program_ops_joined_after_the_inputs_build_the_same_bytes() {
+    for flags in [&[][..], &["--symbols"][..]] {
+        let mut built = vec![];
+        for (switch, said_way) in
+            [("on", "joined once the inputs are freed"), ("off", "joined in the lowering")]
+        {
+            let directory = scratch(&format!("join-late-{switch}-{}", flags.len()));
+            // An import, so the build takes the linked program's path
+            // (`buildLinked`), where the switch is read.
+            std::fs::write(
+                directory.join("main.lsc"),
+                concat!(
+                    "import util\n\n",
+                    "fn main[log]():\n",
+                    "  p = util.keep(util.Point(x: 1, y: 2))\n",
+                    "  inc = n => n.add(p.x, saturate)\n",
+                    "  f = util.keep(inc)\n",
+                    "  log(f(util.keep([4, 5]).length()))\n",
+                ),
+            )
+            .unwrap();
+            std::fs::create_dir_all(directory.join("util")).unwrap();
+            std::fs::write(
+                directory.join("util/util.lsc"),
+                "pub struct Point:\n  x: int\n  y: int\n\npub fn keep<T>(x: T) -> T:\n  x\n",
+            )
+            .unwrap();
+            let output = output_of(
+                Command::new(lsc_unbound())
+                    .current_dir(&directory)
+                    .env("XDG_CACHE_HOME", directory.join("cache"))
+                    .env("LSC_BUILD_CACHE_LOG", "1")
+                    .env("LSC_FRONT_DROP_NODES", "0")
+                    .env("LSC_LOWER_JOIN_LATE", switch)
+                    .env_remove("LSC_BUILD_CACHE")
+                    .env_remove("LSC_FRONT_EARLY")
+                    .env_remove("LSC_FREE_OFF_PATH")
+                    .env_remove("LSC_LOWER_INPUTS_EARLY")
+                    .args(["build", "main.lsc", "-o", "out"])
+                    .args(flags),
+            );
+            let err = text(&output.stderr);
+            assert!(
+                output.status.success(),
+                "LSC_LOWER_JOIN_LATE={switch} {flags:?}: the build failed: {err}"
+            );
+            assert!(
+                err.lines().any(|line| line.ends_with(&format!("lower ops: {said_way}"))),
+                "LSC_LOWER_JOIN_LATE={switch} {flags:?}: no `lower ops: {said_way}` line in: {err}"
+            );
+            let ran = output_of(Command::new(directory.join("out")).current_dir(&directory));
+            assert_eq!(
+                text(&ran.stdout),
+                "3\n",
+                "LSC_LOWER_JOIN_LATE={switch} {flags:?}: the program printed other output"
+            );
+            built.push(std::fs::read(directory.join("out")).unwrap());
+        }
+        assert!(built[0] == built[1], "the ops joined late gave other bytes with {flags:?}");
+    }
+}
+
+/// `LSC_INLINE_RUNS`, unset, has the inlining cut the program's ops into
+/// one list per run and free the whole list before it inlines them, and
+/// `off` reads every run from the one list, as before (drop_later.lsc,
+/// `inlineRunsOn`; units.lsc, `inlinedRunsIn`). Unset, the cut goes from the
+/// list's end, truncating it behind each run, and
+/// `LSC_INLINE_RUNS_FROM_END=off` copies every run out first, as before
+/// (`inlineRunsFromEndOn`). The cache's log says how many runs took lists
+/// of their own and whether from the end, and the executables are the same
+/// bytes all three ways, with a symbol table and without.
+#[test]
+fn the_runs_inlined_from_lists_of_their_own_build_the_same_bytes() {
+    for flags in [&[][..], &["--symbols"][..]] {
+        let mut built = vec![];
+        for switch in ["unset", "from-end-off", "off"] {
+            let directory = scratch(&format!("inline-runs-{switch}-{}", flags.len()));
+            // An import, so the build takes the linked program's path
+            // (`buildLinked`), where the switch is read.
+            std::fs::write(
+                directory.join("main.lsc"),
+                concat!(
+                    "import util\n\n",
+                    "fn twice(n: int) -> int:\n",
+                    "  n.add(n, saturate)\n\n",
+                    "fn main[log]():\n",
+                    "  p = util.keep(util.Point(x: 1, y: 2))\n",
+                    "  log(twice(p.y))\n",
+                    "  log(util.keep([4, 5]).length())\n",
+                ),
+            )
+            .unwrap();
+            std::fs::create_dir_all(directory.join("util")).unwrap();
+            std::fs::write(
+                directory.join("util/util.lsc"),
+                "pub struct Point:\n  x: int\n  y: int\n\npub fn keep<T>(x: T) -> T:\n  x\n",
+            )
+            .unwrap();
+            let mut command = Command::new(lsc_unbound());
+            match switch {
+                "unset" => {
+                    command.env_remove("LSC_INLINE_RUNS").env_remove("LSC_INLINE_RUNS_FROM_END");
+                }
+                "from-end-off" => {
+                    command.env_remove("LSC_INLINE_RUNS").env("LSC_INLINE_RUNS_FROM_END", "off");
+                }
+                _ => {
+                    command.env("LSC_INLINE_RUNS", "off").env_remove("LSC_INLINE_RUNS_FROM_END");
+                }
+            }
+            let output = output_of(
+                command
+                    .current_dir(&directory)
+                    .env("XDG_CACHE_HOME", directory.join("cache"))
+                    .env("LSC_BUILD_CACHE_LOG", "1")
+                    .env_remove("LSC_BUILD_CACHE")
+                    .env_remove("LSC_RUNTIME_FIRST")
+                    .args(["build", "main.lsc", "-o", "out"])
+                    .args(flags),
+            );
+            let err = text(&output.stderr);
+            assert!(output.status.success(), "LSC_INLINE_RUNS={switch} {flags:?}: the build failed: {err}");
+            let said = err.lines().find_map(|line| line.split(": inline: ").nth(1));
+            let said = said
+                .unwrap_or_else(|| panic!("LSC_INLINE_RUNS={switch} {flags:?}: no `inline:` line in: {err}"));
+            if switch != "off" {
+                let suffix = if switch == "unset" {
+                    " runs, each in a list of its own, cut from the end"
+                } else {
+                    " runs, each in a list of its own"
+                };
+                let count: usize =
+                    said.strip_suffix(suffix).and_then(|n| n.parse().ok()).unwrap_or_else(|| {
+                        panic!("{switch} {flags:?}: `inline: {said}`, not a count of runs taken{suffix}")
+                    });
+                assert!(count > 1, "{switch} {flags:?}: {count} runs taken: {err}");
+            } else {
+                assert_eq!(said, "the runs read one list", "LSC_INLINE_RUNS=off {flags:?}: {err}");
+            }
+            let ran = output_of(Command::new(directory.join("out")).current_dir(&directory));
+            assert_eq!(
+                text(&ran.stdout),
+                "4\n2\n",
+                "LSC_INLINE_RUNS={switch} {flags:?}: the program printed other output"
+            );
+            built.push(std::fs::read(directory.join("out")).unwrap());
+        }
+        assert!(
+            built[0] == built[1] && built[1] == built[2],
+            "the runs inlined from lists of their own gave other bytes with {flags:?}"
+        );
+    }
+}
+
+/// `LSC_CASE_IN_PLACE`, unset, has a build whose instantiate takes the
+/// typed maps write the case literals' types and ranges into them in
+/// place, and `off` copies both maps in the casing task, as before
+/// (build.lsc, `caseInPlaceOn`; cases.lsc, `caseLiteralEntries`). The
+/// cache's log says which way ran, and the executables are the same bytes:
+/// the program compares a case literal and has instances.
+#[test]
+fn the_case_literals_written_in_place_build_the_same_bytes() {
+    let mut built = vec![];
+    for (switch, said_way) in [("on", ""), ("off", "copied in a task")] {
+        let directory = scratch(&format!("case-in-place-{switch}"));
+        // An import, so the build takes the linked program's path
+        // (`buildLinked`), where the switch is read.
+        std::fs::write(
+            directory.join("main.lsc"),
+            concat!(
+                "import util\n\n",
+                "type Effect = .read | .write\n\n",
+                "fn pick(n: int) -> Effect:\n",
+                "  if n > 0: Effect.read else: Effect.write\n\n",
+                "fn main[log]():\n",
+                "  p = util.keep(util.Point(x: 1, y: 2))\n",
+                "  log(if util.keep(pick(p.x) == Effect.read): 1 else: 0)\n",
+                "  log(util.keep([4, 5]).length())\n",
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(directory.join("util")).unwrap();
+        std::fs::write(
+            directory.join("util/util.lsc"),
+            "pub struct Point:\n  x: int\n  y: int\n\npub fn keep<T>(x: T) -> T:\n  x\n",
+        )
+        .unwrap();
+        let output = output_of(
+            Command::new(lsc_unbound())
+                .current_dir(&directory)
+                .env("XDG_CACHE_HOME", directory.join("cache"))
+                .env("LSC_BUILD_CACHE_LOG", "1")
+                .env("LSC_FRONT_DROP_NODES", "0")
+                .env("LSC_CASE_IN_PLACE", switch)
+                .env_remove("LSC_BUILD_CACHE")
+                .env_remove("LSC_FRONT_EARLY")
+                .env_remove("LSC_INSTANTIATE_TAKING")
+                .env_remove("LSC_INSTANTIATE_MAPS")
+                .args(["build", "main.lsc", "-o", "out"]),
+        );
+        let err = text(&output.stderr);
+        assert!(output.status.success(), "LSC_CASE_IN_PLACE={switch}: the build failed: {err}");
+        // On, the line counts the entries written, at least one: the
+        // program's case literal took the in-place path.
+        let said = err.lines().find_map(|line| line.split("case literals: ").nth(1));
+        let said =
+            said.unwrap_or_else(|| panic!("LSC_CASE_IN_PLACE={switch}: no `case literals:` line in: {err}"));
+        if switch == "on" {
+            let count: usize =
+                said.strip_suffix(" written in place").and_then(|n| n.parse().ok()).unwrap_or_else(|| {
+                    panic!("LSC_CASE_IN_PLACE=on: `case literals: {said}`, not a count written in place")
+                });
+            assert!(count > 0, "LSC_CASE_IN_PLACE=on: no case literal entry written in place: {err}");
+        } else {
+            assert_eq!(said, said_way, "LSC_CASE_IN_PLACE=off: the case literals' line: {err}");
+        }
+        let ran = output_of(Command::new(directory.join("out")).current_dir(&directory));
+        assert_eq!(
+            text(&ran.stdout),
+            "1\n2\n",
+            "LSC_CASE_IN_PLACE={switch}: the program printed other output"
+        );
+        built.push(std::fs::read(directory.join("out")).unwrap());
+    }
+    assert!(built[0] == built[1], "the case literals written in place gave other bytes");
+}
+
+/// `LSC_TIMINGS_AT=on` adds each phase's end on the build's clock to
+/// `--timings`: `lsc timing at: <phase> @<ms>` after a phase's own line,
+/// for the build's phases and for the lowering's sections.
+/// Unset, `--timings` prints no such line (timings.lsc, `timingsAtOn`).
+#[test]
+fn timings_at_prints_each_phase_end_only_when_asked() {
+    for switch in ["on", "unset"] {
+        let directory = scratch(&format!("timings-at-{switch}"));
+        std::fs::write(directory.join("main.lsc"), "import util\n\nfn main[log]():\n  log(util.keep(3))\n")
+            .unwrap();
+        std::fs::create_dir_all(directory.join("util")).unwrap();
+        std::fs::write(directory.join("util/util.lsc"), "pub fn keep<T>(x: T) -> T:\n  x\n").unwrap();
+        let mut command = Command::new(lsc_unbound());
+        if switch == "on" {
+            command.env("LSC_TIMINGS_AT", "on");
+        } else {
+            command.env_remove("LSC_TIMINGS_AT");
+        }
+        let output = output_of(
+            command
+                .current_dir(&directory)
+                .env("XDG_CACHE_HOME", directory.join("cache"))
+                .env_remove("LSC_BUILD_CACHE")
+                .args(["build", "--timings", "main.lsc", "-o", "out"]),
+        );
+        let err = text(&output.stderr);
+        assert!(output.status.success(), "LSC_TIMINGS_AT={switch}: the build failed: {err}");
+        let stamps: Vec<(&str, u64)> = err
+            .lines()
+            .filter_map(|line| line.strip_prefix("lsc timing at: "))
+            .filter_map(|rest| rest.rsplit_once(" @"))
+            .map(|(phase, at)| (phase, at.parse().unwrap_or_else(|_| panic!("a stamp's time: {at}"))))
+            .collect();
+        if switch == "on" {
+            for phase in ["typecheck", "instantiate", "lower"] {
+                assert!(
+                    stamps.iter().any(|(p, _)| *p == phase),
+                    "no `lsc timing at: {phase} @` line in: {err}"
+                );
+            }
+            assert!(
+                stamps.iter().any(|(p, _)| p.starts_with("lsc lower times: ")),
+                "no stamp for a lowering section in: {err}"
+            );
+            let at = |phase: &str| {
+                stamps
+                    .iter()
+                    .find(|(p, _)| *p == phase)
+                    .map(|(_, at)| *at)
+                    .unwrap_or_else(|| panic!("no stamp for {phase}: {err}"))
+            };
+            // The build's own chain of laps: each phase's stamp is the
+            // previous one's plus that phase's printed milliseconds, so they
+            // never go back. (`interfaces`, a side phase that runs beside the
+            // module link in the parse (`lsc link times:`), prints later but
+            // ends earlier; it is not in the chain.)
+            let chain = [
+                "load",
+                "cache",
+                "parse",
+                "typecheck",
+                "prepare",
+                "instantiate",
+                "bind",
+                "units",
+                "lower",
+                "encode",
+                "link",
+            ];
+            for pair in chain.windows(2) {
+                let (before, after) = (at(pair[0]), at(pair[1]));
+                assert!(before <= after, "{} at {before} after {} at {after}: {err}", pair[0], pair[1]);
+                let took: u64 = err
+                    .lines()
+                    .find_map(|line| line.strip_prefix(&format!("lsc timing: {} ", pair[1])))
+                    .and_then(|rest| rest.strip_suffix(" ms"))
+                    .and_then(|ms| ms.parse().ok())
+                    .unwrap_or_else(|| panic!("no `lsc timing: {}` line: {err}", pair[1]));
+                assert!(
+                    (after - before).abs_diff(took) <= 2,
+                    "{}'s stamp is {} ms after {}'s, but it took {took} ms: {err}",
+                    pair[1],
+                    after - before,
+                    pair[0]
+                );
+            }
+            // The lowering's sections, the remainder last, in order and within
+            // the `lower` phase.
+            let sections: Vec<u64> = stamps
+                .iter()
+                .filter(|(p, _)| p.starts_with("lsc lower times: "))
+                .map(|(_, at)| *at)
+                .collect();
+            assert!(sections.windows(2).all(|w| w[0] <= w[1]), "the lowering's stamps go back: {err}");
+            assert!(
+                stamps.iter().any(|(p, _)| *p == "lsc lower times: remainder"),
+                "no stamp for the lowering's remainder: {err}"
+            );
+            assert!(sections.iter().all(|s| *s <= at("lower")), "a lowering stamp after `lower`'s: {err}");
+        } else {
+            assert!(stamps.is_empty(), "LSC_TIMINGS_AT unset printed stamps: {err}");
+            assert!(
+                err.lines().any(|line| line.starts_with("lsc timing: typecheck ")),
+                "no `--timings` line: {err}"
+            );
+        }
+    }
+}
+
+/// `LSC_CHECK_KEEP_BATCHES`, unset, has the check store its runs' entries
+/// in batches (`LSC_CHECK_KEEP_BATCH`, here 2, so a small program's runs
+/// refill more than once; 32 unset), and `off` starts them all at once, as
+/// before (check_cache.lsc, `checkKeepBatchesOn`). The check cache's log
+/// says which way ran and how many entries it stored; a second check reads
+/// back every module, so the entries stored in batches are whole and under
+/// their keys; and a build gives the same bytes either way. The check runs
+/// without jobs (`LSC_CHECK_JOBS=1`), so it stores the same entries on every
+/// host; the runs' and the jobs' keeps share one loop and one refill
+/// (`checkLinkedKept`).
+#[test]
+fn the_check_keeps_in_batches_store_every_entry() {
+    let mut built = vec![];
+    let mut counts = vec![];
+    for switch in ["unset", "off"] {
+        let directory = scratch(&format!("check-keep-batches-{switch}"));
+        let mut main = String::new();
+        for k in 0..8 {
+            main.push_str(&format!("import m{k}\n"));
+            std::fs::create_dir_all(directory.join(format!("m{k}"))).unwrap();
+            std::fs::write(
+                directory.join(format!("m{k}/m{k}.lsc")),
+                format!("pub fn word{k}(n: int) -> int:\n  n.add({k}, saturate)\n"),
+            )
+            .unwrap();
+        }
+        main.push_str("\nfn main[log]():\n");
+        for k in 0..8 {
+            main.push_str(&format!("  log(m{k}.word{k}({k}))\n"));
+        }
+        std::fs::write(directory.join("main.lsc"), main).unwrap();
+        let run = |args: &[&str]| {
+            let mut command = Command::new(lsc_unbound());
+            if switch == "unset" {
+                command.env_remove("LSC_CHECK_KEEP_BATCHES");
+            } else {
+                command.env("LSC_CHECK_KEEP_BATCHES", switch);
+            }
+            output_of(
+                command
+                    .current_dir(&directory)
+                    .env("XDG_CACHE_HOME", directory.join("cache"))
+                    .env("LSC_BUILD_CACHE_LOG", "1")
+                    .env("LSC_BUILD_SUMMARY", "on")
+                    .env("LSC_CHECK_KEEP_BATCH", "2")
+                    .env("LSC_CHECK_JOBS", "1")
+                    .env_remove("LSC_STDERR_TERMINAL")
+                    .env_remove("LSC_BUILD_CACHE")
+                    .env_remove("LSC_CHECK_CACHE")
+                    .env_remove("LSC_TIMINGS_AT")
+                    .args(args),
+            )
+        };
+        let checked = |output: &Output| -> (u64, u64) {
+            let err = text(&output.stderr);
+            let said = err
+                .lines()
+                .find_map(|line| line.strip_prefix("checked "))
+                .unwrap_or_else(|| panic!("no `checked` line in: {err}"));
+            // `8 modules (0 cached) in 0.0 s`: the counts, not the time.
+            let said = said.split_once(" in ").map(|(counts, _)| counts).unwrap_or(said);
+            let numbers: Vec<u64> = said
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|part| !part.is_empty())
+                .map(|part| part.parse().unwrap())
+                .collect();
+            assert_eq!(numbers.len(), 2, "{err}");
+            assert_eq!(said, format!("{} modules ({} cached)", numbers[0], numbers[1]), "{err}");
+            (numbers[0], numbers[1])
+        };
+        let cold = run(&["check", "main.lsc"]);
+        let err = text(&cold.stderr);
+        assert!(cold.status.success(), "LSC_CHECK_KEEP_BATCHES={switch}: the check failed: {err}");
+        // `check keeps: 8 of 8 stored, at most 2 at a time`.
+        let (stored, started): (u64, u64) = err
+            .lines()
+            .find_map(|line| line.split("check keeps: ").nth(1))
+            .and_then(|rest| {
+                let (counts, how) = rest.split_once(" stored, ")?;
+                let want = if switch == "unset" { "at most 2 at a time" } else { "all at once" };
+                assert_eq!(how, want, "LSC_CHECK_KEEP_BATCHES={switch}: {err}");
+                let (stored, started) = counts.split_once(" of ")?;
+                Some((stored.parse().ok()?, started.parse().ok()?))
+            })
+            .unwrap_or_else(|| panic!("LSC_CHECK_KEEP_BATCHES={switch}: no `check keeps:` line in: {err}"));
+        // Every store the loop started wrote its entry, and more than one
+        // batch holds, so the refill ran and its results came back.
+        assert_eq!(stored, started, "LSC_CHECK_KEEP_BATCHES={switch}: {err}");
+        assert!(stored > 2, "LSC_CHECK_KEEP_BATCHES={switch}: {stored} entries stored: {err}");
+        counts.push(stored);
+        let (modules, cached) = checked(&cold);
+        assert_eq!(cached, 0, "a cold check reads nothing back: {err}");
+        // Warm: every module from the entries the cold check stored.
+        let warm = run(&["check", "main.lsc"]);
+        assert!(warm.status.success(), "{}", text(&warm.stderr));
+        assert_eq!(checked(&warm), (modules, modules), "LSC_CHECK_KEEP_BATCHES={switch}: a warm check");
+        let build = run(&["build", "main.lsc", "-o", "out"]);
+        assert!(build.status.success(), "{}", text(&build.stderr));
+        built.push(std::fs::read(directory.join("out")).unwrap());
+    }
+    // Batches store the same entries as all at once.
+    assert_eq!(counts[0], counts[1], "entries stored, in batches and all at once");
+    assert!(built[0] == built[1], "the check's keeps in batches gave other bytes");
 }
 
 /// `LSC_FREE_OFF_PATH=off` frees `lowerDone`'s ops, the check's
@@ -2849,10 +3655,83 @@ fn the_free_off_path_switch_builds_the_same_bytes() {
         }
         let output = output_of(&mut command);
         assert_eq!(said(&output), "miss", "LSC_FREE_OFF_PATH={free:?} LSC_FRONT_DROP_NODES={nodes}");
+        // What bind, the units and lower made (build.lsc, `LowerSpent`) is
+        // freed in a task only for a large program with the switch on; the
+        // kill switch keeps it, as below the size.
+        let spent =
+            if free.is_empty() && nodes == "0" { "freed in a task beside the encode" } else { "kept" };
+        let err = text(&output.stderr);
+        assert!(
+            err.lines().any(|line| line.ends_with(&format!("lower spent: {spent}"))),
+            "LSC_FREE_OFF_PATH={free:?} LSC_FRONT_DROP_NODES={nodes}: no `lower spent: {spent}` line in: {err}"
+        );
         built.push(std::fs::read(directory.join("out")).unwrap());
     }
     for (i, bytes) in built.iter().enumerate().skip(1) {
         assert!(*bytes == built[0], "build {i} of the free-off-path switch gave other bytes");
+    }
+}
+
+/// `LSC_LOWER_INPUTS_EARLY` (build.lsc, units.lsc `LowerInputs`): a large
+/// program's lowering inputs (the instantiated program but for its
+/// functions, the bindings and the lowering's start) go once the program is
+/// lowered, before the inlining, only where its front end goes in a task and
+/// `LSC_FREE_OFF_PATH` is on; `off`, the kill switch, keeps them to the
+/// encode, as does a program under the size. The bytes are the same every
+/// way, and the cache's log says which.
+#[test]
+fn the_lowering_inputs_freed_early_build_the_same_bytes() {
+    // With `--symbols` the executable holds every function's name, which
+    // the late program the early free keeps gives (units.lsc, `lateProgram`):
+    // each arm's bytes are the same as the others' with the same flags.
+    for flags in [&[][..], &["--symbols"][..]] {
+        let mut built = vec![];
+        for (early, free, nodes, said) in [
+            ("", "", "0", "freed before the inlining"),
+            ("off", "", "0", "kept to the encode"),
+            ("", "off", "0", "kept to the encode"),
+            ("", "", "1000000000", "kept to the encode"),
+        ] {
+            let directory = scratch(&format!("inputs-early-{early}-{free}-{nodes}-{}", flags.len()));
+            program(&directory);
+            let mut command = Command::new(lsc_unbound());
+            command
+                .current_dir(&directory)
+                .env("XDG_CACHE_HOME", directory.join("cache"))
+                .env("LSC_BUILD_CACHE_LOG", "1")
+                .env("LSC_FRONT_DROP_NODES", nodes)
+                .env_remove("LSC_BUILD_CACHE")
+                .arg("build")
+                .args(flags)
+                .args(["main.lsc", "-o", "out"]);
+            for (name, value) in [("LSC_LOWER_INPUTS_EARLY", early), ("LSC_FREE_OFF_PATH", free)] {
+                if value.is_empty() {
+                    command.env_remove(name);
+                } else {
+                    command.env(name, value);
+                }
+            }
+            let output = output_of(&mut command);
+            let err = text(&output.stderr);
+            assert!(output.status.success(), "the build failed: {err}");
+            assert!(
+                err.lines().any(|line| line.ends_with(&format!("lower inputs: {said}"))),
+                "LSC_LOWER_INPUTS_EARLY={early:?} LSC_FREE_OFF_PATH={free:?} LSC_FRONT_DROP_NODES={nodes}: no `lower inputs: {said}` line in: {err}"
+            );
+            built.push(std::fs::read(directory.join("out")).unwrap());
+        }
+        for (i, bytes) in built.iter().enumerate().skip(1) {
+            assert!(
+                *bytes == built[0],
+                "{flags:?}: build {i} of the lowering inputs' switch gave other bytes"
+            );
+        }
+        if !flags.is_empty() {
+            assert!(
+                built[0].windows(4).any(|w| w == b"main"),
+                "{flags:?}: the executable names no `main`, so the symbols did not reach it"
+            );
+        }
     }
 }
 
@@ -2900,11 +3779,71 @@ fn the_join_thread_has_no_entered_ops_left_to_free() {
     assert!(left[1] > 0, "LSC_FREE_OFF_PATH=off left the join thread nothing to free: {left:?}");
 }
 
-/// `LSC_LINK_TIMES=on` (compiler/lsc/timings.lsc, `linkProbe`): a build
-/// that misses prints a `lsc link times:` line for each section of the
-/// `parse` phase, and a total that its sections add up to and that
-/// `lsc timing: parse` holds; off prints none; the executable is the
-/// same bytes either way.
+/// The lowering cache's decoded hits are handed on and let go of before the
+/// inlining, with the units' dropping task freeing them (the default) and
+/// with `LSC_FREE_OFF_PATH=off`, which frees them on the build's own thread
+/// before the units' wait: the build's log line `lowerDone: R decoded hits
+/// received, W held at the units wait, H held at the inlining` says R above
+/// 0 on a build that reuses runs after an edit; W is R by default (the hits
+/// wait for the dropping task) and 0 under `off`; H is 0 for both. R counts
+/// something, so a 0 is not an empty count (units.lsc, `lowerDone`,
+/// `hitsIn`).
+#[test]
+fn the_decoded_hits_are_not_held_when_the_inlining_begins() {
+    for free in ["", "off"] {
+        let directory = scratch(&format!("hits-held-{free}"));
+        program(&directory);
+        let build = |directory: &Path| {
+            let mut command = Command::new(lsc_unbound());
+            command
+                .current_dir(directory)
+                .env("XDG_CACHE_HOME", directory.join("cache"))
+                .env("LSC_BUILD_CACHE_LOG", "1")
+                .env_remove("LSC_BUILD_CACHE")
+                .args(["build", "main.lsc", "-o", "out"]);
+            if free.is_empty() {
+                command.env_remove("LSC_FREE_OFF_PATH");
+            } else {
+                command.env("LSC_FREE_OFF_PATH", free);
+            }
+            output_of(&mut command)
+        };
+        let cold = build(&directory);
+        assert_eq!(said(&cold), "miss", "LSC_FREE_OFF_PATH={free:?}");
+        std::fs::write(directory.join("util/util.lsc"), "pub fn greeting() -> str:\n  \"hello again\"\n")
+            .unwrap();
+        let warm = build(&directory);
+        assert_eq!(said(&warm), "miss", "LSC_FREE_OFF_PATH={free:?}");
+        let err = text(&warm.stderr);
+        let line = err
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("lsc build: lowerDone: ").filter(|rest| rest.contains("decoded hits"))
+            })
+            .unwrap_or_else(|| panic!("no hits line in: {err}"));
+        let numbers: Vec<i64> =
+            line.split(|c: char| !c.is_ascii_digit() && c != '-').filter_map(|n| n.parse().ok()).collect();
+        assert_eq!(numbers.len(), 3, "{line}");
+        assert!(numbers[0] > 0, "LSC_FREE_OFF_PATH={free:?}: no decoded hits were handed on: {line}");
+        if free == "off" {
+            assert_eq!(numbers[1], 0, "LSC_FREE_OFF_PATH=off: hits held at the units wait: {line}");
+        } else {
+            assert_eq!(
+                numbers[1], numbers[0],
+                "LSC_FREE_OFF_PATH={free:?}: hits not held for the task: {line}"
+            );
+        }
+        assert_eq!(numbers[2], 0, "LSC_FREE_OFF_PATH={free:?}: hits held at the inlining: {line}");
+    }
+}
+
+/// `--timings` (compiler/lsc/timings.lsc, `probeIf`): a build that misses
+/// prints a `lsc link times:` line for each section of the `parse` phase,
+/// and a total that its sections add up to and that `lsc timing: parse`
+/// holds; without `--timings` it prints none; the executable is the same
+/// bytes either way. Under `--timings` it also prints the `lower` phase's
+/// `lsc lower times:` lines, whose sections add up to a total that
+/// `lsc timing: lower` holds.
 #[test]
 fn link_times_print_each_section_and_change_no_byte() {
     let ms = |err: &str, name: &str| -> i64 {
@@ -2933,8 +3872,8 @@ fn link_times_print_each_section_and_change_no_byte() {
         "remainder",
     ];
     let mut outputs: Vec<Vec<u8>> = Vec::new();
-    for switch in ["on", "off", "unset"] {
-        let directory = scratch(&format!("link-times-{switch}"));
+    for timed in [true, false] {
+        let directory = scratch(&format!("link-times-{timed}"));
         program(&directory);
         let mut command = Command::new(lsc_unbound());
         command
@@ -2942,15 +3881,14 @@ fn link_times_print_each_section_and_change_no_byte() {
             .env("XDG_CACHE_HOME", directory.join("cache"))
             .env_remove("LSC_BUILD_CACHE")
             .env_remove("LSC_RUN_CACHE")
-            .env_remove("LSC_LINK_TIMES")
-            .args(["build", "--timings", "main.lsc", "-o", "out"]);
-        if switch != "unset" {
-            command.env("LSC_LINK_TIMES", switch);
+            .args(["build", "main.lsc", "-o", "out"]);
+        if timed {
+            command.arg("--timings");
         }
         let output = output_of(&mut command);
         let err = text(&output.stderr);
         assert!(output.status.success(), "{err}");
-        if switch == "on" {
+        if timed {
             let total = ms(&err, "total");
             let sum: i64 = sections.iter().map(|name| ms(&err, name)).sum();
             // Each line rounds down to a millisecond.
@@ -2972,16 +3910,92 @@ fn link_times_print_each_section_and_change_no_byte() {
                 "the lap ({parse} ms) holds time no section does ({total} ms): {err}"
             );
         } else {
-            assert!(!err.contains("lsc link times:"), "{switch}: {err}");
+            assert!(!err.contains("lsc link times:"), "{err}");
+            assert!(!err.contains("lsc lower times:"), "{err}");
+            outputs.push(std::fs::read(directory.join("out")).unwrap());
+            continue;
         }
+        // The `lower` phase's sections (units_cache.lsc, `cachedLowerPlanned`):
+        // some lines (under `--timings`), the last two `remainder` and `total`, whose sections add up
+        // to the total, which `lsc timing: lower` holds or exceeds
+        // by the time before the probe starts.
+        let lower: Vec<(&str, i64)> = err
+            .lines()
+            .filter_map(|line| line.strip_prefix("lsc lower times: "))
+            .map(|rest| {
+                let (name, ms) = rest.strip_suffix(" ms").unwrap().rsplit_once(' ').unwrap();
+                (name, ms.parse::<i64>().unwrap())
+            })
+            .collect();
+        assert!(lower.len() >= 3, "too few lower lines: {err}");
+        let n = lower.len();
+        assert_eq!(lower[n - 2].0, "remainder", "{err}");
+        assert_eq!(lower[n - 1].0, "total", "{err}");
+        let lower_sum: i64 = lower[..n - 1].iter().map(|(_, ms)| ms).sum();
+        let lower_total = lower[n - 1].1;
+        assert!(
+            (lower_total - lower_sum).abs() <= n as i64,
+            "lower sections {lower_sum} ms, total {lower_total} ms: {err}"
+        );
+        let lap = err
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("lsc timing: lower ").and_then(|rest| rest.strip_suffix(" ms"))
+            })
+            .unwrap_or_else(|| panic!("no lower lap: {err}"))
+            .parse::<i64>()
+            .unwrap();
+        assert!(lower_total <= lap + 5, "lower total {lower_total} ms over the lap {lap} ms: {err}");
         outputs.push(std::fs::read(directory.join("out")).unwrap());
     }
-    assert_eq!(outputs[0], outputs[1], "the executable with the switch on and off");
-    assert_eq!(outputs[1], outputs[2]);
+    assert_eq!(outputs[0], outputs[1], "the executable with `--timings` and without");
 }
 
-/// `LSC_LINK_TIMES=on` where the link gives no probe back: a program with a
-/// local named `uuid` links again without the unreached library module,
+/// The `lsc lower times:` lines are `--timings`' and no other switch's:
+/// a build without `--timings` prints none (and no `lsc link times:` line).
+#[test]
+fn lower_times_need_timings() {
+    let directory = scratch("lower-times-no-timings");
+    program(&directory);
+    let mut command = Command::new(lsc_unbound());
+    command
+        .current_dir(&directory)
+        .env("XDG_CACHE_HOME", directory.join("cache"))
+        .env_remove("LSC_BUILD_CACHE")
+        .env_remove("LSC_RUN_CACHE")
+        .args(["build", "main.lsc", "-o", "out"]);
+    let output = output_of(&mut command);
+    let err = text(&output.stderr);
+    assert!(output.status.success(), "{err}");
+    assert!(!err.contains("lsc lower times:"), "{err}");
+    assert!(!err.contains("lsc link times:"), "{err}");
+
+    // With the timings log on (the default for users; the repo's cargo
+    // tests turn it off) the build's timer feeds the log's sink and reads
+    // the clock, but prints nothing: neither the link rows nor the lower
+    // rows (the probes start only where the timer prints), and the log
+    // still gets its line.
+    let log = directory.join("timings-log").join("timings.log");
+    let mut logged = Command::new(lsc_unbound());
+    logged
+        .current_dir(&directory)
+        .env("XDG_CACHE_HOME", directory.join("cache-logged"))
+        .env_remove("LSC_BUILD_CACHE")
+        .env_remove("LSC_RUN_CACHE")
+        .env("LSC_TIMINGS_LOG", &log)
+        .args(["build", "main.lsc", "-o", "out-logged"]);
+    let output = output_of(&mut logged);
+    let err = text(&output.stderr);
+    assert!(output.status.success(), "{err}");
+    assert!(!err.contains("lsc lower times:"), "{err}");
+    assert!(!err.contains("lsc link times:"), "{err}");
+    let written = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(!written.trim().is_empty(), "the timings log got no line at {}: {err}", log.display());
+}
+
+/// `--timings` where the link gives no probe back: a program with a
+/// local named `hash` that it reads a method from (`hash.lower()`) links
+/// again without the unreached library module,
 /// untimed inside (modules.lsc, `unreachedLibrary`), so `buildLinked` prints
 /// the whole link as one `link join` section, none of the inner ones, and
 /// the sections still add up to the total within the lap.
@@ -2991,7 +4005,7 @@ fn link_times_give_one_link_join_section_where_the_link_gives_no_probe() {
     program(&directory);
     std::fs::write(
         directory.join("util/util.lsc"),
-        "pub fn greeting() -> str:\n  uuid = \"u\"\n  uuid + \"hello\"\n",
+        "pub fn greeting() -> str:\n  hash = \"u\"\n  hash.lower() + \"hello\"\n",
     )
     .unwrap();
     link_join_alone(&directory);
@@ -3027,7 +4041,7 @@ fn main[log]():
     link_join_alone(&directory);
 }
 
-/// Builds the program in `directory` with `LSC_LINK_TIMES=on`: one `link
+/// Builds the program in `directory` with `--timings`: one `link
 /// join` section, none of the link's inner ones, and sections that add up
 /// to the total within the lap.
 fn link_join_alone(directory: &Path) {
@@ -3037,7 +4051,6 @@ fn link_join_alone(directory: &Path) {
         .env("XDG_CACHE_HOME", directory.join("cache"))
         .env_remove("LSC_BUILD_CACHE")
         .env_remove("LSC_RUN_CACHE")
-        .env("LSC_LINK_TIMES", "on")
         .args(["build", "--timings", "main.lsc", "-o", "out"]);
     let output = output_of(&mut command);
     let err = text(&output.stderr);
@@ -3071,4 +4084,1056 @@ fn link_join_alone(directory: &Path) {
     let parse = ms_of("lsc timing: parse ").expect("parse lap");
     assert!((total - sum).abs() <= sections.len() as i64, "{sum} vs {total}: {err}");
     assert!(total <= parse + 5 && parse - total <= 5, "{total} vs lap {parse}: {err}");
+}
+
+/// A failure to store a build cache entry (such as `ENOSPC` or a read-only
+/// cache directory) is never a build failure: `lsc build` writes a working
+/// output binary, prints a clear warning on standard error naming the cache
+/// path, size in bytes, and error cause, leaves no temporary `.build-*`
+/// files behind, and exits 0.
+#[cfg(unix)]
+#[test]
+fn a_failed_build_cache_store_warns_and_keeps_exit_zero() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = scratch("store-fail");
+    program(&directory);
+    let cache = directory.join("cache");
+    let build_dir = cache.join("lsc/build");
+    std::fs::create_dir_all(&build_dir).unwrap();
+    std::fs::set_permissions(cache.join("lsc"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&build_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let run_build = |source: &str, out: &str| {
+        let mut command = Command::new(lsc_unbound());
+        command
+            .current_dir(&directory)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("LSC_SERVER", "off")
+            .env_remove("LSC_BUILD_CACHE")
+            .env_remove("LSC_BUILD_CACHE_LOG")
+            .env_remove("LSC_RUN_CACHE")
+            .env_remove("LSC_RUN_CACHE_LOG")
+            .args(["build", source, "-o", out]);
+        output_of(&mut command)
+    };
+    let built = run_build("main.lsc", "out");
+    let err = text(&built.stderr);
+    // Restore permissions before asserting so cleanup never leaves an unwritable dir.
+    let _ = std::fs::set_permissions(&build_dir, std::fs::Permissions::from_mode(0o700));
+    assert_eq!(built.status.code(), Some(0), "{err}");
+    let warn_lines: Vec<&str> = err
+        .lines()
+        .filter(|line| line.starts_with("lsc build: warning: build cache entry not stored at "))
+        .collect();
+    assert_eq!(warn_lines.len(), 1, "expected exactly one build cache store warning line: {err}");
+    assert!(
+        warn_lines[0].contains(&build_dir.to_string_lossy().to_string()),
+        "warning did not name cache path {}: {err}",
+        build_dir.display()
+    );
+    assert!(warn_lines[0].contains(" bytes): "), "warning did not include entry size in bytes: {err}");
+    assert!(
+        warn_lines[0].to_ascii_lowercase().contains("permission denied") || warn_lines[0].contains("EACCES"),
+        "warning did not include error cause: {err}"
+    );
+    assert_eq!(left_with(&build_dir, ".build-"), Vec::<String>::new());
+    let ran = output_of(Command::new(directory.join("out")).current_dir(&directory));
+    assert!(ran.status.success(), "{}", text(&ran.stderr));
+    assert_eq!(text(&ran.stdout), "hello\n");
+
+    // Also verify a program that emits compiler warnings keeps both the
+    // compiler warning and the cache store warning while exiting 0.
+    std::fs::write(directory.join("warn.lsc"), "fn main[log]():\n  myCount = 7\n  log(f'${myCount}')\n")
+        .unwrap();
+    std::fs::set_permissions(&build_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let warned = run_build("warn.lsc", "warn_out");
+    let warned_err = text(&warned.stderr);
+    let _ = std::fs::set_permissions(&build_dir, std::fs::Permissions::from_mode(0o700));
+    assert_eq!(warned.status.code(), Some(0), "{warned_err}");
+    assert_eq!(
+        warned_err
+            .lines()
+            .filter(|line| line.starts_with("lsc build: warning: build cache entry not stored at "))
+            .count(),
+        1,
+        "expected exactly one cache store warning: {warned_err}"
+    );
+    assert!(warned_err.contains("warn.lsc:"), "compiler warning was lost: {warned_err}");
+    let ran_warn = output_of(Command::new(directory.join("warn_out")).current_dir(&directory));
+    assert!(ran_warn.status.success(), "{}", text(&ran_warn.stderr));
+    assert_eq!(text(&ran_warn.stdout), "7\n");
+
+    // Verify a build where ONLY a hidden runtime tree store (`build.lsc`
+    // `buildLinked` -> `storeTrees(cache.dir, used_trees.parsed, failures: cache.store_failed)`)
+    // fails while the cache dir is writable and `storeBuild`, `recordOutput`,
+    // and every other store succeed: emit one warning naming that exact
+    // hidden tree entry and keep exit 0.
+    let hidden_cache = directory.join("hidden_cache");
+    let hidden_build = hidden_cache.join("lsc/build");
+    let tree_keys_in = |dir: &Path| -> std::collections::BTreeSet<String> {
+        let mut keys = std::collections::BTreeSet::new();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if let Some(key) = name.strip_suffix(".meta")
+                    && key.len() == 64
+                    && key.bytes().all(|b| b.is_ascii_hexdigit())
+                    && let Ok(meta) = std::fs::read_to_string(entry.path())
+                    && meta.starts_with("lsc2-tree-cache ")
+                {
+                    keys.insert(key.to_string());
+                }
+            }
+        }
+        keys
+    };
+    let mut seed_base = Command::new(lsc_unbound());
+    seed_base
+        .current_dir(&directory)
+        .env("XDG_CACHE_HOME", &hidden_cache)
+        .env("LSC_SERVER", "off")
+        .env_remove("LSC_BUILD_CACHE")
+        .env_remove("LSC_RUN_CACHE")
+        .args(["build", "main.lsc", "-o", "out_hidden_base"]);
+    let base_built = output_of(&mut seed_base);
+    assert!(base_built.status.success(), "{}", text(&base_built.stderr));
+    let before_trees = tree_keys_in(&hidden_build);
+
+    std::fs::write(
+        directory.join("hidden_main.lsc"),
+        "import util\n\nfn main[log]():\n  log(hash.sha256(util.greeting().bytes()).finish().hex())\n",
+    )
+    .unwrap();
+    let mut seed_hidden = Command::new(lsc_unbound());
+    seed_hidden
+        .current_dir(&directory)
+        .env("XDG_CACHE_HOME", &hidden_cache)
+        .env("LSC_SERVER", "off")
+        .env_remove("LSC_BUILD_CACHE")
+        .env_remove("LSC_RUN_CACHE")
+        .args(["build", "hidden_main.lsc", "-o", "out_hidden_seed"]);
+    let seed_out = output_of(&mut seed_hidden);
+    assert!(seed_out.status.success(), "{}", text(&seed_out.stderr));
+    let after_trees = tree_keys_in(&hidden_build);
+    let hidden_key = after_trees
+        .difference(&before_trees)
+        .next()
+        .expect("building hidden_main.lsc should store at least one hidden runtime tree")
+        .clone();
+
+    // Remove the hidden tree entry and block ONLY its `.meta` with a
+    // non-empty directory while keeping `hidden_build` writable.
+    let _ = std::fs::remove_file(hidden_build.join(&hidden_key));
+    let _ = std::fs::remove_file(hidden_build.join(format!("{hidden_key}.meta")));
+    let _ = std::fs::remove_file(hidden_build.join(format!("{hidden_key}.id")));
+    let blocker = hidden_build.join(format!("{hidden_key}.meta"));
+    std::fs::create_dir_all(&blocker).unwrap();
+    std::fs::write(blocker.join("keep"), "x").unwrap();
+
+    // Edit `hidden_main.lsc` slightly so the executable cache misses and
+    // `buildLinked` runs, while `storeBuild` and every other store succeed.
+    std::fs::write(
+        directory.join("hidden_main.lsc"),
+        "import util\n\nfn main[log]():\n  log(hash.sha256(util.greeting().bytes()).finish().hex() + \"!\")\n",
+    )
+    .unwrap();
+    let mut tree_only = Command::new(lsc_unbound());
+    tree_only
+        .current_dir(&directory)
+        .env("XDG_CACHE_HOME", &hidden_cache)
+        .env("LSC_SERVER", "off")
+        .env("LSC_BUILD_CACHE_LOG", "1")
+        .env_remove("LSC_BUILD_CACHE")
+        .env_remove("LSC_RUN_CACHE")
+        .args(["build", "hidden_main.lsc", "-o", "out_tree_only"]);
+    let tree_built = output_of(&mut tree_only);
+    let tree_err = text(&tree_built.stderr);
+    assert_eq!(tree_built.status.code(), Some(0), "{tree_err}");
+    assert!(
+        tree_err.contains("tree cache hidden:") && tree_err.contains("not stored"),
+        "expected hidden tree-cache store path in build.lsc to run and fail: {tree_err}"
+    );
+    let tree_warns: Vec<&str> = tree_err
+        .lines()
+        .filter(|line| line.starts_with("lsc build: warning: build cache entry not stored at "))
+        .collect();
+    assert_eq!(
+        tree_warns.len(),
+        1,
+        "expected exactly one build cache store warning on isolated hidden-tree failure: {tree_err}"
+    );
+    assert!(
+        tree_warns[0].contains(&hidden_key) && !tree_warns[0].contains("other cache entr"),
+        "expected warning to name only hidden tree {hidden_key} (with storeBuild succeeding): {tree_err}"
+    );
+    assert!(
+        !hidden_build.join(&hidden_key).exists(),
+        "unsealed hidden tree file {hidden_key} should be removed after failed meta write"
+    );
+    let ran_tree = output_of(Command::new(directory.join("out_tree_only")).current_dir(&directory));
+    assert!(ran_tree.status.success(), "{}", text(&ran_tree.stderr));
+    assert!(text(&ran_tree.stdout).ends_with("!\n"), "unexpected output: {}", text(&ran_tree.stdout));
+}
+
+/// Covers the run-cache copy branch (`build_cache.lsc`), the post-build
+/// output record write (`driver.lsc` / `recordOutput`), and the `memoFailed`
+/// rebuild path (`build_cache.lsc`): when any of them hits an unwritable
+/// cache folder, `lsc build` writes a working binary, emits exactly one
+/// build-cache store warning on standard error, and exits 0.
+#[cfg(unix)]
+#[test]
+fn a_failed_run_cache_copy_and_output_record_warn_and_keep_exit_zero() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = scratch("store-fail-extra");
+    program(&directory);
+    let cache = directory.join("cache");
+    let build_dir = cache.join("lsc/build");
+
+    // 1. Populate the run cache first, then make the build cache read-only so
+    // `lsc build` hits the run cache and fails only when copying into build/.
+    let mut ran_cmd = Command::new(lsc_unbound());
+    ran_cmd
+        .current_dir(&directory)
+        .env("XDG_CACHE_HOME", &cache)
+        .env("LSC_SERVER", "off")
+        .env_remove("LSC_BUILD_CACHE")
+        .env_remove("LSC_RUN_CACHE")
+        .args(["run", "main.lsc"]);
+    let ran_first = output_of(&mut ran_cmd);
+    assert!(ran_first.status.success(), "{}", text(&ran_first.stderr));
+    assert_eq!(text(&ran_first.stdout), "hello\n");
+
+    std::fs::create_dir_all(&build_dir).unwrap();
+    std::fs::set_permissions(&build_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let mut copy_cmd = Command::new(lsc_unbound());
+    copy_cmd
+        .current_dir(&directory)
+        .env("XDG_CACHE_HOME", &cache)
+        .env("LSC_SERVER", "off")
+        .env("LSC_BUILD_CACHE_LOG", "1")
+        .env_remove("LSC_BUILD_CACHE")
+        .env_remove("LSC_RUN_CACHE")
+        .env_remove("LSC_RUN_CACHE_LOG")
+        .args(["build", "main.lsc", "-o", "out_from_run"]);
+    let copied = output_of(&mut copy_cmd);
+    let copy_err = text(&copied.stderr);
+    let _ = std::fs::set_permissions(&build_dir, std::fs::Permissions::from_mode(0o700));
+    assert_eq!(copied.status.code(), Some(0), "{copy_err}");
+    assert!(
+        copy_err.contains("cache copy of the run cache's entry"),
+        "expected build to take the run-cache copy branch: {copy_err}"
+    );
+    let copy_warns: Vec<&str> = copy_err
+        .lines()
+        .filter(|line| line.starts_with("lsc build: warning: build cache entry not stored at "))
+        .collect();
+    assert_eq!(
+        copy_warns.len(),
+        1,
+        "expected exactly one warning when copying run-cache entry into read-only build cache: {copy_err}"
+    );
+    assert!(
+        copy_warns[0].contains(&build_dir.to_string_lossy().to_string())
+            && copy_warns[0].contains(" bytes): "),
+        "warning missed path or bytes: {copy_err}"
+    );
+    let ran_copy = output_of(Command::new(directory.join("out_from_run")).current_dir(&directory));
+    assert!(ran_copy.status.success(), "{}", text(&ran_copy.stderr));
+    assert_eq!(text(&ran_copy.stdout), "hello\n");
+
+    // 2. Make `build/` writable again, but make `build/outputs/` read-only so
+    // `storeBuild` succeeds and only `recordOutput` fails after `-o` is written.
+    let outputs_dir = build_dir.join("outputs");
+    std::fs::create_dir_all(&outputs_dir).unwrap();
+    std::fs::set_permissions(&outputs_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let mut rec_cmd = Command::new(lsc_unbound());
+    rec_cmd
+        .current_dir(&directory)
+        .env("XDG_CACHE_HOME", &cache)
+        .env("LSC_SERVER", "off")
+        .env_remove("LSC_BUILD_CACHE")
+        .env_remove("LSC_BUILD_CACHE_LOG")
+        .env_remove("LSC_RUN_CACHE")
+        .env_remove("LSC_RUN_CACHE_LOG")
+        .args(["build", "main.lsc", "-o", "out_rec"]);
+    let recorded = output_of(&mut rec_cmd);
+    let rec_err = text(&recorded.stderr);
+    let _ = std::fs::set_permissions(&outputs_dir, std::fs::Permissions::from_mode(0o700));
+    assert_eq!(recorded.status.code(), Some(0), "{rec_err}");
+    let rec_warns: Vec<&str> = rec_err
+        .lines()
+        .filter(|line| line.starts_with("lsc build: warning: build cache entry not stored at "))
+        .collect();
+    assert_eq!(rec_warns.len(), 1, "expected exactly one warning when recordOutput fails: {rec_err}");
+    assert!(
+        rec_warns[0].contains(&outputs_dir.to_string_lossy().to_string()),
+        "warning did not name outputs dir {}: {rec_err}",
+        outputs_dir.display()
+    );
+    let ran_rec = output_of(Command::new(directory.join("out_rec")).current_dir(&directory));
+    assert!(ran_rec.status.success(), "{}", text(&ran_rec.stderr));
+    assert_eq!(text(&ran_rec.stdout), "hello\n");
+
+    // 3. `memoFailed` rebuild path: forge a sealed `imports-memo-2` with only
+    // module `a`'s line (omitting `a`'s import of `c`, and omitting `b` so the
+    // first load also tries `storeImportsMemo` before `memoFailed`), make
+    // `build/` read-only, and verify the rebuild preserves recorded failures
+    // across `memoFailed` and prints one warning while exiting 0.
+    let memo_dir = scratch("store-fail-memo");
+    let memo_cache = memo_dir.join("cache");
+    let memo_build = memo_cache.join("lsc/build");
+    std::fs::create_dir_all(memo_dir.join("a")).unwrap();
+    std::fs::create_dir_all(memo_dir.join("b")).unwrap();
+    std::fs::create_dir_all(memo_dir.join("c")).unwrap();
+    std::fs::write(memo_dir.join("c/c.lsc"), "pub fn word() -> str:\n  \"memo-ok\"\n").unwrap();
+    std::fs::write(memo_dir.join("b/b.lsc"), "pub fn tag() -> str:\n  \"-b\"\n").unwrap();
+    std::fs::write(memo_dir.join("a/a.lsc"), "import c\n\npub fn word() -> str:\n  c.word()\n").unwrap();
+    std::fs::write(
+        memo_dir.join("main.lsc"),
+        "import a\nimport b\n\nfn main[log]():\n  log(a.word() + b.tag())\n",
+    )
+    .unwrap();
+    let mut seed_cmd = Command::new(lsc_unbound());
+    seed_cmd
+        .current_dir(&memo_dir)
+        .env("XDG_CACHE_HOME", &memo_cache)
+        .env("LSC_SERVER", "off")
+        .env_remove("LSC_BUILD_CACHE")
+        .env_remove("LSC_RUN_CACHE")
+        .args(["build", "main.lsc", "-o", "out_seed"]);
+    let seeded = output_of(&mut seed_cmd);
+    assert!(seeded.status.success(), "{}", text(&seeded.stderr));
+
+    let memo_file = memo_build.join("imports-memo-2");
+    let kept = std::fs::read_to_string(&memo_file).unwrap();
+    let a_line = kept
+        .lines()
+        .find(|line| line.split('\t').nth(1).is_some_and(|i| i.ends_with(",c")))
+        .expect("imports-memo-2 should contain module a's import of c");
+    let a_key = a_line.split('\t').next().unwrap();
+    let body = format!("{a_key}\t");
+    let forged = format!("{body}\t{}\n", sha256::hex(&sha256::digest(body.as_bytes())));
+    std::fs::write(&memo_file, &forged).unwrap();
+    cache_seal::reseal_record(&memo_file);
+
+    std::fs::set_permissions(&memo_build, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let mut memo_cmd = Command::new(lsc_unbound());
+    memo_cmd
+        .current_dir(&memo_dir)
+        .env("XDG_CACHE_HOME", &memo_cache)
+        .env("LSC_SERVER", "off")
+        .env("LSC_BUILD_CACHE_LOG", "1")
+        .env_remove("LSC_BUILD_CACHE")
+        .env_remove("LSC_RUN_CACHE")
+        .args(["build", "main.lsc", "-o", "out_memo"]);
+    let memo_out = output_of(&mut memo_cmd);
+    let memo_err = text(&memo_out.stderr);
+    let _ = std::fs::set_permissions(&memo_build, std::fs::Permissions::from_mode(0o700));
+    assert_eq!(memo_out.status.code(), Some(0), "{memo_err}");
+    assert!(
+        memo_err.contains("lsc build: the load with the import memo failed: building again without it"),
+        "expected build to take the memoFailed rebuild path: {memo_err}"
+    );
+    let memo_warns: Vec<&str> = memo_err
+        .lines()
+        .filter(|line| line.starts_with("lsc build: warning: build cache entry not stored at "))
+        .collect();
+    assert_eq!(memo_warns.len(), 1, "expected exactly one warning after memoFailed rebuild: {memo_err}");
+    assert!(memo_warns[0].contains("imports-memo-2"), "expected warning to name imports-memo-2: {memo_err}");
+    let ran_memo = output_of(Command::new(memo_dir.join("out_memo")).current_dir(&memo_dir));
+    assert!(ran_memo.status.success(), "{}", text(&ran_memo.stderr));
+    assert_eq!(text(&ran_memo.stdout), "memo-ok-b\n");
+}
+
+#[test]
+fn warm_build_cache_invalidates_when_transitive_deps_lsc_changes() {
+    let dir = scratch("transitive-deps-build-cache");
+    let cache = dir.join("cache");
+    std::fs::create_dir_all(dir.join("leaf1")).unwrap();
+    std::fs::create_dir_all(dir.join("leaf2")).unwrap();
+    std::fs::create_dir_all(dir.join("mid")).unwrap();
+    std::fs::create_dir_all(dir.join("app")).unwrap();
+    std::fs::write(dir.join("leaf1/leaf.lsc"), "pub fn tag() -> str:\n  \"v1\"\n").unwrap();
+    std::fs::write(dir.join("leaf2/leaf.lsc"), "pub fn tag() -> str:\n  \"v2\"\n").unwrap();
+    std::fs::write(dir.join("mid/deps.lsc"), "[\n  Dep(name: \"leaf\", path: \"../leaf1\")\n]\n").unwrap();
+    std::fs::write(dir.join("mid/mid.lsc"), "import leaf\n\npub fn msg() -> str:\n  leaf.tag()\n").unwrap();
+    std::fs::write(dir.join("app/deps.lsc"), "[\n  Dep(name: \"mid\", path: \"../mid\")\n]\n").unwrap();
+    std::fs::write(dir.join("app/main.lsc"), "import mid\n\nfn main[log]():\n  log(mid.msg())\n").unwrap();
+
+    let build_once = |out_name: &str| {
+        let mut cmd = Command::new(lsc_unbound());
+        cmd.current_dir(&dir)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("LSC_SERVER", "off")
+            .env_remove("LSC_BUILD_CACHE")
+            .env_remove("LSC_RUN_CACHE")
+            .args(["build", "app/main.lsc", "-o", out_name]);
+        output_of(&mut cmd)
+    };
+
+    let b1 = build_once("out1");
+    assert!(b1.status.success(), "build 1: {}", text(&b1.stderr));
+    let r1 = output_of(Command::new(dir.join("out1")).current_dir(&dir));
+    assert!(r1.status.success(), "run 1: {}", text(&r1.stderr));
+    assert_eq!(text(&r1.stdout), "v1\n");
+
+    // Edit ONLY mid/deps.lsc to redirect leaf to ../leaf2.
+    std::fs::write(dir.join("mid/deps.lsc"), "[\n  Dep(name: \"leaf\", path: \"../leaf2\")\n]\n").unwrap();
+    let b2 = build_once("out2");
+    assert!(b2.status.success(), "build 2: {}", text(&b2.stderr));
+    let r2 = output_of(Command::new(dir.join("out2")).current_dir(&dir));
+    assert!(r2.status.success(), "run 2: {}", text(&r2.stderr));
+    assert_eq!(text(&r2.stdout), "v2\n");
+
+    // Edit ONLY mid/deps.lsc to a broken path: warm cache must refuse.
+    std::fs::write(dir.join("mid/deps.lsc"), "[\n  Dep(name: \"leaf\", path: \"../missing\")\n]\n").unwrap();
+    let b3 = build_once("out3");
+    assert!(!b3.status.success(), "broken transitive deps.lsc must fail warm build");
+    assert!(text(&b3.stderr).contains("mid/deps.lsc:"), "{}", text(&b3.stderr));
+}
+
+fn cache_cli_key(n: u64) -> String {
+    format!("{n:064}")
+}
+
+fn cache_cli_cmd(dir: &Path, xdg_cache: &Path, args: &[&str]) -> Output {
+    output_of(
+        Command::new(lsc_unbound())
+            .current_dir(dir)
+            .env("XDG_CACHE_HOME", xdg_cache)
+            .env("LSC_DIAGNOSTICS_LOG", "off")
+            .env_remove("LSC_BUILD_CACHE")
+            .env_remove("LSC_RUN_CACHE")
+            .env_remove("LSC_BUILD_CACHE_MAX_BYTES")
+            .env_remove("LSC_RUN_CACHE_MAX_BYTES")
+            .args(args),
+    )
+}
+
+fn json_int(value: &json::Json, field: &str) -> i64 {
+    match value.get(field) {
+        Some(json::Json::Number(n)) => n.parse::<i64>().unwrap(),
+        other => panic!("expected integer field `{field}`, got {other:?}"),
+    }
+}
+
+fn json_bool(value: &json::Json, field: &str) -> bool {
+    match value.get(field) {
+        Some(json::Json::Bool(b)) => *b,
+        other => panic!("expected bool field `{field}`, got {other:?}"),
+    }
+}
+
+#[test]
+fn lsc_cache_prune_help_missing_and_invalid_args() {
+    let dir = scratch("cache-cli-help-missing");
+    let xdg = dir.join("missing-xdg");
+
+    let top_help = cache_cli_cmd(&dir, &xdg, &["--help"]);
+    assert_eq!(top_help.status.code(), Some(0), "{}", text(&top_help.stderr));
+    assert!(text(&top_help.stdout).contains("lsc cache prune"), "{}", text(&top_help.stdout));
+
+    let cache_help = cache_cli_cmd(&dir, &xdg, &["cache", "--help"]);
+    assert_eq!(cache_help.status.code(), Some(0), "{}", text(&cache_help.stderr));
+    assert!(text(&cache_help.stdout).contains("lsc cache prune"), "{}", text(&cache_help.stdout));
+
+    let prune_help = cache_cli_cmd(&dir, &xdg, &["cache", "prune", "--help"]);
+    assert_eq!(prune_help.status.code(), Some(0), "{}", text(&prune_help.stderr));
+    let help_out = text(&prune_help.stdout);
+    for needle in [
+        "--build",
+        "--run",
+        "--all",
+        "--max-bytes",
+        "--min-age",
+        "--dry-run",
+        "--json",
+        "newest mtime",
+        "unlinked_bytes",
+        "test-facts/",
+    ] {
+        assert!(help_out.contains(needle), "missing `{needle}` in help:\n{help_out}");
+    }
+
+    // Missing cache directories succeed cleanly and are never created.
+    let missing = cache_cli_cmd(&dir, &xdg, &["cache", "prune", "--json"]);
+    assert_eq!(missing.status.code(), Some(0), "{}", text(&missing.stderr));
+    let parsed = json::parse(text(&missing.stdout).trim()).unwrap();
+    assert!(!json_bool(&parsed, "dry_run"));
+    assert_eq!(json_int(&parsed, "min_age_seconds"), 0);
+    let caches = parsed.get("caches").unwrap().as_array();
+    assert_eq!(caches.len(), 2);
+    assert_eq!(caches[0].get("name").and_then(json::Json::as_str), Some("build"));
+    assert_eq!(caches[1].get("name").and_then(json::Json::as_str), Some("run"));
+    for item in caches {
+        assert!(!json_bool(item, "exists"));
+        assert_eq!(json_int(item, "entries_removed"), 0);
+        assert_eq!(json_int(item, "removed_entries"), 0);
+        assert_eq!(json_int(item, "failed_entries"), 0);
+        assert_eq!(json_int(item, "protected_entries"), 0);
+        assert_eq!(json_int(item, "objects_removed"), 0);
+        assert_eq!(json_int(item, "outputs_removed"), 0);
+        assert_eq!(json_int(item, "temps_removed"), 0);
+        assert_eq!(json_int(item, "unlinked_bytes"), 0);
+        assert_eq!(json_int(item, "freed_bytes"), 0);
+        assert_eq!(json_int(item, "remaining_bytes"), 0);
+    }
+    assert!(!xdg.exists(), "missing XDG_CACHE_HOME must not be created");
+
+    // Invalid invocations exit 2 with an error on stderr.
+    for bad in [
+        &["cache"][..],
+        &["cache", "bogus"],
+        &["cache", "prune", "--bogus"],
+        &["cache", "prune", "--max-bytes"],
+        &["cache", "prune", "--max-bytes", "-1"],
+        &["cache", "prune", "--max-bytes=nope"],
+        &["cache", "prune", "--max-bytes", "10", "--max-bytes", "20"],
+        &["cache", "prune", "--min-age"],
+        &["cache", "prune", "--min-age", "-5s"],
+        &["cache", "prune", "--min-age", "10"],
+        &["cache", "prune", "--min-age=10ms"],
+        &["cache", "prune", "--min-age=999999d"],
+        &["cache", "prune", "--min-age", "5m", "--min-age", "10m"],
+    ] {
+        let out = cache_cli_cmd(&dir, &xdg, bad);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {bad:?}, got {:?}: {}",
+            out.status.code(),
+            text(&out.stderr)
+        );
+        assert!(!text(&out.stderr).is_empty(), "expected stderr for {bad:?}");
+    }
+}
+
+#[test]
+fn lsc_cache_prune_dry_run_and_build_prune() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = scratch("cache-cli-build-prune");
+    let xdg = dir.join("xdg");
+    let build_dir = xdg.join("lsc").join("build");
+    let outputs_dir = build_dir.join("outputs");
+    std::fs::create_dir_all(&outputs_dir).unwrap();
+    std::fs::set_permissions(&build_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+    let old_key = cache_cli_key(101);
+    let old_bin = build_dir.join(&old_key);
+    let old_meta = build_dir.join(format!("{old_key}.meta"));
+    std::fs::write(&old_bin, vec![b'x'; 200]).unwrap();
+    std::fs::write(&old_meta, vec![b'm'; 20]).unwrap();
+    std::fs::File::options().write(true).open(&old_bin).unwrap().set_modified(two_hours_ago).unwrap();
+    std::fs::File::options().write(true).open(&old_meta).unwrap().set_modified(two_hours_ago).unwrap();
+
+    // Fresh entry within cacheRenewKeptNs() must be preserved even at --max-bytes 0.
+    let fresh_key = cache_cli_key(102);
+    let fresh_bin = build_dir.join(&fresh_key);
+    let fresh_meta = build_dir.join(format!("{fresh_key}.meta"));
+    std::fs::write(&fresh_bin, vec![b'y'; 150]).unwrap();
+    std::fs::write(&fresh_meta, vec![b'm'; 20]).unwrap();
+
+    // Stale outputs/ record pointing to a non-existent key.
+    let stale_out = outputs_dir.join(cache_cli_key(199));
+    std::fs::write(&stale_out, vec![b'o'; 30]).unwrap();
+    std::fs::File::options().write(true).open(&stale_out).unwrap().set_modified(two_hours_ago).unwrap();
+
+    // Fresh .prune-ledger (within 10 minutes): explicit `lsc cache prune` must bypass it.
+    let ledger = build_dir.join(".prune-ledger");
+    let before_ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let initial_ledger = format!("walked {before_ns}\n");
+    std::fs::write(&ledger, &initial_ledger).unwrap();
+
+    // Dry-run reports exact planned removals and modifies nothing.
+    let dry =
+        cache_cli_cmd(&dir, &xdg, &["cache", "prune", "--build", "--max-bytes", "0", "--dry-run", "--json"]);
+    assert_eq!(dry.status.code(), Some(0), "{}", text(&dry.stderr));
+    let dry_json = json::parse(text(&dry.stdout).trim()).unwrap();
+    assert!(json_bool(&dry_json, "dry_run"));
+    let dry_caches = dry_json.get("caches").unwrap().as_array();
+    assert_eq!(dry_caches.len(), 1);
+    assert_eq!(dry_caches[0].get("name").and_then(json::Json::as_str), Some("build"));
+    assert!(json_bool(&dry_caches[0], "exists"));
+    assert_eq!(json_int(&dry_caches[0], "max_bytes"), 0);
+    assert_eq!(json_int(&dry_caches[0], "entries_removed"), 1);
+    assert_eq!(json_int(&dry_caches[0], "removed_entries"), 1);
+    assert_eq!(json_int(&dry_caches[0], "failed_entries"), 0);
+    assert_eq!(json_int(&dry_caches[0], "objects_removed"), 0);
+    assert_eq!(json_int(&dry_caches[0], "outputs_removed"), 1);
+    assert_eq!(json_int(&dry_caches[0], "temps_removed"), 0);
+    assert_eq!(json_int(&dry_caches[0], "unlinked_bytes"), 250);
+    assert_eq!(json_int(&dry_caches[0], "freed_bytes"), 250);
+    assert_eq!(json_int(&dry_caches[0], "remaining_bytes"), 170);
+    assert!(old_bin.exists(), "dry-run must not delete old entry");
+    assert!(fresh_bin.exists(), "dry-run must not delete fresh entry");
+    assert!(stale_out.exists(), "dry-run must not prune outputs/");
+    assert_eq!(std::fs::read_to_string(&ledger).unwrap(), initial_ledger, "dry-run must not touch ledger");
+
+    // Real prune bypasses ledger interval, removes old entry + stale output, preserves fresh entry,
+    // and atomically updates .prune-ledger.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let real = cache_cli_cmd(&dir, &xdg, &["cache", "prune", "--build", "--max-bytes=0_b", "--json"]);
+    assert_eq!(real.status.code(), Some(0), "{}", text(&real.stderr));
+    let real_json = json::parse(text(&real.stdout).trim()).unwrap();
+    assert!(!json_bool(&real_json, "dry_run"));
+    let real_caches = real_json.get("caches").unwrap().as_array();
+    assert_eq!(real_caches.len(), 1);
+    assert_eq!(json_int(&real_caches[0], "entries_removed"), 1);
+    assert_eq!(json_int(&real_caches[0], "removed_entries"), 1);
+    assert_eq!(json_int(&real_caches[0], "failed_entries"), 0);
+    assert_eq!(json_int(&real_caches[0], "outputs_removed"), 1);
+    assert_eq!(json_int(&real_caches[0], "temps_removed"), 0);
+    assert_eq!(json_int(&real_caches[0], "unlinked_bytes"), 250);
+    assert_eq!(json_int(&real_caches[0], "freed_bytes"), 250);
+    assert_eq!(json_int(&real_caches[0], "remaining_bytes"), 170);
+    assert!(!old_bin.exists(), "real prune must remove old entry");
+    assert!(fresh_bin.exists(), "real prune must preserve renew-window entry");
+    assert!(!stale_out.exists(), "real prune must prune stale outputs/");
+    let updated_ledger = std::fs::read_to_string(&ledger).unwrap();
+    assert!(updated_ledger.starts_with("walked "), "unexpected ledger: {updated_ledger}");
+    assert_ne!(updated_ledger, initial_ledger, "real prune must refresh .prune-ledger");
+}
+
+#[test]
+fn lsc_cache_prune_run_honours_live_lease_and_dry_run() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = scratch("cache-cli-run-lease");
+    let xdg = dir.join("xdg");
+    let run_dir = xdg.join("lsc").join("run");
+    let obj_dir = run_dir.join("objects");
+    std::fs::create_dir_all(&obj_dir).unwrap();
+    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+
+    // Entry 1: actively leased via OS shared flock on `<key>.lock`.
+    let leased_key = cache_cli_key(201);
+    let leased_bin = run_dir.join(&leased_key);
+    let leased_meta = run_dir.join(format!("{leased_key}.meta"));
+    let leased_lock_path = run_dir.join(format!("{leased_key}.lock"));
+    std::fs::write(&leased_bin, vec![b'a'; 300]).unwrap();
+    std::fs::write(&leased_meta, vec![b'm'; 20]).unwrap();
+    std::fs::File::options().write(true).open(&leased_meta).unwrap().set_modified(two_hours_ago).unwrap();
+    let lease_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&leased_lock_path)
+        .unwrap();
+    lease_file.try_lock_shared().expect("acquire shared flock lease");
+
+    // Entry 2: unleased, with no lock file present.
+    let free_key = cache_cli_key(202);
+    let free_bin = run_dir.join(&free_key);
+    let free_meta = run_dir.join(format!("{free_key}.meta"));
+    let free_lock_path = run_dir.join(format!("{free_key}.lock"));
+    std::fs::write(&free_bin, vec![b'b'; 250]).unwrap();
+    std::fs::write(&free_meta, vec![b'm'; 20]).unwrap();
+    std::fs::File::options().write(true).open(&free_meta).unwrap().set_modified(two_hours_ago).unwrap();
+
+    // Rust object in objects/.
+    let obj_path = obj_dir.join(format!("{}.o", cache_cli_key(203)));
+    std::fs::write(&obj_path, vec![b'o'; 80]).unwrap();
+    std::fs::File::options().write(true).open(&obj_path).unwrap().set_modified(two_hours_ago).unwrap();
+
+    let ledger = run_dir.join(".prune-ledger");
+
+    // Dry-run while live shared flock is held.
+    let dry =
+        cache_cli_cmd(&dir, &xdg, &["cache", "prune", "--run", "--max-bytes", "0", "--dry-run", "--json"]);
+    assert_eq!(dry.status.code(), Some(0), "{}", text(&dry.stderr));
+    let dry_json = json::parse(text(&dry.stdout).trim()).unwrap();
+    assert!(json_bool(&dry_json, "dry_run"));
+    let dry_caches = dry_json.get("caches").unwrap().as_array();
+    assert_eq!(dry_caches.len(), 1);
+    assert_eq!(dry_caches[0].get("name").and_then(json::Json::as_str), Some("run"));
+    assert_eq!(json_int(&dry_caches[0], "entries_removed"), 1);
+    assert_eq!(json_int(&dry_caches[0], "objects_removed"), 1);
+    assert_eq!(json_int(&dry_caches[0], "freed_bytes"), 350);
+    assert_eq!(json_int(&dry_caches[0], "remaining_bytes"), 320);
+    assert!(leased_bin.exists());
+    assert!(free_bin.exists());
+    assert!(obj_path.exists());
+    assert!(!free_lock_path.exists(), "dry-run must not create missing lock files");
+    assert!(!ledger.exists(), "dry-run must not create .prune-ledger");
+
+    // Default text output check (dry-run on both caches).
+    let text_out =
+        cache_cli_cmd(&dir, &xdg, &["cache", "prune", "--all", "--max-bytes", "1_gib", "--dry-run"]);
+    assert_eq!(text_out.status.code(), Some(0), "{}", text(&text_out.stderr));
+    let stdout = text(&text_out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "expected one line per cache: {lines:?}");
+    assert!(lines[0].contains("cache build ") && lines[0].contains("(dry-run)"), "{}", lines[0]);
+    assert!(lines[1].contains("cache run ") && lines[1].contains("(dry-run)"), "{}", lines[1]);
+
+    // Real prune while live shared flock is still held.
+    let real = cache_cli_cmd(&dir, &xdg, &["cache", "prune", "--run", "--max-bytes", "0", "--json"]);
+    assert_eq!(real.status.code(), Some(0), "{}", text(&real.stderr));
+    let real_json = json::parse(text(&real.stdout).trim()).unwrap();
+    assert!(!json_bool(&real_json, "dry_run"));
+    let real_caches = real_json.get("caches").unwrap().as_array();
+    assert_eq!(real_caches.len(), 1);
+    assert_eq!(json_int(&real_caches[0], "entries_removed"), 1);
+    assert_eq!(json_int(&real_caches[0], "objects_removed"), 1);
+    assert_eq!(json_int(&real_caches[0], "freed_bytes"), 350);
+    assert_eq!(json_int(&real_caches[0], "remaining_bytes"), 320);
+    assert!(leased_bin.exists(), "real prune must preserve actively leased entry");
+    assert!(!free_bin.exists(), "real prune must remove unleased entry");
+    assert!(!obj_path.exists(), "real prune must remove stale Rust object");
+    assert!(std::fs::read_to_string(&ledger).unwrap().starts_with("walked "));
+
+    drop(lease_file);
+}
+
+#[test]
+fn lsc_cache_prune_lock_states_and_refusals() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = scratch("cache-cli-locks-refusals");
+    let xdg = dir.join("xdg");
+    let run_dir = xdg.join("lsc").join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+
+    // Entry 1: existing, unleased `<key>.lock` (most common kept-program state).
+    let unleased_key = cache_cli_key(301);
+    let unleased_bin = run_dir.join(&unleased_key);
+    let unleased_meta = run_dir.join(format!("{unleased_key}.meta"));
+    let unleased_lock = run_dir.join(format!("{unleased_key}.lock"));
+    std::fs::write(&unleased_bin, vec![b'a'; 200]).unwrap();
+    std::fs::write(&unleased_meta, vec![b'm'; 20]).unwrap();
+    std::fs::write(&unleased_lock, b"").unwrap();
+    std::fs::File::options().write(true).open(&unleased_meta).unwrap().set_modified(two_hours_ago).unwrap();
+
+    // Entry 2: exclusive flock held by a concurrent pruner (state 2: skipped and
+    // subtracted from remaining_bytes without counting as removed or freed).
+    let excl_key = cache_cli_key(302);
+    let excl_bin = run_dir.join(&excl_key);
+    let excl_meta = run_dir.join(format!("{excl_key}.meta"));
+    let excl_lock_path = run_dir.join(format!("{excl_key}.lock"));
+    std::fs::write(&excl_bin, vec![b'b'; 300]).unwrap();
+    std::fs::write(&excl_meta, vec![b'm'; 20]).unwrap();
+    std::fs::File::options().write(true).open(&excl_meta).unwrap().set_modified(two_hours_ago).unwrap();
+    let excl_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&excl_lock_path)
+        .unwrap();
+    excl_file.try_lock().expect("acquire exclusive flock");
+
+    // Entry 3: shared reader lease (state 1: kept and counted in remaining_bytes).
+    let leased_key = cache_cli_key(303);
+    let leased_bin = run_dir.join(&leased_key);
+    let leased_meta = run_dir.join(format!("{leased_key}.meta"));
+    let leased_lock_path = run_dir.join(format!("{leased_key}.lock"));
+    std::fs::write(&leased_bin, vec![b'c'; 150]).unwrap();
+    std::fs::write(&leased_meta, vec![b'm'; 20]).unwrap();
+    std::fs::File::options().write(true).open(&leased_meta).unwrap().set_modified(two_hours_ago).unwrap();
+    let leased_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&leased_lock_path)
+        .unwrap();
+    leased_file.try_lock_shared().expect("acquire shared flock");
+
+    // Dry-run and real prune must report the exact same counts and bytes.
+    let dry =
+        cache_cli_cmd(&dir, &xdg, &["cache", "prune", "--run", "--max-bytes", "0", "--dry-run", "--json"]);
+    assert_eq!(dry.status.code(), Some(0), "{}", text(&dry.stderr));
+    let dry_json = json::parse(text(&dry.stdout).trim()).unwrap();
+    let dry_cache = &dry_json.get("caches").unwrap().as_array()[0];
+    assert_eq!(json_int(dry_cache, "entries_removed"), 1);
+    assert_eq!(json_int(dry_cache, "freed_bytes"), 220);
+    assert_eq!(json_int(dry_cache, "remaining_bytes"), 170);
+    assert!(unleased_bin.exists(), "dry-run must not delete unleased entry");
+    assert!(unleased_lock.exists(), "dry-run must not delete existing unleased lock file");
+
+    let real = cache_cli_cmd(&dir, &xdg, &["cache", "prune", "--run", "--max-bytes", "0", "--json"]);
+    assert_eq!(real.status.code(), Some(0), "{}", text(&real.stderr));
+    let real_json = json::parse(text(&real.stdout).trim()).unwrap();
+    let real_cache = &real_json.get("caches").unwrap().as_array()[0];
+    assert_eq!(json_int(real_cache, "entries_removed"), 1);
+    assert_eq!(json_int(real_cache, "freed_bytes"), 220);
+    assert_eq!(json_int(real_cache, "remaining_bytes"), 170);
+    assert!(!unleased_bin.exists(), "real prune must remove unleased entry");
+    assert!(!unleased_lock.exists(), "real prune must remove unleased lock file");
+    assert!(excl_bin.exists(), "real prune must skip exclusive-locked entry");
+    assert!(leased_bin.exists(), "real prune must keep shared-leased entry");
+
+    drop(excl_file);
+    drop(leased_file);
+
+    // Refusal path: regular file for lsc/run while lsc/build holds an old prunable entry.
+    // Pre-flight inspection must fail with exit 1 BEFORE pruning lsc/build on `--all`.
+    let xdg_refuse = dir.join("xdg-refuse");
+    let build_dir = xdg_refuse.join("lsc").join("build");
+    std::fs::create_dir_all(&build_dir).unwrap();
+    std::fs::set_permissions(&build_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let build_key = cache_cli_key(304);
+    let build_bin = build_dir.join(&build_key);
+    let build_meta = build_dir.join(format!("{build_key}.meta"));
+    std::fs::write(&build_bin, vec![b'z'; 200]).unwrap();
+    std::fs::write(&build_meta, vec![b'm'; 20]).unwrap();
+    std::fs::File::options().write(true).open(&build_bin).unwrap().set_modified(two_hours_ago).unwrap();
+    std::fs::File::options().write(true).open(&build_meta).unwrap().set_modified(two_hours_ago).unwrap();
+    let bad_run_file = xdg_refuse.join("lsc").join("run");
+    std::fs::write(&bad_run_file, b"not-a-dir").unwrap();
+
+    let refuse_run = cache_cli_cmd(&dir, &xdg_refuse, &["cache", "prune", "--run", "--max-bytes", "0"]);
+    assert_eq!(refuse_run.status.code(), Some(1), "{}", text(&refuse_run.stderr));
+    assert!(text(&refuse_run.stderr).contains("not a directory"), "{}", text(&refuse_run.stderr));
+
+    let refuse_all =
+        cache_cli_cmd(&dir, &xdg_refuse, &["cache", "prune", "--all", "--max-bytes", "0", "--json"]);
+    assert_eq!(refuse_all.status.code(), Some(1), "{}", text(&refuse_all.stderr));
+    assert!(text(&refuse_all.stderr).contains("not a directory"), "{}", text(&refuse_all.stderr));
+    assert!(build_bin.exists(), "`--all` must not prune build before rejecting refused run target");
+
+    // Refusal path: symlink for lsc/build.
+    let xdg_link = dir.join("xdg-link");
+    let real_target = dir.join("real-target");
+    std::fs::create_dir_all(&real_target).unwrap();
+    std::fs::create_dir_all(xdg_link.join("lsc")).unwrap();
+    symlink(&real_target, xdg_link.join("lsc").join("build")).unwrap();
+    let refuse_link = cache_cli_cmd(&dir, &xdg_link, &["cache", "prune", "--build", "--dry-run"]);
+    assert_eq!(refuse_link.status.code(), Some(1), "{}", text(&refuse_link.stderr));
+    assert!(text(&refuse_link.stderr).contains("not a directory"), "{}", text(&refuse_link.stderr));
+}
+
+#[test]
+fn lsc_cache_prune_min_age_child_mtime_and_scope_parity() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = scratch("cache-cli-min-age-parity");
+    let xdg = dir.join("xdg");
+    let build_dir = xdg.join("lsc").join("build");
+    let outputs_dir = build_dir.join("outputs");
+    let run_dir = xdg.join("lsc").join("run");
+    std::fs::create_dir_all(&outputs_dir).unwrap();
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::set_permissions(&build_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+    let two_days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(172_800);
+    let ten_min_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+
+    // Run cache child-mtime boundary: entry dir and meta are 2h old, but nested
+    // child file is fresh (now) -> MUST be protected under `--min-age 1h`.
+    let nested_key = cache_cli_key(401);
+    let nested_dir = run_dir.join(&nested_key);
+    let nested_sub = nested_dir.join("sub");
+    std::fs::create_dir_all(&nested_sub).unwrap();
+    let nested_child = nested_sub.join("prog");
+    std::fs::write(&nested_child, vec![b'r'; 300]).unwrap();
+    let nested_meta = run_dir.join(format!("{nested_key}.prog.meta"));
+    std::fs::write(&nested_meta, vec![b'm'; 20]).unwrap();
+    std::fs::File::open(&nested_meta).unwrap().set_modified(two_hours_ago).unwrap();
+    std::fs::File::open(&nested_sub).unwrap().set_modified(two_hours_ago).unwrap();
+    std::fs::File::open(&nested_dir).unwrap().set_modified(two_hours_ago).unwrap();
+
+    // Build cache scope parity fixture:
+    // 1. Old entry (2h old, 200 + 20 = 220 B) -> pruned.
+    let old_key = cache_cli_key(402);
+    let old_bin = build_dir.join(&old_key);
+    let old_meta = build_dir.join(format!("{old_key}.meta"));
+    std::fs::write(&old_bin, vec![b'a'; 200]).unwrap();
+    std::fs::write(&old_meta, vec![b'm'; 20]).unwrap();
+    std::fs::File::open(&old_bin).unwrap().set_modified(two_hours_ago).unwrap();
+    std::fs::File::open(&old_meta).unwrap().set_modified(two_hours_ago).unwrap();
+    // 2. Old unreferenced outputs/ record (2h old, 30 B) -> pruned.
+    let old_out = outputs_dir.join(cache_cli_key(403));
+    std::fs::write(&old_out, vec![b'o'; 30]).unwrap();
+    std::fs::File::open(&old_out).unwrap().set_modified(two_hours_ago).unwrap();
+    // 3. Young unreferenced outputs/ record (10m old, 40 B) -> protected under `--min-age 1h`.
+    let young_out = outputs_dir.join(cache_cli_key(404));
+    std::fs::write(&young_out, vec![b'y'; 40]).unwrap();
+    std::fs::File::open(&young_out).unwrap().set_modified(ten_min_ago).unwrap();
+    // 4. Stale .build- temp dir (2 days old, child 50 B) -> pruned.
+    let stale_tmp = build_dir.join(".build-stale-dir");
+    std::fs::create_dir_all(&stale_tmp).unwrap();
+    let stale_child = stale_tmp.join("tmp.o");
+    std::fs::write(&stale_child, vec![b't'; 50]).unwrap();
+    std::fs::File::open(&stale_child).unwrap().set_modified(two_days_ago).unwrap();
+    std::fs::File::open(&stale_tmp).unwrap().set_modified(two_days_ago).unwrap();
+
+    // Dry-run across `--all --max-bytes 0 --min-age 1h`.
+    let dry = cache_cli_cmd(
+        &dir,
+        &xdg,
+        &["cache", "prune", "--all", "--max-bytes", "0", "--min-age", "1h", "--dry-run", "--json"],
+    );
+    assert_eq!(dry.status.code(), Some(0), "{}", text(&dry.stderr));
+    let dry_json = json::parse(text(&dry.stdout).trim()).unwrap();
+    assert!(json_bool(&dry_json, "dry_run"));
+    assert_eq!(json_int(&dry_json, "min_age_seconds"), 3600);
+    let dry_caches = dry_json.get("caches").unwrap().as_array();
+    assert_eq!(dry_caches.len(), 2);
+    // Build dry-run: 1 entry (220 B) + 1 output (30 B) + 1 stale temp dir (50 B) = 300 B, 1 protected.
+    assert_eq!(json_int(&dry_caches[0], "removed_entries"), 1);
+    assert_eq!(json_int(&dry_caches[0], "outputs_removed"), 1);
+    assert_eq!(json_int(&dry_caches[0], "temps_removed"), 1);
+    assert_eq!(json_int(&dry_caches[0], "protected_entries"), 1);
+    assert_eq!(json_int(&dry_caches[0], "unlinked_bytes"), 300);
+    assert_eq!(json_int(&dry_caches[0], "freed_bytes"), 300);
+    // Run dry-run: nested entry protected by fresh child mtime.
+    assert_eq!(json_int(&dry_caches[1], "removed_entries"), 0);
+    assert_eq!(json_int(&dry_caches[1], "protected_entries"), 1);
+    assert_eq!(json_int(&dry_caches[1], "unlinked_bytes"), 0);
+    assert!(old_bin.exists() && old_out.exists() && stale_tmp.exists(), "dry-run must unlink nothing");
+    assert!(!build_dir.join(".prune-ledger").exists(), "dry-run must not write ledger");
+
+    // Real prune must match dry-run byte-for-byte.
+    let real =
+        cache_cli_cmd(&dir, &xdg, &["cache", "prune", "--all", "--max-bytes", "0", "--min-age=1h", "--json"]);
+    assert_eq!(real.status.code(), Some(0), "{}", text(&real.stderr));
+    let real_json = json::parse(text(&real.stdout).trim()).unwrap();
+    let real_caches = real_json.get("caches").unwrap().as_array();
+    for i in 0..2 {
+        for field in [
+            "removed_entries",
+            "failed_entries",
+            "protected_entries",
+            "objects_removed",
+            "outputs_removed",
+            "temps_removed",
+            "unlinked_bytes",
+            "freed_bytes",
+            "remaining_bytes",
+        ] {
+            assert_eq!(
+                json_int(&real_caches[i], field),
+                json_int(&dry_caches[i], field),
+                "cache[{i}].{field} dry-run vs real mismatch"
+            );
+        }
+    }
+    assert!(!old_bin.exists() && !old_out.exists() && !stale_tmp.exists());
+    assert!(young_out.exists(), "young output must be protected by --min-age");
+    assert!(nested_child.exists(), "entry with fresh child file must be protected by --min-age");
+
+    // Now age the nested child file as well (plus re-age its parent dirs) -> pruned!
+    std::fs::File::open(&nested_child).unwrap().set_modified(two_hours_ago).unwrap();
+    std::fs::File::open(&nested_sub).unwrap().set_modified(two_hours_ago).unwrap();
+    std::fs::File::open(&nested_dir).unwrap().set_modified(two_hours_ago).unwrap();
+
+    let after_aging = cache_cli_cmd(
+        &dir,
+        &xdg,
+        &["cache", "prune", "--run", "--max-bytes", "0", "--min-age", "1h", "--json"],
+    );
+    assert_eq!(after_aging.status.code(), Some(0), "{}", text(&after_aging.stderr));
+    let aged_json = json::parse(text(&after_aging.stdout).trim()).unwrap();
+    let aged_run = &aged_json.get("caches").unwrap().as_array()[0];
+    assert_eq!(json_int(aged_run, "removed_entries"), 1);
+    assert_eq!(json_int(aged_run, "protected_entries"), 0);
+    assert_eq!(json_int(aged_run, "unlinked_bytes"), 320);
+    assert!(!nested_dir.exists(), "entry must be pruned once dir and all children are old");
+}
+
+#[test]
+fn lsc_cache_prune_partial_failure_exits_nonzero_and_excludes_failed_bytes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    unsafe extern "C" {
+        safe fn geteuid() -> u32;
+    }
+    if geteuid() == 0 {
+        return;
+    }
+
+    struct RestoreMode(std::path::PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let dir = scratch("cache-cli-partial-failure");
+    let xdg = dir.join("xdg");
+    let build_dir = xdg.join("lsc").join("build");
+    let run_dir = xdg.join("lsc").join("run");
+    std::fs::create_dir_all(&build_dir).unwrap();
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::set_permissions(&build_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+
+    // Case 1: Entry dir in `lsc/run` chmod 0555 (partial failure: `.prog.meta` 20 B
+    // unlinks, `<k1>/prog` 300 B fails EACCES), alongside removable `<k2>` (250 + 20 = 270 B).
+    let k1 = cache_cli_key(501);
+    let k1_dir = run_dir.join(&k1);
+    std::fs::create_dir_all(&k1_dir).unwrap();
+    let k1_prog = k1_dir.join("prog");
+    let k1_meta = run_dir.join(format!("{k1}.prog.meta"));
+    std::fs::write(&k1_prog, vec![b'a'; 300]).unwrap();
+    std::fs::write(&k1_meta, vec![b'm'; 20]).unwrap();
+    std::fs::File::open(&k1_prog).unwrap().set_modified(two_hours_ago).unwrap();
+    std::fs::File::open(&k1_meta).unwrap().set_modified(two_hours_ago).unwrap();
+    std::fs::File::open(&k1_dir).unwrap().set_modified(two_hours_ago).unwrap();
+
+    let k2 = cache_cli_key(502);
+    let k2_dir = run_dir.join(&k2);
+    std::fs::create_dir_all(&k2_dir).unwrap();
+    let k2_prog = k2_dir.join("prog");
+    let k2_meta = run_dir.join(format!("{k2}.prog.meta"));
+    std::fs::write(&k2_prog, vec![b'b'; 250]).unwrap();
+    std::fs::write(&k2_meta, vec![b'm'; 20]).unwrap();
+    std::fs::File::open(&k2_prog).unwrap().set_modified(two_hours_ago).unwrap();
+    std::fs::File::open(&k2_meta).unwrap().set_modified(two_hours_ago).unwrap();
+    std::fs::File::open(&k2_dir).unwrap().set_modified(two_hours_ago).unwrap();
+
+    // Case 2: `lsc/build` parent dir itself chmod 0555 with an old entry (200 + 20 = 220 B).
+    let b1 = cache_cli_key(503);
+    let b1_bin = build_dir.join(&b1);
+    let b1_meta = build_dir.join(format!("{b1}.meta"));
+    std::fs::write(&b1_bin, vec![b'c'; 200]).unwrap();
+    std::fs::write(&b1_meta, vec![b'm'; 20]).unwrap();
+    std::fs::File::open(&b1_bin).unwrap().set_modified(two_hours_ago).unwrap();
+    std::fs::File::open(&b1_meta).unwrap().set_modified(two_hours_ago).unwrap();
+
+    let _guard_k1 = RestoreMode(k1_dir.clone());
+    let _guard_build = RestoreMode(build_dir.clone());
+    std::fs::set_permissions(&k1_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    std::fs::set_permissions(&build_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let out = cache_cli_cmd(&dir, &xdg, &["cache", "prune", "--all", "--max-bytes", "0", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "partial failure must exit 1; stderr={}", text(&out.stderr));
+    let parsed = json::parse(text(&out.stdout).trim()).expect("partial failure must emit valid JSON");
+    let caches = parsed.get("caches").unwrap().as_array();
+    assert_eq!(caches.len(), 2);
+
+    // Build cache (chmod 0555 parent): 0 removed, 1 failed, 0 unlinked_bytes, 220 remaining.
+    assert_eq!(json_int(&caches[0], "removed_entries"), 0);
+    assert_eq!(json_int(&caches[0], "failed_entries"), 1);
+    assert_eq!(json_int(&caches[0], "unlinked_bytes"), 0);
+    assert_eq!(json_int(&caches[0], "freed_bytes"), 0);
+    assert_eq!(json_int(&caches[0], "remaining_bytes"), 220);
+    assert!(!caches[0].get("errors").unwrap().as_array().is_empty());
+    assert!(b1_bin.exists());
+
+    // Run cache (chmod 0555 entry k1 + writable k2): k2 pruned cleanly, k1 failed,
+    // unlinked_bytes = 20 (k1.prog.meta) + 270 (k2) = 290 (excludes failed 300 B).
+    assert_eq!(json_int(&caches[1], "removed_entries"), 1);
+    assert_eq!(json_int(&caches[1], "failed_entries"), 1);
+    assert_eq!(json_int(&caches[1], "unlinked_bytes"), 290);
+    assert_eq!(json_int(&caches[1], "freed_bytes"), 290);
+    assert_eq!(json_int(&caches[1], "remaining_bytes"), 300);
+    assert!(!caches[1].get("errors").unwrap().as_array().is_empty());
+    assert!(k1_prog.exists(), "unremovable entry file must remain");
+    assert!(!k2_dir.exists(), "removable entry must still be pruned best-effort");
+    assert!(!run_dir.join(".prune-ledger").exists(), "ledger must not be updated on partial failure");
 }

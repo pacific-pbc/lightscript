@@ -1,10 +1,15 @@
-//! A generic allocation and its free cost about the same
-//! however many free blocks the heap holds (runtime/heap.lsc's address
-//! tree, whose cost grows with the log of their count). The allocator
-//! before walked its address-ordered free list from the head on each
-//! allocation and each free, so the cost grew with the free blocks: lsc's
-//! `--check` of 4,000 small functions, whose live ranges sit among freed
-//! maps, took 47 s, and takes 1.6 s with the tree. The timed test has a
+//! A large allocation and its free cost about the same however many free
+//! blocks the heap holds. A program's heap is the program heap lsc
+//! generates (compiler/lsc/heap.lsc): each block size below 1 MiB has a
+//! free list of its own, and a block of 1 MiB or more is a mapping of its
+//! own, so a 1 MiB block's allocation passes none of the small free
+//! blocks. The test was written for runtime/heap.lsc's allocator, which
+//! the Rust lsc's programs used; lsc links it still, but it allocates no
+//! program's blocks until lsc links runtime/'s allocator (N10). Before its
+//! address tree it walked its address-ordered free list from the head on
+//! each allocation and each free, so the cost grew with the free blocks:
+//! lsc's `--check` of 4,000 small functions, whose live ranges sit among
+//! freed maps, took 47 s, and 1.6 s with the tree. The timed test has a
 //! binary of its own, so no other test in it runs at the same time.
 
 #[path = "support/lsc_test_compiler.rs"]

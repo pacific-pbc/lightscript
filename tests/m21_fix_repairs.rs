@@ -25,19 +25,14 @@
 //! PATH, on node, and the two print the same, except the plain-call test's,
 //! which is checked; item 4's chain test runs natively.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
+use std::process::{Command, Output};
 
 fn workspace(name: &str, files: &[(&str, &str)]) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("m21_fix_repairs").join(name);
@@ -517,6 +512,68 @@ fn a_plain_call_is_made_only_where_it_keeps_a_meaning() {
     );
     let check = lsc(&dir, &["check", "--dev", "main.lsc"]);
     assert!(check.status.success(), "{}", text(&check.stderr));
+}
+
+/// A normal function whose last parameter is a function type (a block
+/// function) set aside by `lsc fix` for an unfixable error in its body is
+/// NOT an `@extern` function: `lsc fix` must not abort with
+/// "an `@extern` function cannot take a block" and must still persist its
+/// valid edits elsewhere, including when callers call the set-aside block
+/// function with either a trailing block or a regular function argument.
+#[test]
+fn a_block_function_set_aside_does_not_fail_as_extern() {
+    let with_trailing = "fn tick[clock]() -> int:\n  clock.nowMs()\n\nfn helper() -> int:\n  tick()\n\nfn wakeAskAct(a: str, probe: (str, str) -> str) -> str:\n  bad: int = \"text\"\n  probe(a, bad.text())\n\nfn caller() -> str:\n  wakeAskAct(\"hi\"): (x, y) => x + y\n\nfn main[log]():\n  log(helper() > 0)\n  log(caller())\n";
+    let dir = workspace("set-aside-block-trailing", &[("main.lsc", with_trailing)]);
+    let fixed = lsc(&dir, &["fix", "--errors-only", "--root-only", "main.lsc"]);
+    let err = text(&fixed.stderr);
+    assert_eq!(fixed.status.code(), Some(1), "{err}");
+    assert!(!err.contains("an `@extern` function cannot take a block"), "{err}");
+    assert!(err.contains("main.lsc:8:14: error: expected `int`, found `str`\n"), "{err}");
+    assert!(err.contains("1 function has an error that lsc fix does not repair"), "{err}");
+    let after = read(&dir, "main.lsc");
+    assert_eq!(
+        after,
+        with_trailing
+            .replace("fn helper() -> int:", "fn helper[clock]() -> int:")
+            .replace("fn main[log]():", "fn main[log, clock]():"),
+        "{after}"
+    );
+
+    // Calling the set-aside block function with a regular function argument
+    // instead of a trailing block still gives the normal block-call error
+    // without crashing or reporting the spurious `@extern` diagnostic, and
+    // persists valid edits in other functions.
+    let with_arg = "fn tick[clock]() -> int:\n  clock.nowMs()\n\nfn helper() -> int:\n  tick()\n\nfn wakeAskAct(a: str, probe: (str, str) -> str) -> str:\n  bad: int = \"text\"\n  probe(a, bad.text())\n\nfn badCaller() -> str:\n  wakeAskAct(\"hi\", (x, y) => x + y)\n\nfn main[log]():\n  log(helper() > 0)\n  log(badCaller())\n";
+    let dir = workspace("set-aside-block-arg", &[("main.lsc", with_arg)]);
+    let fixed = lsc(&dir, &["fix", "main.lsc"]);
+    let err = text(&fixed.stderr);
+    assert_eq!(fixed.status.code(), Some(1), "{err}");
+    assert!(!err.contains("an `@extern` function cannot take a block"), "{err}");
+    assert!(err.contains("`wakeAskAct` takes a block after its call"), "{err}");
+    assert!(err.contains("expected `int`, found `str`"), "{err}");
+    let after = read(&dir, "main.lsc");
+    assert_eq!(
+        after,
+        with_arg
+            .replace("fn helper() -> int:", "fn helper[clock]() -> int:")
+            .replace("fn main[log]():", "fn main[log, clock]():"),
+        "{after}"
+    );
+}
+
+/// A genuine `@extern` function with a trailing function parameter is still
+/// refused with the `@extern` block error.
+#[test]
+fn a_genuine_extern_function_still_cannot_take_a_block() {
+    let unit = "@extern(\"lsc.probe\")\nfn probe(a: int, body: (int) -> int) -> int\n";
+    let dir = workspace("extern-block", &[("runtime/extern_block.lsc", unit)]);
+    let checked = lsc(&dir, &["--check-unit", "runtime/extern_block.lsc"]);
+    let err = text(&checked.stderr);
+    assert!(!checked.status.success(), "{err}");
+    assert!(
+        err.contains("an `@extern` function cannot take a block: a block runs in its function's body"),
+        "{err}"
+    );
 }
 
 #[test]

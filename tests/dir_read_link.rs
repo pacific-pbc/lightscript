@@ -468,16 +468,25 @@ fn an_fs_write_of_nothing_stays_a_bare_failure() {
 /// Linux: a seccomp filter fails, with EBUSY, each openat(2) with exactly
 /// O_PATH, O_DIRECTORY, O_NOFOLLOW and O_CLOEXEC, which is how the narrowed
 /// walk opens each directory below the root (the root's open has no
-/// O_NOFOLLOW and passes, and the EBUSY rule does not touch the check's
-/// openat2): `fs.open` under `fs.under` names it (runtime/files.lsc's
-/// `walkFailure`), as node's narrowed open does. It runs twice: as the
-/// host has it, and with openat2(2) refused (ENOSYS), as on a kernel
-/// before 5.6. With openat2 refused, the check's `parentOf`
-/// (runtime/io.lsc) falls back to openat(2) with the same four flags, so
-/// the filter may meet the check's opens before the walk's, and then
-/// that run covers the check's error naming rather than `walkFailure`'s;
-/// the first run covers `walkFailure`'s. The line printed is the same
-/// either way.
+/// O_NOFOLLOW and passes, and the EBUSY rule does not touch openat2(2)):
+/// `fs.open` under `fs.under` names it (runtime/files.lsc's `walkFailure`),
+/// as node's narrowed open does. It runs twice: as the host has it, and
+/// with openat2(2) refused (ENOSYS), as on a kernel before 5.6. Neither
+/// `fs.under`'s pin (`narrowingPath`), `lsc.io.authorized`
+/// (`authorizedPath`), nor `lsc.io.resolve_checked` (`resolveCheckedPath`)
+/// calls `parentOf` (runtime/io.lsc): they call `resolve`, which uses
+/// openat2(2) with `O_PATH | O_CLOEXEC` and falls back to fstatat(2) on
+/// ENOSYS. So in both runs the narrowed walk is the only `openat(2)` walk
+/// and both runs assert `walkFailure`'s error naming. (A seccomp filter
+/// could not tell `walkChecked` apart from `parentOf` by `dirfd` or flags:
+/// both open `"/"` from `AT_FDCWD` and walk each component relative to the
+/// returned descriptor with those same four flags and mode 0.) Where strace
+/// is usable (else it is skipped, and `LSC_REQUIRE_STRACE=1` fails it
+/// instead), a pair of runs checks that `"/"` is opened with
+/// `O_PATH | O_DIRECTORY` (without `O_NOFOLLOW`) exactly once in each mode,
+/// and that the four-flag opens are exactly `walkChecked`'s, one per
+/// directory, so any other `openat(2)` the EBUSY rule would match fails
+/// this test.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_narrowed_walk_names_an_errno_no_kind_names() {
@@ -522,6 +531,57 @@ fn main[fs, args, log]():
             output_of(command),
             "open: other I/O failed: device or resource busy (EBUSY)\n",
             "openat2 refused: {no_openat2}"
+        );
+    }
+    let Some(strace) = strace_tool::usable(
+        &["-qq", "-f", "-e", "trace=openat,openat2", "-e", "inject=openat2:error=ENOSYS"],
+        "to confirm walkChecked is the only directory openat(2) walk",
+    ) else {
+        eprintln!("walk-busy trace: skipped: no usable strace");
+        return;
+    };
+    let trace_dir = fresh("walk-busy-trace");
+    let expected_walk_opens = std::fs::canonicalize(root.join("top/sub")).unwrap().components().count() - 1;
+    for no_openat2 in [false, true] {
+        let trace_path = trace_dir.join(format!("trace-{no_openat2}.log"));
+        let mut command = Command::new(&strace);
+        command.args(["-qq", "-f", "-o"]).arg(&trace_path).args(["-e", "trace=openat,openat2"]);
+        if no_openat2 {
+            command.args(["-e", "inject=openat2:error=ENOSYS"]);
+        }
+        command.arg(&binary).arg(&root).current_dir(&root).env_clear().stdin(Stdio::null());
+        assert_eq!(output_of(command), "open: ok\n", "openat2 refused: {no_openat2}");
+        let trace = std::fs::read_to_string(&trace_path).unwrap();
+        if no_openat2 {
+            assert!(trace.contains("ENOSYS"), "expected injected ENOSYS from openat2(2) in trace:\n{trace}");
+        }
+        let root_opens = trace
+            .lines()
+            .filter(|l| {
+                l.contains("openat(")
+                    && l.contains(", \"/\", ")
+                    && l.contains("O_PATH")
+                    && l.contains("O_DIRECTORY")
+                    && !l.contains("O_NOFOLLOW")
+            })
+            .count();
+        assert_eq!(
+            root_opens, 1,
+            "expected only walkChecked's openat(2) of / (openat2 refused: {no_openat2}):\n{trace}"
+        );
+        let walk_opens = trace
+            .lines()
+            .filter(|l| {
+                l.contains("openat(")
+                    && l.contains("O_PATH")
+                    && l.contains("O_DIRECTORY")
+                    && l.contains("O_NOFOLLOW")
+                    && l.contains("O_CLOEXEC")
+            })
+            .count();
+        assert_eq!(
+            walk_opens, expected_walk_opens,
+            "expected only walkChecked's directory opens (openat2 refused: {no_openat2}):\n{trace}"
         );
     }
 }

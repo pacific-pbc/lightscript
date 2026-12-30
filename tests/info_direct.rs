@@ -101,7 +101,13 @@ fn kind(meta: &std::fs::Metadata) -> &'static str {
         "file"
     } else {
         use std::os::unix::fs::FileTypeExt;
-        if t.is_socket() { "socket" } else { "other" }
+        if t.is_socket() {
+            "socket"
+        } else if t.is_fifo() {
+            "pipe"
+        } else {
+            "other"
+        }
     }
 }
 
@@ -193,7 +199,7 @@ fn each_case_is_stated_alike_on_either_route() {
     // the tree itself.
     let by_case = |c: &str| lines[cases.iter().position(|x| x == c).unwrap()];
     assert!(by_case("lnkdir/").split(" | ").nth(1).unwrap().starts_with("link "), "{stdout}");
-    assert!(by_case(&format!("{d}/fifo")).split(" | ").nth(1).unwrap().starts_with("other "), "{stdout}");
+    assert!(by_case(&format!("{d}/fifo")).split(" | ").nth(1).unwrap().starts_with("pipe "), "{stdout}");
     assert!(by_case(&format!("{d}/missing.txt")).contains("error: not found"), "{stdout}");
     std::fs::remove_dir_all(&base).unwrap();
 }

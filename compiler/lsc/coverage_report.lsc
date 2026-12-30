@@ -1,0 +1,188 @@
+// Pure native coverage artifact reader and deterministic LCOV writer.
+// Counters stay unsigned all the way to text; neither decoding nor merging
+// clamps an overflow. Sites are identities, not executable-line counts.
+// Metadata: lsc-coverage-v1\n, then index/kind/path/line/column/arm/digest
+// tab-separated rows. Digest is lowercase SHA256 of the effective per-file
+// text the compiler parsed (including its normalized final newline).
+// Paths are canonical relative to LSC_COVERAGE_ROOT, not the build host.
+struct CoverageSite:
+  path: str
+  kind: str
+  line: int
+  column: int
+  arm: int
+  hits: uint64
+  digest: str
+
+struct CoverageData:
+  sites: List<CoverageSite>
+
+fn coveragePathValid(path: str) -> bool:
+  if path == "" or path.contains("\\") or path.contains(":"): return false
+  for part in path.split("/"):
+    if part == "" or part == "." or part == "..": return false
+  bytes = path.bytes()
+  for i in 0.until(bytes.length()):
+    b = bytes[i]
+    if b < 32 or b == 127: return false
+  true
+
+// Decimal fields are canonical, without signs, spaces or leading zeroes.
+fn coverageDecimal(text: str) -> int | null:
+  if text == "": return null
+  if text.length() > 1 and text.startsWith("0"): return null
+  for c in text.chars():
+    if c < "0" or c > "9": return null
+  parsed = int.parse(text)
+  if parsed is int: return parsed
+  null
+
+fn coverageSiteKey(site: CoverageSite) -> str:
+  f'${site.path}\t${site.kind}\t${site.line}\t${site.column}\t${site.arm}'
+
+fn coverageSiteOrder(a: CoverageSite, b: CoverageSite) -> Ordering:
+  if a.path != b.path: return a.path.compare(b.path)
+  if a.line != b.line: return a.line.compare(b.line)
+  if a.column != b.column: return a.column.compare(b.column)
+  if a.kind != b.kind: return a.kind.compare(b.kind)
+  a.arm.compare(b.arm)
+
+fn coverageDigestValid(digest: str) -> bool:
+  if digest.length() != 64: return false
+  for c in digest.chars():
+    if not ((c >= "0" and c <= "9") or (c >= "a" and c <= "f")): return false
+  true
+
+fn coverageSiteValid(site: CoverageSite) -> bool:
+  (
+    coveragePathValid(site.path)
+    and coverageDigestValid(site.digest)
+    and site.line > 0
+    and site.column > 0
+    and (
+      (site.kind == "L" and site.arm == 0)
+      or (site.kind == "B" and (site.arm == 0 or site.arm == 1))
+    )
+  )
+
+// Also validates directly constructed data at the public merge boundary.
+fn coverageValidateSites(sites: List<CoverageSite>) -> str | null:
+  mut seen = Map<str, bool>()
+  mut digests = Map<str, str>()
+  for site in sites:
+    if not coverageSiteValid(site): return "coverage: invalid site kind, path, digest or position"
+    key = coverageSiteKey(site)
+    if seen.has(key): return "coverage: duplicate source site"
+    now seen[key] = true
+    previous = digests.get(site.path)
+    if previous is str and previous != site.digest: return "coverage: conflicting source digest"
+    now digests[site.path] = site.digest
+  for site in sites:
+    if site.kind == "B":
+      other = CoverageSite(...site, arm: if site.arm == 0: 1 else: 0)
+      if not seen.has(coverageSiteKey(other)): return "coverage: incomplete branch arm pair"
+  null
+
+fn coverageRead(sites: str, counts: Bytes) -> CoverageData | str:
+  if not sites.startsWith("lsc-coverage-v1\n") or not sites.endsWith("\n"):
+    return "coverage: invalid sites header or missing final newline"
+  rows = sites.split("\n")
+  mut out: List<CoverageSite> = []
+  last = rows.length().sub(1, checked) ?: return "coverage: invalid sites"
+  let offset = 0
+  for row_number, row in rows.enumerate():
+    if row_number == 0 or row_number == last: continue
+    fields = row.split("\t")
+    if fields.length() != 7: return "coverage: expected seven site fields"
+    index = coverageDecimal(fields[0])
+    line = coverageDecimal(fields[3])
+    column = coverageDecimal(fields[4])
+    arm = coverageDecimal(fields[5])
+    if index is null or line is null or column is null or arm is null:
+      return "coverage: invalid decimal site field"
+    if index != out.length(): return "coverage: site indices must be contiguous from zero"
+    site = CoverageSite(
+      path: fields[2]
+      kind: fields[1]
+      line: line
+      column: column
+      arm: arm
+      hits: 0
+      digest: fields[6]
+    )
+    hits = counts.u64Le(offset) ?: return "coverage: truncated counts"
+    now offset = offset.add(8, checked) ?: return "coverage: counts size overflow"
+    now out.push(CoverageSite(...site, hits: hits))
+  if offset != counts.length(): return "coverage: counts length does not match sites"
+  invalid = coverageValidateSites(out)
+  if invalid is str: return invalid
+  CoverageData(sites: out.sortedWith((a, b) => coverageSiteOrder(a, b)))
+
+// Missing sites in another participant contribute zero. Duplicate identities
+// inside one participant are malformed, but repeated source locations across
+// participants sum, with checked uint64 addition.
+fn coverageMerge(inputs: List<CoverageData>) -> CoverageData | str:
+  mut merged = Map<str, CoverageSite>()
+  mut digests = Map<str, str>()
+  for input in inputs:
+    invalid = coverageValidateSites(input.sites)
+    if invalid is str: return invalid
+    for site in input.sites:
+      digest = digests.get(site.path)
+      if digest is str and digest != site.digest: return "coverage: conflicting source digest"
+      now digests[site.path] = site.digest
+      key = coverageSiteKey(site)
+      previous = merged.get(key)
+      if previous is CoverageSite:
+        hits = previous.hits.add(site.hits, checked) ?: return "coverage: counter overflow"
+        now merged[key] = CoverageSite(...site, hits: hits)
+      else:
+        now merged[key] = site
+  CoverageData(sites: merged.values().sortedWith((a, b) => coverageSiteOrder(a, b)))
+
+struct CoverageFile:
+  path: str
+  lines: Map<int, uint64>
+  branches: List<CoverageSite>
+
+fn coverageFiles(data: CoverageData) -> List<CoverageFile>:
+  mut files: List<CoverageFile> = []
+  let path = ""
+  let mut lines = Map<int, uint64>()
+  let mut branches: List<CoverageSite> = []
+  // Sorting once avoids scanning the whole inventory once for every file.
+  for site in data.sites.sortedWith((a, b) => coverageSiteOrder(a, b)):
+    if site.path != path:
+      if path != "": now files.push(CoverageFile(path: path, lines: lines, branches: branches))
+      now path = site.path
+      now lines = Map<int, uint64>()
+      now branches = []
+    if site.kind == "L":
+      // Distinct probes on one source line are not repeated executions.
+      previous = lines.get(site.line) ?: uint64(0)
+      now lines[site.line] = previous.max(site.hits)
+    else:
+      now branches.push(site)
+  if path != "": now files.push(CoverageFile(path: path, lines: lines, branches: branches))
+  files
+
+fn coverageLcov(data: CoverageData) -> str:
+  mut out: List<str> = []
+  for file in coverageFiles(data):
+    now out.push("SF:" + file.path)
+    line_hits = [for hits in file.lines.values(): if hits > 0: hits].length()
+    for line in file.lines.keys().sorted():
+      hits = file.lines.get(line) ?: uint64(0)
+      now out.push(f'DA:${line},${hits}')
+    now out.push(f'LF:${file.lines.length()}')
+    now out.push(f'LH:${line_hits}')
+    branch_hits = [for site in file.branches: if site.hits > 0: site].length()
+    for site in file.branches:
+      // LCOV already scopes block IDs to a source line. Column is a stable
+      // block identity independent of participant order and counter index.
+      now out.push(f'BRDA:${site.line},${site.column},${site.arm},${site.hits}')
+    now out.push(f'BRF:${file.branches.length()}')
+    now out.push(f'BRH:${branch_hits}')
+    now out.push("end_of_record")
+  if out.length() == 0: return ""
+  out.join("\n") + "\n"

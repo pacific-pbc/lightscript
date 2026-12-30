@@ -56,11 +56,70 @@ fn a_mistyped_switch_stops_lsc_before_any_work() {
         ("LSC_NODE_GAPS", "of", "node gap warnings: write on or off, or leave it unset for on"),
         ("LSC_CHECK_CACHE", "verfy", "check cache: write off, verify or on, or leave it unset for on"),
         ("LSC_BUILD_CACHE_LOG", "yes", "build cache log: write 1 or 0, or leave it unset for 0"),
+        (
+            "LSC_COMPILER",
+            "lsc2",
+            "compiler: write lsc or rust, or leave it unset for lsc, where a stand-aside is an error",
+        ),
     ] {
         let out = check(&dir, &[(name, value)]);
         let err = String::from_utf8_lossy(&out.stderr).to_string();
         assert_eq!(out.status.code(), Some(1), "{name}={value}: {err}");
         assert_eq!(err.lines().count(), 1, "{name}={value}: {err}");
         assert_eq!(err, format!("error: {name}={value} is not a mode of lsc's {takes}\n"), "{name}={value}");
+    }
+}
+
+// Ungated: uses the compiler this suite already selects/builds, not the expensive
+// opt-in selfcoverage post-join fixture's additional compiler build.
+#[test]
+fn compiler_selfcoverage_switch_is_checked_before_collector_io() {
+    let dir = workspace("selfcoverage");
+    let absent = dir.join("absent-lsc");
+    let destination = dir.join("must-not-exist");
+    for mode in [None, Some("on"), Some("off"), Some("Off"), Some("0"), Some("false")] {
+        for collector in [true, false] {
+            let mut command = Command::new(lsc_test_compiler::path());
+            command
+                .current_dir(&dir)
+                .env_remove("LSC_PARENT_IDENTITY")
+                .env_remove("LSC_PARENT_IDENTITY_ACK")
+                .env_remove("LSC_COMPILER_SELF_COVERAGE")
+                .env("LSC_DIAGNOSTICS_LOG", "off")
+                .env("LSC_TIMINGS_LOG", "off");
+            if let Some(value) = mode {
+                command.env("LSC_COMPILER_SELF_COVERAGE", value);
+            }
+            if collector {
+                command
+                    .arg("--compiler-selfcoverage")
+                    .arg(&absent)
+                    .args(["absent-inventory", "absent-root"])
+                    .arg(&destination);
+            } else {
+                command.arg("--not-a-command-selfcoverage-regression");
+            }
+            let out = command.output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{mode:?}, collector={collector}: {err}");
+            assert!(!destination.exists(), "refused entry created a run directory");
+            match mode {
+                Some("Off" | "0" | "false") => {
+                    assert!(err.contains("LSC_COMPILER_SELF_COVERAGE"), "{mode:?}: {err}");
+                    assert!(err.contains(mode.unwrap()), "{mode:?}: {err}");
+                    assert!(!err.contains("absent-lsc"), "malformed switch reached IO: {err}");
+                    assert!(!err.contains("usage: lsc"), "malformed switch reached dispatch: {err}");
+                }
+                Some("off") if collector => assert!(
+                    err.contains("selfcoverage: disabled by LSC_COMPILER_SELF_COVERAGE=off"),
+                    "collector ignored opt-out: {err}"
+                ),
+                _ if collector => {
+                    assert!(err.contains("absent-lsc"), "valid mode missed operand validation: {err}");
+                    assert!(!err.contains("disabled by LSC_COMPILER_SELF_COVERAGE"), "{err}");
+                }
+                _ => assert!(err.contains("usage: lsc"), "ordinary command behavior changed: {err}"),
+            }
+        }
     }
 }

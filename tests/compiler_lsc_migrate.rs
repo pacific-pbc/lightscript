@@ -6,7 +6,7 @@
 //! that is due, and the sets lsc2 fails or stands aside at, where lsc
 //! would change or check files that lsc2 does not yet. None of
 //! them records the project. A folder's test files, which lsc checks, lsc2
-//! checks too, except a package's. The comparisons with `lsc
+//! checks too, including a package's otherwise-unreached modules. The comparisons with `lsc
 //! migrate`, and the checks that read src/migrate.rs, went with the Rust
 //! lsc.
 
@@ -120,8 +120,8 @@ fn files(directory: &Path) -> BTreeMap<String, Vec<u8>> {
 }
 
 /// `--list --json` prints docs/upgrading/rules.json byte for byte, which
-/// holds lsc2's table (compiler/lsc/migrate_table.lsc) to lsc's; each run of `--list` then says on standard error that this lsc
-/// makes none of the rules.
+/// holds lsc2's table (compiler/lsc/migrate_table.lsc) to lsc's; each run of `--list` then says on standard
+/// error that this lsc makes none of the rules.
 #[test]
 fn lsc_lists_lscs_rules_and_says_it_makes_none() {
     let directory = scratch("list");
@@ -273,25 +273,457 @@ fn lsc_fails_a_set_whose_functions_lsc_would_rename() {
     }
 }
 
-/// A package with a module that no root reaches: lsc's engine checks it,
-/// and lsc2 does not yet, so it stands aside at the set, exits 2 and
-/// records nothing.
+/// Departure 4 is closed: each unreached module is checked as a root,
+/// including nested folders and their tests, without changing the project.
 #[test]
-fn lsc_stands_aside_at_a_module_no_root_reaches() {
+fn lsc_checks_every_module_no_root_reaches() {
     let unreached = recorded_project(
         "unreached",
         &[
             ("lib/package.lsc", PACKAGE),
             ("lib/lib.lsc", LIBRARY),
             ("lib/gen/gen.lsc", "pub fn generated() -> int:\n  1\n"),
+            ("lib/gen/nested/nested.lsc", "pub fn another() -> int:\n  2\n"),
         ],
     );
-    let aside = "lib: stands aside: `lib/gen`, a module of the package that no root reaches, which `lsc migrate` does not check yet\n";
+    for args in [&["migrate", "--check"][..], &["migrate", "--check", "lib"], &["migrate", "lib"]] {
+        let got = run_unchanged(&unreached, args);
+        assert_eq!(got.status, Some(0), "{got:?}");
+        assert!(!got.out().contains("stands aside"), "{got:?}");
+        assert!(!got.err().contains("did not migrate"), "{got:?}");
+    }
+    // A good first folder must not hide an error in a later, deeper one.
+    std::fs::write(unreached.join("lib/gen/nested/nested.lsc"), "pub fn another() -> int:\n  \"no\"\n")
+        .unwrap();
     for args in [&["migrate"][..], &["migrate", "--check"], &["migrate", "lib"]] {
         let got = run_unchanged(&unreached, args);
-        assert_eq!(got.status, Some(2), "{got:?}");
-        assert!(got.out().starts_with(aside), "{got:?}");
-        assert!(got.err().contains("lsc migrate: `lib` did not migrate: lsc stands aside\n"), "{got:?}");
+        assert_eq!(got.status, Some(1), "{got:?}");
+        assert!(
+            got.err().contains("lib/gen/nested/nested.lsc:2:3: error: expected `int`, found `str`"),
+            "{got:?}"
+        );
+        assert!(
+            got.err().contains("lsc migrate: `lib` did not migrate: lib/gen/nested/nested.lsc:2:3:"),
+            "{got:?}"
+        );
+        assert!(!got.out().contains("stands aside"), "{got:?}");
+    }
+}
+
+/// An unreached folder brings its .test.lsc files even when another
+/// unreached module imports it first (imports never bring test files).
+/// Cover both conventional test/ and tests/, and a test-only nested folder.
+#[test]
+fn lsc_checks_unreached_nested_test_folders_independently() {
+    for folder in ["test", "tests"] {
+        let directory = recorded_project(
+            &format!("unreached-{folder}"),
+            &[
+                ("lib/package.lsc", PACKAGE),
+                ("lib/lib.lsc", LIBRARY),
+                ("lib/alpha/alpha.lsc", "import beta\npub fn first() -> int:\n  beta.second()\n"),
+                ("lib/alpha/deps.lsc", "[Dep(name: \"beta\", path: \"../beta\")]\n"),
+                ("lib/beta/beta.lsc", "pub fn second() -> int:\n  2\n"),
+                ("lib/beta/beta.test.lsc", "describe \"beta\":\n  it \"checks\":\n    pass\n"),
+                (
+                    &format!("lib/{folder}/nested/check.test.lsc"),
+                    "describe \"nested\":\n  it \"checks\":\n    pass\n",
+                ),
+            ],
+        );
+        for args in [&["migrate", "--check"][..], &["migrate", "lib"]] {
+            let got = run_unchanged(&directory, args);
+            assert_eq!(got.status, Some(0), "{got:?}");
+            assert!(!got.out().contains("stands aside"), "{got:?}");
+        }
+        for file in ["lib/beta/beta.test.lsc".to_string(), format!("lib/{folder}/nested/check.test.lsc")] {
+            let original = std::fs::read(directory.join(&file)).unwrap();
+            std::fs::write(directory.join(&file), "import missing\n").unwrap();
+            for args in [&["migrate", "--check"][..], &["migrate", "lib"]] {
+                let got = run_unchanged(&directory, args);
+                assert_eq!(got.status, Some(1), "{got:?}");
+                assert!(
+                    got.err().contains(&format!("{file}:1:1: error: `import missing` names no module")),
+                    "{got:?}"
+                );
+                assert!(
+                    got.err().contains(&format!("lsc migrate: `lib` did not migrate: {file}:1:1:")),
+                    "{got:?}"
+                );
+                assert!(!got.out().contains("stands aside"), "{got:?}");
+            }
+            std::fs::write(directory.join(&file), original).unwrap();
+        }
+    }
+}
+
+/// A spelling with a trailing slash must not let the member walk pick up
+/// a deps.lsc outside its enclosing package. Dot spellings stay bounded too.
+#[test]
+fn lsc_bounds_package_program_search_for_source_spellings() {
+    let directory = recorded_project(
+        "program-boundary-spellings",
+        &[
+            ("deps.lsc", "[]\n"),
+            ("lib/package.lsc", PACKAGE),
+            ("lib/lib.lsc", LIBRARY),
+            ("lib/helpers/helpers.lsc", "pub fn snake_case() -> int:\n  1\n"),
+        ],
+    );
+    let absolute = format!("{}/", directory.join("lib").display());
+    for source in ["lib", "lib/", "./lib", "./lib/", absolute.as_str()] {
+        let got = run_unchanged(&directory, &["migrate", "--check", source]);
+        assert_eq!(got.status, Some(0), "{source}: {got:?}");
+        assert!(!got.out().contains("stands aside"), "{source}: {got:?}");
+    }
+    for source in [".", "./"] {
+        let got = run_unchanged(&directory.join("lib"), &["migrate", "--check", source]);
+        assert_eq!(got.status, Some(0), "{source}: {got:?}");
+        assert!(!got.out().contains("stands aside"), "{source}: {got:?}");
+    }
+}
+
+/// A deps.lsc gives a test folder its own program scope, even inside a
+/// package. In particular, its parent dependency must not resolve to the
+/// test program itself through the package's self-name alias.
+#[test]
+fn lsc_keeps_test_folder_dependencies_separate_from_the_parent_package() {
+    for folder in ["test", "tests"] {
+        let source = format!("lib/{folder}/check.test.lsc");
+        let deps = format!("lib/{folder}/deps.lsc");
+        let directory = recorded_project(
+            &format!("test-folder-deps-{folder}"),
+            &[
+                ("lib/package.lsc", PACKAGE),
+                ("lib/lib.lsc", LIBRARY),
+                (&deps, "[Dep(name: \"lib\", path: \"..\")]\n"),
+                (&source, "import lib\ndescribe \"separate\":\n  it \"checks\":\n    n = lib.greeting()\n"),
+                ("extra/extra.lsc", "pub fn same(s: str) -> str:\n  s\n"),
+            ],
+        );
+        let got = printed(lsc_bound(), &directory, &["check", "--tests", &format!("lib/{folder}")]);
+        assert_eq!(got.status, Some(0), "{got:?}");
+        for args in [&["migrate", "--check"][..], &["migrate", "--check", "lib"], &["migrate", "lib"]] {
+            let got = run_unchanged(&directory, args);
+            assert_eq!(got.status, Some(0), "{got:?}");
+            assert!(!got.out().contains("stands aside"), "{got:?}");
+        }
+        // Dependencies absent from the enclosing manifest belong to this
+        // program too, even if only its test sources import them.
+        std::fs::write(
+            directory.join(&deps),
+            "[Dep(name: \"lib\", path: \"..\"), Dep(name: \"extra\", path: \"../../extra\")]\n",
+        )
+        .unwrap();
+        std::fs::write(directory.join(&source), "import lib\nimport extra\ndescribe \"separate\":\n  it \"checks\":\n    n = extra.same(lib.greeting())\n").unwrap();
+        for args in [&["migrate", "--check"][..], &["migrate", "lib"]] {
+            let got = run_unchanged(&directory, args);
+            assert_eq!(got.status, Some(0), "{got:?}");
+        }
+        // Reached and unreached descendants retain the nearest program's
+        // imports, rather than the enclosing package's self alias/deps.
+        let helper = format!("lib/{folder}/helpers/helpers.lsc");
+        let helper_test = format!("lib/{folder}/helpers/helpers.test.lsc");
+        let unreached = format!("lib/{folder}/unreached/deeper/deeper.lsc");
+        let fixtures = format!("lib/{folder}/fixtures/fixtures.lsc");
+        std::fs::create_dir_all(directory.join(&fixtures).parent().unwrap()).unwrap();
+        std::fs::write(directory.join(&fixtures), "pub fn value() -> str:\n  \"hi\"\n").unwrap();
+        for file in [&helper, &unreached] {
+            std::fs::create_dir_all(directory.join(file).parent().unwrap()).unwrap();
+            std::fs::write(
+                directory.join(file),
+                "import extra\nimport fixtures\npub fn value() -> str:\n  extra.same(fixtures.value())\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            directory.join(&helper_test),
+            "import extra\nimport fixtures\ndescribe \"helper\":\n  it \"checks\":\n    n = extra.same(fixtures.value())\n",
+        )
+        .unwrap();
+        std::fs::write(directory.join(&source), "import lib\nimport helpers\ndescribe \"separate\":\n  it \"checks\":\n    n = lib.greeting()\n    h = helpers.value()\n").unwrap();
+        // The same spellings must also keep finding the nested deps boundary,
+        // not merely stop the walk from escaping the package.
+        let absolute = format!("{}/", directory.join("lib").display());
+        for package in ["lib/", "./lib", "./lib/", absolute.as_str()] {
+            let got = run_unchanged(&directory, &["migrate", "--check", package]);
+            assert_eq!(got.status, Some(0), "{package}: {got:?}");
+            assert!(!got.out().contains("stands aside"), "{package}: {got:?}");
+        }
+        for package in [".", "./"] {
+            let got = run_unchanged(&directory.join("lib"), &["migrate", "--check", package]);
+            assert_eq!(got.status, Some(0), "{package}: {got:?}");
+            assert!(!got.out().contains("stands aside"), "{package}: {got:?}");
+        }
+        for args in [&["migrate", "--check"][..], &["migrate", "lib"]] {
+            let got = run_unchanged(&directory, args);
+            assert_eq!(got.status, Some(0), "{got:?}");
+        }
+        for file in [&helper, &unreached, &helper_test, &fixtures] {
+            let original = std::fs::read(directory.join(file)).unwrap();
+            let broken = if file == &helper_test {
+                "import extra\ndescribe \"helper\":\n  it \"checks\":\n    n = extra.same(1)\n"
+            } else if file == &fixtures {
+                "pub fn value() -> str:\n  1\n"
+            } else {
+                "import extra\nimport fixtures\npub fn value() -> str:\n  extra.same(1)\n"
+            };
+            std::fs::write(directory.join(file), broken).unwrap();
+            for args in [&["migrate", "--check"][..], &["migrate", "lib"]] {
+                let got = run_unchanged(&directory, args);
+                assert_eq!(got.status, Some(1), "{got:?}");
+                assert!(got.err().contains(file), "{got:?}");
+                assert!(got.err().contains("expected `str`, found `int`"), "{got:?}");
+                assert!(got.err().contains("did not migrate"), "{got:?}");
+                assert!(!got.out().contains("stands aside"), "{got:?}");
+            }
+            std::fs::write(directory.join(file), original).unwrap();
+        }
+        // The following cases exercise the immediate program root alone.
+        for file in [&helper, &helper_test, &unreached, &fixtures] {
+            std::fs::remove_file(directory.join(file)).unwrap();
+        }
+        std::fs::write(directory.join(&source), "import lib\nimport extra\ndescribe \"separate\":\n  it \"checks\":\n    n = extra.same(lib.greeting())\n").unwrap();
+        // The separate program is still checked, not just left out of the
+        // package walk. A type error in its tests still fails.
+        let original = std::fs::read(directory.join(&source)).unwrap();
+        std::fs::write(
+            directory.join(&source),
+            "import lib\nimport extra\ndescribe \"separate\":\n  it \"checks\":\n    n = extra.same(1)\n",
+        )
+        .unwrap();
+        for args in [&["migrate", "--check"][..], &["migrate", "lib"]] {
+            let got = run_unchanged(&directory, args);
+            assert_eq!(got.status, Some(1), "{got:?}");
+            assert!(got.err().contains(&format!("{source}:5:")), "{got:?}");
+            assert!(got.err().contains("expected `str`, found `int`"), "{got:?}");
+        }
+        std::fs::write(directory.join(&source), original).unwrap();
+        // A real import cycle in its dependency still fails too.
+        std::fs::write(directory.join("extra/extra.lsc"), "import extra\npub fn same(s: str) -> str:\n  s\n")
+            .unwrap();
+        for args in [&["migrate", "--check"][..], &["migrate", "lib"]] {
+            let got = run_unchanged(&directory, args);
+            assert_eq!(got.status, Some(1), "{got:?}");
+            assert!(
+                got.err().contains("modules import each other in a cycle, `extra` -> `extra`"),
+                "{got:?}"
+            );
+            assert!(got.err().contains("did not migrate"), "{got:?}");
+        }
+        // Even without an import, malformed deps.lsc must not be ignored
+        // by retaining the enclosing manifest's dependency scope.
+        std::fs::write(directory.join(&source), "describe \"separate\":\n  it \"checks\":\n    pass\n")
+            .unwrap();
+        std::fs::write(directory.join(&deps), "[\n").unwrap();
+        for args in [&["migrate", "--check"][..], &["migrate", "lib"]] {
+            let got = run_unchanged(&directory, args);
+            assert_eq!(got.status, Some(1), "{got:?}");
+            assert!(got.err().contains(&format!("{deps}:")), "{got:?}");
+            assert!(got.err().contains("did not migrate"), "{got:?}");
+        }
+        // Empty deps.lsc is a boundary too: standalone file rules no
+        // longer inherit the package-member naming exemption.
+        std::fs::write(directory.join(&deps), "[]\n").unwrap();
+        std::fs::write(directory.join(&source), "fn add_one() -> int:\n  1\n").unwrap();
+        for args in [&["migrate", "--check"][..], &["migrate", "lib"]] {
+            let got = run_unchanged(&directory, args);
+            assert_eq!(got.status, Some(1), "{got:?}");
+            assert!(got.err().contains("lsc migrate renames snake_case functions"), "{got:?}");
+        }
+    }
+}
+
+/// Both alpha and beta are reached by the package's ordinary imports;
+/// beta is reached transitively. Its tests use a dependency no ordinary
+/// source needs, and each test calls its own module's function.
+fn reached_test_project(name: &str) -> PathBuf {
+    recorded_project(
+        name,
+        &[
+            ("lib/package.lsc", PACKAGE),
+            ("lib/lib.lsc", "import alpha\npub fn greeting() -> int:\n  alpha.first()\n"),
+            ("lib/alpha/alpha.lsc", "import beta\npub fn first() -> int:\n  beta.second()\n"),
+            ("lib/alpha/alpha.test.lsc", "describe \"alpha\":\n  it \"checks\":\n    n = first()\n"),
+            ("lib/beta/beta.lsc", "pub(package) fn second() -> int:\n  2\n"),
+            (
+                "lib/beta/beta.test.lsc",
+                "import util\ndescribe \"beta\":\n  it \"checks\":\n    n = util.same(second())\n",
+            ),
+            ("lib/util/util.lsc", "pub fn same(n: int) -> int:\n  n\n"),
+        ],
+    )
+}
+
+/// Importing a module never loads its own tests. Check reached modules
+/// independently too, including one reached only through another module.
+#[test]
+fn lsc_checks_reached_modules_own_tests() {
+    let directory = reached_test_project("reached-tests");
+    for args in [&["migrate", "--check"][..], &["migrate", "--check", "lib"], &["migrate", "lib"]] {
+        let got = run_unchanged(&directory, args);
+        assert_eq!(got.status, Some(0), "{got:?}");
+    }
+    for file in ["lib/alpha/alpha.test.lsc", "lib/beta/beta.test.lsc"] {
+        let original = std::fs::read(directory.join(file)).unwrap();
+        std::fs::write(directory.join(file), BROKEN_TEST).unwrap();
+        for args in [&["migrate"][..], &["migrate", "--check"], &["migrate", "lib"]] {
+            let got = run_unchanged(&directory, args);
+            assert_eq!(got.status, Some(1), "{got:?}");
+            assert!(got.err().contains(&format!("{file}:3:")), "{got:?}");
+            assert!(got.err().contains(&format!("lsc migrate: `lib` did not migrate: {file}:3:")), "{got:?}");
+        }
+        std::fs::write(directory.join(file), original).unwrap();
+    }
+}
+
+/// The independent reached-module check keeps real refusals for test-only
+/// imports, and passes through --prod rather than always checking as dev.
+#[test]
+fn lsc_keeps_reached_module_test_refusals() {
+    let directory = reached_test_project("reached-test-refusals");
+    std::fs::write(
+        directory.join("lib/util/util.lsc"),
+        "#!/usr/bin/env -S lsc run --memory 64mb\npub fn same(n: int) -> int:\n  n\n",
+    )
+    .unwrap();
+    for args in [&["migrate"][..], &["migrate", "--check"], &["migrate", "lib"]] {
+        let got = run_unchanged(&directory, args);
+        assert_eq!(got.status, Some(1), "{got:?}");
+        assert!(got.err().contains("lib/util/util.lsc:1:1: error: a `#!` line is allowed only"), "{got:?}");
+        assert!(got.err().contains("lsc migrate: `lib` did not migrate: lib/util/util.lsc:1:1:"), "{got:?}");
+    }
+    std::fs::write(directory.join("lib/util/util.lsc"), "pub fn same(n: int) -> int:\n  n\n").unwrap();
+    std::fs::write(
+        directory.join("lib/beta/beta.test.lsc"),
+        "describe \"beta\":\n  it \"prints\":\n    print(second())\n",
+    )
+    .unwrap();
+    let got = run_unchanged(&directory, &["migrate", "lib"]);
+    assert_eq!(got.status, Some(0), "{got:?}");
+    for args in [&["migrate", "--prod"][..], &["migrate", "--prod", "--check", "lib"]] {
+        let got = run_unchanged(&directory, args);
+        assert_eq!(got.status, Some(1), "{got:?}");
+        assert!(got.err().contains("lib/beta/beta.test.lsc:3:"), "{got:?}");
+        assert!(got.err().contains("print"), "{got:?}");
+    }
+}
+
+/// Only the package manifest declares this external dependency. A member
+/// test keeps that scope (and does not resolve its path from lib/alpha).
+/// The partial member check must not call the root's log declaration unused.
+#[test]
+fn lsc_keeps_manifest_dependencies_in_member_tests() {
+    let directory = recorded_project(
+        "member-manifest-dependency",
+        &[
+            (
+                "lib/package.lsc",
+                "Package(\n  name: \"me/lib\"\n  version: \"0.1.0\"\n  capabilities: [log]\n  deps: [Dep(name: \"util\", path: \"../util\")]\n)\n",
+            ),
+            ("lib/lib.lsc", "import alpha\npub fn greeting[log]() -> int:\n  log(\"hi\")\n  alpha.first()\n"),
+            ("lib/alpha/alpha.lsc", "pub fn first() -> int:\n  1\n"),
+            (
+                "lib/alpha/alpha.test.lsc",
+                "import util\ndescribe \"alpha\":\n  it \"checks\":\n    n = util.same(first())\n",
+            ),
+            ("util/package.lsc", "Package(name: \"me/util\", version: \"0.1.0\")\n"),
+            ("util/util.lsc", "pub fn same(n: int) -> int:\n  n\n"),
+        ],
+    );
+    let got = printed(lsc_bound(), &directory, &["pkg", "lock", "lib"]);
+    assert_eq!(got.status, Some(0), "{got:?}");
+    for args in [&["migrate", "--check"][..], &["migrate", "--check", "lib"], &["migrate", "lib"]] {
+        let got = run_unchanged(&directory, args);
+        assert_eq!(got.status, Some(0), "{got:?}");
+    }
+    std::fs::write(
+        directory.join("lib/alpha/alpha.test.lsc"),
+        "import util\ndescribe \"alpha\":\n  it \"checks\":\n    n = util.same(\"wrong\")\n",
+    )
+    .unwrap();
+    for args in [&["migrate"][..], &["migrate", "--check"], &["migrate", "lib"]] {
+        let got = run_unchanged(&directory, args);
+        assert_eq!(got.status, Some(1), "{got:?}");
+        assert!(got.err().contains("lib/alpha/alpha.test.lsc:4:"), "{got:?}");
+        assert!(got.err().contains("did not migrate"), "{got:?}");
+        assert!(!got.out().contains("stands aside"), "{got:?}");
+    }
+}
+
+/// Package membership, not the presence of imports in a module's own
+/// sources, decides whether snake_case is warning-only. Both reached
+/// and unreached module checks retain that scope and allow recording.
+#[test]
+fn lsc_keeps_package_members_warning_only() {
+    for reached in [false, true] {
+        let root_source = if reached {
+            "import alpha\npub fn greeting() -> int:\n  alpha.first_value()\n"
+        } else {
+            LIBRARY
+        };
+        let directory = recorded_project(
+            &format!("package-member-snake-{reached}"),
+            &[
+                ("lib/package.lsc", PACKAGE),
+                ("lib/lib.lsc", root_source),
+                ("lib/alpha/alpha.lsc", "pub fn first_value() -> int:\n  1\n"),
+                (
+                    "lib/alpha/alpha.test.lsc",
+                    "describe \"alpha\":\n  it \"checks\":\n    n = first_value()\n",
+                ),
+            ],
+        );
+        for args in [&["migrate", "--check"][..], &["migrate", "--check", "lib"], &["migrate", "lib"]] {
+            let got = run_unchanged(&directory, args);
+            assert_eq!(got.status, Some(0), "{got:?}");
+            assert!(
+                got.err().contains("warning: function names are camelCase: write `firstValue`"),
+                "{got:?}"
+            );
+            assert!(!got.err().contains("did not migrate"), "{got:?}");
+        }
+        let old_record = std::fs::read_to_string(directory.join(RECORD)).unwrap();
+        let old_record = old_record
+            .lines()
+            .map(|line| if line.starts_with("lsc = ") { "lsc = \"older\"" } else { line })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(directory.join(RECORD), old_record).unwrap();
+        let mut before = files(&directory);
+        let got = printed(lsc_bound(), &directory, &["migrate"]);
+        assert_eq!(got.status, Some(0), "{got:?}");
+        assert!(got.err().contains("recorded lsc "), "{got:?}");
+        let mut after = files(&directory);
+        assert_ne!(before.remove(RECORD), after.remove(RECORD));
+        assert_eq!(before, after, "source files changed: {got:?}");
+    }
+}
+
+/// Checking an unreached module must run migrate's file rules too, not
+/// just the type checker, and return the actual refusal to its package.
+#[test]
+fn lsc_keeps_file_rule_refusals_in_unreached_modules() {
+    let directory = recorded_project(
+        "unreached-file-rule",
+        &[
+            ("lib/package.lsc", PACKAGE),
+            ("lib/lib.lsc", LIBRARY),
+            ("lib/gen/gen.lsc", "#!/usr/bin/env -S lsc run --memory 64mb\npub fn generated() -> int:\n  1\n"),
+        ],
+    );
+    for args in [&["migrate", "--check"][..], &["migrate", "lib"]] {
+        let got = run_unchanged(&directory, args);
+        assert_eq!(got.status, Some(1), "{got:?}");
+        assert!(
+            got.err().contains(
+                "lsc migrate: `lib` did not migrate: lib/gen/gen.lsc: its `#!` line spells a size `64mb`"
+            ),
+            "{got:?}"
+        );
+        assert!(got.err().contains("which lsc migrate respells `64_mib`"), "{got:?}");
+        assert!(!got.out().contains("stands aside"), "{got:?}");
     }
 }
 
@@ -622,10 +1054,8 @@ fn lsc_stands_aside_at_a_name_that_is_not_utf8() {
     std::fs::write(module.join("lib/gen").join(OsStr::from_bytes(b"gen\xff.lsc")), LIBRARY).unwrap();
     let got = run_unchanged(&module, &["migrate", "--check", "lib"]);
     assert_eq!(got.status, Some(2), "{got:?}");
-    assert!(
-        got.out().starts_with("lib: stands aside: `lib/gen`, a module of the package that no root reaches, which `lsc migrate` does not check yet\n"),
-        "{got:?}"
-    );
+    assert!(got.out().starts_with(&format!("lib/gen: {aside}")), "{got:?}");
+    assert!(got.err().contains("lsc migrate: `lib` did not migrate: lsc stands aside\n"), "{got:?}");
 }
 
 /// A record that is not UTF-8 stops lsc2 with lsc's message, before it
@@ -674,15 +1104,20 @@ fn table_records() -> (String, Vec<(String, Vec<String>)>) {
 fn the_rule_table_is_one_whole_rule_a_line_with_no_id_twice() {
     let (text, records) = table_records();
     let retired_list = text.split_once("fn migrateRetired() -> List<str>:\n").expect("migrateRetired").1;
-    // `[]`, or `[` and `]` with one quoted id on each line between: any
-    // other form would let the check read no ids and pass.
+    // `[]`, `["a", "b"]` on one line (the formatter joins a short list), or
+    // `[` and `]` with one quoted id on each line between: any other form
+    // would let the check read no ids and pass.
     let body: Vec<&str> = retired_list.lines().take_while(|l| l.starts_with("  ")).collect();
+    let one_line = body.len() == 1 && body[0].starts_with("  [\"") && body[0].ends_with("\"]");
     let retired: Vec<String> = if body == ["  []"] {
         Vec::new()
+    } else if one_line {
+        // The formatter joins a short list onto one line: `["a", "b"]`.
+        body[0][4..body[0].len() - 2].split("\", \"").map(str::to_string).collect()
     } else {
         assert!(
             body.len() >= 2 && body[0] == "  [" && body[body.len() - 1] == "  ]",
-            "migrateRetired is `[]` or one id a line: {body:?}"
+            "migrateRetired is `[]`, one line of quoted ids, or one id a line: {body:?}"
         );
         body[1..body.len() - 1]
             .iter()
@@ -978,4 +1413,148 @@ fn lsc_check_names_the_fix_rule_for_an_error_it_repairs() {
     }
     let line = did_not_migrate(&got, "other.lsc");
     assert!(!line.contains("run lsc fix"), "{line}");
+}
+
+/// Automatic module checks separate standalone test programs, but do not
+/// drop ordinary sources or change explicit combined builds.
+#[test]
+fn lsc_groups_automatic_standalone_test_sources() {
+    for folder in ["test", "tests"] {
+        let directory = recorded_project(
+            &format!("standalone-groups-{folder}"),
+            &[
+                ("lib/package.lsc", PACKAGE),
+                ("lib/lib.lsc", LIBRARY),
+                (&format!("lib/{folder}/deps.lsc"), "[Dep(name: \"parent\", path: \"..\")]\n"),
+                (
+                    &format!("lib/{folder}/test_a.lsc"),
+                    "import parent\nfn main[log]():\n  log(parent.greeting())\n",
+                ),
+                (
+                    &format!("lib/{folder}/test_b.lsc"),
+                    "import parent\nfn main[log]():\n  log(parent.greeting())\n",
+                ),
+                (&format!("lib/{folder}/helper.lsc"), "pub fn first() -> str:\n  second()\n"),
+                (&format!("lib/{folder}/second.lsc"), "pub fn second() -> str:\n  \"ok\"\n"),
+            ],
+        );
+        #[cfg(unix)]
+        let link = directory.join("source-link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("lib/lib.lsc", &link).unwrap();
+        let absolute = directory.join("lib").to_string_lossy().into_owned();
+        for args in [
+            vec!["migrate", "--check"],
+            vec!["migrate", "--check", "lib"],
+            vec!["migrate", "--check", "./lib/"],
+            vec!["migrate", "--check", absolute.as_str()],
+        ] {
+            let got = run_unchanged(&directory, &args);
+            assert_eq!(got.status, Some(0), "{folder} {args:?}: {got:?}");
+            assert!(!got.out().contains("stands aside"), "{got:?}");
+        }
+        #[cfg(unix)]
+        assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("lib/lib.lsc"));
+        // Explicit directory inputs still mean a single combined program.
+        let explicit = format!("lib/{folder}");
+        let got = run_unchanged(&directory, &["migrate", "--check", &explicit]);
+        assert_eq!(got.status, Some(1), "{got:?}");
+        assert!(got.err().contains("main"), "{got:?}");
+        // Either standalone main's type error must fail, without writes.
+        for name in ["test_a.lsc", "test_b.lsc", "second.lsc"] {
+            let path = directory.join(&explicit).join(name);
+            let original = std::fs::read(&path).unwrap();
+            let broken = if name == "second.lsc" {
+                "pub fn second() -> str:\n  1\n"
+            } else {
+                "fn main():\n  n: int = \"wrong\"\n"
+            };
+            std::fs::write(&path, broken).unwrap();
+            let got = run_unchanged(&directory, &["migrate", "--check", "lib"]);
+            assert_eq!(got.status, Some(1), "{folder}/{name}: {got:?}");
+            assert!(got.err().contains(name), "{got:?}");
+            std::fs::write(&path, original).unwrap();
+        }
+        // An unused ordinary source is still checked, not silently omitted.
+        std::fs::write(directory.join(&explicit).join("unused.lsc"), "pub fn unused() -> int:\n  \"bad\"\n")
+            .unwrap();
+        let got = run_unchanged(&directory, &["migrate", "--check", "lib"]);
+        assert_eq!(got.status, Some(1), "{got:?}");
+        assert!(got.err().contains("unused.lsc"), "{got:?}");
+    }
+}
+
+/// Nested partial modules retain the separate program's sibling imports.
+#[test]
+fn lsc_keeps_nested_automatic_source_scope() {
+    let directory = recorded_project(
+        "standalone-nested",
+        &[
+            ("lib/package.lsc", PACKAGE),
+            ("lib/lib.lsc", LIBRARY),
+            ("lib/test/deps.lsc", "[Dep(name: \"parent\", path: \"..\")]\n"),
+            (
+                "lib/test/test_a.lsc",
+                "import parent\nimport helper\nfn main[log]():\n  log(parent.greeting() + helper.value())\n",
+            ),
+            ("lib/test/test_b.lsc", "import parent\nfn main[log]():\n  log(parent.greeting())\n"),
+            ("lib/test/helper/value.lsc", "import sibling\npub fn value() -> str:\n  sibling.value()\n"),
+            ("lib/test/sibling/value.lsc", "pub fn value() -> str:\n  \"ok\"\n"),
+            ("lib/test/fixtures/unused.lsc", "import sibling\npub fn unused() -> str:\n  sibling.value()\n"),
+        ],
+    );
+    let got = run_unchanged(&directory, &["migrate", "--check", "lib"]);
+    assert_eq!(got.status, Some(0), "{got:?}");
+    for name in ["helper/value.lsc", "fixtures/unused.lsc"] {
+        let path = directory.join("lib/test").join(name);
+        let original = std::fs::read(&path).unwrap();
+        std::fs::write(&path, "pub fn value() -> str:\n  1\n").unwrap();
+        let got = run_unchanged(&directory, &["migrate", "--check", "lib"]);
+        assert_eq!(got.status, Some(1), "{name}: {got:?}");
+        assert!(got.err().contains(name), "{got:?}");
+        std::fs::write(&path, original).unwrap();
+    }
+}
+
+/// Actual folder test builds and one-program tests directories remain combined.
+#[test]
+fn lsc_keeps_automatic_combined_test_build_errors() {
+    for (name, extra, expected) in [
+        ("blocks", "describe \"checks\":\n  it \"passes\":\n    pass\n", "main"),
+        ("forbidden-main", "fn main():\n  pass\n", ".test.lsc"),
+    ] {
+        let directory = recorded_project(
+            name,
+            &[
+                ("lib/package.lsc", PACKAGE),
+                ("lib/lib.lsc", LIBRARY),
+                ("lib/test/deps.lsc", "[Dep(name: \"parent\", path: \"..\")]\n"),
+                ("lib/test/test_a.lsc", "import parent\nfn main[log]():\n  log(parent.greeting())\n"),
+                ("lib/test/test_b.lsc", "import parent\nfn main[log]():\n  log(parent.greeting())\n"),
+                ("lib/test/check.test.lsc", extra),
+            ],
+        );
+        let got = run_unchanged(&directory, &["migrate", "--check", "lib"]);
+        assert_eq!(got.status, Some(1), "{name}: {got:?}");
+        assert!(got.err().contains(expected), "{got:?}");
+    }
+    let directory = recorded_project(
+        "one-program-tests-combined",
+        &[
+            ("lib/package.lsc", PACKAGE),
+            ("lib/lib.lsc", LIBRARY),
+            ("lib/tests/deps.lsc", "[Dep(name: \"parent\", path: \"..\")]\n"),
+            ("lib/tests/test_a.lsc", "import parent\nfn main[log]():\n  log(parent.greeting() + helper())\n"),
+            ("lib/tests/helper.lsc", "fn helper() -> str:\n  \"ok\"\n"),
+        ],
+    );
+    // No package manifest: this reaches migrateCheckModule's testDirOf branch.
+    // The main calls a sibling's function without an import, requiring one build.
+    let got = run_unchanged(&directory, &["migrate", "--check", "lib"]);
+    assert_eq!(got.status, Some(0), "{got:?}");
+    assert!(!got.out().contains("stands aside"), "{got:?}");
+    std::fs::write(directory.join("lib/tests/helper.lsc"), "fn helper() -> str:\n  1\n").unwrap();
+    let got = run_unchanged(&directory, &["migrate", "--check", "lib"]);
+    assert_eq!(got.status, Some(1), "{got:?}");
+    assert!(got.err().contains("helper.lsc"), "{got:?}");
 }

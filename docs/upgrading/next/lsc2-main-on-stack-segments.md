@@ -33,10 +33,10 @@ pr: 1324
       processes (`lsc: cannot start a thread: pthread_create: EAGAIN`).
       Where its first I/O thread does not start, it stops the same way at
       the first call that needs one
-      (threads-start-when-work-needs-them.md).
+      (docs/upgrading/next/threads-start-when-work-needs-them.md).
    3. It runs its tasks on worker threads, up to one for each CPU, and up
       to four I/O threads, each with an 8 MiB stack, started when work
-      needs them (threads-start-when-work-needs-them.md): a program that
+      needs them (docs/upgrading/next/threads-start-when-work-needs-them.md): a program that
       spawns no task and makes no blocking call holds two threads.
    4. A call of a function that is not a leaf runs its stack check
       first. Code that calls closures in a hot loop runs up to 1.6 times

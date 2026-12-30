@@ -9,9 +9,11 @@
 //!   the same with the nap and with the kill switch.
 //!
 //! The test needs gdb and objdump; where either is missing it says so and
-//! checks nothing, except on a CI runner (CI set), where a missing tool
+//! checks nothing, except on a CI runner (`CI` or `LSC_CI_HOME` set and non-empty), where a missing tool
 //! fails the test instead.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc.rs"]
 mod shared_lsc;
 
@@ -94,7 +96,7 @@ fn lsc_lock_naps_only_when_contended_and_the_kill_switch_keeps_the_spin() {
     let missing: Vec<&str> = ["gdb", "objdump"].into_iter().filter(|tool| !have(tool)).collect();
     if !missing.is_empty() {
         assert!(
-            std::env::var_os("CI").is_none(),
+            !ci::on_ci(),
             "compiler_lsc_lock_wait: {} missing on a CI runner, which must have them",
             missing.join(", ")
         );

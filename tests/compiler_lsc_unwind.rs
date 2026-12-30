@@ -32,6 +32,11 @@
 //! addresses come from a `--symbols` build of the same source, whose text
 //! is asserted to be the same bytes.
 //!
+//! A third builds the same program with `LSC_OBJECT_LINK` on (lsc's
+//! linker, which links the code generator's objects) and off (the code
+//! generator's own link), fresh and from the encode cache, and checks the
+//! files are the same bytes.
+//!
 //! The preamble's print routines (`writeAll`, `printInt`, ...) are not
 //! stopped in here: an lsc program prints through the runtime
 //! (runtime/print.lsc), so they never run in one (only codegen's own test
@@ -46,9 +51,11 @@
 //! The test needs gdb, objdump and readelf; where any is missing it says
 //! so and passes off CI, as a box without them can't run it (`cargo test
 //! --test compiler_lsc_unwind` on a build host that has them; our PR
-//! hosts do). Under our CI (`CI` set, `ciTestVar`) a
+//! hosts do). Under our CI (`CI` or `LSC_CI_HOME` set and non-empty, `ciTestVar`) a
 //! missing tool fails the test instead, so CI never passes it unchecked.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc.rs"]
 mod shared_lsc;
 
@@ -207,7 +214,7 @@ fn gdb_names_every_caller_from_inside_a_leaf() {
     let missing: Vec<&str> = ["gdb", "objdump", "readelf"].into_iter().filter(|tool| !have(tool)).collect();
     if !missing.is_empty() {
         assert!(
-            std::env::var_os("CI").is_none(),
+            !ci::on_ci(),
             "compiler_lsc_unwind: {} missing on a CI runner, which must have them",
             missing.join(", ")
         );
@@ -326,6 +333,11 @@ fn text_section(exe: &Path) -> Vec<u8> {
 /// tests/compiler_lsc_encode_cache.rs builds: its stderr. `extra` goes
 /// before the source.
 fn build_cached(dir: &Path, out: &str, extra: &[&str], vars: &[(&str, &str)]) -> String {
+    build_cached_for(dir, "x86_64-linux", out, extra, vars)
+}
+
+/// `build_cached` for `target`.
+fn build_cached_for(dir: &Path, target: &str, out: &str, extra: &[&str], vars: &[(&str, &str)]) -> String {
     let mut command = Command::new(lsc_stage_2());
     command
         .current_dir(dir)
@@ -341,7 +353,7 @@ fn build_cached(dir: &Path, out: &str, extra: &[&str], vars: &[(&str, &str)]) ->
         command.env(name, value);
     }
     let output = command
-        .args(["build", "--dev", "--target", "x86_64-linux"])
+        .args(["build", "--dev", "--target", target])
         .args(extra)
         .args(["main.lsc", "-o", out])
         .checked_output();
@@ -355,7 +367,7 @@ fn an_asm_function_that_moves_rsp_gets_no_fde_built_or_kept() {
     let missing: Vec<&str> = ["readelf"].into_iter().filter(|tool| !have(tool)).collect();
     if !missing.is_empty() {
         assert!(
-            std::env::var_os("CI").is_none(),
+            !ci::on_ci(),
             "compiler_lsc_unwind: {} missing on a CI runner, which must have them",
             missing.join(", ")
         );
@@ -413,6 +425,85 @@ fn an_asm_function_that_moves_rsp_gets_no_fde_built_or_kept() {
             assert!(!covered(*at), "`{name}` moves rsp in its `asm`, yet an FDE covers it in {out}");
         }
         assert!(covered(main_at), "`main` has an FDE in {out}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// lsc's linker (compiler/lsc/lsc_link.lsc), which every native x86_64
+/// Linux build links through, writes the file the code generator's own
+/// link writes (`LSC_OBJECT_LINK=off`, the kill switch), byte for byte, for
+/// a real program: tests/programs/crypto-engines.lsc, with the runtime's
+/// threads and thread-locals and an `asm` function with no FDE. Its builds
+/// keep no build cache (the switch keys none, so a build-cache hit would
+/// copy the other build's file), and they share an encode cache: the first
+/// fills it, so the others take their units from it, kept FDEs and all
+/// (compile.lsc's `executableRuns`), and a copy whose source differs by a
+/// comment checks the same with both switches again.
+#[test]
+fn the_object_link_writes_the_code_generators_file() {
+    object_link_parity("x86_64-linux", "lsc-object-link", &[]);
+}
+
+/// The same for arm64 Linux, cross-built (its objects: compiler/lsc/
+/// lsco_arm64.lsc), and for a `--symbols` build too, which takes
+/// `executable`'s path rather than the runs' (compile.lsc), and whose
+/// symbol table is read from the entries the linker placed.
+#[test]
+fn the_arm64_object_link_writes_the_code_generators_file() {
+    object_link_parity("arm64-linux", "lsc-object-link-arm64", &[]);
+    object_link_parity("arm64-linux", "lsc-object-link-arm64-symbols", &["--symbols"]);
+}
+
+/// The same for arm64 macOS, cross-built: the signed Mach-O lsc's linker
+/// lays out from the macOS objects (compiler/lsc/lsco_arm64.lsc,
+/// `lscLinkArm64Macos`) and the build signs, plain and with `--symbols`.
+/// Both builds of a pair write the same `-o` name, in folders of their own,
+/// as the code signature names the file.
+#[test]
+fn the_arm64_macos_object_link_writes_the_code_generators_file() {
+    object_link_parity("arm64-macos", "lsc-object-link-macos", &[]);
+    object_link_parity("arm64-macos", "lsc-object-link-macos-symbols", &["--symbols"]);
+}
+
+/// Builds tests/programs/crypto-engines.lsc for `target` with `extra`
+/// flags, `LSC_OBJECT_LINK` on and off, fresh and from warm caches, in a
+/// scratch folder named for `scratch`, and asserts each pair of files equal.
+fn object_link_parity(target: &str, scratch: &str, extra: &[&str]) {
+    let dir = std::env::temp_dir().join(format!("{scratch}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a scratch folder");
+    let text =
+        std::fs::read_to_string(root().join("tests/programs/crypto-engines.lsc")).expect("the program");
+    let main = dir.join("main.lsc");
+    std::fs::write(&main, &text).expect("the program's copy");
+    let read = |out: &str| std::fs::read(dir.join(out)).expect("the built file");
+    for (round, first) in [("fresh", "on"), ("edited", "off")] {
+        if round == "edited" {
+            std::fs::write(&main, format!("{text}\n// A copy the encode cache keeps.\n")).expect("the copy");
+        }
+        let second = if first == "on" { "off" } else { "on" };
+        let mut files = Vec::new();
+        for mode in [first, second] {
+            // One `-o` name for both, each in its own folder: a Mach-O's
+            // code signature names the file it was written as.
+            std::fs::create_dir_all(dir.join(mode)).expect("a folder for the switch's file");
+            let out = format!("{mode}/{round}");
+            build_cached_for(
+                &dir,
+                target,
+                &out,
+                extra,
+                &[("LSC_BUILD_CACHE", "off"), ("LSC_OBJECT_LINK", mode)],
+            );
+            files.push((mode, read(&out)));
+        }
+        assert!(
+            files[0].1 == files[1].1,
+            "{target} {extra:?} {round}: LSC_OBJECT_LINK={} and ={} wrote other files ({} and {} bytes)",
+            files[0].0,
+            files[1].0,
+            files[0].1.len(),
+            files[1].1.len()
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

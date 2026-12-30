@@ -11,10 +11,11 @@ pr: 36323
    lsc, exactly as when the variable is unset or empty.
 2. Before, `LSC_COMPILER=lsc` stopped lsc with exit 1 and a line saying
    it is not a mode of lsc's compiler, before any work. Every message
-   says `lsc` now (lsc-messages-say-lsc-not-lsc2.md), so it was the
+   says `lsc` now (docs/upgrading/next/lsc-messages-say-lsc-not-lsc2.md), so it was the
    likely thing to write.
-3. What stays. `lsc2` still asks for the raw stand-aside report (its
-   line, status 2), as lsc's own children do, and ignores `LSC_RUST`;
-   `rust` still stops, since the Rust lsc is gone. Any other value is
-   still refused, and the refusal now names `lsc`, `lsc2` or `rust`.
+3. What stays. `rust` still stops, since the Rust lsc is gone. Any other
+   value is still refused, and the refusal names `lsc` or `rust`
+   (`LSC_COMPILER=lsc2` is dropped in this release; `LSC_FRONT_DOOR=off`
+   now asks for the raw stand-aside report, as lsc's own children do:
+   docs/upgrading/next/lsc-compiler-drops-lsc2.md).
 4. What to do. Nothing: only a value that was refused before changes.

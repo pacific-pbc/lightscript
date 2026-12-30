@@ -3,19 +3,15 @@
 //! programs and meet the same expectations.
 #![allow(dead_code)]
 
+#[path = "../support/base64.rs"]
+pub mod base64;
+
 /// RFC 4648's base64url alphabet, section 5.
-pub const URL_SAFE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+pub const URL_SAFE: &[u8; 64] = base64::URL_SAFE;
 
 /// `bytes` in base64url with no padding: what `random.token` must write.
 pub fn base64url(bytes: &[u8]) -> String {
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
-        for i in 0..=chunk.len() {
-            out.push(URL_SAFE[(n >> (18 - 6 * i) & 63) as usize] as char);
-        }
-    }
-    out
+    base64::encode_url_unpadded(bytes)
 }
 
 /// The bytes of an unpadded base64url token, or None for a character

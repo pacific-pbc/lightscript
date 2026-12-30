@@ -64,22 +64,25 @@ fn onlyViaCalls(name: str, line: int, col: int, h: HeldCaps) -> HeldVia | null:
 // operation, `print`, a block, an explicit call list or a check of its own,
 // not the call of another function (`Typer.held_via`).
 fn markDirect(mut self: Typer, index: int):
+  if not self.lint_capabilities: return
   mut via = self.held_via
   now self.held_via = []
   if index >= 0 and index < via.length():
-    mut at = via.get(index) ?: []
-    if not at.contains("*"): now at.push("*")
-    now via[index] = at
+    at = via.get(index) ?: []
+    if at.length() != 1 or (at.get(0) ?: "") != "*": now via[index] = ["*"]
   now self.held_via = via
 
 // The call of `callee` uses the function's capability `index`.
 fn markVia(mut self: Typer, index: int, callee: str):
+  if not self.lint_capabilities: return
   mut via = self.held_via
   now self.held_via = []
   if index >= 0 and index < via.length():
     mut at = via.get(index) ?: []
-    if not at.contains(callee): now at.push(callee)
-    now via[index] = at
+    if not at.contains("*") and not at.contains(callee):
+      now via[index] = []
+      now at.push(callee)
+      now via[index] = at
   now self.held_via = via
 
 // `held` with each capability of `program.granted` that no function of
@@ -225,19 +228,14 @@ fn waitSites(program: Program) -> Map<int, str>:
 // map, which the check cache writes as it is (check_state.lsc), is the
 // same. Serial, the walk was the check's start's longest: on a large program's edit
 // build it ran 45 ms after the types it runs beside were done (Nov 21).
-fn waitSitesInTasks[task](program: Program) -> Map<int, str>:
-  count = 16
+fn waitSitesInTasks[task](program: Program) waits -> Map<int, str>:
+  count = nodeChunkCount()
   mut body_walks: List<Task<Map<int, str>>> = []
   for batch in rootBatches(checkedFunctions(program), count):
     now body_walks.push(task functionsSites(program, batch))
-  total = program.nodes.length()
-  step = total / count + 1
   mut head_walks: List<Task<List<int>>> = []
-  let from = 0
-  while from < total:
-    to = if total.sub(from, saturate) < step: total else: from.add(step, saturate)
+  for (from, to) in nodeChunkRanges(program.nodes.length()):
     now head_walks.push(task walrusCalls(program, from, to))
-    now from = to
   bodies <= body_walks
   heads <= head_walks
   mut sites = Map<int, str>()
@@ -262,12 +260,14 @@ fn functionsSites(program: Program, fids: List<int>) -> Map<int, str>:
 // each such head among the nodes `from` to `to` (not included), in order:
 // without its needless wait, the binding is `:=`.
 fn walrusCalls(program: Program, from: int, to: int) -> List<int>:
+  nodes = program.nodes
   mut calls: List<int> = []
-  let at = from
-  while at < to:
-    n = program.nodes.get(at) ?: break
-    if n.kind == "walrus" and n.value == 1:
-      call = siteWaitedCall(program, n.kids.get(0) ?: -1)
+  end = if to < nodes.length(): to else: nodes.length()
+  let at = if from < 0: 0 else: from
+  while at < end and at < nodes.length():
+    if nodes[at].kind == "walrus" and nodes[at].value == 1:
+      first = nodes[at].kids.get(0) ?: -1
+      call = siteWaitedCall(program, first)
       if call >= 0: now calls.push(call)
     now at = at.add(1, saturate)
   calls
@@ -320,6 +320,10 @@ fn siteStatement(program: Program, mut sites: Map<int, str>, id: int, used: bool
   elif k == "index-assign":
     siteExpr(program, mut sites, first, "nested")
     siteRoot(program, mut sites, second, "binding")
+    let i = 2
+    while i < n.kids.length():
+      siteExpr(program, mut sites, n.kids.get(i) ?: -1, "nested")
+      now i = i.add(1, saturate)
   elif k == "coalesce-assign":
     siteExpr(program, mut sites, first, "other")
   elif k == "tuple-bind" or k == "yield":
@@ -445,7 +449,7 @@ fn siteChildren(program: Program, mut sites: Map<int, str>, id: int, site: str):
   elif (k == "method" or k == "typed-method" or k == "invoke") and dotRoot(program.nodes, id) >= 0:
     // A chain on `.name` may be an accessor, a closure that runs its
     // arguments for each element
-    // (cases.lsc, `accessorProgram`).
+    // (cases.lsc, `accessorProgramIn`).
     siteExpr(program, mut sites, first, site)
     for a in rest:
       siteExpr(program, mut sites, a, "other")
@@ -465,6 +469,108 @@ fn siteWalked(k: str) -> bool:
     return true
   k == "struct-lit" or k == "field-init"
 
+// Per-batch scan result for `waitingFunctionsInTasks`: functions that wait
+// directly, and non-direct callers with their non-local callee lists.
+struct WaitingScan:
+  direct: List<str>
+  callers: List<str>
+  callees: List<List<str>>
+
+fn waitingScanBatch(program: Program, fids: List<int>) -> WaitingScan:
+  nodes = program.nodes
+  node_count = nodes.length()
+  mut direct_list: List<str> = []
+  mut callers: List<str> = []
+  mut callees: List<List<str>> = []
+  for fid in fids:
+    if fid < 0 or fid >= node_count: continue
+    fname = nodes[fid].text
+    let direct = false
+    mut called: List<str> = []
+    // A call of a parameter or a local that holds a closure keeps its name,
+    // which can be a function's too: it is no call of that function.
+    mut locals = Map<str, bool>()
+    let mut stack = [fid]
+    while stack.length() > 0:
+      id = (now stack.pop()) ?: break
+      if id < 0 or id >= node_count: continue
+      k = nodes[id].kind
+      if k == "wait" or k == "await" or k == "wait-bind" or k == "tasks":
+        now direct = true
+      elif k == "walrus":
+        if nodes[id].value == 1: now direct = true
+        for name in program.names.get(id) ?: []:
+          now locals[name] = true
+      elif k == "param" or k == "decl":
+        now locals[nodes[id].text] = true
+      elif k == "for":
+        now locals[nodes[id].text] = true
+        for name in program.names.get(id) ?: []:
+          now locals[name] = true
+      elif k == "closure" or k == "tuple-bind":
+        for name in program.names.get(id) ?: []:
+          now locals[name] = true
+      elif k == "select-arm":
+        if nodes[id].value == 1: now locals[nodes[id].text] = true
+      elif k == "call":
+        // A hidden module's function waits as its operation says, so it
+        // passes no wait up.
+        t = nodes[id].text
+        if not t.startsWith("lsc-builtin"): now called.push(t)
+      for kid in nodes[id].kids:
+        now stack.push(kid)
+    if direct:
+      now direct_list.push(fname)
+    else:
+      mut kept: List<str> = []
+      for name in called:
+        if not (locals.get(name) ?: false): now kept.push(name)
+      now callers.push(fname)
+      now callees.push(kept)
+  WaitingScan(direct: direct_list, callers: callers, callees: callees)
+
+// Propagates waiting flags from direct-waiting functions backward through
+// callers in O(V + E) using reverse edges and a worklist queue.
+fn waitingPropagate(bodiless: List<str>, scans: List<WaitingScan>) -> Map<str, bool>:
+  mut waiting = Map<str, bool>()
+  mut queue: List<str> = []
+  // A function whose body `lsc fix` set aside, which waited before it was,
+  // waits.
+  for name in bodiless:
+    if not waiting.has(name):
+      now waiting[name] = true
+      now queue.push(name)
+  mut callers: List<str> = []
+  mut by_callee = Map<str, List<int>>()
+  for scan in scans:
+    for name in scan.direct:
+      if not waiting.has(name):
+        now waiting[name] = true
+        now queue.push(name)
+    scan_callers = scan.callers
+    scan_callees = scan.callees
+    let i = 0
+    while i < scan_callers.length() and i < scan_callees.length():
+      caller = scan_callers[i]
+      idx = callers.length()
+      now callers.push(caller)
+      for callee in scan_callees[i]:
+        mut list = by_callee.get(callee) ?: []
+        now by_callee[callee] = []
+        now list.push(idx)
+        now by_callee[callee] = list
+      now i = i.add(1, saturate)
+  let head = 0
+  while head < queue.length():
+    callee = queue.get(head) ?: break
+    now head = head.add(1, saturate)
+    for idx in by_callee.get(callee) ?: []:
+      caller = callers.get(idx) ?: continue
+      if not waiting.has(caller):
+        now waiting[caller] = true
+        now queue.push(caller)
+  waiting
+
 // Which of the program's own functions wait: a function waits when any path
 // of its body may wait (a `<=`, an `await`, a `.await`, a `<:=`, a list wait
 // or a `tasks.all:` or `tasks.settle:` block, even in a loop or a branch), or
@@ -473,72 +579,30 @@ fn siteWalked(k: str) -> bool:
 // so the end of the check decides a call that waits only through one
 // (`Typer.decideWaits`).
 fn waitingFunctions(program: Program) -> Map<str, bool>:
+  scan = waitingScanBatch(program, checkedFunctions(program))
+  waitingPropagate(program.bodiless_waits, [scan])
+
+// Minimum function count before `waitingFunctionsInTasks` splits work across
+// `nodeChunkCount()` parallel batches (4 functions per batch, avoiding task
+// spawn overhead on small programs).
+fn waitingTaskThreshold() -> int:
+  nodeChunkCount().mul(4, saturate)
+
+// `waitingFunctions` across `nodeChunkCount()` parallel batches of functions.
+fn waitingFunctionsInTasks[task](program: Program) waits -> Map<str, bool>:
   fids = checkedFunctions(program)
-  mut waiting = Map<str, bool>()
-  // A function whose body `lsc fix` set aside, which waited before it was,
-  // waits.
-  for name in program.bodiless_waits:
-    now waiting[name] = true
-  mut callers: List<str> = []
-  mut callees: List<List<str>> = []
-  for fid in fids:
-    f = program.nodes.get(fid) ?: continue
-    let direct = false
-    mut called: List<str> = []
-    // A call of a parameter or a local that holds a closure keeps its name,
-    // which can be a function's too:
-    // it is no call of that function.
-    mut locals = Map<str, bool>()
-    let mut stack = [fid]
-    while stack.length() > 0:
-      id = (now stack.pop()) ?: break
-      n = program.nodes.get(id) ?: continue
-      if n.kind == "wait" or n.kind == "await" or n.kind == "wait-bind" or n.kind == "tasks":
-        now direct = true
-      if n.kind == "walrus" and n.value == 1: now direct = true
-      if n.kind == "param" or n.kind == "decl": now locals[n.text] = true
-      if n.kind == "for":
-        now locals[n.text] = true
-        for name in program.names.get(id) ?: []:
-          now locals[name] = true
-      if n.kind == "closure" or n.kind == "walrus" or n.kind == "tuple-bind":
-        for name in program.names.get(id) ?: []:
-          now locals[name] = true
-      if n.kind == "select-arm" and n.value == 1: now locals[n.text] = true
-      // A hidden module's function waits as its operation says, so it
-      // passes no wait up.
-      if n.kind == "call" and not n.text.startsWith("lsc-builtin"):
-        now called.push(n.text)
-      for kid in n.kids:
-        now stack.push(kid)
-    mut kept: List<str> = []
-    for name in called:
-      if not (locals.get(name) ?: false): now kept.push(name)
-    if direct:
-      now waiting[f.text] = true
-    else:
-      now callers.push(f.text)
-      now callees.push(kept)
-  let changed = true
-  while changed:
-    now changed = false
-    let i = 0
-    while i < callers.length():
-      caller = callers.get(i) ?: break
-      if not (waiting.get(caller) ?: false):
-        for callee in callees.get(i) ?: []:
-          if waiting.get(callee) ?: false:
-            now waiting[caller] = true
-            now changed = true
-            break
-      now i = i.add(1, saturate)
-  waiting
+  if fids.length() < waitingTaskThreshold(): return waitingFunctions(program)
+  mut handles: List<Task<WaitingScan>> = []
+  for batch in rootBatches(fids, nodeChunkCount()):
+    now handles.push(task waitingScanBatch(program, batch))
+  scans <= handles
+  waitingPropagate(program.bodiless_waits, scans)
 
 // `resolvedWaits` of one `first` and `calls`, made at most once: the
-// computed constants', the defaults' and the undecided calls' rules each
-// ask for it after the body loop, with the same `Typer.body_waits` and
-// `function_calls`. On today's clip, made once, the check end's waits
-// part fell from 38.4 to 32.4 ms (medians of 5, a bench host, Nov 25).
+// non-waiting values' legacy seed and the undecided calls' rules ask for
+// it after the body loop, with the same `Typer.body_waits` and written
+// `function_calls`. The stricter values then close a separate effect graph
+// over implicit dispatch too, without changing ordinary call inference.
 struct WaitsOnce:
   made: Map<str, bool> | null
 
@@ -556,13 +620,18 @@ fn waitsOnce(mut once: WaitsOnce, first: Map<str, bool>, calls: List<CallSite>) 
 fn resolvedWaits(first: Map<str, bool>, calls: List<CallSite>) -> Map<str, bool>:
   mut waiting = first
   let changed = true
+  n = calls.length()
   while changed:
     now changed = false
-    for site in calls:
-      if site.call.name.startsWith("lsc-builtin"): continue
-      if (waiting.get(site.call.name) ?: false) and not (waiting.get(site.caller) ?: false):
-        now waiting[site.caller] = true
-        now changed = true
+    let ci = 0
+    while ci < n:
+      caller = calls[ci].caller
+      if not (waiting.get(caller) ?: false):
+        callee = calls[ci].call.name
+        if not callee.startsWith("lsc-builtin") and (waiting.get(callee) ?: false):
+          now waiting[caller] = true
+          now changed = true
+      now ci = ci.add(1, saturate)
   waiting
 
 // The functions whose bodies `lsc fix` set aside (`set_aside`) that do not

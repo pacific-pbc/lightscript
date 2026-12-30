@@ -4,9 +4,12 @@
 //! `// targets: native` test is skipped, and the deadline kills a test's
 //! process group on node too.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,14 +29,6 @@ impl Drop for Fresh {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -93,7 +88,7 @@ fn verdicts(stdout: &str) -> Vec<String> {
 #[test]
 fn node_runs_the_tests_native_runs_with_the_same_verdicts() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = fresh("verdicts");
@@ -150,7 +145,7 @@ fn node_runs_the_tests_native_runs_with_the_same_verdicts() {
 #[test]
 fn a_failed_check_prints_its_place_and_message_on_node() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = fresh("reported");
@@ -203,7 +198,7 @@ fn a_failed_check_prints_its_place_and_message_on_node() {
 #[test]
 fn the_deadline_kills_a_node_test_and_what_it_started() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = fresh("deadline");
@@ -241,7 +236,7 @@ fn the_deadline_kills_a_node_test_and_what_it_started() {
 #[test]
 fn a_node_gap_fails_without_the_reference_line() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = fresh("gap");
@@ -265,7 +260,7 @@ fn a_node_gap_fails_without_the_reference_line() {
 #[test]
 fn a_flood_of_output_is_cut_the_same_on_node() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = fresh("flood");
@@ -307,7 +302,7 @@ fn a_flood_of_output_is_cut_the_same_on_node() {
 #[test]
 fn a_node_build_waits_for_a_slot_of_the_pool() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = fresh("pool");

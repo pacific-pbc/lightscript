@@ -380,3 +380,41 @@ fn a_fleet_month_that_ended_before_since_is_not_read() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(stderr(&output), "", "{output:?}");
 }
+
+#[test]
+fn measures_dropped_shows_when_nonzero_and_keeps_old_records_compatible() {
+    let dir = workspace("measures-dropped");
+    let t = now() - 60;
+    // Older records without `measures_dropped` plus explicit 0 omit the
+    // `dropped` column and summary-line note.
+    let clean = record(t, "build", "lightscript", 400)
+        + &format!(
+            "{{\"v\":1,\"time\":{t},\"source\":\"lsc\",\"command\":\"fmt\",\"repo\":\"lightscript\",\"wall_ms\":15,\"measures_dropped\":0}}\n"
+        );
+    std::fs::write(dir.join("clean.jsonl"), clean).unwrap();
+    let out = stdout(&lsc(&dir, &["stats", "--file", "clean.jsonl"]));
+    let words = |line: &str| line.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 4, "{out}");
+    assert_eq!(words(lines[0]), ["command", "n", "p50", "p90", "p99", "max"], "{out}");
+    assert!(!out.contains("dropped"), "{out}");
+
+    // Mixing an older record (no field) with records carrying nonzero
+    // `measures_dropped` sums drops per row and prints the summary total.
+    let mixed = record(t, "build", "lightscript", 400)
+        + &format!(
+            "{{\"v\":1,\"time\":{t},\"source\":\"lsc\",\"command\":\"build\",\"repo\":\"lightscript\",\"wall_ms\":900,\"measures_dropped\":3}}\n"
+        )
+        + &format!(
+            "{{\"v\":1,\"time\":{t},\"source\":\"lsc\",\"command\":\"build\",\"repo\":\"lightscript\",\"wall_ms\":1200,\"measures_dropped\":5}}\n"
+        )
+        + &record(t, "fmt", "lightscript", 10);
+    std::fs::write(dir.join("mixed.jsonl"), mixed).unwrap();
+    let out = stdout(&lsc(&dir, &["stats", "--file", "mixed.jsonl", "--by", "repo"]));
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 4, "{out}");
+    assert_eq!(words(lines[0]), ["repo", "command", "n", "p50", "p90", "p99", "max", "dropped"], "{out}");
+    assert_eq!(words(lines[1]), ["lightscript", "build", "3", "900", "1200", "1200", "1200", "8"], "{out}");
+    assert_eq!(words(lines[2]), ["lightscript", "fmt", "1", "10", "10", "10", "10", "0"], "{out}");
+    assert_eq!(lines[3], "4 records from the last 24h in 1 files, 8 measures dropped", "{out}");
+}

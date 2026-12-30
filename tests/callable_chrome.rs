@@ -37,6 +37,8 @@
 
 #[path = "support/cdp.rs"]
 mod cdp;
+#[path = "support/ci.rs"]
+mod ci;
 
 #[path = "support/chrome.rs"]
 mod chrome;
@@ -139,25 +141,13 @@ fn with_observer(name: &str, mut body: impl FnMut(&mut Observer) -> Result<(), S
     std::fs::write(dir.join("page.html"), PAGE).unwrap();
     let url = format!("file://{}", dir.join("page.html").display());
     let deadline = Instant::now() + LIMIT;
-    let mut last = String::new();
-    for sandbox in [true, false] {
-        let mut cdp = Cdp::start(&chrome_path, &dir, sandbox, deadline);
-        let result = (|| {
-            let session = cdp.open(&url)?;
-            let context = cdp.isolated_world(&session, "lsc-callable")?;
-            let mut observer = Observer { cdp: &mut cdp, session, context, text: text.clone() };
-            body(&mut observer)
-        })();
-        let stderr = cdp.stop();
-        match result {
-            Ok(()) => return,
-            Err(e) if sandbox && stderr.contains("No usable sandbox") => {
-                last = format!("{e}\nstderr:\n{stderr}")
-            }
-            Err(e) => panic!("{e}\nstderr:\n{stderr}"),
-        }
-    }
-    panic!("{last}");
+    Cdp::run(&chrome_path, &dir, deadline, |cdp| {
+        let session = cdp.open(&url)?;
+        let context = cdp.isolated_world(&session, "lsc-callable")?;
+        let mut observer = Observer { cdp, session, context, text: text.clone() };
+        body(&mut observer)
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// start, markSend, read, dispose, with the page misbehaving in the main world.
@@ -359,25 +349,13 @@ fn with_bound(name: &str, mut body: impl FnMut(&mut Observer, &str) -> Result<()
     std::fs::write(dir.join("page.html"), BOUND_PAGE).unwrap();
     let url = format!("file://{}", dir.join("page.html").display());
     let deadline = Instant::now() + LIMIT;
-    let mut last = String::new();
-    for sandbox in [true, false] {
-        let mut cdp = Cdp::start(&chrome_path, &dir, sandbox, deadline);
-        let result = (|| {
-            let session = cdp.open(&url)?;
-            let context = cdp.isolated_world(&session, "lsc-callable")?;
-            let mut observer = Observer { cdp: &mut cdp, session, context, text: text.clone() };
-            body(&mut observer, &url)
-        })();
-        let stderr = cdp.stop();
-        match result {
-            Ok(()) => return,
-            Err(e) if sandbox && stderr.contains("No usable sandbox") => {
-                last = format!("{e}\nstderr:\n{stderr}")
-            }
-            Err(e) => panic!("{e}\nstderr:\n{stderr}"),
-        }
-    }
-    panic!("{last}");
+    Cdp::run(&chrome_path, &dir, deadline, |cdp| {
+        let session = cdp.open(&url)?;
+        let context = cdp.isolated_world(&session, "lsc-callable")?;
+        let mut observer = Observer { cdp, session, context, text: text.clone() };
+        body(&mut observer, &url)
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
 }
 
 const NONE: &str = r#"{"none":true}"#;

@@ -39,6 +39,14 @@
 #[path = "support/lsc.rs"]
 mod shared_lsc;
 
+#[path = "support/base64.rs"]
+mod base64;
+#[path = "support/sha256.rs"]
+mod sha256;
+
+#[path = "support/cache_seal.rs"]
+mod cache_seal;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, SystemTime};
@@ -170,6 +178,7 @@ impl Case {
             command.env_remove(name);
         }
         command.env_remove("LSC_START_TASKS");
+        command.env_remove("LSC_START_SIGNATURES");
         // Not in CI unless `extra` says so: every marker lsc reads
         // (fix_on_build.lsc, `fixInCiOf`) is cleared and `CI` set false,
         // so a test host's own CI, as CI's `CI=1`, can't make a run
@@ -215,6 +224,81 @@ impl Case {
     fn age(&self) {
         age_under(&self.work);
     }
+}
+
+/// A fast-start hit cannot hide a new direct import of a flat transitive
+/// dependency, or a same-name sibling created after the successful run.
+#[test]
+fn a_warm_run_rechecks_flat_transitive_dependency_clashes() {
+    for change in ["import", "directory"] {
+        let case = Case::new(&format!("flat-transitive-clash-{change}"));
+        let indirect = "import p2land\n\nfn main() -> int in 0..255:\n  if p2land.answer() == 7:\n    0\n  else:\n    1\n";
+        let direct = "import p2land\nimport testrunner\n\nfn main() -> int in 0..255:\n  if p2land.answer() == testrunner.answer():\n    0\n  else:\n    1\n";
+        case.write("fixture_app/deps.lsc", "[]\n");
+        case.write("fixture_app/main.lsc", if change == "import" { indirect } else { direct });
+        case.write(
+            "external/p2land/lib.lsc",
+            "import testrunner\n\npub fn answer() -> int: testrunner.answer()\n",
+        );
+        case.write("external/testrunner/lib.lsc", "pub fn answer() -> int: 7\n");
+        if change == "import" {
+            case.write("fixture_app/testrunner/local.lsc", "pub fn local() -> int: 99\n");
+        }
+        case.age();
+        let words = [
+            "fixture_app/main.lsc",
+            "--dep",
+            "p2land=external/p2land",
+            "--dep",
+            "testrunner=external/testrunner",
+        ];
+        case.expect(&words, "", "cache miss");
+        case.expect(&words, "", "manifest hit");
+        if change == "import" {
+            case.write("fixture_app/main.lsc", direct);
+        } else {
+            case.write("fixture_app/testrunner/local.lsc", "pub fn local() -> int: 99\n");
+        }
+        let output = case.run_in(own_lsc(), &case.work, &words, &[]);
+        let said = text(&output.stderr);
+        assert!(!output.status.success(), "{change}: expected a dependency clash");
+        assert!(
+            said.contains("the directory `testrunner/` and the dependency `testrunner` share a name: rename the directory or the dependency"),
+            "{change}: {said}"
+        );
+        assert!(!said.contains("lsc run: manifest hit\n"), "{change}: {said}");
+        assert!(!said.contains("lsc run: cache hit\n"), "{change}: {said}");
+    }
+}
+
+/// A warm `lsc run` manifest hit must miss and refuse if a previously empty
+/// sibling directory named like a flat dependency later gains a `.lsc` file.
+#[test]
+fn a_warm_run_rechecks_when_an_empty_sibling_folder_gains_an_lsc_file() {
+    let case = Case::new("flat-empty-sibling-gains-lsc");
+    case.write("fixture_app/deps.lsc", "[]\n");
+    case.write(
+        "fixture_app/main.lsc",
+        "import testrunner\n\nfn main() -> int in 0..255:\n  if testrunner.answer() == 7:\n    0\n  else:\n    1\n",
+    );
+    case.write("external/testrunner/lib.lsc", "pub fn answer() -> int: 7\n");
+    std::fs::create_dir_all(case.work.join("fixture_app/testrunner")).unwrap();
+    case.age();
+    let words = ["fixture_app/main.lsc", "--dep", "testrunner=external/testrunner"];
+    case.expect(&words, "", "cache miss");
+    case.expect(&words, "", "manifest hit");
+    case.write("fixture_app/testrunner/local.lsc", "pub fn local() -> int: 99\n");
+    let output = case.run_in(own_lsc(), &case.work, &words, &[]);
+    let said = text(&output.stderr);
+    assert!(!output.status.success(), "expected dependency clash after .lsc added");
+    assert!(
+        said.contains(
+            "the directory `testrunner/` and the dependency `testrunner` share a name: rename the directory or the dependency"
+        ),
+        "{said}"
+    );
+    assert!(!said.contains("lsc run: manifest hit\n"), "{said}");
+    assert!(!said.contains("lsc run: cache hit\n"), "{said}");
 }
 
 /// An hour ago.
@@ -464,14 +548,15 @@ fn a_run_under_a_lowering_switch_never_takes_a_default_builds_executable() {
 }
 
 /// Not in CI's sense, whatever the test process's environment says: CI
-/// makes `LSC_CHECK_OWNERS`, `LSC_REACHED_TASKS` and `LSC_START_SIGNATURES`
-/// verify when unset (check_cache.lsc, `checkOwnersMode`; reach.lsc,
-/// `reachedTasksMode`; start_tasks.lsc, `startSignaturesModeOf`), which
-/// would make the default runs here verify runs.
+/// makes `LSC_CHECK_OWNERS` and `LSC_REACHED_TASKS` verify when unset
+/// (check_cache.lsc, `checkOwnersMode`; reach.lsc, `reachedTasksMode`),
+/// which would make the default runs here verify runs.
 const NOT_CI: (&str, &str) = ("CI", "false");
 
-/// The switches CI makes verify when unset (`NOT_CI`).
-const IMPLICIT_VERIFY: [&str; 3] = ["LSC_CHECK_OWNERS", "LSC_REACHED_TASKS", "LSC_START_SIGNATURES"];
+/// The switches CI makes verify when unset that the CI test below unsets
+/// one at a time (`NOT_CI`); others, such as `LSC_JOB_DATA`, are verify in
+/// every CI run here alike, so they key those runs the same.
+const IMPLICIT_VERIFY: [&str; 2] = ["LSC_CHECK_OWNERS", "LSC_REACHED_TASKS"];
 
 /// A run of `words` in `case.work` with `extra` (and `NOT_CI`) set, that
 /// prints `out` and exits 0, and its log.
@@ -573,9 +658,9 @@ fn a_verify_run_takes_only_an_entry_made_under_the_same_verify_modes() {
 }
 
 /// In CI each of `IMPLICIT_VERIFY` unset is verify (`NOT_CI`), so a CI run
-/// with one unset takes no entry a run with all three on made, and takes
-/// its own after. The others are held at `on`, as CI would make them
-/// verify too and the run would miss either way.
+/// with one unset takes no entry a run with both on made, and takes
+/// its own after. The other of `IMPLICIT_VERIFY` is held at `on`, as CI
+/// would make it verify too and the run would miss either way.
 #[test]
 fn a_ci_run_with_a_verify_switch_unset_takes_only_an_entry_made_under_its_verify() {
     let case = Case::new("ci-implicit-verify");
@@ -594,11 +679,18 @@ fn a_ci_run_with_a_verify_switch_unset_takes_only_an_entry_made_under_its_verify
         let said = run_with(&case, &["main.lsc"], &implicit, "hi\n");
         assert!(manifest_hit(&said), "CI's implicit {unset}=verify did not take its own entry:\n{said}");
     }
+    // `LSC_START_SIGNATURES` unset is `on` in CI too (start_tasks.lsc,
+    // `startSignaturesModeOf`): a CI run with it set `on` takes the entry
+    // the runs above, with it unset, made.
+    let mut signatures_on = on.clone();
+    signatures_on.push(("LSC_START_SIGNATURES", "on"));
+    let said = run_with(&case, &["main.lsc"], &signatures_on, "hi\n");
+    assert!(manifest_hit(&said), "CI's unset LSC_START_SIGNATURES was not on:\n{said}");
 }
 
 /// `LSC_BORROW_CHAINED` other than `on` lowers chained element roots
-/// otherwise (copied, or copied and checked; lower.lsc,
-/// `borrowChainedWanted`), so a run under it takes only an entry made
+/// otherwise (copied, or copied and checked; lsc_switches.lsc,
+/// `withLoweringSwitchesFromEnv`), so a run under it takes only an entry made
 /// under the same mode (run.lsc, `runSwitchWords`).
 #[test]
 fn a_chained_borrow_mode_takes_only_its_own_entry() {
@@ -1339,15 +1431,88 @@ fn a_cut_manifest_is_none() {
         .find(|path| path.extension().is_some_and(|e| e == "manifest"))
         .expect("a manifest");
     let whole = std::fs::read_to_string(&manifest).unwrap();
-    // Its version and key alone, with no line of what it checks.
+    // Its version and key alone, with no line of what it checks, sealed
+    // again so its text is what is read (cache.lsc, `cacheSealedText`).
     let head: Vec<&str> = whole.lines().take(2).collect();
     std::fs::write(&manifest, format!("{}\n", head.join("\n"))).unwrap();
+    cache_seal::reseal_record(&manifest);
     let said = case.expect(&["main.lsc"], "one\n", "cache hit");
     assert!(said.contains("manifest stale: cut short"), "{said}");
     // Its version, key and end, whole, but with no file to check: none either.
     std::fs::write(&manifest, format!("{}\nend 2\n", head.join("\n"))).unwrap();
+    cache_seal::reseal_record(&manifest);
     let said = case.expect(&["main.lsc"], "one\n", "cache hit");
     assert!(said.contains("manifest stale: it checks no file"), "{said}");
+}
+
+/// The manifest of a run of `main.lsc`, kept again after an edit, whose
+/// `key` line is then forged to name the entry of the text before the
+/// edit, still kept, as a confined program could write it through a hard
+/// link it holds (`forge`): a hit would run the old program for the new
+/// text. The run loads its sources instead and runs the new text's
+/// program: the forged manifest is no hit (run_manifest.lsc, `manifestKey`,
+/// which reads a manifest only where its seal holds its bytes and it has
+/// one name).
+fn forged_manifest_is_none(name: &str, forge: impl Fn(&Path, &str)) {
+    let case = Case::new(name);
+    let run = case.cache.join("lsc").join("run");
+    let manifest = || -> PathBuf {
+        let found: Vec<PathBuf> = std::fs::read_dir(&run)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "manifest"))
+            .collect();
+        assert_eq!(found.len(), 1, "main.lsc's manifest: {found:?}");
+        found[0].clone()
+    };
+    let key_of = |path: &Path| {
+        let whole = std::fs::read_to_string(path).unwrap();
+        whole.lines().nth(1).unwrap().strip_prefix("key ").unwrap().to_string()
+    };
+    case.write("main.lsc", &printing("old"));
+    case.age();
+    case.expect(&["main.lsc"], "old\n", "cache miss");
+    let old_key = key_of(&manifest());
+    case.write("main.lsc", &printing("new"));
+    case.age();
+    case.expect(&["main.lsc"], "new\n", "cache miss");
+    case.expect(&["main.lsc"], "new\n", "manifest hit");
+    let kept = manifest();
+    let whole = std::fs::read_to_string(&kept).unwrap();
+    let new_key = key_of(&kept);
+    assert_ne!(old_key, new_key, "the edit keyed the same");
+    let forged = whole.replacen(&format!("key {new_key}\n"), &format!("key {old_key}\n"), 1);
+    assert_ne!(forged, whole);
+    assert_eq!(forged.len(), whole.len(), "the forged manifest keeps its size");
+    forge(&kept, &forged);
+    let said = case.expect(&["main.lsc"], "new\n", "cache hit");
+    assert!(said.contains("manifest stale: not as lsc kept it"), "{said}");
+}
+
+/// A manifest written in place through a hard link that is still there:
+/// two names, and bytes its seal doesn't hold.
+#[test]
+fn a_manifest_forged_through_a_link_is_none() {
+    forged_manifest_is_none("forged-link", |manifest, forged| {
+        let link = manifest.with_extension("outside");
+        std::fs::hard_link(manifest, &link).unwrap();
+        std::fs::write(&link, forged).unwrap();
+    });
+}
+
+/// A manifest written through a descriptor opened on a hard link that was
+/// removed before the write: one name again, so only its seal tells.
+#[test]
+fn a_manifest_forged_through_a_held_descriptor_is_none() {
+    forged_manifest_is_none("forged-held", |manifest, forged| {
+        use std::io::{Seek, Write};
+        let link = manifest.with_extension("outside");
+        std::fs::hard_link(manifest, &link).unwrap();
+        let mut held = std::fs::OpenOptions::new().write(true).open(&link).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        held.seek(std::io::SeekFrom::Start(0)).unwrap();
+        held.write_all(forged.as_bytes()).unwrap();
+    });
 }
 
 /// `LIMIT` leaves the costliest runs room on a loaded CI host with two
@@ -1515,7 +1680,10 @@ fn every_path_the_load_probes_in_the_work_folder_is_one_the_manifest_lists() {
                  4 <... openat resumed>) = 6</w/app/off/u.lsc>\n\
                  5 getdents64(3</w>, 0x7ffd /* 4 entries */, 4096) = 96\n\
                  6 newfstatat(AT_FDCWD</w>, \"app/main.lsc\", {st_mode=S_IFREG|0644, ...}, 0) = 0\n\
-                 6 access(\"app/new.toml\", R_OK) = -1 ENOENT (No such file or directory)\n";
+                 6 access(\"app/new.toml\", R_OK) = -1 ENOENT (No such file or directory)\n\
+                 7 symlinkat(\"app/main.lsc\", AT_FDCWD</w>, \"app/off/l\") = 0\n\
+                 8 symlinkat(\"app/off/t\", 4</elsewhere>, \"x.id\") = 0\n\
+                 9 symlink(\"app/off/s\", \"app/off/k\") = 0\n";
     let listed = Listed::of("dir 1\tapp\nfile 420 mine 1 1 1 1 readable\tmain.lsc\n", Path::new("/w"));
     assert_eq!(
         uncovered(probe, &listed, Path::new("/w")),
@@ -1524,7 +1692,9 @@ fn every_path_the_load_probes_in_the_work_folder_is_one_the_manifest_lists() {
             "off/x (readlink)",
             "app/off (getdents64)",
             "app/off/u.lsc (openat)",
-            ". (getdents64)"
+            ". (getdents64)",
+            "app/off/l (symlinkat)",
+            "app/off/k (symlink)"
         ]
     );
     // A lone file's folder (`lone_extras`): its listing and a stat of a
@@ -1780,6 +1950,18 @@ fn probes(trace: &str, work: &Path) -> Vec<(PathBuf, String)> {
         if call.is_empty() || !call.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             continue;
         }
+        // `symlink`'s and `symlinkat`'s first argument is the link's text,
+        // which names no path the call looks at (an entry's seal holds a
+        // digest: compiler/lsc/cache.lsc, `cacheSealOf`); the path the call
+        // names is the link it makes, after it.
+        let args = if call == "symlink" || call == "symlinkat" {
+            match args.strip_prefix('"').and_then(|q| q.split_once("\", ")) {
+                Some((_, link)) => link,
+                None => continue,
+            }
+        } else {
+            args
+        };
         let path = if let Some(quoted) = args.strip_prefix('"') {
             quoted.split_once('"').map(|(p, _)| work.join(p))
         } else if let Some((fd, after)) = args.split_once('<') {

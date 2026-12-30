@@ -98,8 +98,9 @@
 //    3. what it registered goes: `$islandListen(target, type, fn,
 //       capture)` adds a listener that comes off at the stop, and
 //       `$islandOnEnd(fn)` runs anything else once, the newest first. Its
-//       listeners on the document, the window, its root, its script and
-//       the navigation object go through `$islandListen`; the offline
+//       listeners on the document, the window, its root, its script,
+//       the navigation object and `page.media`'s MediaQueryLists go
+//       through `$islandListen`; the offline
 //       part's sign-out channel (jsgen-runtime-offline.js, item 3) and
 //       the `storage` connection (item 10 of `storage` on IndexedDB)
 //       close through `$islandOnEnd`. A drag's listeners on the root come off by
@@ -213,7 +214,8 @@ function $grantRoots(names) {
       name === "dom.keys" ||
       name === "dom.status" ||
       name === "dom.notify" ||
-      name === "dom.html"
+      name === "dom.html" ||
+      name === "dom.rtc"
     ) {
       $domWanted = true;
     }
@@ -222,12 +224,14 @@ function $grantRoots(names) {
     if (name === "dom" || name === "dom.status") $pageWantsStatus = true;
     if (name === "dom.title") $pageWantsTitle = true;
     if (name === "dom.notify") $pageWantsNotify = true;
-    // F25: so too `dom.html`, `storage.local` and `storage.session`.
+    // F25: so too `dom.html`, `dom.rtc`, `storage.local` and `storage.session`.
     if (name === "dom.html") $pageWantsHtml = true;
+    if (name === "dom.rtc") $pageWantsRtc = true;
     if (name === "dom") {
       if (!$pageWantsTitle) $pageWantsTitle = null;
       if (!$pageWantsNotify) $pageWantsNotify = null;
       if (!$pageWantsHtml) $pageWantsHtml = null;
+      if (!$pageWantsRtc) $pageWantsRtc = null;
     }
     if (name === "net") $pageWantsNet = true;
     if (name === "storage") {
@@ -548,7 +552,7 @@ function $islandStop() {
   // 2. Its layers, the newest first, giving focus back; its views' nodes.
   if ($domRoot !== null && $mMounted) {
     try {
-      $mHintHide();
+      if ($hRun !== null) $hRun.hideNow();
       for (let i = $mStack.n - 1; i >= 0; i--) {
         const x = $mStackAt(i);
         if (x !== undefined && x.layer.open) $mShut(x, true, false);
@@ -577,6 +581,7 @@ function $islandStop() {
       // A target gone from the page hears nothing either way.
     }
   }
+  $domIdleRemove();
 }
 // The page's `lsc-unmount` on the island's script (item 6).
 function $islandUnmount() {
@@ -626,6 +631,126 @@ function $domShowsText(element) {
   if ($apply($domNamespace, element, []) !== "http://www.w3.org/1999/xhtml") return false;
   const name = $apply($domLocalName, element, []);
   return name !== "script" && name !== "style" && name !== "template" && name !== "title";
+}
+
+// Page-visible idle hook (`globalThis.__lscIdle()`): returns a Promise
+// resolving at the first point where every mounted LightScript island on
+// the page has an empty task queue, no slice scheduled or running, and
+// pending DOM writes and `$flush` settled. Each island adds one registry
+// node when `$domOpen` runs; waiters and promises are allocated only when
+// it is called.
+const $domIdleKey = typeof Symbol === "function" ? Symbol.for("lsc.idle") : null;
+const $domIdleBrand = "lsc.idle/1";
+let $idleHead = null;
+let $idleTail = null;
+let $domIdleReg = null;
+let $domIdleNode = null;
+
+function $domIsIdle() {
+  return $qHead === null && !$sliceScheduled && !$inSlice && !$sliceHeld && $deferredQueued === 0;
+}
+
+function $domIdleDrain() {
+  $onIdle = null;
+  let w = $idleHead;
+  $idleHead = null;
+  $idleTail = null;
+  while (w !== null) {
+    const next = w.next;
+    w.next = null;
+    $settle(w.cb, undefined);
+    w = next;
+  }
+}
+
+function $domIdleOn(cb) {
+  if ($domIsIdle()) return false;
+  const w = { __proto__: null, cb, next: null };
+  if ($idleTail === null) $idleHead = w;
+  else $idleTail.next = w;
+  $idleTail = w;
+  $onIdle = $domIdleDrain;
+  return true;
+}
+
+function $domIdleAll(reg) {
+  for (let n = reg.head; n !== null; n = n.next) {
+    if (!n.idle()) {
+      return new $Promise((resolve) => {
+        const step = () => {
+          for (let m = reg.head; m !== null; m = m.next) {
+            if (m.on(step)) return;
+          }
+          $settle(resolve, undefined);
+        };
+        step();
+      });
+    }
+  }
+  return new $Promise((resolve) => {
+    resolve(undefined);
+  });
+}
+
+function $domIdleInstall() {
+  if (!$domPage || $domIdleNode !== null) return;
+  let reg = null;
+  try {
+    if ($domIdleKey !== null) {
+      const d = $islandsDescribe(globalThis, $domIdleKey);
+      if (d === undefined) {
+        reg = { __proto__: null, brand: $domIdleBrand, head: null };
+        $islandsDefine(globalThis, $domIdleKey, {
+          __proto__: null,
+          value: reg,
+          writable: false,
+          enumerable: false,
+          configurable: false,
+        });
+      } else {
+        const v = d.value;
+        if (v !== null && typeof v === "object" && $islandsProtoOf(v) === null && v.brand === $domIdleBrand) {
+          reg = v;
+        }
+      }
+    }
+  } catch (e) {
+    reg = null;
+  }
+  if (reg === null) reg = { __proto__: null, brand: $domIdleBrand, head: null };
+  const node = { __proto__: null, idle: $domIsIdle, on: $domIdleOn, prev: null, next: reg.head };
+  if (reg.head !== null) reg.head.prev = node;
+  reg.head = node;
+  $domIdleReg = reg;
+  $domIdleNode = node;
+  try {
+    if ($islandsDescribe(globalThis, "__lscIdle") === undefined) {
+      $islandsDefine(globalThis, "__lscIdle", {
+        __proto__: null,
+        value: () => $domIdleAll(reg),
+        writable: false,
+        enumerable: false,
+        configurable: true,
+      });
+    }
+  } catch (e) {
+    // A page with a frozen globalThis still runs its island.
+  }
+}
+
+function $domIdleRemove() {
+  const node = $domIdleNode;
+  const reg = $domIdleReg;
+  $domIdleNode = null;
+  $domIdleReg = null;
+  if (node !== null && reg !== null) {
+    if (node.prev !== null) node.prev.next = node.next;
+    else if (reg.head === node) reg.head = node.next;
+    if (node.next !== null) node.next.prev = node.prev;
+    node.prev = null;
+    node.next = null;
+  }
+  if ($idleHead !== null) $domIdleDrain();
 }
 
 // Reads the page's grant (item 1). `true` when `main` may run.
@@ -698,6 +823,7 @@ function $domOpen() {
   }
   $domState = 1;
   $domMark("running");
+  $domIdleInstall();
   if ($domRoot !== null) $islandListen($domScript, "lsc-unmount", $islandUnmount);
   return true;
 }
@@ -797,7 +923,9 @@ function $domWriteText(text) {
 //    (`$pageWait`), woken through the run queue only, never inside an
 //    event or a patch list. Each wait counts as a host
 //    operation, so a loop that waits for the user is no deadlock, and a
-//    stop ends it.
+//    stop ends it. A keydown alone runs the listener's and the loop's
+//    steps in its dispatch, before the membrane reads its bindings
+//    (`$pageCatchUp`).
 // 2. `net.get(path)` and `net.post(path, body)`: `fetch` of a
 //    declared same-origin path, written whole against the document's URL,
 //    with `mode: "same-origin"`, `credentials: "same-origin"`,
@@ -814,7 +942,10 @@ function $domWriteText(text) {
 //    `data-lsc-reply-headers` names and the reply carries; no other
 //    header reaches the page's code. A header name the browser would drop
 //    without a word, or one that would turn a declared method into
-//    another, is refused at load.
+//    another, is refused at load. `net.requestBytes(...)`, lsc/page's
+//    `page.sendBytes`, is the same request through the same code, whose
+//    body comes back as `Bytes`, not decoded: `([status, name, value,
+//    ...], body)`.
 // ---------------------------------------------------------------------
 
 const $pageHistory = globalThis.history;
@@ -856,12 +987,16 @@ let $pageDeletes = null;
 // read, as its script names them (item 4).
 let $pageSendHeaders = null;
 let $pageReplyHeaders = null;
-// A wait on the page: the task, and what a stop does first.
+// A wait on the page: the task, and what a stop does first; `seen` is the
+// answer a `dom.media` wait already has.
 function $PageWait(task, cancel) {
   this.task = task;
   this.cancel = cancel;
   this.abort = null;
   this.safe = false;
+  this.seen = -1;
+  // A storage call's deadline timer (`$idbDeadline`), until it is cleared.
+  this.deadline = null;
 }
 $PageWait.prototype = $NoProto;
 // The listener's wait for a record (`$pageWait`), and Back and Forward's.
@@ -923,6 +1058,7 @@ function $pageCancelWait(t, w) {
 // more than `sent`, or -1 once the root failed.
 function $pageWait(sent, safe) {
   const t = $current;
+  $pageListener = t;
   $domWake = $pageWake;
   const n = $pageNumber(sent);
   if ($domState === 3) {
@@ -953,14 +1089,124 @@ function $pageWake() {
   $pageWaiter = null;
   $pageResume(w, $pageCount($domState === 3 ? -1 : $mTail, w.safe));
 }
+// A key's default is decided in its dispatch, from the bindings the last
+// list set. A record the app has not taken yet, such as an ArrowDown whose
+// render binds Enter, would leave them a step behind for a key that comes
+// before the next slice (an address field's ArrowDown then Enter, and the
+// form submitted). So before the membrane's key listeners read them, the
+// key's dispatch runs the listener's and the loop's steps alone, each
+// moved to the head of the run queue (`$pageListener`, the task that
+// waits in `$pageWait`; `$pageLoop`, the one that last took a record or
+// applied a list), until neither is in the run queue: the listener waits
+// for a record again, and the loop has drawn what it took and waits too.
+// A list the loop renders meanwhile applies at once. Every other task
+// waits for the next slice, and so does work the loop waits on (the
+// network, a timer): the key then goes on with the bindings it finds, as
+// before. 50 ms bounds a loop whose own steps keep it queued. A keydown
+// inside a slice (none of ours dispatches one) leaves the queue to it.
+let $pageListener = null;
+let $pageLoop = null;
+function $pageQueued(t) {
+  return t !== null && (t.qnext !== null || $qTail === t);
+}
+function $pageCatchUp() {
+  if ($inSlice || $dead) return;
+  const start = $now();
+  while (!$dead && $now() - start < 50) {
+    const t = $pageQueued($pageLoop) ? $pageLoop : $pageQueued($pageListener) ? $pageListener : null;
+    if (t === null) break;
+    if ($qHead !== t) {
+      let p = $qHead;
+      while (p.qnext !== t) p = p.qnext;
+      p.qnext = t.qnext;
+      if ($qTail === t) $qTail = p;
+      t.qnext = $qHead;
+      $qHead = t;
+    }
+    $runSlice(true);
+  }
+  $flush();
+  $sliceIdle();
+}
+
+// `m <= dom.media(query, last)`, lsc/page's `page.media`: 1 while the page
+// matches the CSS media query `query` and 0 while it does not, once that is
+// not `last` (-1 before its first answer), or -1 once the root failed. The
+// checker takes `query` only as a literal at `page.media`'s call, so a page
+// asks only the queries its source names, and each has one MediaQueryList
+// for the island's life, whatever tasks wait on it: its `change` listener
+// comes off as the island stops (item 6, step 3). A browser with no
+// `matchMedia` matches nothing, and says so once on the console.
+const $pageMedias = $mMap();
+let $pageMediaWaits = 0;
+function $pageMedia(query, last, safe) {
+  const t = $current;
+  if ($domState === 3) {
+    t.input = $pageCount(-1, safe);
+    return $RESUME;
+  }
+  let q = $mGet($pageMedias, query);
+  if (q === undefined) {
+    q = { __proto__: null, list: null, waiters: $mMap() };
+    if ($mMatchMedia !== null && $mMediaMatches !== undefined) {
+      try {
+        q.list = $apply($mMatchMedia, $mGlobal, [query]);
+        $islandListen(q.list, "change", () => $pageMediaChanged(q));
+      } catch (e) {
+        q.list = null;
+      }
+    }
+    if (q.list === null) $domConsoleLine("lsc: page.media: this browser has no matchMedia, so " + query + " matches nothing");
+    $mPut($pageMedias, query, q);
+  }
+  const now = $pageMediaNow(q);
+  if (now !== $pageNumber(last)) {
+    t.input = $pageCount(now, safe);
+    return $RESUME;
+  }
+  const key = $pageMediaWaits++;
+  const w = new $PageWait(t, () => $mDrop(q.waiters, key));
+  w.safe = safe;
+  w.seen = now;
+  $mPut(q.waiters, key, w);
+  return $pagePark(w);
+}
+function $pageMediaNow(q) {
+  if (q.list === null) return 0;
+  try {
+    return $apply($mMediaMatches, q.list, []) === true ? 1 : 0;
+  } catch (e) {
+    return 0;
+  }
+}
+// The query's `change`: each task that waits on it, where its answer
+// changed, wakes with it through the run queue.
+function $pageMediaChanged(q) {
+  if ($domState === 3) return;
+  const now = $pageMediaNow(q);
+  const woken = [];
+  $apply($mapForEachFn, q.waiters, [
+    (w, key) => {
+      if (w.seen !== now) $listPush(woken, [key, w]);
+    },
+  ]);
+  for (let i = 0; i < woken.length; i++) {
+    $mDrop(q.waiters, woken[i][0]);
+    $pageResume(woken[i][1], $pageCount(now, woken[i][1].safe));
+  }
+}
 
 // `dom.take(place)`: the record at `place` as Strings, `[type, id, value,
 // checked, key, shift, alt, ctrl, meta, render, text]`, where `text` says
-// that its message comes from the tree shown now (a text field's edit);
-// none when it is gone. Records before it that wait lost their token, and
-// go.
+// that its message comes from the tree shown now (a text field's edit),
+// then, for a text field's input record on a page that carries the caret
+// runtime, `[sel_start, sel_end, sel_backward, input_type]`, the selection
+// in UTF-8 bytes of `value`; none when it is gone. Records before it that
+// wait lost their token, and go.
 function $pageTake(place) {
   $pageTaken = null;
+  $pageLoop = $current;
+  $mAskSweep();
   const at = $pageNumber(place);
   if ($domState === 3 || at < $mHead || at >= $mTail) return [];
   while ($mHead < at) {
@@ -978,7 +1224,10 @@ function $pageTake(place) {
   const info = e.info;
   const text = info.ctl !== null && (e.type === "input" || e.type === "change") && $mIsText(info);
   const b = (v) => (v ? "true" : "false");
-  return [e.type, $String(e.id), e.value, b(e.checked), e.key, b(e.shift), b(e.alt), b(e.ctrl), b(e.meta), $String(e.render), b(text)];
+  const r = [e.type, $String(e.id), e.value, b(e.checked), e.key, b(e.shift), b(e.alt), b(e.ctrl), b(e.meta), $String(e.render), b(text)];
+  // A text field's input record adds its selection, in bytes, and inputType
+  // (jsgen-runtime-caret.js's `take`).
+  return e.sel ? $cRun.take(r, e) : r;
 }
 // `dom.known()`: the app's model has the record `page.next` took, so its
 // control's text (or box) is what the app knows (U2's item 7).
@@ -990,6 +1239,10 @@ function $pageKnown() {
   if (info.ctl !== null && (e.type === "input" || e.type === "change")) {
     if ($mIsBox(info)) info.ctl.knownChecked = e.checked ? "true" : "false";
     else info.ctl.known = e.value;
+  } else if (info.ctl !== null && e.type === "blur" && !$mIsBox(info)) {
+    // A blur hands the app the field's text as a change does, so what it
+    // sends next is its answer, even the text it sent before.
+    info.ctl.known = e.value;
   }
 }
 // `dom.oldest()`: the render of the oldest record that waits, or the
@@ -1012,6 +1265,7 @@ function $pageReset() {
 }
 // `dom.patch(list)`: "" when the list applied whole, else what stopped it.
 function $pagePatch(patches) {
+  $pageLoop = $current;
   const r = $domPatch(patches);
   if (r !== null) return r;
   const id = $pageFocusId;
@@ -1108,13 +1362,21 @@ function $pageStart(t, method, path, headers, body, what, reply, orphan) {
 }
 
 // `net.request(method, path, kind, body, form, headers)` (item 4), which
-// lsc/page's `page.send` alone calls (src/check/page.rs): `kind` is
+// only lsc/page calls, from `page.send` and from `run` for a `ui.upload`
+// (src/check/page.rs): `kind` is
 // "none", "json" (`body` as `application/json`) or "form" (`form`'s
-// names and values, in turn, as `application/x-www-form-urlencoded`);
+// names and values, in turn, as `application/x-www-form-urlencoded`), or,
+// for lsc/page's `run` of a `ui.upload`, "files": the files runtime's
+// `multipart/form-data` body of the files the file input whose id is
+// `body` holds, then `form` (jsgen-runtime-files.js, `$fBody`);
 // `headers` holds names and values in turn. Anything the page does not
-// grant makes no request.
-function $pageRequest(cap, method, path, kind, body, form, headers) {
-  return $pageSend(cap, method, path, kind, body, form, headers, "page.send", $pageReplyAll, null);
+// grant makes no request. `raw`, from lsc/page's `page.sendBytes`
+// (`net.requestBytes`), is the one difference: the body comes back as
+// `Bytes`, with no UTF-8 check, beside the record (`$pageReplyAll`).
+function $pageRequest(cap, method, path, kind, body, form, headers, raw) {
+  return raw === true
+    ? $pageSend(cap, method, path, kind, body, form, headers, "page.sendBytes", $pageReplyBytes, null)
+    : $pageSend(cap, method, path, kind, body, form, headers, "page.send", $pageReplyAll, null);
 }
 // The checks every request of `page.send` and `page.stream` passes before
 // it is sent, then the request, whose reply `reply` reads.
@@ -1168,8 +1430,14 @@ function $pageSend(cap, method, path, kind, body, form, headers, what, reply, or
       t.input = $ioErrorMake(what + " " + path + ": " + $errorText(e), "invalid", path);
       return $RESUME;
     }
+  } else if (kind === "files") {
+    sent = $fRun ? $fRun.body(body, form) : "the page draws no file input";
+    if (typeof sent === "string") {
+      t.input = $ioErrorMake(what + " " + path + ": " + sent, "invalid", path);
+      return $RESUME;
+    }
   } else if (kind !== "none") {
-    t.input = $ioErrorMake(what + " " + path + ": a body is JSON, a form or none", "invalid", path);
+    t.input = $ioErrorMake(what + " " + path + ": a body is JSON, a form, files or none", "invalid", path);
     return $RESUME;
   }
   if (sent !== null && (method === "GET" || method === "DELETE")) {
@@ -1558,17 +1826,23 @@ async function $pageReply(res, what, path) {
 // Item 4's reply: any status, its body, and the declared reply headers it
 // carries, in the order the page's script names them. A declared header
 // whose value is not printable ASCII makes the reply an `invalidData`
-// error, never other text.
-async function $pageReplyAll(res, what, path) {
+// error, never other text. With `raw` (`page.sendBytes`), the body is
+// the reply's bytes as they came, at most 16 MiB, and the reply is the
+// tuple `([status, name, value, ...], body)`.
+async function $pageReplyAll(res, what, path, controller, raw) {
   if ($apply($pageResType, res, []) === "opaqueredirect") {
     return $ioErrorMake(what + " " + path + ": the server redirected, which a page's net never follows", "sandbox", path);
   }
   const status = $apply($mResStatus, res, []);
-  const text = await $pageBody(res, what, path);
-  if (typeof text !== "string") return text;
-  const out = [$String(status), text];
+  const body = await $pageBody(res, what, path, raw === true);
+  if ($isIoError(body)) return body;
+  const out = raw === true ? [$String(status)] : [$String(status), body];
   const bad = $pageDeclaredHeaders(res, what, path, out);
-  return bad === null ? out : bad;
+  if (bad !== null) return bad;
+  return raw === true ? $tuple({ __proto__: $NoProto, 0: out, 1: body }) : out;
+}
+function $pageReplyBytes(res, what, path, controller) {
+  return $pageReplyAll(res, what, path, controller, true);
 }
 // Pushes onto `out` the name and value of each reply header the page's
 // `data-lsc-reply-headers` names and `res` carries, in that order: null,
@@ -1590,8 +1864,9 @@ function $pageDeclaredHeaders(res, what, path, out) {
   }
   return null;
 }
-// A reply's body as strict UTF-8, at most 16 MiB, or an `IoError`.
-async function $pageBody(res, what, path) {
+// A reply's body as strict UTF-8, at most 16 MiB, or an `IoError`; with
+// `raw`, the same bytes as `Bytes`, never decoded.
+async function $pageBody(res, what, path, raw) {
   const stream = $apply($pageResBody, res, []);
   const chunks = [];
   let total = 0;
@@ -1613,14 +1888,18 @@ async function $pageBody(res, what, path) {
       $listPush(chunks, v);
     }
   }
-  const u8 = new $Uint8ArrayCtor(total);
+  // Straight into the `Bytes` buffer: one copy of the body, not two.
+  const buf = $bytesBuffer(total, total);
+  const u8 = buf.u8;
   let at = 0;
   for (let i = 0; i < chunks.length; i++) {
     const c = chunks[i];
     for (let k = 0; k < c.length; k++) u8[at + k] = c[k];
     at += c.length;
   }
-  const text = $bytesText($bytesFromU8(u8, total));
+  const bytes = $bytesMake(buf, total);
+  if (raw === true) return bytes;
+  const text = $bytesText(bytes);
   if (typeof text !== "string") return $ioErrorMake(what + " " + path + ": the reply is not UTF-8", "invalidData", path);
   if ($mAnyHost && what === "net.get" && $mGranted($mFrom, path)) $mSawReply(text, $mSee);
   // F23: the URLs a leave-from post's reply held, kept apart.
@@ -1634,6 +1913,9 @@ async function $pageBody(res, what, path) {
     } catch (e) {
       // A reply that cannot be walked holds no text; the read stands.
     }
+  }
+  if ($rtcFromPosts !== null && $rtcOnReply !== null && what === "net.post" && $mGranted($rtcFromPosts, path)) {
+    $rtcOnReply(text);
   }
   return text;
 }
@@ -2012,18 +2294,28 @@ function $storageUnder(parent, name) {
   return $storageMake(typeof at !== "string" || !$storageNameOk(name, 64, false) ? null : at + name + ":");
 }
 // Each call is checked here, at once, then runs on IndexedDB with its
-// task parked ("`storage` on IndexedDB", below).
-function $storageOp(cap, kind, key, value) {
+// task parked ("`storage` on IndexedDB", below). Kinds: 0 get, 1 set,
+// 2 remove, 3 setIf (`expected`, the text the key must hold, or null for
+// none).
+function $storageOp(cap, kind, key, value, expected) {
   const t = $current;
-  const what = kind === 0 ? "storage.get" : kind === 1 ? "storage.set" : "storage.remove";
+  const what = $storageWhat(kind);
   const checked = $storageCheck(cap, kind, key, value, what);
   if (typeof checked !== "string") {
     t.input = checked;
     return $RESUME;
   }
+  if (kind === 3 && expected !== null && typeof expected !== "string") {
+    t.input = $ioErrorMake(what + " " + key + ": the text it expects is not a string or null", "invalid");
+    return $RESUME;
+  }
   const w = new $PageWait(t, null);
-  $idbRun(w, kind, $storagePrefix + checked, checked, value, what, key);
+  $idbDeadline(w, kind, what, key);
+  $idbRun(w, kind, $storagePrefix + checked, checked, value, what, key, expected);
   return $pagePark(w);
+}
+function $storageWhat(kind) {
+  return kind === 0 ? "storage.get" : kind === 1 ? "storage.set" : kind === 2 ? "storage.remove" : "storage.setIf";
 }
 // The call's name under the prefix, or the `IoError` that refuses it.
 function $storageCheck(cap, kind, key, value, what) {
@@ -2038,7 +2330,7 @@ function $storageCheck(cap, kind, key, value, what) {
   if (!$storageNameOk(key, 128, true) || name.length > 128) {
     return $ioErrorMake(what + ": the key \"" + key + "\" is not 1 to 128 of A-Z a-z 0-9 _ . : - with its names", "invalid");
   }
-  if (kind === 1 && value.length > $idbMostValue) {
+  if ((kind === 1 || kind === 3) && value.length > $idbMostValue) {
     return $ioErrorMake(what + " " + key + ": the value is over 4,194,304 UTF-16 units", "tooLarge");
   }
   return name;
@@ -2088,11 +2380,31 @@ function $storageCheck(cap, kind, key, value, what) {
 //    so neither waits on the other.
 // 10. The island's end (an unmount, or its root failing: the dom
 //    runtime's header, item 6) closes the connection too, so a stopped
-//    island never holds one that another context's delete or later
-//    version to close and fail, and a page that unmounted an island has
-//    no connection of it left over. A sign-out ends the island before it
+//    island holds none for another context's delete or later version to
+//    close and fail, and a page that unmounted an island has no
+//    connection of it left over. A sign-out ends the island before it
 //    clears (offline, item 3), so an end while a clear runs waits for
 //    that clear, which closes the connection once it is done.
+// 11. `storage.setIf(key, expected, value)` writes `value` only while the
+//    key holds `expected` (null: no value), reading and writing in one
+//    read-write transaction, so of two pages that read the same text
+//    and both write over it, one is told `false` and writes nothing
+//    (lsc/page's `saveQueue` then reads again and merges). The caps are
+//    `set`'s.
+// 12. Each call has a deadline, `$idbDeadlineMs` (5 s) of the page's
+//    clock from its start, counted while IndexedDB still answers the
+//    page's other questions: one that IndexedDB holds back that long (an
+//    open queued behind another page's delete or upgrade, which that
+//    page's held connection blocks for good, fires no `success`, `error`
+//    or `blocked`; or a transaction behind another page's that never
+//    ends) gives a `timedOut` `IoError`, and the console says so once.
+//    The deadline runs in steps with a question to IndexedDB (its list of
+//    databases) between them, so a browser that runs timers ahead of the
+//    wall clock does not time out a call that is only slow, and an
+//    IndexedDB that answers nothing at all holds the call as it holds
+//    every other (`$idbDeadlineSteps`). A set,
+//    setIf or remove that timed out may still be done later: its message
+//    says so. The call's late answer is dropped.
 // ---------------------------------------------------------------------
 
 const $idbFactory =
@@ -2417,9 +2729,9 @@ async function $idbMove(db, prefix) {
   $mPut($idbMovedHere, prefix, true);
 }
 
-// One call (kind 0 get, 1 set, 2 remove) on the database: its value, or
-// an `IoError` for a cap.
-async function $idbDo(db, kind, full, name, value, what, key) {
+// One call (kind 0 get, 1 set, 2 remove, 3 setIf) on the database: its
+// value, or an `IoError` for a cap; a setIf gives whether it wrote.
+async function $idbDo(db, kind, full, name, value, what, key, expected) {
   if (kind === 0) {
     const s = $idbStores(db, ["kv"], "readonly");
     const v = await $idbAsk($apply($idbGetFn, s.kv, [full]));
@@ -2428,6 +2740,12 @@ async function $idbDo(db, kind, full, name, value, what, key) {
   }
   const s = $idbStores(db, ["kv", "sizes"], "readwrite");
   const old = await $idbAsk($apply($idbGetFn, s.kv, [full]));
+  // Item 11: in the same transaction as the write, so no other page's
+  // write comes between the compare and the put.
+  if (kind === 3 && (typeof old === "string" ? old : null) !== expected) {
+    await s.done;
+    return false;
+  }
   const size = await $idbAsk($apply($idbGetFn, s.sizes, [$storagePrefix]));
   let keys = size === undefined ? 0 : size.keys;
   let units = size === undefined ? 0 : size.units;
@@ -2435,7 +2753,7 @@ async function $idbDo(db, kind, full, name, value, what, key) {
     keys -= 1;
     units -= name.length + old.length;
   }
-  if (kind === 1) {
+  if (kind === 1 || kind === 3) {
     keys += 1;
     units += name.length + value.length;
     if (keys > $idbMostKeys) {
@@ -2452,7 +2770,68 @@ async function $idbDo(db, kind, full, name, value, what, key) {
   }
   $apply($idbPutFn, s.sizes, [{ keys: keys, units: units }, $storagePrefix]);
   await s.done;
-  return null;
+  return kind === 3 ? true : null;
+}
+
+// Item 12: how long a call may wait for IndexedDB, of the page's clock,
+// in `$idbDeadlineSteps` steps. Between two steps the page asks
+// IndexedDB for its list of databases and arms the next step only once
+// that answers. A call that waits on another page does not hold the list
+// back: an open queued behind another page's delete, or a transaction
+// behind another page's (tests/dom_queue.rs, `blocked` and `held`, time
+// both out). The list does come after the IndexedDB work this page
+// queued before it, so in a browser that runs the page's timers ahead of
+// the wall clock (headless Chrome's virtual time, which leaps to the next
+// timer when the page is idle) a slow first open slows the steps with it
+// and is not counted as a hang (tests/dom_target.rs's Chrome pages, which
+// a single 5 s timer timed out). A browser whose IndexedDB answers
+// nothing at all, not even the list, holds the call, as it holds every
+// IndexedDB call. The timers are the library runtime's (`$timeoutArm`).
+const $idbDeadlineMs = 5000;
+const $idbDeadlineSteps = 20;
+const $idbDatabasesFn = $mMethod($idbFactoryP, "databases");
+let $idbSaidLate = false;
+// Item 12: resumes `w`'s task with a `timedOut` `IoError` once the last
+// step passes with no answer; the answer, when it comes, stops the
+// current step's timer (`$idbRun`), and `$pageResume` drops whichever
+// comes second.
+function $idbDeadline(w, kind, what, key) {
+  $idbDeadlineStep(w, kind, what, key, 1);
+}
+function $idbDeadlineStep(w, kind, what, key, step) {
+  w.deadline = $timeoutArm($now() + $idbDeadlineMs / $idbDeadlineSteps, () => {
+    w.deadline = null;
+    if (w.task === null) return;
+    if (step < $idbDeadlineSteps) $idbDeadlineNext(w, kind, what, key, step);
+    else $idbTimedOut(w, kind, what, key);
+  });
+}
+async function $idbDeadlineNext(w, kind, what, key, step) {
+  if ($idbFactory !== null && $idbDatabasesFn !== null) {
+    try {
+      await $apply($idbDatabasesFn, $idbFactory, []);
+    } catch (e) {
+      // A refused list says nothing about the call: the next step runs.
+    }
+  }
+  if (w.task !== null && w.deadline === null) $idbDeadlineStep(w, kind, what, key, step + 1);
+}
+function $idbTimedOut(w, kind, what, key) {
+  const why = $idbDb === null
+    ? "IndexedDB did not open lsc-storage in 5 s: another page of this site may hold it open while it is deleted or upgraded"
+    : "IndexedDB gave no answer in 5 s: another page of this site may hold lsc-storage in a long transaction";
+  const maybe = kind === 0 ? "" : kind === 2 ? "; it may still be removed" : "; the value may still be written";
+  if (!$idbSaidLate) {
+    $idbSaidLate = true;
+    $domConsoleLine("lsc: storage: " + why);
+  }
+  try {
+    $pageResume(w, $ioErrorMake(what + " " + key + ": " + why + maybe, "timedOut"));
+  } catch (e) {
+    $stop(e, null, "lsc");
+    $flush();
+    $sliceIdle();
+  }
 }
 
 // Whether the browser is closing `db`: a forced close (a clear of the
@@ -2469,7 +2848,7 @@ function $idbClosing(db) {
 
 // A parked call's whole run, with no task current: open, move, then the
 // call; its outcome resumes the task.
-async function $idbRun(w, kind, full, name, value, what, key) {
+async function $idbRun(w, kind, full, name, value, what, key, expected) {
   let out;
   let db = null;
   try {
@@ -2485,7 +2864,7 @@ async function $idbRun(w, kind, full, name, value, what, key) {
         ? $ioErrorMake(what + ": this page saw a sign-out, so its storage is closed until it loads again", "sandbox")
         : $domState === 3
           ? $ioErrorMake(what + ": " + $domStoppedWhy(), "sandbox")
-          : await $idbDo(db, kind, full, name, value, what, key);
+          : await $idbDo(db, kind, full, name, value, what, key, expected);
   } catch (e) {
     // A forced close (a clear of the site's storage, say) aborts the
     // connection's transactions before its `close` comes: a call that
@@ -2502,6 +2881,10 @@ async function $idbRun(w, kind, full, name, value, what, key) {
       }
       out = $ioErrorMake(what + " " + key + ": the browser refused: " + $errorText(e), "other");
     }
+  }
+  if (w.deadline !== null) {
+    $timeoutStop(w.deadline);
+    w.deadline = null;
   }
   try {
     if (w.task !== null) $pageResume(w, out);
@@ -2608,16 +2991,37 @@ let $titleGranted = false;
 let $notifyGranted = false;
 // F27b: the templates each grant holds, the paths whose replies
 // hold text, and the newest 2,048 strings those replies held, each 1 to
-// 4,096 UTF-16 units, in a ring.
+// 4,096 UTF-16 units, in a ring. A copy's text may be longer, up to 65,536
+// units: the newest 32 of those are kept apart, for a copy alone.
 let $titleShapes = [];
 let $notifyShapes = [];
 let $textFrom = null;
 // The post paths whose `net.post` replies hold text too, into
-// the same ring.
+// the same rings.
 let $textFromPosts = null;
-const $textSeen = $mMap();
-const $textSlots = $mMap();
-let $textNext = 0;
+function $TextRing(cap) {
+  this.cap = cap;
+  this.seen = $mMap();
+  this.slots = $mMap();
+  this.next = 0;
+}
+$TextRing.prototype = $NoProto;
+function $ringKeep(r, text) {
+  const at = r.next;
+  const old = $mGet(r.slots, at);
+  if (old !== undefined && $mGet(r.seen, old) === at) $mDrop(r.seen, old);
+  $mPut(r.slots, at, text);
+  $mPut(r.seen, text, at);
+  r.next = (at + 1) % r.cap;
+}
+function $ringHas(r, text, refresh) {
+  const at = $mGet(r.seen, text);
+  if (at === undefined) return false;
+  if (refresh && (r.next - at + r.cap) % r.cap > r.cap / 2) $ringKeep(r, text);
+  return true;
+}
+const $textRing = new $TextRing(2048);
+const $textLongRing = new $TextRing(32);
 const $textJson = globalThis.JSON;
 const $textParse = typeof $textJson === "object" && $textJson !== null ? $textJson.parse : null;
 const $textKeys = Object.keys;
@@ -2659,19 +3063,22 @@ function $pageClip(text, most) {
   return cut + "…";
 }
 
-// F27b: where the title's and a notification's text may come from.
+// F27b, F19: where the title's, a notification's and a copy's text may come
+// from; a text of 4,097 to 65,536 units is kept for a copy alone, and only on
+// a page that grants a clipboard.
 function $textKeep(text) {
-  if (text.length === 0 || text.length > 4096) return;
-  const at = $textNext;
-  const old = $mGet($textSlots, at);
-  if (old !== undefined && $mGet($textSeen, old) === at) $mDrop($textSeen, old);
-  $mPut($textSlots, at, text);
-  $mPut($textSeen, text, at);
-  $textNext = (at + 1) % 2048;
+  if (text.length > 4096) {
+    if (!$copyGranted || text.length > 65536) return;
+    $ringKeep($textLongRing, text);
+    return;
+  }
+  if (text.length === 0) return;
+  $ringKeep($textRing, text);
 }
 // Each string value of a JSON reply up to 1 MiB, once a reply, in
 // order, at most 65,536 values; a reply that is not JSON holds none.
-function $textSawReply(text) {
+// `keep` defaults to `$textKeep`; `dom.rtc` passes its own ring keeper.
+function $textSawReply(text, keep) {
   if ($textParse === null || text.length > 1048576) return;
   let v;
   try {
@@ -2679,6 +3086,7 @@ function $textSawReply(text) {
   } catch (e) {
     return;
   }
+  const onString = keep || $textKeep;
   const once = $mMap();
   const stack = [v];
   for (let n = 0; stack.length > 0; n++) {
@@ -2687,7 +3095,7 @@ function $textSawReply(text) {
     if (typeof x === "string") {
       if (!$mHas(once, x)) {
         $mPut(once, x, true);
-        $textKeep(x);
+        onString(x);
       }
     } else if (x !== null && typeof x === "object") {
       const keys = $isArray(x) ? null : $textKeys(x);
@@ -2705,15 +3113,10 @@ function $textDigits(text, a, b) {
   }
   return true;
 }
-function $textFits(text, shapes) {
+function $textFits(text, shapes, long) {
   if (text === "") return true;
-  const at = $mGet($textSeen, text);
-  if (at !== undefined) {
-    // Seen again once it is half way round the ring, so that a text set
-    // on every pass does not fill it.
-    if (($textNext - at + 2048) % 2048 > 1024) $textKeep(text);
-    return true;
-  }
+  if (long === true && $ringHas($textLongRing, text, false)) return true;
+  if ($ringHas($textRing, text, true)) return true;
   for (let i = 0; i < shapes.length; i++) {
     const t = shapes[i];
     const hole = $apply($mIndexOf, t, ["#"]);
@@ -2754,13 +3157,18 @@ function $textRefused(what, grant) {
   );
 }
 
-// A queue of changes the app's subscription takes in turn, at most 16,
-// the oldest going first, as Back and Forward's.
-function $PageFeed(what) {
+// A queue of changes the app's subscription takes in turn, at most `cap`
+// (default 16, as Back and Forward's), the oldest going first. When `dropTag`
+// is non-empty, each discarded item is counted and reported as `dropTag + n`
+// before the next queued item.
+function $PageFeed(what, cap, dropTag) {
   this.what = what;
+  this.cap = cap || 16;
+  this.dropTag = dropTag || "";
   this.queue = $mMap();
   this.head = 0;
   this.tail = 0;
+  this.dropped = 0;
   this.waiter = null;
 }
 $PageFeed.prototype = $NoProto;
@@ -2776,13 +3184,27 @@ function $feedPut(f, v) {
   }
   $mPut(f.queue, f.tail, v);
   f.tail++;
-  if (f.tail - f.head > 16) {
+  if (f.tail - f.head > f.cap) {
+    $mDrop(f.queue, f.head);
+    f.head++;
+    if (f.dropTag !== "") f.dropped++;
+  }
+}
+function $feedClear(f) {
+  while (f.head < f.tail) {
     $mDrop(f.queue, f.head);
     f.head++;
   }
+  f.dropped = 0;
 }
 function $feedNext(f) {
   const t = $current;
+  if (f.dropped > 0 && f.dropTag !== "") {
+    const n = f.dropped;
+    f.dropped = 0;
+    t.input = f.dropTag + n;
+    return $RESUME;
+  }
   if (f.head !== f.tail) {
     t.input = $mGet(f.queue, f.head);
     $mDrop(f.queue, f.head);
@@ -2795,7 +3217,7 @@ function $feedNext(f) {
     return $pagePark(new $PageWait(t, null));
   }
   const w = new $PageWait(t, () => {
-    f.waiter = null;
+    if (f.waiter === w) f.waiter = null;
   });
   f.waiter = w;
   return $pagePark(w);
@@ -3023,45 +3445,85 @@ function $copyProblem(tag, value) {
   if (tag !== "button") return "lsc-copy is only for a button";
   return value.length > 65536 ? "lsc-copy holds more than 65,536 UTF-16 units" : "";
 }
+// A key's copy, `ui.onKeyCopy(chord, text, msg)`: the "lsc-keycopy" listen
+// patch holds the chord, a line break and the text. A keydown that matches
+// writes the text inside it (`$mOnKey`), unless a field or an editable
+// element has focus or the page has text selected: the browser's own copy
+// stands there.
+function $keyCopyAt(v) {
+  let i = 0;
+  while (i < v.length && $mCodeAt(v, i) !== 10) i++;
+  return i;
+}
+function $keyCopyProblem(v) {
+  const at = $keyCopyAt(v);
+  const k = at < v.length ? $mKeySpec($mCut(v, 0, at)) : null;
+  if (k === null || k.take || k.page || !(k.ctrl || k.meta)) return "lsc-keycopy is a Ctrl, Meta or Mod chord, a newline, the text";
+  return v.length - at - 1 > 65536 ? "lsc-keycopy text is over 65,536 UTF-16 units" : "";
+}
+const $keySel = $domDocumentProto === null ? undefined : $domDocumentProto.getSelection;
+const $keySelEmpty = typeof globalThis.Selection === "function" ? $findGetter(globalThis.Selection.prototype, "isCollapsed") : undefined;
+function $keyCopy(e, target, mods, key, code) {
+  if ($domState !== 1) return;
+  let v = "";
+  let at = 0;
+  const info = $mUp(target, (i) => {
+    if (!$mListens(i, "lsc-keycopy")) return false;
+    v = $mGet(i.events, "lsc-keycopy");
+    at = $keyCopyAt(v);
+    return $mKeyMatches($mKeySpec($mCut(v, 0, at)), mods, key, code);
+  }, true);
+  if (info === null) return;
+  if ($apply($mClosest, target, ["input, textarea, select, [contenteditable]:not([contenteditable=false])"]) !== null) return;
+  if (typeof $keySel === "function" && typeof $keySelEmpty === "function") {
+    const sel = $apply($keySel, $domDocument, []);
+    if (sel !== null && sel !== undefined && !$apply($keySelEmpty, sel, [])) return;
+  }
+  $apply($mPrevent, e, []);
+  $copyDo(info, "lsc-keycopy", $mCut(v, at + 1));
+}
 // The click's hook: the button at or above `target` that copies, if any,
 // writes its text now.
 function $copyClick(target) {
-  const info = $mUp(target, (i) => $mListens(i, "lsc-copy"));
-  if (info === null || $domState !== 1) return;
-  const text = $mGet(info.events, "lsc-copy");
+  const info = $mUp(target, (i) => $mListens(i, "lsc-copy"), true);
+  if (info !== null && $domState === 1) $copyDo(info, "lsc-copy", $mGet(info.events, "lsc-copy"));
+}
+// `text` goes to the clipboard for `info`'s `name` ("lsc-copy", or a
+// key's "lsc-keycopy"), and its outcome comes back as that record.
+function $copyDo(info, name, text) {
   let why = "";
   if (!$copyGranted) why = "the page grants no clipboard: give this module's script data-lsc-clipboard";
-  else if (!$textFits(text, $copyShapes)) {
+  else if (!$textFits(text, $copyShapes, true)) {
     why = "the text is not from the page's own server: give it text a data-lsc-text-from reply held whole, or a data-lsc-clipboard template";
   }
   if (why !== "") {
-    $domConsoleLine("lsc: ui.onCopy wrote nothing: " + why);
-    $mEnqueue("lsc-copy", info, "sandbox", false, "", null, 0, "");
+    $domConsoleLine("lsc: " + (name === "lsc-copy" ? "ui.onCopy" : "ui.onKeyCopy") + " wrote nothing: " + why);
+    $mEnqueue(name, info, "sandbox", false, "", null, 0, "");
     return;
   }
   if ($copyWrite === null) {
-    $mEnqueue("lsc-copy", info, "unsupported", false, "", null, 0, "");
+    $mEnqueue(name, info, "unsupported", false, "", null, 0, "");
     return;
   }
   let p;
   try {
     p = $apply($copyWrite, $copyBoard, [text]);
   } catch (e) {
-    $mEnqueue("lsc-copy", info, "refused", false, "", null, 0, "");
+    $mEnqueue(name, info, "refused", false, "", null, 0, "");
     return;
   }
-  $copySettled(info, p);
+  $copySettled(info, name, p);
 }
 // The write's outcome, in its own microtasks; a button removed since
 // gets none, as no record of a removed node is delivered.
-async function $copySettled(info, p) {
+async function $copySettled(info, name, p) {
   let outcome = "copied";
   try {
     await p;
   } catch (e) {
     outcome = "refused";
   }
-  if (!info.dead) $mEnqueue("lsc-copy", info, outcome, false, "", null, 0, "");
+  if (!info.dead) $mEnqueue(name, info, outcome, false, "", null, 0, "");
 }
 
 // ---------------------------------------------------------------------
@@ -3089,6 +3551,10 @@ async function $copySettled(info, p) {
 // `storage.session`), null when it holds `dom` (or `storage`) whole,
 // false otherwise.
 let $pageWantsHtml = false;
+let $pageWantsRtc = false;
+let $rtcGranted = false;
+let $rtcFromPosts = null;
+let $rtcOnReply = null;
 let $pageWantsShared = false;
 let $sharedNamed = "";
 // What the page's script grants: each attribute's values; each area's
@@ -3505,6 +3971,30 @@ function $openHtml(script) {
   }
   return html === null ? "" : $htmlRead(html);
 }
+// `dom.rtc`: WebRTC, microphone and remote audio playback, needed when `main`
+// names `dom.rtc`, and read when it holds `dom` whole. `data-lsc-rtc` names
+// one or more same-origin `data-lsc-posts` paths whose `net.post` replies may
+// supply answer SDPs to `dom.rtc.setAnswer`, pinning WebRTC egress to peers
+// the server chose.
+function $openRtc(script) {
+  if ($pageWantsRtc === false) return "";
+  const rtc = $apply($domGetAttribute, script, ["data-lsc-rtc"]);
+  if (rtc === null) {
+    if ($pageWantsRtc === true) {
+      return "`main` lists `dom.rtc`, and the page grants it none: give this module's script data-lsc-rtc=\"<post paths>\" (each listed in data-lsc-posts)";
+    }
+    return "";
+  }
+  const paths = $mList();
+  const bad = $pagePostPaths(script, "data-lsc-rtc", paths);
+  if (bad !== "") return bad;
+  if (paths.n === 0) {
+    return "data-lsc-rtc names no path: give one or more same-origin paths listed in data-lsc-posts whose replies supply answer SDPs";
+  }
+  $rtcGranted = true;
+  $rtcFromPosts = paths;
+  return "";
+}
 // F25: the storage keys outside the page's own, needed when `main`
 // names `storage.local` or `storage.session`, and read when it holds
 // `storage` whole.
@@ -3558,11 +4048,19 @@ const $mEventP = $mProto("Event");
 const $mKeyP = $mProto("KeyboardEvent");
 const $mMouseP = $mProto("MouseEvent");
 const $mFocusEvP = $mProto("FocusEvent");
+const $mClipP = $mProto("ClipboardEvent");
+const $mClipData = $mGetter($mClipP, "clipboardData");
+const $mDataGet = $mMethod($mProto("DataTransfer"), "getData");
+const $mDataFiles = $mGetter($mProto("DataTransfer"), "files");
+const $mFilesLength = $mGetter($mProto("FileList"), "length");
 const $mInputP = $mProto("HTMLInputElement");
 const $mAreaP = $mProto("HTMLTextAreaElement");
 const $mSelectP = $mProto("HTMLSelectElement");
 const $mDialogP = $mProto("HTMLDialogElement");
 const $mDetailsP = $mProto("HTMLDetailsElement");
+const $mImgP = $mProto("HTMLImageElement");
+const $mImgDone = $mGetter($mImgP, "complete");
+const $mImgWidth = $mGetter($mImgP, "naturalWidth");
 const $mCssP = $mProto("CSSStyleDeclaration");
 const $mResponseP = $mProto("Response");
 const $mHeadersP = $mProto("Headers");
@@ -3589,6 +4087,7 @@ const $mQueryAll = $mMethod($domElementProto, "querySelectorAll");
 const $mMatches = $mMethod($domElementProto, "matches");
 const $mClosest = $mMethod($domElementProto, "closest");
 const $mDocUrl = $mGetter($domDocumentProto, "URL");
+const $mBaseUri = $mGetter($mNodeP, "baseURI");
 const $mStyle = $mGetter($mHtmlP, "style");
 // An svg's own style is SVGElement's, not HTMLElement's.
 const $mSvgStyle = $mGetter($mProto("SVGElement"), "style");
@@ -3636,7 +4135,11 @@ const $mInSetValue = $mSetter($mInputP, "value");
 const $mInDefault = $mGetter($mInputP, "defaultValue");
 const $mInChecked = $mGetter($mInputP, "checked");
 const $mInSetChecked = $mSetter($mInputP, "checked");
+const $mInIndet = $mGetter($mInputP, "indeterminate");
+const $mInSetIndet = $mSetter($mInputP, "indeterminate");
 const $mInType = $mGetter($mInputP, "type");
+const $mInName = $mGetter($mInputP, "name");
+const $mInForm = $mGetter($mInputP, "form");
 const $mInRange = $mMethod($mInputP, "setSelectionRange");
 const $mInStart = $mGetter($mInputP, "selectionStart");
 const $mInEnd = $mGetter($mInputP, "selectionEnd");
@@ -3656,7 +4159,19 @@ const $mResBlob = $mMethod($mResponseP, "blob");
 const $mHeaderGet = $mMethod($mHeadersP, "get");
 const $mMakeUrl = $mUrl !== null && typeof $mUrl.createObjectURL === "function" ? $mUrl.createObjectURL : null;
 const $mDropUrl = $mUrl !== null && typeof $mUrl.revokeObjectURL === "function" ? $mUrl.revokeObjectURL : null;
-const $mUrlHref = $mGetter($mUrl === null ? null : $mUrl.prototype, "href");
+const $mUrlP = $mUrl === null ? null : $mUrl.prototype;
+const $mUrlHref = $mGetter($mUrlP, "href");
+const $mUrlOrigin = $mGetter($mUrlP, "origin");
+const $mUrlPath = $mGetter($mUrlP, "pathname");
+const $mUrlSearch = $mGetter($mUrlP, "search");
+const $mSubmitP = $mProto("SubmitEvent");
+const $mSubmitter = $mGetter($mSubmitP, "submitter");
+const $mFdEvP = $mProto("FormDataEvent");
+const $mFdEvData = $mGetter($mFdEvP, "formData");
+const $mFdP = $mProto("FormData");
+const $mFdForEach = $mMethod($mFdP, "forEach");
+const $mFdDelete = $mMethod($mFdP, "delete");
+const $mFdAppend = $mMethod($mFdP, "append");
 const $mCharCode = String.prototype.charCodeAt;
 const $mLowerFn = String.prototype.toLowerCase;
 const $mFromCharCode = String.fromCharCode;
@@ -3688,17 +4203,15 @@ const $mGetPriority = $mMethod($mCssP, "getPropertyPriority");
 // whether the page draws an element, and a toggle's new state.
 const $mMoveBefore = $mMethod($domElementProto, "moveBefore");
 const $mCheckVis = $mMethod($domElementProto, "checkVisibility");
+const $mBoxes = $mMethod($domElementProto, "getClientRects");
+const $mBoxCount = $mGetter($mProto("DOMRectList"), "length");
 const $mNewState = $mGetter($mToggleP, "newState");
 // Hints, which show on hover and focus:
 // a pointer's kind (an engine without it shows a hint on focus alone),
 // where a pointer went, and the frames their delays are counted in (a
 // timer that can take a string of code is a sink the membrane never
 // names, tests/dom_membrane.rs).
-const $mPointerType = $mGetter($mProto("PointerEvent"), "pointerType");
-const $mMouseRelated = $mGetter($mMouseP, "relatedTarget");
-const $mStopProp = $mMethod($mEventP, "stopPropagation");
 const $mFrame = typeof globalThis.requestAnimationFrame === "function" ? globalThis.requestAnimationFrame : null;
-const $mUnframe = typeof globalThis.cancelAnimationFrame === "function" ? globalThis.cancelAnimationFrame : null;
 
 // Whether this page has every built-in the membrane calls. A page that
 // lacks one takes no patch list, and says so.
@@ -3710,18 +4223,18 @@ const $mReady =
     $mMatches, $mClosest, $mFocus, $mSetProp, $mGetProp, $mComputed, $mRemoveProp, $mShowModal, $mCloseDialog,
     $mListen, $mUnlisten, $mClone, $mPrevent,
     $mInRange, $mAreaRange, $mFetch, $mResBlob, $mHeaderGet, $mMakeUrl, $mDropUrl, $mUrl,
-    $mHasAttr, $mRect, $mScrollInto, $mGetPriority,
+    $mHasAttr, $mRect, $mScrollInto, $mGetPriority, $mBoxes,
   ].every((f) => typeof f === "function") &&
   [
     $mActive, $mBody, $mParent, $mFirst, $mNext, $mConnected, $mSetData, $mStyle, $mSvgStyle, $mDialogOpen,
     $mDetailsOpen,
     $mType, $mTarget, $mKey, $mCode, $mKeyCode, $mComposing, $mRepeat, $mKeyShift, $mKeyAlt, $mKeyCtrl,
     $mKeyMeta, $mButton, $mMouseShift, $mMouseAlt, $mMouseCtrl, $mMouseMeta, $mRelated, $mInValue,
-    $mInSetValue, $mInDefault, $mInChecked, $mInSetChecked, $mInType, $mInStart, $mInEnd, $mAreaValue,
+    $mInSetValue, $mInDefault, $mInChecked, $mInSetChecked, $mInIndet, $mInSetIndet, $mInType, $mInStart, $mInEnd, $mAreaValue,
     $mAreaSetValue, $mAreaDefault, $mAreaStart, $mAreaEnd, $mSelValue, $mSelSetValue, $mResOk, $mResStatus,
     $mResHeaders, $mDocUrl, $mUrlHref,
     $mFirstEl, $mNextEl, $mClientWidth, $mOffsetWidth, $mDocEl, $mInnerWidth, $mInnerHeight,
-    $mRectTop, $mRectBottom, $mRectLeft, $mRectRight, $mClientX, $mClientY, $mPrevented,
+    $mRectTop, $mRectBottom, $mRectLeft, $mRectRight, $mClientX, $mClientY, $mPrevented, $mBoxCount,
   ].every((f) => typeof f === "function");
 
 // The platform, at load: 1 on Apple's, where "Mod+" is Meta and Option
@@ -3830,9 +4343,9 @@ function $mWordOf(s, low, high) {
 }
 
 const $mHtmlTags = $mNames(
-  "div span li a p button ul ol section article nav header footer aside h1 h2 h3 h4 h5 h6 strong em b i small " +
+  "div span li a p button ul ol section article nav header footer aside main h1 h2 h3 h4 h5 h6 strong em b i small " +
     "code kbd mark abbr time s del ins pre blockquote figure figcaption dl dt dd br hr img details summary dialog " +
-    "form fieldset legend label textarea input select option table caption thead tbody tfoot tr th td colgroup col svg"
+    "form fieldset legend label textarea input select option optgroup table caption thead tbody tfoot tr th td colgroup col svg"
 );
 const $mSvgInner = $mNames("path g circle rect line polyline polygon ellipse");
 const $mVoid = $mNames("br hr img input col");
@@ -3847,16 +4360,16 @@ const $mAria = $mNames(
     "multiline autocomplete keyshortcuts roledescription description colcount colindex rowcount rowindex"
 );
 const $mIdRefs = $mNames(
-  "for popovertarget aria-controls aria-activedescendant aria-labelledby aria-describedby aria-details " +
+  "for popovertarget form aria-controls aria-activedescendant aria-labelledby aria-describedby aria-details " +
     "aria-errormessage aria-flowto aria-owns"
 );
 const $mStyleProps = $mNames(
-  "width height min-width min-height max-width max-height aspect-ratio flex flex-basis flex-grow flex-shrink " +
+  "width height min-width min-height max-width max-height aspect-ratio object-fit object-position flex flex-basis flex-grow flex-shrink " +
     "order gap row-gap column-gap grid-column grid-row grid-template-columns grid-template-rows margin " +
     "margin-top margin-right margin-bottom margin-left padding padding-top padding-right padding-bottom " +
     "padding-left opacity color background-color border-color font-size font-weight line-height " +
     "letter-spacing border-radius border-top-left-radius border-top-right-radius border-bottom-right-radius " +
-    "border-bottom-left-radius border-width transition-duration transition-delay top right bottom left inset"
+    "border-bottom-left-radius border-width transition-duration transition-delay top right bottom left inset touch-action"
 );
 // The insets, which an anchored popover's placement owns.
 const $mInsets = $mNames("top right bottom left inset");
@@ -3882,20 +4395,38 @@ function $mIdListOk(v) {
   return $mEachWord(v, $mIdOk);
 }
 // An `anchor`, `popupof` or `hintfor`: an id, then `start`, `end` or `center` and a gap 0 to 64,
-// then `top` for one above its anchor, or null.
-function $mPlacement(v) {
-  const w = ["", "start", "0", ""];
+// then a side (`top`, `bottom`, `left`, `right`), and for a hint its delay 0 to 5000 and
+// `open`, `shut` or `dopen`, then an optional boundary `@<id>`, and for `popupof` an optional
+// placement target `^<id>`, or null.
+function $mPlacement(v, kind) {
+  const w = ["", "start", "0", "bottom", "300", "", ""];
   let n = 0;
   $mEachWord(v, (x) => {
-    if (n < 4) w[n] = x;
+    if (n < 7) w[n] = x;
     n++;
     return true;
   });
+  // For `popupof`, a trailing `^<id>` names the placement target (`place_at:`).
+  let at = "";
+  if (kind === "popupof" && n > 4 && n < 7 && $mStarts(w[n - 1], "^")) {
+    at = $mCut(w[--n], 1);
+    if (!$mIdOk(at)) return null;
+  }
+  // A trailing `@<id>` names the element whose box bounds the placement.
+  let bound = "";
+  if (n > 4 && n < 8 && $mStarts(w[n - 1], "@")) {
+    bound = $mCut(w[--n], 1);
+    if (!$mIdOk(bound)) return null;
+  }
   const end = w[1] === "end";
   const center = w[1] === "center";
-  if ((n !== 1 && n !== 3 && n !== 4) || (n === 4 && w[3] !== "top")) return null;
+  if (n !== 1 && (n < 3 || n > (kind === "hintfor" ? 6 : 4))) return null;
   if (!$mIdOk(w[0]) || (!end && !center && w[1] !== "start") || !$mWhole(w[2], 0, 64)) return null;
-  return { __proto__: null, id: w[0], end, center, gap: $Number(w[2]), top: n === 4 };
+  const side = w[3];
+  if (side !== "top" && side !== "bottom" && side !== "left" && side !== "right") return null;
+  if (n >= 5 && !$mWhole(w[4], 0, 5000)) return null;
+  if (n === 6 && w[5] !== "open" && w[5] !== "shut" && w[5] !== "dopen") return null;
+  return { __proto__: null, id: w[0], end, center, gap: $Number(w[2]), side, top: side === "top", delay: n >= 5 ? $Number(w[4]) : 300, ctl: n === 6 ? w[5] : "", bound, at };
 }
 function $mWhole(v, low, high) {
   const n = v.length;
@@ -3909,7 +4440,8 @@ function $mRoleOk(v) {
 }
 function $mDataNameOk(name) {
   const n = name.length;
-  if (n < 1 || n > 64 || !$mIsLowerC($mCodeAt(name, 0))) return false;
+  const c = $mCodeAt(name, 0);
+  if (n < 1 || n > 64 || !($mIsLowerC(c) || $mIsDigit(c))) return false;
   return $mAll(name, (k) => $mIsLowerC(k) || $mIsDigit(k) || k === 45) && !$mStarts(name, "lsc");
 }
 function $mFieldNameOk(v) {
@@ -3981,7 +4513,7 @@ function $mStepOk(v) {
 // A key binding, parsed: "Mod+Shift+k" and its kin, or one punctuation
 // key, as "[" or "Ctrl++" (lib/ui's keySpecOk), or null.
 function $mKeySpec(spec) {
-  const k = { __proto__: null, shift: false, alt: false, ctrl: false, meta: false, key: "", lower: "", code: "", punct: false };
+  const k = { __proto__: null, shift: false, alt: false, ctrl: false, meta: false, take: false, page: false, key: "", lower: "", code: "", punct: false };
   // The key follows the last "+" but its own.
   let at = spec.length - 1;
   if ($mCodeAt(spec, at) === 43) at--;
@@ -4014,11 +4546,14 @@ function $mKeySpec(spec) {
     else if (part === "Alt") k.alt = true;
     else if (part === "Ctrl") k.ctrl = true;
     else if (part === "Meta") k.meta = true;
+    else if (part === "Consume") k.take = true;
+    else if (part === "Page") k.page = true;
     else if (part !== "Mod") return null;
     else if ($mApple) k.meta = true;
     else k.ctrl = true;
   }
-  // A punctuation key is the character, whatever Shift typed it.
+  // A punctuation key is the character, whatever Shift typed it; "Consume+" takes only Escape and Enter, bare.
+  if (k.take && (k.page || (k.key !== "Escape" && k.key !== "Enter") || k.shift || k.alt || k.ctrl || k.meta)) return null;
   return k.punct && k.shift ? null : k;
 }
 
@@ -4027,6 +4562,177 @@ function $mStylePropOk(name) {
   return $mHas($mStyleProps, name);
 }
 
+// The CSS global keywords, and the units a <length-percentage> may take
+// (lib/ui/check.lsc's cssGlobalKeyword and cssLengthUnit).
+const $mGlobalKeywords = $mNames("inherit initial unset revert revert-layer");
+const $mLenUnits = $mNames(
+  "% px em rem ch ex cap ic lh rlh vw vh vi vb vmin vmax svw svh svi svb svmin svmax " +
+    "lvw lvh lvi lvb lvmin lvmax dvw dvh dvi dvb dvmin dvmax cqw cqh cqi cqb cqmin cqmax cm mm q in pc pt"
+);
+function $mTrimSp(s) {
+  let a = 0;
+  let b = s.length;
+  while (a < b && $mCodeAt(s, a) === 32) a++;
+  while (b > a && $mCodeAt(s, b - 1) === 32) b--;
+  return $mCut(s, a, b);
+}
+// One call spanning the whole token: `calc`, `min`, `max` or `clamp` with a
+// non-empty body, or `var(--name[, fallback])` with a `--` property and a
+// non-empty fallback (lib/ui/check.lsc's cssVarOk and cssMathFnOk).
+function $mCallOk(t, varForm) {
+  const n = t.length;
+  if (n < 2 || $mCodeAt(t, n - 1) !== 41) return false;
+  let open = -1;
+  for (let i = 0; i < n; i++) {
+    if ($mCodeAt(t, i) === 40) {
+      open = i;
+      break;
+    }
+  }
+  if (open < 0) return false;
+  const f = $mLower($mCut(t, 0, open));
+  if (varForm ? f !== "var" : f !== "calc" && f !== "min" && f !== "max" && f !== "clamp") return false;
+  let depth = 0;
+  let comma = -1;
+  for (let i = open; i < n; i++) {
+    const c = $mCodeAt(t, i);
+    if (c === 40) depth++;
+    else if (c === 41) {
+      depth--;
+      if (depth < 0 || (depth === 0 && i !== n - 1)) return false;
+    } else if (varForm && c === 44 && depth === 1 && comma < 0) comma = i;
+  }
+  if (depth !== 0) return false;
+  if (varForm) {
+    const prop = $mTrimSp($mCut(t, open + 1, comma >= 0 ? comma : n - 1));
+    if (!$mStarts(prop, "--") || !$mWordOf($mCut(prop, 2), 1, 64)) return false;
+    if (comma >= 0 && $mTrimSp($mCut(t, comma + 1, n - 1)) === "") return false;
+    return true;
+  }
+  return $mTrimSp($mCut(t, open + 1, n - 1)) !== "";
+}
+// A CSS `<length-percentage>`: unitless `0`, a number with `%` or a length
+// unit, or a `var`/`calc`/`min`/`max`/`clamp` call (lib/ui/check.lsc's
+// cssLengthOrPctOk).
+function $mLenPctOk(t) {
+  if ($mCallOk(t, true) || $mCallOk(t, false)) return true;
+  const n = t.length;
+  if (n < 1) return false;
+  let i = 0;
+  if ($mCodeAt(t, 0) === 43 || $mCodeAt(t, 0) === 45) i = 1;
+  let before = 0;
+  let allZero = true;
+  while (i < n && $mIsDigit($mCodeAt(t, i))) {
+    if ($mCodeAt(t, i) !== 48) allZero = false;
+    before++;
+    i++;
+  }
+  let hasDot = false;
+  let after = 0;
+  if (i < n && $mCodeAt(t, i) === 46) {
+    hasDot = true;
+    i++;
+    while (i < n && $mIsDigit($mCodeAt(t, i))) {
+      if ($mCodeAt(t, i) !== 48) allZero = false;
+      after++;
+      i++;
+    }
+  }
+  if (before === 0 && after === 0) return false;
+  if (hasDot && after === 0) return false;
+  const suffix = $mLower($mCut(t, i));
+  return suffix === "" ? allZero : $mHas($mLenUnits, suffix);
+}
+// Splits a style value on single spaces at parenthesis depth 0, or null on
+// empty input or leading, trailing or repeated spaces (lib/ui/check.lsc's
+// splitStyleTokens).
+function $mSplitTokens(v) {
+  const n = v.length;
+  if (n === 0) return null;
+  const out = $mList();
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < n; i++) {
+    const c = $mCodeAt(v, i);
+    if (c === 40) depth++;
+    else if (c === 41) {
+      if (depth < 1) return null;
+      depth--;
+    } else if (c === 32 && depth === 0) {
+      if (i === start) return null;
+      $mAdd(out, $mCut(v, start, i));
+      start = i + 1;
+    }
+  }
+  if (depth !== 0 || start === n) return null;
+  $mAdd(out, $mCut(v, start, n));
+  return out;
+}
+// An `object-fit` value CSS takes (lib/ui/check.lsc's objectFitOk).
+function $mObjectFitOk(v) {
+  if ($mHas($mGlobalKeywords, v) || $mCallOk(v, true)) return true;
+  return v === "fill" || v === "contain" || v === "cover" || v === "none" || v === "scale-down";
+}
+// An `object-position` value CSS takes (lib/ui/check.lsc's
+// objectPositionOk): 1, 2 or 4 tokens of left/center/right/top/bottom and
+// <length-percentage> in valid axis order; CSS dropped the 3-value form.
+function $mObjectPositionOk(v) {
+  const ts = $mSplitTokens(v);
+  if (ts === null) return false;
+  const n = ts.n;
+  const t = (i) => $mGet(ts.m, i);
+  const x = (s) => s === "left" || s === "right";
+  const y = (s) => s === "top" || s === "bottom";
+  if (n === 1) {
+    const t0 = t(0);
+    return $mHas($mGlobalKeywords, t0) || x(t0) || y(t0) || t0 === "center" || $mLenPctOk(t0);
+  }
+  if (n === 2) {
+    const t0 = t(0);
+    const t1 = t(1);
+    const xFirst = x(t0) || t0 === "center" || $mLenPctOk(t0);
+    const ySecond = y(t1) || t1 === "center" || $mLenPctOk(t1);
+    const yFirst = y(t0) || t0 === "center";
+    const xSecond = x(t1) || t1 === "center";
+    return (xFirst && ySecond) || (yFirst && xSecond);
+  }
+  if (n === 4) {
+    const t0 = t(0);
+    const t1 = t(1);
+    const t2 = t(2);
+    const t3 = t(3);
+    if (x(t0) && $mLenPctOk(t1) && y(t2) && $mLenPctOk(t3)) return true;
+    return y(t0) && $mLenPctOk(t1) && x(t2) && $mLenPctOk(t3);
+  }
+  return false;
+}
+
+// A `touch-action` value CSS takes (lib/ui/check.lsc's touchActionOk):
+// `auto`, `none` or `manipulation`, or one or more of `pan-x` (or
+// `pan-left` or `pan-right`), `pan-y` (or `pan-up` or `pan-down`) and
+// `pinch-zoom`, each axis at most once.
+function $mTouchActionOk(v) {
+  if (v === "auto" || v === "none" || v === "manipulation") return true;
+  const ts = $mSplitTokens(v);
+  if (ts === null) return false;
+  let x = false;
+  let y = false;
+  let pinch = false;
+  for (let i = 0; i < ts.n; i++) {
+    const w = $mGet(ts.m, i);
+    if (w === "pan-x" || w === "pan-left" || w === "pan-right") {
+      if (x) return false;
+      x = true;
+    } else if (w === "pan-y" || w === "pan-up" || w === "pan-down") {
+      if (y) return false;
+      y = true;
+    } else if (w === "pinch-zoom") {
+      if (pinch) return false;
+      pinch = true;
+    } else return false;
+  }
+  return true;
+}
 // The problem with a style value, or with `svg` an SVG attribute's value,
 // or "" (lib/ui's valueProblem). Only ASCII letters, digits, spaces and
 // `. , % # ( ) + - * / _`; balanced parentheses; and each word before a
@@ -4336,7 +5042,13 @@ function $mNamed(host) {
 function $mHrefProblem(url) {
   if ($mStarts(url, "#")) return $mIdOk($mCut(url, 1)) ? "" : "href \"" + url + "\" names no id";
   if ($mStarts(url, "/") && !$mStarts(url, "//")) {
-    return $mGranted($mLinks, url) ? "" : "href \"" + url + "\" is not a path the page declares for links";
+    // `links` matches the path and query alone; the fragment after the
+    // first `#` is one id, as lib/ui's hrefProblem takes it, but
+    // never an instance's scoped form, which `$mIdOk` takes.
+    const at = $apply($mIndexOf, url, ["#"]), t = $mCut(url, at + 1);
+    if (!$mGranted($mLinks, at < 0 ? url : $mCut(url, 0, at))) return "href \"" + url + "\" is not a path the page declares for links";
+    if (at >= 0 && !($mIsLetter($mCodeAt(t, 0)) && $mWordOf(t, 1, 64))) return "href \"" + url + "\" names no id";
+    return "";
   }
   if ($mStarts(url, "https://")) {
     const host = $mHostOf(url);
@@ -4377,9 +5089,9 @@ function $mIsSvg(tag) {
 }
 
 // The problem with attribute `name="value"` on `tag`, or "" (lib/ui's
-// attrProblem; `value` is also allowed on an input and an option, where
-// the diff sends a control's value that the model does not own as an
-// attribute).
+// attrProblem; `value` is also allowed on an input and an option, where the
+// diff sends a control's value that the model does not own as an attribute,
+// and on a submit button, where it is the value the form sends).
 function $mAttrProblem(tag, name, value) {
   if (name === "class" || name === "aria-label" || name === "aria-hidden") return "";
   if (name === "role") {
@@ -4394,7 +5106,7 @@ function $mAttrProblem(tag, name, value) {
     if (tag === "svg" && (name === "width" || name === "height") && !$mWhole(value, 0, 16384)) {
       return "an svg's " + name + " is a whole number from 0 to 16384";
     }
-    const p = $mValueProblem(value, true);
+    const p = $kRun(value, true, tag, name);
     return p === "" ? "" : name + " " + p;
   }
   if ($mStarts(name, "aria-")) {
@@ -4404,6 +5116,7 @@ function $mAttrProblem(tag, name, value) {
   if ($mStarts(name, "data-")) return $mDataNameOk($mCut(name, 5)) ? "" : name + " is not a data- name lsc/ui allows";
   if (name === "id") return $mIdOk(value) ? "" : "id is not a letter then up to 63 letters, digits, _ or -";
   if (name === "title") return "";
+  if (name === "label") return tag === "optgroup" ? "" : "label is an optgroup's";
   if (name === "hidden" || name === "inert") return value === "" ? "" : name + " takes no value";
   if (name === "tabindex") return value === "0" || value === "-1" ? "" : "tabindex is 0 or -1";
   if (name === "popover") {
@@ -4413,13 +5126,21 @@ function $mAttrProblem(tag, name, value) {
   }
   if (name === "sheet") {
     if (tag !== "div" && tag !== "section" && tag !== "aside") return "a sheet is a div, a section or an aside";
-    return value === "" ? "" : "sheet takes no value";
+    // Any value but none (`page`, or a contained sheet's `lock`) is the page
+    // sheet runtime's to judge (`$qRun.attr`), and needs it.
+    return value === "" ? "" : $qRun === null ? "no page sheet runtime" : $qRun.attr(tag, value);
   }
-  if (name === "anchor" || name === "popupof" || name === "hintfor") return $mPlacement(value) !== null ? "" : name + " must name an id, then start, end or center and a gap, and top for one above it";
-  if (name === "autofocus") return value === "" ? "" : "autofocus takes no value";
+  if (name === "dismissible") {
+    if (tag !== "dialog" && tag !== "div" && tag !== "section" && tag !== "aside") return "dismissible is a dialog's or a sheet's";
+    return value === "true" || value === "false" ? "" : "dismissible is true or false";
+  }
+  if (name === "returnto") return $mIdOk(value) ? "" : "returnto must name an id";
+  if (name === "hintfor" && $hRun === null && $mPlacement(value, name) !== null) return $hMissing;
+  if (name === "anchor" || name === "popupof" || name === "hintfor") return $mPlacement(value, name) !== null ? "" : name + " must name an id, then start, end or center and a gap, then top, bottom, left or right, and for a hint its delay and open, shut or dopen";
+  if (name === "autofocus" || name === "noimplicitsubmit") return value === "" ? "" : name + " takes no value";
   if (name === "href") return tag === "a" ? $mHrefProblem(value) : "href is only for a link";
-  // A form's native POST target, held to data-lsc-form-posts; the
-  // submit itself still never navigates here (the membrane cancels it).
+  // A form's native POST target, held to data-lsc-form-posts; without an
+  // app `submit` listener, submitting such a form navigates natively.
   if (name === "action") return tag === "form" ? $mActionProblem(value) : "action is only for a form";
   if (name === "method") return tag === "form" && value === "post" ? "" : "method is a form's, and only post";
   // `_blank` and no other target; `download` with no
@@ -4436,17 +5157,20 @@ function $mAttrProblem(tag, name, value) {
   if ((name === "width" || name === "height") && tag === "img") {
     return $mWhole(value, 0, 16384) ? "" : "an image's " + name + " is a whole number from 0 to 16384";
   }
-  if (name === "value") return tag === "input" || tag === "option" ? "" : "value is a control's, through the value patch";
+  if (name === "value") return tag === "input" || tag === "option" || tag === "button" ? "" : "value is a control's, through the value patch";
+  // A file input's type, accept, capture and multiple: the files runtime's.
+  const fp = $fRun && $fRun.attrProblem(tag, name, value);
+  if (fp != null) return fp;
   if (name === "type") {
     if (tag === "button") return value === "button" || value === "submit" ? "" : "a button's type is button or submit";
     if (tag === "input") {
-      const ok = value === "text" || value === "email" || value === "search" || value === "url" || value === "tel" || value === "time" || value === "number" || value === "date" || value === "month" || value === "datetime-local" || value === "checkbox" || value === "radio";
-      return ok ? "" : "an input's type is text, email, search, url, tel, time, number, date, month, datetime-local, checkbox or radio";
+      const ok = value === "text" || value === "email" || value === "search" || value === "url" || value === "tel" || value === "time" || value === "number" || value === "date" || value === "month" || value === "datetime-local" || value === "color" || value === "checkbox" || value === "radio";
+      return ok ? "" : "an input's type is text, email, search, url, tel, time, number, date, month, datetime-local, color, checkbox or radio";
     }
     return "type is not an attribute of <" + tag + ">";
   }
   if (name === "disabled") {
-    const ok = tag === "button" || tag === "input" || tag === "textarea" || tag === "select" || tag === "option" || tag === "fieldset";
+    const ok = tag === "button" || tag === "input" || tag === "textarea" || tag === "select" || tag === "option" || tag === "optgroup" || tag === "fieldset";
     if (!ok) return "disabled is not an attribute of <" + tag + ">";
     return value === "" ? "" : "disabled takes no value";
   }
@@ -4455,8 +5179,22 @@ function $mAttrProblem(tag, name, value) {
     return value === "none" || value === "text" || value === "decimal" || value === "numeric" || value === "tel" || value === "search" || value === "email" || value === "url"
       ? "" : "inputmode is none, text, decimal, numeric, tel, search, email or url";
   }
+  if (name === "readonly") {
+    if (tag !== "input" && tag !== "textarea") return "readonly is only for an input or a textarea";
+    return value === "" ? "" : "readonly takes no value";
+  }
+  if (name === "novalidate") {
+    if (tag !== "form") return "novalidate is only for a form";
+    return value === "" ? "" : "novalidate takes no value";
+  }
   if (name === "required" || name === "name" || name === "autocomplete") {
-    if (!$mHas($mControls, tag)) return name + " is only for a control";
+    // A form takes a name and an autocomplete of on or off alone (lib/ui's
+    // attrProblem); autofill tokens and required are a control's.
+    if (tag === "form" && name !== "required") {
+      if (name === "name") return $mFieldNameOk(value) ? "" : "name is not 1 to 128 of letters, digits, _ . : -";
+      return value === "on" || value === "off" ? "" : "a form's autocomplete is on or off";
+    }
+    if (!$mHas($mControls, tag) && !(name === "name" && tag === "button")) return name + " is only for a control";
     if (name === "required" && value !== "") return "required takes no value";
     if (name === "name" && !$mFieldNameOk(value)) return "name is not 1 to 128 of letters, digits, _ . : -";
     if (name === "autocomplete" && !$mAutocompleteOk(value)) return "autocomplete is not an autofill value of the HTML standard, or asks for a card, a password, a one-time code or a passkey";
@@ -4478,6 +5216,7 @@ function $mAttrProblem(tag, name, value) {
   if (name === "step") return tag === "input" && $mStepOk(value) ? "" : "step is an input's number or any";
   if (name === "selected") return tag === "option" && value === "" ? "" : "selected is an option's, with no value";
   if (name === "for") return tag === "label" && $mIdOk(value) ? "" : "for is a label's, and names an id";
+  if (name === "form") return tag === "button" && $mIdOk(value) ? "" : "form is a button's, and names an id";
   if (name === "popovertarget") return tag === "button" && $mIdOk(value) ? "" : "popovertarget is a button's, and names an id";
   if (name === "open") return tag === "details" && value === "" ? "" : "open is a details element's, with no value";
   if (name === "datetime") return tag === "time" || tag === "del" || tag === "ins" ? "" : "datetime is only for <time>, <del> or <ins>";
@@ -4489,6 +5228,12 @@ function $mAttrProblem(tag, name, value) {
     if (tag !== "td" && tag !== "th") return name + " is only for a table cell";
     return $mWhole(value, 1, name === "colspan" ? 1000 : 65534) ? "" : name + " is out of range";
   }
+  if (name === "start") {
+    if (tag !== "ol") return "start is only for an ordered list";
+    const neg = $mCodeAt(value, 0) === 45;
+    const digits = neg ? $mCut(value, 1) : value;
+    return (neg ? digits !== "0" : true) && $mWhole(digits, 0, 1000000) ? "" : "start is out of range";
+  }
   if ($mStarts($mLower(name), "on")) return name + ": an event is a listen patch, never an attribute";
   return name + " is not an attribute lsc/ui allows";
 }
@@ -4497,10 +5242,22 @@ function $mAttrProblem(tag, name, value) {
 // "keydown" with its key in `value`.
 function $mEventProblem(tag, name, value) {
   if (name === "lsc-copy") return $copyProblem(tag, value);
+  if (name === "lsc-keycopy") return $keyCopyProblem(value);
   if (name === "lsc-drag" || $mStarts(name, "lsc-snap-")) return $gRun === null ? $gMissing : $gRun.eventProblem(tag, name, value);
+  const ep = ($sRun && $sRun.eventProblem(tag, name, value)) ?? ($uRun && $uRun.eventProblem(tag, name, value)) ?? ($fRun && $fRun.eventProblem(tag, name, value));
+  if (ep != null) return ep;
+  if (name === "lsc-visible") return $vRun === null ? $vMissing : $vRun.problem(tag, value);
+  if (name === "lsc-hidden" || name === "lsc-ratio" || name === "lsc-root") return value === "" ? "" : name + " takes no value";
   if (name === "keydown") return $mKeySpec(value) !== null ? "" : "key \"" + value + "\" is not a key binding";
-  if (value !== "") return "only a keydown listener takes a key";
-  if (name === "click" || name === "toggle" || name === "close" || name === "typeahead") return "";
+  if (name === "paste") {
+    if (tag !== "input" && tag !== "textarea") return "on paste is only for an input or a textarea";
+    const acc = $mStarts(value, "accept:");
+    if (acc && $pRun === null) return $pMissing;
+    return value === "" || value === "consume" || (acc && $pRun.ok(value)) ? "" : "a paste listener's value is empty, consume or accept:url, accept:files, accept:url,files";
+  }
+  if (name === "animationend") return $mWordOf(value, 1, 64) ? "" : "an animation's name is 1 to 64 letters, digits, _ or -";
+  if (value !== "") return "only a keydown, paste, animationend, copy, drag or visible listener takes a value";
+  if (name === "click" || name === "toggle" || name === "close" || name === "typeahead" || name === "openchange" || name === "placed" || name === "focus" || name === "blur") return "";
   if (name === "input" || name === "change") return $mHas($mControls, tag) ? "" : name + " is only for a control";
   if (name === "submit") return tag === "form" ? "" : "submit is only for a form";
   return name + " is not an event lsc/ui delivers";
@@ -4518,11 +5275,18 @@ let $mMounted = false;
 let $mEverMounted = false;
 let $mListening = false;
 let $mRenders = 0;
+// The placed records of the layers a list opens, which wait for the list's
+// render to count (`$mWait`, while its patches apply), and the one that gets
+// them: the list's own open (`$mWaitOpen`).
+let $mWait = null;
+let $mWaitOpen = null;
 let $mImageTokens = 0;
 // What the user did, waiting to be taken, in order.
 const $mQueue = $mMap();
 let $mHead = 0;
 let $mTail = 0;
+// The hints whose ask to open went to the view and is not over.
+let $mAsked = [];
 // Called, if set (U4), when a record is queued.
 let $domWake = null;
 // Whether the last record past the cap was dropped.
@@ -4530,6 +5294,8 @@ let $mDropping = false;
 // Whether a patch list is being applied.
 let $mApplying = false;
 
+// The nodes with a body-only (`Page+`) key binding, by id.
+const $mPages = $mMap();
 function $mInfo(node) {
   const info = $apply($weakMapGetFn, $mByNode, [node]);
   return info === undefined ? null : info;
@@ -4543,12 +5309,16 @@ function $mAdopt(id, node, tag) {
     tag,
     events: null,
     keys: null,
+    // The `ui.onAnimationEnd` being waited on: its name and whether it was sent.
+    anim: null,
     ctl: null,
     layer: null,
     open: false,
     want: null,
     token: 0,
     blob: null,
+    // The paint's path an image shows as it is, until it fails.
+    native: null,
     dead: false,
     // A popover's `ui.anchor`, `ui.popupOf` or `ui.hintFor` id, which of
     // them, and its alignment and gap.
@@ -4561,8 +5331,28 @@ function $mAdopt(id, node, tag) {
     // side to its bottom.
     center: false,
     top: false,
+    // The side it prefers (`top`, `bottom`, `left`, `right`) and, for a
+    // hint, the show delay in ms, how the view controls it (`open` or `shut`:
+    // the model's; `dopen`: open at first; "": the membrane's alone), and
+    // whether its `dopen` has had its one chance to show, and the queue place
+    // its last open ask took.
+    side: "bottom",
+    // The element whose box bounds its placement (`boundary:`), "" for the
+    // window, the optional split placement target (`place_at:`) for `popupOf`,
+    // and the side it was last placed on, "" while it is closed.
+    bound: "",
+    at: "",
+    placedAs: "",
+    delay: 300,
+    hintCtl: "",
+    hintInit: false,
+    hintAskAt: 0,
     // Its `ui.drag`, while it has one (jsgen-runtime-drag.js's `$gListen`).
     drag: null,
+    // Its `ui.onVisible` observation (`$vListen`), and whether it is a
+    // `ui.scrollRoot`.
+    vis: null,
+    scrollRoot: false,
   };
   if ($mHas($mControls, tag)) {
     info.ctl = {
@@ -4590,8 +5380,10 @@ function $mAdopt(id, node, tag) {
 }
 
 // Queues one record. `before` is the text an input or change record's
-// edit was made to, kept for replay and never handed out.
-function $mEnqueue(type, info, value, checked, key, mods, seq, before) {
+// edit was made to, kept for replay and never handed out. `sel`, on an input
+// record of a text field with a selection API, is the caret runtime's
+// (`$cRun.sel`).
+function $mEnqueue(type, info, value, checked, key, mods, seq, before, sel) {
   // U4: at most 1,024 wait,
   // but a text field's edits, which a reset replays in order; at 16,384
   // the app is broken, not slow.
@@ -4622,6 +5414,7 @@ function $mEnqueue(type, info, value, checked, key, mods, seq, before) {
     seq,
     render: $mRenders,
     before,
+    sel: sel || null,
     info,
     at: $pageNowMs(),
   });
@@ -4635,8 +5428,23 @@ function $mEnqueue(type, info, value, checked, key, mods, seq, before) {
   }
 }
 
+// An ask the app took on an earlier call and left the hint shut is over: the
+// view's open after it is the view's own, not the user's. Hints that are
+// gone, or whose ask is over, leave the list.
+function $mAskSweep() {
+  if ($mAsked.length === 0) return;
+  const keep = [];
+  for (let i = 0; i < $mAsked.length; i++) {
+    const h = $mAsked[i];
+    if (h.dead || h.hintAsked !== true) continue;
+    if (h.hintAskAt < $mHead && h.hintCtl === "shut") h.hintAsked = false;
+    else keep.push(h);
+  }
+  $mAsked = keep;
+}
 // The next record of what the user did, or `null`. Taking an input
-// record tells the membrane the app now knows the text it carries. A
+// record, or a blur, tells the membrane the app now knows the text it
+// carries. A
 // record from a node removed since goes with its node: its id may be
 // another node's now, whose message it must not deliver.
 function $domTake() {
@@ -4652,7 +5460,7 @@ function $domTake() {
   if (info.ctl !== null && (e.type === "input" || e.type === "change")) {
     if ($mIsBox(info)) info.ctl.knownChecked = e.checked ? "true" : "false";
     else info.ctl.known = e.value;
-  }
+  } else if (info.ctl !== null && e.type === "blur" && !$mIsBox(info)) info.ctl.known = e.value;
   return $mFreeze({
     __proto__: null,
     type: e.type,
@@ -4666,6 +5474,7 @@ function $domTake() {
     meta: e.meta,
     seq: e.seq,
     render: e.render,
+    sel: e.sel && $mFreeze(e.sel),
   });
 }
 
@@ -4679,12 +5488,12 @@ function $mIsBox(info) {
 }
 // The input types whose value mount carries from the server's first paint
 // into the app (j1 item 2): the text fields, and the typed fields a user
-// fills the same way (a date, a time, a month, a week, a number).
+// fills the same way (a date, a time, a month, a number).
 // Not a range or a color, which show a value with no value attribute (50,
 // black), so one the user never touched would read as typed into. Never
 // `password`, `hidden`, `file` or a box: a password never moves into the
 // app's loop, as a credential autocomplete never does (`$mMount`).
-const $mCarried = $mNames("text search email url tel date month week time datetime-local number");
+const $mCarried = $mNames("text search email url tel date month time datetime-local number");
 function $mCarriesType(t) {
   return typeof t === "string" && $mHas($mCarried, t);
 }
@@ -4762,9 +5571,11 @@ function $mMapAt(at, b, c, p, s) {
 }
 
 // The edit that turned `b` into `a`, made to `cur` instead: the new text,
-// with the caret after the edit in `$mAt`.
+// with the caret after the edit in `$mAt`. `sel`, a record's selection in
+// `a` (`$cRun.sel`'s), moves with it into the new text (`$cRun.move`;
+// the caret design's Q2 item 2).
 let $mAt = 0;
-function $mRebase(b, a, cur) {
+function $mRebase(b, a, cur, sel) {
   $mCommon(b, a);
   const p = $mP;
   const s = $mS;
@@ -4774,9 +5585,9 @@ function $mRebase(b, a, cur) {
   if (to < from) to = from;
   const typed = $mCut(a, p, a.length - s);
   $mAt = from + typed.length;
+  if (sel) $cRun.move(sel, p, a.length - s, from);
   return $mCut(cur, 0, from) + typed + $mCut(cur, to);
 }
-
 // Match the single-email (and url) value setter before tracking a model baseline:
 // remove CR/LF, then trim ASCII whitespace. This is not email validation.
 // The membrane does not allow the multiple attribute.
@@ -4808,7 +5619,19 @@ function $mSetValue(info, v) {
   const email = t === "email" || t === "url";
   if (email) v = $mEmailValue(v);
   const c = info.ctl;
-  if (v === c.known) return;
+  if (v === c.known) {
+    // A value the page set with no event (a script's `.value =`, a form
+    // reset) is not the model's: the render writes the model's again, once:
+    // a value the field cleans (a colour in capitals) is then what `seen`
+    // holds. What typing or a composition left stands: `seen` is the last
+    // event's.
+    if (!c.composing && c.held === null && $mValueOf(info) !== c.seen) {
+      c.base = v;
+      $mWrite(info, v);
+      c.seen = $mValueOf(info);
+    }
+    return;
+  }
   const dom = $mValueOf(info);
   const old = c.held !== null ? c.held : dom;
   let cur = v;
@@ -4823,7 +5646,7 @@ function $mSetValue(info, v) {
     }
     const b = e.before;
     e.before = cur;
-    cur = $mRebase(b, e.value, cur);
+    cur = $mRebase(b, e.value, cur, e.sel);
     if (email) cur = $mEmailValue(cur);
     e.value = cur;
     caret = $mAt;
@@ -4891,6 +5714,20 @@ function $mSetChecked(info, v) {
   if ($mCheckedOf(info) !== want) $apply($mInSetChecked, info.node, [want]);
 }
 
+// The `indeterminate` patch: a checkbox's dash, a property with no
+// attribute. A click clears it, so it is compared with the element's own,
+// never with what was last sent: a model that still says true after a click
+// the app took sets it again. A click whose record still waits is the app's
+// to answer first, as with `checked`.
+function $mSetIndeterminate(info, v) {
+  for (let k = $mHead; k < $mTail; k++) {
+    const e = $mGet($mQueue, k);
+    if (e !== undefined && e.info === info && (e.type === "change" || e.type === "input")) return;
+  }
+  const want = v === "true";
+  if ($apply($mInIndet, info.node, []) !== want) $apply($mInSetIndet, info.node, [want]);
+}
+
 // Layers (j1 item 6; U5). A layer is a
 // dialog (opened as a modal), a popover or a sheet. One the view opens
 // (a `ui.open`, so it gets layer ops) is owned: while closed it is held
@@ -4914,13 +5751,22 @@ function $mLayerOf(kind) {
     // In the flow, never the top layer.
     flow: false,
     // A manual popover (`ui.popover(manual: true)`): in the top layer, but
-    // only the view opens and closes it, or a layer or `details` element that holds it closing.
-    // Focus does not move into it, and goes back to its opener only when it
-    // closes with focus inside it. No Escape, press outside or focus leaving
-    // closes it by itself.
+    // only the view opens and closes it, or a layer or `details` element
+    // that holds it closing. Focus does not move into it, and goes back to
+    // its opener only when it closes with focus inside it. No Escape, press
+    // outside or focus leaving closes it by itself.
     manual: false,
     // A sheet's frame children it made inert, each with its own state.
     lent: null,
+    // A page sheet (`ui.sheet(page: true)`): its frame is
+    // the whole page. While open it is `aria-modal`, a manual popover in the
+    // top layer, the scroll is locked and the elements beside its path up
+    // to `body`'s children are lent `inert`.
+    page: false,
+    // `lock`, a contained sheet's `ui.sheet(lock_scroll: true)`, which
+    // holds the modal scroll lock (`$mLock`) while it is open and nothing
+    // else of a modal, is set by the page sheet runtime (`$qRun.sheet`);
+    // unset is false.
   };
 }
 const $mStack = $mList();
@@ -4982,16 +5828,16 @@ function $mFocusOn(node, still) {
 }
 // Focus back from the browser's focusing steps, closing no popover.
 let $mRefocusing = false;
-function $mRefocus(node) {
+function $mRefocus(node, still) {
   $mRefocusing = true;
   try {
-    $mFocusOn(node);
+    $mFocusOn(node, still);
   } finally {
     $mRefocusing = false;
   }
 }
 function $mInside(outer, node) {
-  return node !== null && $apply($mContains, outer, [node]);
+  return outer !== null && node !== null && $apply($mContains, outer, [node]);
 }
 function $mBodyEl() {
   return $apply($mBody, $domDocument, []);
@@ -5028,19 +5874,29 @@ function $mTop() {
   }
   return null;
 }
+// Whether `el` is unavailable for user activation (inert, hidden, or disabled,
+// including under an inert or hidden ancestor or a disabled fieldset).
+function $mOff(el) {
+  return $apply($mClosest, el, ["[inert], [hidden]"]) !== null || $apply($mMatches, el, [":disabled"]);
+}
 // Whether a press in the root's view may close a layer: `el` is a tabbable
 // element of `node` that the page draws.
 function $mDrawn(el) {
-  if ($apply($mClosest, el, ["[inert], [hidden]"]) !== null) return false;
-  // A disabled control, by its own attribute or a disabled fieldset's.
-  if ($apply($mMatches, el, [":disabled"])) return false;
-  return $mVisible(el);
+  return !$mOff(el) && $mVisible(el);
 }
 // Whether the page draws `el`: no `display: none` and no `visibility:
 // hidden` on it or around it. Opacity is the page's look: an entry
-// animation starts at 0.
+// animation starts at 0. Without `checkVisibility` (Safari before 17.4), the
+// same from what it reads: no box means `display: none` on it or around it
+// (or `display: contents`, which `checkVisibility` counts as not drawn too),
+// and `visibility` is inherited, so its own computed value covers its
+// ancestors' `hidden` and `collapse`.
 function $mVisible(el) {
-  return $mCheckVis === null || $apply($mCheckVis, el, [{ __proto__: null, visibilityProperty: true }]) === true;
+  if ($mCheckVis !== null) return $apply($mCheckVis, el, [{ __proto__: null, visibilityProperty: true }]) === true;
+  return (
+    $apply($mBoxCount, $apply($mBoxes, el, []), []) > 0 &&
+    $apply($mGetProp, $apply($mComputed, $mGlobal, [el]), ["visibility"]) === "visible"
+  );
 }
 function $mTabbables(node) {
   const all = $apply($mQueryAll, node, [$mTabbable]);
@@ -5081,37 +5937,55 @@ function $mOpener(active) {
 }
 // Focus back to the opener, if focus was in the layer or nowhere when it
 // closed (`was`), or is there now, or is where the browser gives it back
-// to, the element that had it when the layer opened.
+// to, the element that had it when the layer opened. An opener the page
+// no longer draws or that cannot take focus (a menu button a breakpoint
+// hid while a sheet was open; one removed, or now disabled or inert)
+// gives way, without scrolling, to the layer's `ui.returnFocusTo` element
+// if that is in the page, drawn and takes focus, else to the nearest
+// drawn ancestor of the opener that takes focus; else focus stays where
+// the browser put it. The membrane never moves it to the body.
 function $mGiveBack(info, was) {
   const L = info.layer;
   const back = L.back;
   const prior = L.prior;
-  L.back = null;
-  L.prior = null;
-  if (back === null || !$apply($mConnected, back, [])) return;
-  const active = $mActiveEl();
+  L.back = L.prior = null;
+  if (back === null) return;
+  const a = $mActiveEl();
   // A manual popover, which took no focus, gives it back only from inside it.
-  const ok = L.manual
-    ? was || $mInside(info.node, active)
-    : was || active === null || active === $mBodyEl() || $mInside(info.node, active) || active === prior;
-  if (ok) $mFocusOn(back);
+  if (!(was || $mInside(info.node, a) || (!L.manual && (a === null || a === $mBodyEl() || a === prior)))) return;
+  const live = $apply($mConnected, back, []);
+  if (live && $mTakesFocus(back, false)) return;
+  // `returnTo` is unset (undefined) on an element that never had one.
+  const to = info.returnTo ? $apply($domById, $domDocument, [$mPrefix + info.returnTo]) : null;
+  if (to !== null && $mInside($domRoot, to) && !$mInside(info.node, to) && $mTakesFocus(to, true)) return;
+  if (!live || !$mInside($domRoot, back)) return;
+  // An element that takes no focus keeps it where it is.
+  for (let el = $apply($mParent, back, []); el !== null; el = el === $domRoot ? null : $apply($mParent, el, [])) {
+    if ($mTakesFocus(el, true)) return;
+  }
+}
+// Focus on `el` if the page draws it and it is usable; whether it took it.
+function $mTakesFocus(el, still) {
+  if (!$mDrawn(el)) return false;
+  $mFocusOn(el, still);
+  return $mActiveEl() === el;
 }
 // Whether the Popover API shows popover `info`: not a flow one.
 function $mNative(info) {
   return $mPopoverApi && !info.layer.flow;
 }
 function $mPopoverOpen(info) {
-  if (!$mNative(info)) return $apply($domGetAttribute, info.node, ["hidden"]) === null;
   try {
     return $apply($mMatches, info.node, [":popover-open"]);
   } catch (e) {
     return false;
   }
 }
-// Whether the page shows `info`'s layer open. A sheet is the membrane's.
+// Whether the page shows `info`'s layer open. A sheet, a flow popover and a
+// popover without the Popover API are the membrane's.
 function $mShownOpen(info) {
   const L = info.layer;
-  if (L.kind === "sheet") return L.open;
+  if ($mOwnsHidden(info)) return L.open;
   return L.modal ? $apply($mDialogOpen, info.node, []) : $mPopoverOpen(info);
 }
 // Whether the membrane shows and hides `info` with `hidden`: a sheet, a
@@ -5132,7 +6006,7 @@ function $mHold(info) {
   L.held = true;
 }
 function $mUnhold(info) {
-  if ($mOwnsHidden(info)) $apply($mRemoveAttr, info.node, ["hidden"]);
+  if ($mOwnsHidden(info) && !info.hidden) $apply($mRemoveAttr, info.node, ["hidden"]);
   $mFree(info);
 }
 // Takes the style hold off: the layer shows as the page's style says.
@@ -5216,27 +6090,28 @@ function $mReturnLent(info) {
 // always measured, in its containing block. One whose anchor is not in the
 // view closes: during a list the list's result names the close, and after
 // a resize or a scroll its records go.
-// The element `info`'s `ui.anchor` or `ui.popupOf` names in the view, or null.
-function $mAnchorEl(info) {
-  if (info.anchor === "") return null;
-  const a = $apply($domById, $domDocument, [$mPrefix + info.anchor]);
+// The element in the view that `id` (or `info.anchor`) names, or null.
+function $mAnchorEl(info, id = info.anchor) {
+  if (id === "") return null;
+  const a = $apply($domById, $domDocument, [$mPrefix + id]);
   return a !== null && a !== info.node && $mInside($domRoot, a) ? a : null;
 }
 function $mPlace(info) {
   if (info.anchor === "" || !info.layer.open) return;
-  const a = $mAnchorEl(info);
-  if (a === null && info.hint) {
-    $mHintHide();
-    $mHintLost(info);
+  const f = $mAnchorEl(info);
+  if (f === null && info.hint) {
+    $hRun.hideNow();
+    $hRun.lost(info);
     return;
   }
+  const a = f === null ? null : info.at !== "" ? $mAnchorEl(info, info.at) : f;
   if (a === null) {
     // It points at nothing. During a list that is the view's doing, so the
     // list's result says so, and no record goes (one would make a model
     // that ignores closes render again and again).
     if ($mInPatch) {
       $mShut(info, false, false);
-      $mNoteProblem("a popover's anchor \"" + info.anchor + "\" is not in the view, so it closed");
+      $mNoteProblem("a popover's anchor \"" + (f === null ? info.anchor : info.at) + "\" is not in the view, so it closed");
     } else $mShut(info, false, true);
     return;
   }
@@ -5271,7 +6146,7 @@ function $mPlace(info) {
   // Radix's tooltip is: where a hint above its trigger had no room,
   // Chrome 155 slid it down over the trigger rather than taking the
   // `flip-block` fallback.
-  const css = $mAnchorCss && !flow && !info.hint && !info.top && !info.center;
+  const css = $mAnchorCss && !flow && !info.at && !info.bound && !info.hint && !info.top && !info.center && info.side !== "left" && info.side !== "right";
   // The gap above and below on the CSS path, so it holds when it flips.
   $apply($mSetProp, st, ["margin", css ? $String(info.gap) + "px 0px" : "0px", "important"]);
   if (css) {
@@ -5337,6 +6212,23 @@ function $mPlace(info) {
     if (rb < foot) foot = rb;
     if (rt > head) head = rt;
   }
+  // A boundary narrows the window to its box (`boundary:`): a flip and a
+  // slide stay inside it.
+  const vw = $apply($mClientWidth, $apply($mDocEl, $domDocument, []), []);
+  let lo = 0;
+  let hi = vw;
+  const B = $mAnchorEl(info, info.bound);
+  if (B !== null) {
+    const br = $apply($mRect, B, []);
+    const bb = $apply($mRectBottom, br, []);
+    const bt = $apply($mRectTop, br, []);
+    const bl = $apply($mRectLeft, br, []);
+    const brr = $apply($mRectRight, br, []);
+    if (bb < foot) foot = bb;
+    if (bt > head) head = bt;
+    if (bl > lo) lo = bl;
+    if (brr < hi) hi = brr;
+  }
   const r = $apply($mRect, a, []);
   const ra = $apply($mRectTop, r, []);
   const rz = $apply($mRectBottom, r, []);
@@ -5369,27 +6261,65 @@ function $mPlace(info) {
     // it from where it is measured.
     $apply($mRemoveProp, st, ["position-anchor"]);
     $apply($mRemoveProp, st, ["position-try-fallbacks"]);
+    // A popover to the left or right of its anchor (`side: .left` or
+    // `.right`, top layer only): the opposite side where its own has no room
+    // for its box and the gap on both sides and the opposite has, or has
+    // more; along the anchor it lines up by its alignment (its tops, its
+    // bottoms or its middles), and slides to stay in the window, never past
+    // the anchor's far edge, as the vertical ones do.
+    if (info.side === "left" || info.side === "right") {
+      const w = pr - pl;
+      const roomLeft = rl - g - w - g - lo;
+      const roomRight = hi - (rr + g + w + g);
+      const ownRoom = info.side === "left" ? roomLeft : roomRight;
+      const otherRoom = info.side === "left" ? roomRight : roomLeft;
+      const turns = ownRoom < 0 && otherRoom > ownRoom;
+      const toLeft = (info.side === "left") !== turns;
+      let y = info.center ? (ra + rz - h) / 2 : info.end ? rz - h : ra;
+      if (y > foot - $mPlacePad - h) y = foot - $mPlacePad - h;
+      if (y < head + $mPlacePad) y = head + $mPlacePad;
+      if (y < ra - h) y = ra - h;
+      if (y > rz) y = rz;
+      put("top", y, "bottom");
+      put("left", toLeft ? rl - g - w : rr + g, "right");
+      $mHintSide(info, toLeft ? "left" : "right");
+      return;
+    }
+    $mHintSide(info, up ? "top" : "bottom");
     put("top", up ? ra - g - h : rz + g, "bottom");
     // It slides along the anchor to stay in the window, by the padding
     // (Radix's `shift`), but never past the anchor's far edge, so that it
     // stays beside an anchor partly out of the window (Radix's `sticky`
     // "partial"). The window's width leaves out a classic scrollbar.
     const w = pr - pl;
-    const vw = $apply($mClientWidth, $apply($mDocEl, $domDocument, []), []);
     let left = info.center ? (rl + rr - w) / 2 : right ? rr - w : rl;
-    if (left > vw - $mPlacePad - w) left = vw - $mPlacePad - w;
-    if (left < $mPlacePad) left = $mPlacePad;
+    if (left > hi - $mPlacePad - w) left = hi - $mPlacePad - w;
+    if (left < lo + $mPlacePad) left = lo + $mPlacePad;
     if (left < rl - w) left = rl - w;
     if (left > rr) left = rr;
     put("left", left, "right");
   } else {
     // It hangs by the edges it is aligned on, the others `auto`, so that a
     // width or a height it takes where it lands keeps them.
+    $mHintSide(info, up ? "top" : "bottom");
     if (up) put("bottom", pt + h + px("bottom") - ra + g, "top");
     else put("top", rz + g - pt + px("top"), "bottom");
     if (info.center) put("left", (rl + rr - (pr - pl)) / 2 - pl + px("left"), "right");
     else if (right) put("right", pr + px("right") - rr, "left");
     else put("left", rl - pl + px("left"), "right");
+  }
+}
+// The side a hint was placed on, after any flip, as its `data-side`, for
+// an arrow to follow.
+function $mHintSide(info, side) {
+  if (info.hint || info.bound || info.at) $apply($domSetAttribute, info.node, ["data-side", side]);
+  // `ui.onPlaced`: as it opens and each time its side changes.
+  if (info.placedAs !== side) {
+    info.placedAs = side;
+    if ($mListens(info, "placed")) {
+      if ($mWaitOpen === null) $mEnqueue("placed", info, side, false, "", null, 0, "");
+      else $mWaitOpen.push([info, side]);
+    }
   }
 }
 // The room a top-layer popover keeps from the window's edges as it slides:
@@ -5407,402 +6337,70 @@ function $mPlaceAll() {
     $domConsoleLine("lsc: the membrane could not place a popover: " + $errorText(e));
   }
 }
-// Hints: a popover with `ui.hintFor`, a
-// tooltip, which the membrane shows and hides itself, never the model. It
-// is a manual popover in the top layer, placed by its trigger as a
-// popup is, and never on the stack of layers: it opens and closes no
-// layer, and the layer it sits in decides what is inert. Its listeners
-// go on only once a hint is in the view, so a page with none runs none of
-// this. The delays are the same for every hint, so every tooltip on our
-// pages behaves alike:
-// - A mouse or pen pointer must rest on the trigger this long before its
-//   hint shows, so that a pointer crossing a toolbar shows none; Radix's
-//   default is 700 ms and the platforms' about 500.
-const $mHintShowMs = 500;
-// - Once one hint has shown, the next shows at once if it closed less
-//   than this ago, so that moving along a toolbar reads each button's
-//   (the "skip delay" Radix and macOS use).
-const $mHintSkipMs = 300;
-// - The pointer has this long to cross the gap from the trigger to the
-//   hint, which stays while the pointer is over it (WCAG 2.2 SC 1.4.13,
-//   "hoverable").
-const $mHintGraceMs = 100;
-// The hints in the view, by node id; the one shown, and the one whose
-// show delay runs; that delay or the grace, counted in frames; whether the
-// pointer is over the shown one's trigger or the hint, and whether
-// keyboard focus is on its trigger; the trigger a press or Escape
-// dismissed, which shows no hint until the pointer or focus leaves it;
-// and when a hint last closed.
-const $mHints = $mMap();
-let $mHintListening = false;
+// Hints (jsgen-runtime-hint.js, carried only by a page that calls `ui.hintFor`): the one shown, and whether the
+// membrane moved focus; the rest of their state and code is in that file.
 let $mHint = null;
-let $mHintNext = null;
-let $mHintTimer = null;
-let $mHintHover = false;
-let $mHintFocus = false;
-let $mHintAway = null;
-let $mHintClosedAt = -1000000;
 // Whether focus moving now is the membrane's (giving it back to a menu's
 // button, or into a layer), which shows no hint.
 let $mHintQuiet = false;
-
-// `info` is a hint now: in the table, owned, and listened for.
-function $mHintAdd(info) {
-  info.hint = true;
-  $mPut($mHints, info.id, info);
-  $mHintOwn(info);
-  if ($mHintListening) return;
-  $mHintListening = true;
-  $islandListen($domDocument, "pointerover", $mHintOnOver, true);
-  $islandListen($domDocument, "pointerout", $mHintOnOut, true);
-  $islandListen($domDocument, "pointerdown", $mHintOnDown, true);
-  $islandListen($domDocument, "focusin", $mHintOnFocus, true);
-  $islandListen($domDocument, "focusout", $mHintOnBlur, true);
-  // Before the layers' Escape ($mOnEscape) and the root's keys.
-  $islandListen($domDocument, "keydown", $mHintOnKey, true);
-}
-// `info` is no hint now: hidden, and out of the table.
-function $mHintDrop(info) {
-  if (info === $mHint || info === $mHintNext) $mHintHide();
-  info.hint = false;
-  if ($mGet($mHints, info.id) === info) $mDrop($mHints, info.id);
-}
-// A hint's popover is the membrane's from the start: no layer op ever
-// comes for it, and it is held closed against any page style until it
-// shows.
-function $mHintOwn(info) {
-  const L = info.layer;
-  if (!info.hint || L === null || L.kind !== "popover") return;
-  L.owned = true;
-  if (!L.open) $mHold(info);
-}
-// The hint whose trigger is `node` or holds it, or null.
-function $mHintAt(node) {
-  if (!$mInside($domRoot, node)) return null;
-  for (let n = node; n !== null && n !== $domRoot; n = $apply($mParent, n, [])) {
-    if ($mInfo(n) === null || $apply($mNodeType, n, []) !== 1) continue;
-    const id = $apply($domGetAttribute, n, ["id"]);
-    if (typeof id !== "string" || !$mStarts(id, $mPrefix)) continue;
-    const want = $mCut(id, $mPrefix.length);
-    let found = null;
-    $apply($mapForEachFn, $mHints, [
-      (h) => {
-        if (found === null && !h.dead && h.anchor === want) found = h;
-      },
-    ]);
-    if (found !== null) return found;
-  }
-  return null;
-}
-// Whether hint `h` cannot show now by trigger `a`: its trigger is not in
-// the view, is disabled or inert, or the page does not draw it; the hint
-// is not in the view; the layer that holds them is closed; or an open
-// modal they are outside makes them inert.
-function $mHintBlocked(h, a) {
-  if (h.dead || !h.hint || h.layer === null || h.layer.kind !== "popover") return true;
-  if (a === null || !$mInside($domRoot, a) || !$mInside($domRoot, h.node)) return true;
-  if ($apply($mMatches, a, [":disabled"]) || $apply($mClosest, a, ["[inert]"]) !== null) return true;
-  if (!$mVisible(a)) return true;
-  const around = $mUp($apply($mParent, h.node, []), (i) => i.layer !== null);
-  if (around !== null && !around.layer.open) return true;
-  for (let i = $mStack.n - 1; i >= 0; i--) {
-    const x = $mStackAt(i);
-    if (x !== undefined && x.layer.modal && x.layer.open) return !$mInside(x.node, a);
-  }
-  return false;
-}
-// Whether focus is on trigger `a`, or in it, and the browser shows it
-// (`:focus-visible`): a keyboard's, not a tap's or a click's.
-function $mHintFocused(a) {
-  const at = $mActiveEl();
-  if (at === null || !$mInside(a, at)) return false;
-  try {
-    return $apply($mMatches, at, [":focus-visible"]) === true;
-  } catch (e) {
-    // An engine without `:focus-visible` shows no hint on focus.
-    return false;
-  }
-}
-function $mHintStop() {
-  if ($mHintTimer === null) return;
-  const t = $mHintTimer;
-  $mHintTimer = null;
-  if ($mUnframe !== null) $apply($mUnframe, $mGlobal, [t.frame]);
-}
-// Runs `f` at the first frame `ms` from now, in place of any delay that
-// runs. A page in the background draws no frames, and no pointer rests
-// on it either; its delay ends when it is shown again.
-function $mHintLater(ms, f) {
-  $mHintStop();
-  if ($mFrame === null) return;
-  const t = { __proto__: null, due: $pageNowMs() + ms, frame: 0 };
-  const tick = () => {
-    if ($mHintTimer !== t) return;
-    if ($pageNowMs() < t.due) {
-      t.frame = $apply($mFrame, $mGlobal, [tick]);
-      return;
-    }
-    $mHintTimer = null;
-    try {
-      f();
-    } catch (e) {
-      $domConsoleLine("lsc: the membrane dropped a hint's delay: " + $errorText(e));
-    }
-  };
-  $mHintTimer = t;
-  t.frame = $apply($mFrame, $mGlobal, [tick]);
-}
-// The console line for a hint whose trigger is not in the view.
-function $mHintLost(h) {
-  $domConsoleLine("lsc: a hint's trigger \"" + h.anchor + "\" is not in the view, so the hint does not show");
-}
-// Shows hint `h` now, in place of the one shown.
-function $mHintShow(h) {
-  $mHintStop();
-  $mHintNext = null;
-  if ($mHint === h) return;
-  if ($mHint !== null) $mHintHide();
-  const a = $mAnchorEl(h);
-  if (a === null) {
-    $mHintLost(h);
-    return;
-  }
-  if ($mHintBlocked(h, a)) return;
-  const L = h.layer;
-  L.open = true;
-  $mUnhold(h);
-  if ($mNative(h)) {
-    try {
-      $apply($mShowPopover, h.node, [{ __proto__: null, source: a }]);
-    } catch (e) {
-      L.open = false;
-      $mHold(h);
-      $domConsoleLine("lsc: a hint could not show: " + $errorText(e));
-      return;
-    }
-  }
-  $mHint = h;
-  $mHintHover = false;
-  $mHintFocus = $mHintFocused(a);
-  $mPlace(h);
-}
-// Hides the shown hint, and stops the one whose delay runs.
-function $mHintHide() {
-  $mHintStop();
-  $mHintNext = null;
-  const h = $mHint;
-  if (h === null) return;
-  $mHint = null;
-  $mHintHover = false;
-  $mHintFocus = false;
-  $mHintClosedAt = $pageNowMs();
-  const L = h.layer;
-  if (L === null) return;
-  L.open = false;
-  try {
-    if ($mNative(h) && $mPopoverOpen(h)) $apply($mHidePopover, h.node, []);
-  } catch (e) {
-    // Out of the page, it shows nothing either way.
-  }
-  $mHold(h);
-}
-// After each list and each layer that opens or closes: the shown hint
-// hides at once when it cannot show now.
-function $mHintCheck() {
-  const h = $mHint;
-  if (h === null) return;
-  if (h.layer === null || !h.layer.open || $mHintBlocked(h, $mAnchorEl(h))) $mHintHide();
-}
-// Hides the hint after the grace, unless the pointer or focus is back.
-function $mHintLeave() {
-  $mHintLater($mHintGraceMs, () => {
-    if (!$mHintHover && !$mHintFocus) $mHintHide();
-  });
-}
-// A mouse or pen pointer came onto an element: its trigger's hint shows
-// after the delay (at once within the skip delay), and the shown one
-// stays while the pointer is on its trigger or on it. A touch shows none.
-function $mHintOnOver(e) {
-  try {
-    const target = $apply($mTarget, e, []);
-    // A pointer on anything outside a dismissed trigger has left it, even
-    // where the trigger went from under it (a menu that closed).
-    if ($mHintAway !== null && !$mInside($mHintAway, target)) $mHintAway = null;
-    const kind = $mPointerType === undefined ? "" : $apply($mPointerType, e, []);
-    if (kind !== "mouse" && kind !== "pen") return;
-    if ($mHint !== null && $mInside($mHint.node, target)) {
-      $mHintHover = true;
-      $mHintStop();
-      return;
-    }
-    const h = $mHintAt(target);
-    if (h === null) return;
-    if (h === $mHint) {
-      $mHintHover = true;
-      $mHintStop();
-      return;
-    }
-    const a = $mAnchorEl(h);
-    if (a === null || a === $mHintAway || h === $mHintNext) return;
-    const show = () => {
-      $mHintShow(h);
-      if ($mHint === h) $mHintHover = true;
-    };
-    if ($mHint !== null || $pageNowMs() - $mHintClosedAt < $mHintSkipMs) {
-      show();
-      return;
-    }
-    $mHintNext = h;
-    $mHintLater($mHintShowMs, () => {
-      if ($mHintNext === h) show();
-    });
-  } catch (err) {
-    $domConsoleLine("lsc: the membrane dropped a pointerover event: " + $errorText(err));
-  }
-}
-// A pointer left an element: once it has left both the trigger and the
-// hint, the delay stops, or the hint hides after the grace.
-function $mHintOnOut(e) {
-  try {
-    const target = $apply($mTarget, e, []);
-    const to = $mMouseRelated === undefined ? null : $apply($mMouseRelated, e, []);
-    const away = $mHintAway;
-    if (away !== null && $mInside(away, target) && !$mInside(away, to)) $mHintAway = null;
-    const h = $mHint !== null ? $mHint : $mHintNext;
-    if (h === null) return;
-    const a = $mAnchorEl(h);
-    const within = (n) => n !== null && ((a !== null && $mInside(a, n)) || $mInside(h.node, n));
-    if (!within(target) || within(to)) return;
-    $mHintHover = false;
-    if (h === $mHintNext) {
-      $mHintStop();
-      $mHintNext = null;
-      return;
-    }
-    if (!$mHintFocus) $mHintLeave();
-  } catch (err) {
-    $domConsoleLine("lsc: the membrane dropped a pointerout event: " + $errorText(err));
-  }
-}
-// A press on a trigger, by any pointer, hides its hint at once, and it
-// shows none until the pointer or focus leaves the trigger and comes
-// back: a click that opens a menu or a dialog leaves no hint over it.
-function $mHintOnDown(e) {
-  try {
-    const target = $apply($mTarget, e, []);
-    if ($mHint !== null && $mInside($mHint.node, target)) return;
-    const h = $mHintAt(target);
-    if (h === null) return;
-    $mHintAway = $mAnchorEl(h);
-    if (h === $mHint || h === $mHintNext) $mHintHide();
-  } catch (err) {
-    $domConsoleLine("lsc: the membrane dropped a pointerdown event: " + $errorText(err));
-  }
-}
-// Keyboard focus the user moved to a trigger (`:focus-visible`, so not a
-// tap's) shows its hint at once; focus the membrane moved shows none.
-function $mHintOnFocus(e) {
-  try {
-    if ($mHintQuiet || $mApplying) return;
-    const h = $mHintAt($apply($mTarget, e, []));
-    if (h === null) return;
-    const a = $mAnchorEl(h);
-    if (a === null || a === $mHintAway || !$mHintFocused(a)) return;
-    $mHintShow(h);
-    if ($mHint === h) $mHintFocus = true;
-  } catch (err) {
-    $domConsoleLine("lsc: the membrane dropped a focusin event: " + $errorText(err));
-  }
-}
-// Focus left a trigger: the hint hides after the grace unless the pointer
-// is on the trigger or the hint. Focus the user moves off a dismissed
-// trigger lets it show its hint again.
-function $mHintOnBlur(e) {
-  try {
-    const target = $apply($mTarget, e, []);
-    const to = $apply($mRelated, e, []);
-    const away = $mHintAway;
-    const mine = $mHintQuiet || $mApplying;
-    if (!mine && away !== null && $mInside(away, target) && !$mInside(away, to)) $mHintAway = null;
-    const h = $mHint;
-    if (h === null) return;
-    const a = $mAnchorEl(h);
-    if (a === null || !$mInside(a, target) || $mInside(a, to) || $mInside(h.node, to)) return;
-    $mHintFocus = false;
-    if (!$mHintHover) $mHintLeave();
-  } catch (err) {
-    $domConsoleLine("lsc: the membrane dropped a focusout event: " + $errorText(err));
-  }
-}
-// Escape while a hint shows closes only the hint, and goes no further: a
-// menu or a dialog under it stays open and focus stays put. Enter or
-// Space on a trigger is a press.
-function $mHintOnKey(e) {
-  try {
-    const key = $apply($mKey, e, []);
-    if (key === "Escape") {
-      if ($mHint === null) {
-        $mHintHide();
-        return;
-      }
-      if ($apply($mPrevented, e, []) || $apply($mComposing, e, []) || $apply($mKeyCode, e, []) === 229) return;
-      const mods = $mKeyMods(e);
-      if (mods.shift || mods.alt || mods.ctrl || mods.meta) return;
-      $mHintAway = $mAnchorEl($mHint);
-      $mHintHide();
-      $apply($mPrevent, e, []);
-      if ($mStopProp !== null) $apply($mStopProp, e, []);
-      return;
-    }
-    if (key !== "Enter" && key !== " ") return;
-    const h = $mHintAt($apply($mTarget, e, []));
-    if (h === null) return;
-    $mHintAway = $mAnchorEl(h);
-    if (h === $mHint || h === $mHintNext) $mHintHide();
-  } catch (err) {
-    $domConsoleLine("lsc: the membrane dropped a hint's key: " + $errorText(err));
-  }
-}
+// The hint runtime's entries, which it sets once it loads; null on a page whose code
+// makes no `ui.hintFor`, which then refuses a hintfor attribute.
+let $hRun = null;
+// The page sheet runtime (jsgen-runtime-pagesheet.js), which
+// a page carries only when it calls `ui.sheet`: its open, close, lends,
+// `CloseWatcher`, press outside and focus. A layer is a page sheet only with it.
+let $qRun = null;
+let $pRun = null;
+// The exit runtime (jsgen-runtime-exit.js), which a page carries only when
+// it calls `ui.exitMotion` or `ui.onExited`: it sets this to its start of an
+// exit and wraps the hold, the unhold, `$mShownOpen` and `$mEventProblem`.
+let $xRun = null;
+const $pMissing = "an accepting paste needs lsc's paste runtime (ui.onPasteOnly)";
+const $hMissing = "a hint needs lsc's hint runtime, which a page carries only when its code calls ui.hintFor";
 // What a layer does once open, whoever opened it. `free`: whether focus
 // may move into it.
 function $mOpened(info, active, free) {
   const L = info.layer;
+  const n = info.node;
   L.open = true;
   L.seq = $islandsNext();
   L.prior = active;
-  // A popup gives focus back to its field.
-  L.back = info.popup ? $mAnchorEl(info) : $mOpener(active);
+  // A popup gives focus back to the active drawn element inside its owner,
+  // else its owner itself.
+  const a = $mFieldOf(info);
+  L.back = a !== null ? ($mInside(a, active) && !$mInside(n, active) && $mDrawn(active) ? active : a) : info.popup ? null : $mOpener(active);
   $mPull(info);
   $mAdd($mStack, info);
   $islandsSync();
-  if (L.modal && !L.locked) {
+  if ((L.modal || L.page || L.lock) && !L.locked) {
     L.locked = true;
     $mLock();
   }
-  if (L.kind === "sheet") $mLend(info);
+  if (L.page) $qRun.open(info);
+  else if (L.kind === "sheet") $mLend(info);
   // A modal or a sheet makes a shown hint's trigger inert.
-  $mHintCheck();
+  if ($hRun !== null) $hRun.check();
   $mPlace(info);
   if (!L.open || L.manual) return;
   // So that focus can enter a popover or a sheet, one the browser opened
   // (a `popovertarget` button) too.
-  const n = info.node;
   if (!L.modal && !$apply($mHasAttr, n, ["tabindex"])) $apply($domSetAttribute, n, ["tabindex", "-1"]);
   if (!info.popup) {
-    // A placed one is in view: focus going in does not scroll.
-    if (free) $mFirstFocus(n, L.placed);
+    // Focus going in does not scroll: a placed one is in view, and a sheet
+    // slides in from an edge, where it may be out of view as it opens.
+    if (free) $mFirstFocus(n, L.placed || L.kind === "sheet");
     return;
   }
-  // A popup's field keeps focus, even from the browser's own focusing
+  // A popup's owner keeps focus, even from the browser's own focusing
   // steps for an `autofocus` element in it.
-  const field = $mAnchorEl(info);
-  if (field !== null && $mInside(n, $mActiveEl())) $mFocusOn(field);
+  if (L.back !== null && $mInside(n, $mActiveEl())) $mFocusOn(L.back);
 }
 // What a layer does once closed, whoever closed it. `was`: whether focus
 // was in it or nowhere just before.
 function $mClosed(info, was) {
   const L = info.layer;
   L.open = false;
+  info.placedAs = "";
   $mHold(info);
   $mPull(info);
   $islandsSync();
@@ -5810,12 +6408,13 @@ function $mClosed(info, was) {
     L.locked = false;
     $mUnlock();
   }
-  if (L.kind === "sheet") $mReturnLent(info);
+  if (L.page) $qRun.close(info);
+  else if (L.kind === "sheet") $mReturnLent(info);
   // A `ui.anchor` or `ui.popupOf` that changed while it was open.
   $mPopoverKind(info);
   $mGiveBack(info, was);
   // A hint in it goes with it, in the same frame.
-  $mHintCheck();
+  if ($hRun !== null) $hRun.check();
 }
 // The records of a layer the page closed: a close, and a toggle.
 function $mReport(info) {
@@ -5854,6 +6453,25 @@ function $mSyncLayer(info) {
   $mClosed(info, false);
   $mReport(info);
 }
+// The invoker args for `showPopover`: its anchor, or the last drawn tabbable
+// descendant of the anchor outside the popover itself and outside any open
+// layer hosted inside the anchor. Passing a container holding focusable
+// children as `source` makes forward Tab out of the popover resume at the
+// container's first child (e.g. a search input inside its wrapper) instead of
+// advancing outside the container, and makes backward Shift+Tab skip those
+// children. Any inline descendant of the anchor still sits inside any outer
+// popover holding the anchor, so nested popover chains stay intact.
+function $mSource(info) {
+  const a = $mAnchorEl(info);
+  if (a === null) return [];
+  let s = a;
+  const all = $mTabbables(a);
+  for (let i = 0; i < all.n; i++) {
+    const el = $mGet(all.m, i);
+    if (!$mInside(info.node, el) && !$mInOpenLayer(a, el)) s = el;
+  }
+  return [{ __proto__: null, source: s }];
+}
 function $mOpen(info) {
   const L = info.layer;
   const n = info.node;
@@ -5872,15 +6490,14 @@ function $mOpen(info) {
   $mUnhold(info);
   try {
     if (L.modal) $apply($mShowModal, n, []);
-    else if (L.kind === "popover" && $mNative(info)) {
-      // Its anchor is its invoker, so a popover anchored in another is
-      // that one's child. A press on the anchor still light-
-      // dismisses it, at pointerup; that close's `toggle` comes after the
-      // press's `click`, which the model reads first, so a menu button's
-      // second click closes the menu once.
-      const a = $mAnchorEl(info);
-      $apply($mShowPopover, n, a === null ? [] : [{ __proto__: null, source: a }]);
-    }
+    else if (L.page) $qRun.up(info);
+    // Its anchor (or last drawn tabbable descendant outside the popover) is
+    // its invoker, so a popover anchored in another is that one's child and
+    // Tab leaves a container anchor cleanly. A press on the anchor still
+    // light-dismisses it, at pointerup; that close's `toggle` comes after
+    // the press's `click`, which the model reads first, so a menu button's
+    // second click closes the menu once.
+    else if (L.kind === "popover" && $mNative(info)) $apply($mShowPopover, n, $mSource(info));
   } catch (e) {
     // It did not open: no close of it is the user's.
     $mHold(info);
@@ -5888,25 +6505,35 @@ function $mOpen(info) {
   }
   // A popover's `autofocus` child takes focus as it shows: back.
   if (!free && $mActiveEl() !== active) $mRefocus(active);
+  $mWaitOpen = $mWait;
   $mOpened(info, active, free);
+  $mWaitOpen = null;
 }
 // Closes an open layer, and those it holds first; whether it was open.
 // `byPage`: the page asked (a key, a press, focus leaving), so each
 // layer that closes gives its records; else the view did, and none does.
-function $mShut(info, giveBack, byPage) {
+function $mShut(info, giveBack, byPage, drop) {
   // The browser gives focus back as a popover or a dialog closes: focus
   // the membrane moved, which shows no hint.
   const quiet = $mHintQuiet;
   $mHintQuiet = true;
   try {
-    return $mShutNow(info, giveBack, byPage);
+    return $mShutNow(info, giveBack, byPage, drop);
   } finally {
     $mHintQuiet = quiet;
   }
 }
-function $mShutNow(info, giveBack, byPage) {
+function $mShutNow(info, giveBack, byPage, drop) {
   const L = info.layer;
   const n = info.node;
+  // Clear `L.back` before `$mSyncLayer` too: if the browser already closed the
+  // popover (light dismiss before `toggle`), `$mSyncLayer` runs `$mClosed` ->
+  // `$mGiveBack` while focus is transiently on `document.body` during `focusout`.
+  // Clear `L.prior` on a popup's view close (`!byPage`) too: a popup never took
+  // focus on open, so focus still resting on an outside element (`L.prior`)
+  // must not be stolen back to the popup's owner when the view closes it.
+  if (!giveBack) L.back = null;
+  if (info.popup && !byPage) L.prior = null;
   $mSyncLayer(info);
   if (!L.open) return false;
   $mShutInside(n, info, byPage);
@@ -5914,10 +6541,15 @@ function $mShutNow(info, giveBack, byPage) {
   // A manual popover gives focus back only from inside it: it took none.
   const was = giveBack && (L.manual ? $mInside(n, active) : active === null || active === $mBodyEl() || $mInside(n, active));
   L.open = false;
-  if (L.modal) $apply($mCloseDialog, n, []);
-  else if (L.kind === "popover" && $mNative(info)) $apply($mHidePopover, n, []);
+  if (drop) {
+    L.owned = false;
+    $apply($mRemoveAttr, n, ["popover"]);
+  } else if (L.modal) $apply($mCloseDialog, n, []);
+  // One playing its exit (`$xRun`) leaves the top layer as that ends.
+  else if (L.kind === "popover" && $mNative(info) && !($xRun && $xRun(info))) $apply($mHidePopover, n, []);
   // Focus that left for elsewhere (a focusout) stays where it went.
   if (!giveBack) L.back = null;
+  if (info.popup && !byPage) L.prior = null;
   $mClosed(info, was);
   if (byPage) $mReport(info);
   return true;
@@ -5942,12 +6574,13 @@ function $mDropOpen(x) {
     if (y !== undefined && y !== x && y.layer.open && $mInside(x.node, y.node)) $mDropOpen(y);
   }
   const L = x.layer;
+  const n = x.node;
   if (!L.open) return;
   L.open = false;
   try {
     if (L.modal) {
-      if ($apply($mDialogOpen, x.node, [])) $apply($mCloseDialog, x.node, []);
-    } else if (L.kind === "popover" && $mNative(x) && $mPopoverOpen(x)) $apply($mHidePopover, x.node, []);
+      if ($apply($mDialogOpen, n, [])) $apply($mCloseDialog, n, []);
+    } else if (L.kind === "popover" && $mNative(x) && $mPopoverOpen(x)) $apply($mHidePopover, n, []);
   } catch (e) {
     // Out of the page, it shows nothing either way.
   }
@@ -5978,9 +6611,8 @@ function $mMove(into, node, at) {
         if (!$apply($mDialogOpen, n, [])) $apply($mShowModal, n, []);
       } else if (x.layer.kind === "popover" && $mNative(x)) {
         $mUnhold(x);
-        // With its anchor as its source again.
-        const a = $mAnchorEl(x);
-        if (!$mPopoverOpen(x)) $apply($mShowPopover, n, a === null ? [] : [{ __proto__: null, source: a }]);
+        // With its invoker source again.
+        if (!$mPopoverOpen(x)) $apply($mShowPopover, n, $mSource(x));
       }
     } catch (e) {
       // It cannot open where the move put it (out of the page), nor can
@@ -5993,15 +6625,18 @@ function $mMove(into, node, at) {
   }
   if (kept !== null && $mActiveEl() !== kept) $mRefocus(kept);
 }
-// After each list: a sheet's new frame children are lent too, anchored
+// After each list: a sheet's new frame children (a page sheet's, along
+// its path) are lent too, anchored
 // popovers follow their anchors, and an open modal the page does not
 // draw (an ancestor a page class hides) closes, with no record and the
 // list's result naming it, so that none blocks the page unseen.
 function $mSettle() {
+  if ($qRun !== null) $qRun.settle();
   for (let i = $mStack.n - 1; i >= 0; i--) {
     const x = $mStackAt(i);
     if (x === undefined || !x.layer.open) continue;
-    if (x.layer.kind === "sheet") $mLend(x);
+    if (x.layer.page) $qRun.lend(x);
+    else if (x.layer.kind === "sheet") $mLend(x);
     if (x.anchor !== "") $mPlace(x);
     if (x.layer.modal && x.layer.open && !$mVisible(x.node)) {
       $mShut(x, true, false);
@@ -6010,11 +6645,15 @@ function $mSettle() {
   }
   // A shown hint whose trigger the list took away, disabled or made
   // inert hides, and one that stays follows its trigger.
-  $mHintCheck();
+  if ($hRun !== null) {
+    $hRun.check();
+    $hRun.sync();
+  }
   if ($mHint !== null) $mPlace($mHint);
 }
 // What the list's result says of a layer the membrane closed while it
-// applied the list: the first such problem.
+// applied the list: the first such problem, unless a patch that throws
+// stops the list, whose stop takes its place (`$mPatchList`).
 let $mInPatch = false;
 let $mPatchProblem = "";
 function $mNoteProblem(p) {
@@ -6022,6 +6661,14 @@ function $mNoteProblem(p) {
 }
 
 // Images (j1 item 3).
+// The declared image paths the server's first paint gave an `src`
+// (`ui.html`, lib/ui/html.lsc), read as the root mounts: an image the app
+// shows at one takes the path itself, which the browser serves from the
+// image the paint loaded (its list of available images), with no second
+// load. Only images that loaded, or still load, as the root mounts count;
+// one that fails after (a CSP without 'self', a path that broke) loads
+// through `fetch` as any other, once (`error`, in `$mHandle`).
+const $mPainted = $mMap();
 const $mImageInit = { __proto__: null, method: "GET", mode: "same-origin", credentials: "same-origin", redirect: "error" };
 function $mDropBlob(info) {
   if (info.blob === null) return;
@@ -6128,10 +6775,14 @@ function $mSetAttr(info, name, value) {
   let v = value;
   if (name === "id") {
     v = $mPrefix + value;
-  } else if ($mHas($mIdRefs, name) || name === "name") {
-    // A control's name is prefixed as an id is, so that a radio joins no
-    // group of the page's.
+  } else if ($mHas($mIdRefs, name)) {
     v = $mRooted(value);
+  } else if (name === "name") {
+    // A form's name and a radio's group name stay rooted so a mounted radio
+    // joins no group of the page's; every other control keeps its literal
+    // name so native form POSTs send the same field names as SSR.
+    info.rn = value;
+    if (info.tag === "form" || $mInputType(info) === "radio") v = $mRooted(value);
   } else if (name === "href") {
     info.path = value;
     // U4: a `#id` link is written again after `dom.links.push`.
@@ -6159,13 +6810,28 @@ function $mSetAttr(info, name, value) {
       $apply($mRemoveAttr, n, ["referrerpolicy"]);
     }
   } else if (name === "src" && info.tag === "img") {
-    if (!$mStarts(value, "data:")) {
+    // `native` names the painted path the image shows as it is, and
+    // nothing once its `src` is anything else.
+    const path = !$mStarts(value, "data:");
+    info.native = null;
+    if (path && !$mHas($mPainted, value)) {
       $mLoadImage(info, value);
       return;
     }
     info.want = null;
     info.token = 0;
     $mDropBlob(info);
+    if (path) {
+      info.native = value;
+      v = $mAbsolute(value);
+    }
+  } else if (name === "type" && info.tag === "input") {
+    // A file input is no control the membrane reads: it has no value record,
+    // so its value (the browser's fakepath, which names a file) is never read.
+    if (value === "file") info.ctl = null;
+    // Root `name` before switching to `radio` so the input is never
+    // simultaneously `type="radio"` and unprefixed.
+    if (value === "radio" && info.rn !== undefined) $apply($domSetAttribute, n, ["name", $mRooted(info.rn)]);
   } else if (name === "popover" || name === "sheet") {
     // A sheet is the membrane's alone, and so is a popover in the flow or
     // without the Popover API: the page sees neither attribute. A kept
@@ -6173,46 +6839,77 @@ function $mSetAttr(info, name, value) {
     // layer of the old kind first: the diff sets the new attribute first.
     const flow = value === "flow";
     const manual = value === "manual";
+    const page = name === "sheet" && value === "page";
     const L = info.layer;
-    if (L !== null && (L.kind !== name || L.flow !== flow || L.manual !== manual)) {
-      $mDropLayer(info);
-      $apply($mRemoveAttr, n, ["popover"]);
-    }
+    if (L !== null && (L.kind !== name || L.flow !== flow || L.manual !== manual || L.page !== page)) $mDropLayer(info);
     if (info.layer === null) {
       info.layer = $mLayerOf(name);
       info.layer.flow = flow;
       info.layer.manual = manual;
+      info.layer.page = page;
     }
+    // A page sheet that hides with focus in it: focus moves after the list
+    // (`$qRun.settle`). A contained sheet's scroll lock
+    // (`ui.sheet(lock_scroll: true)`) comes and goes with its value, in
+    // place. Both are the page sheet runtime's (`$qRun.sheet`).
+    if (name === "sheet" && $qRun !== null) $qRun.sheet(info, n, value);
     if (!info.layer.open && $mOwnsHidden(info)) $apply($domSetAttribute, n, ["hidden", ""]);
-    $mHintOwn(info);
+    if ($hRun !== null) $hRun.own(info);
     if (name === "sheet" || !$mNative(info)) return;
     if (info.popup || info.hint) v = "manual";
+  } else if (name === "dismissible") {
+    // The membrane's alone: the page sees no attribute.
+    info.dismissible = value !== "false";
+    if ($qRun !== null) $qRun.rewatch(info);
+    return;
+  } else if (name === "returnto") {
+    // A layer's `ui.returnFocusTo`: the membrane's alone, as `dismissible`.
+    info.returnTo = value;
+    return;
+  } else if (name === "noimplicitsubmit") {
+    info.noSubmit = true;
+    return;
   } else if (name === "anchor" || name === "popupof" || name === "hintfor") {
-    const p = $mPlacement(value);
+    const p = $mPlacement(value, name);
     info.anchor = p === null ? "" : p.id;
     info.end = p !== null && p.end;
     info.center = p !== null && p.center;
     info.gap = p === null ? 0 : p.gap;
     info.top = p !== null && p.top;
+    info.side = p === null ? "bottom" : p.side;
+    const wasSide = info.bound || info.at;
+    info.bound = p === null ? "" : p.bound;
+    info.at = p === null ? "" : p.at;
+    // A render that drops both boundary and `place_at` takes its `data-side` with it.
+    if (wasSide && !info.bound && !info.at && !info.hint) {
+      $apply($mRemoveAttr, info.node, ["data-side"]);
+      info.placedAs = "";
+    }
+    info.delay = p === null ? 300 : p.delay;
+    info.hintCtl = p === null ? "" : p.ctl;
     info.popup = name === "popupof";
-    if (name === "hintfor") $mHintAdd(info);
-    else if (info.hint) $mHintDrop(info);
+    if (name === "hintfor") $hRun.add(info);
+    else if (info.hint) $hRun.drop(info);
     $mPopoverKind(info);
     // An open one is placed after the list ($mSettle), once every patch,
     // its new anchor's too, is in.
     return;
   } else if (name === "open" && info.tag === "details") {
     info.open = true;
-  } else if (name === "hidden" && info.layer === null) {
+  } else if (name === "hidden") {
+    info.hidden = true;
     // The view hides it: what is open inside it closes first, unreported,
     // as in a details element the view closes.
-    $mShutInside(n, null, false);
+    if (info.layer === null) $mShutInside(n, null, false);
   } else if (name === "inert") {
     // A sheet lent it already: it keeps it once the sheet gives it back.
     const lent = $apply($weakMapGetFn, $mLentBy, [n]);
     if (lent !== undefined) lent.had = true;
   }
   $apply($domSetAttribute, n, [name, v]);
+  if (name === "type" && info.tag === "input" && value !== "radio" && info.rn !== undefined) {
+    $apply($domSetAttribute, n, ["name", info.rn]);
+  }
   if (name === "href" || name === "target" || name === "download") {
     if (name === "target") info.blank = true;
     if (name === "download") info.save = true;
@@ -6235,13 +6932,27 @@ function $mPopoverKind(info) {
   $apply($domSetAttribute, info.node, ["popover", info.popup || info.hint || L.manual ? "manual" : "auto"]);
 }
 // It is no layer now: closed, with no record, and shown as the page shows
-// it.
-function $mDropLayer(info) {
-  if (info === $mHint) $mHintHide();
-  $mShut(info, true, false);
+// it. With `keep` (the view cleared `popover`), an open manual popover the
+// view still draws (no `hidden`) leaves the top layer through
+// `removeAttribute("popover")`, so the browser neither hides it nor jumps
+// focus back to its opener, keeping focus on any active control inside it.
+function $mDropLayer(info, keep) {
+  if (info === $mHint) $hRun.hideNow();
+  const L = info.layer;
+  const n = info.node;
+  const drop = keep && L.manual && L.open && !$apply($mHasAttr, n, ["hidden"]);
+  const active = drop ? $mActiveEl() : null;
+  // A page sheet the view stops drawing as one while it is open (a width
+  // change): its modal state goes in one step, focus stays where it is,
+  // and the view hears `ui.onClose` once, so that a model that follows it
+  // holds the sheet closed.
+  if (L.page && L.open) $qRun.drop(info);
+  else $mShut(info, !drop, false, drop);
   $mUnhold(info);
   $mUnplace(info);
   info.layer = null;
+  $apply($mRemoveAttr, n, ["popover"]);
+  if (drop && $mInside(n, active) && $mActiveEl() !== active && $mDrawn(active)) $mRefocus(active, true);
 }
 // What a layer's placement set, taken off.
 function $mUnplace(info) {
@@ -6256,7 +6967,7 @@ function $mUnplace(info) {
 function $mClearAttr(info, name) {
   const n = info.node;
   if (name === "src" && info.tag === "img") {
-    info.want = null;
+    info.want = info.native = null;
     info.token = 0;
     $mDropBlob(info);
   } else if (name === "href") {
@@ -6268,13 +6979,27 @@ function $mClearAttr(info, name) {
     else info.save = false;
     $mLinkFix(info);
   } else if ((name === "popover" || name === "sheet") && info.layer !== null && info.layer.kind === name) {
-    $mDropLayer(info);
-    if (name === "sheet") return;
+    $mDropLayer(info, name === "popover");
+    return;
+  } else if (name === "dismissible") {
+    info.dismissible = true;
+    if ($qRun !== null) $qRun.rewatch(info);
+    return;
+  } else if (name === "returnto") {
+    info.returnTo = null;
+    return;
+  } else if (name === "noimplicitsubmit") {
+    info.noSubmit = false;
+    return;
   } else if (name === "anchor" || name === "popupof" || name === "hintfor") {
     // Only the one it has: a switch sets the new before it clears the old.
     if (name !== (info.hint ? "hintfor" : info.popup ? "popupof" : "anchor")) return;
-    if (info.hint) $mHintDrop(info);
+    if (info.hint) $hRun.drop(info);
+    if ((info.bound || info.at) && !info.hint) $apply($mRemoveAttr, n, ["data-side"]);
     info.anchor = "";
+    info.bound = "";
+    info.at = "";
+    info.placedAs = "";
     info.popup = false;
     $mPopoverKind(info);
     $mUnplace(info);
@@ -6283,6 +7008,11 @@ function $mClearAttr(info, name) {
     // The view closed it: what is open inside it closes first, unreported.
     $mShutInside(n, null, false);
     info.open = false;
+  } else if (name === "hidden") {
+    info.hidden = false;
+    if (info.layer !== null && !info.layer.open && $mOwnsHidden(info)) return;
+  } else if (name === "name") {
+    info.rn = undefined;
   } else if (name === "inert") {
     const lent = $apply($weakMapGetFn, $mLentBy, [n]);
     if (lent !== undefined) {
@@ -6291,6 +7021,9 @@ function $mClearAttr(info, name) {
     }
   }
   $apply($mRemoveAttr, n, [name]);
+  if (name === "type" && info.tag === "input" && info.rn !== undefined) {
+    $apply($domSetAttribute, n, ["name", info.rn]);
+  }
 }
 
 // Forgets `node` and every node below it, once detached.
@@ -6301,10 +7034,12 @@ function $mForget(node) {
     if (info !== null && !info.dead) {
       info.dead = true;
       if ($mGet($mById, info.id) === info) $mDrop($mById, info.id);
+      $mDrop($mPages, info.id);
       $apply($mWeakDelete, $mByNode, [n]);
       $mDropBlob(info);
-      if (info.hint) $mHintDrop(info);
+      if (info.hint) $hRun.drop(info);
       if (info.drag !== null) $gRun.drop(info);
+      if (info.vis !== null) $vRun.drop(info);
       // A removed layer closes with no record: the page takes
       // it out of the top layer itself.
       if (info.layer !== null && info.layer.open) $mClosed(info, false);
@@ -6348,11 +7083,15 @@ function $mListens(info, type) {
   return info.events !== null && $mHas(info.events, type);
 }
 // The nearest node from `node` up to the root, not the root, whose record
-// passes `ok`, or null.
-function $mUp(node, ok) {
+// passes `ok`, or null. With `live`, stops and returns null if any managed
+// node on the path is unavailable (`$mOff`).
+function $mUp(node, ok, live) {
   for (let n = node; n !== null && n !== $domRoot; n = $apply($mParent, n, [])) {
     const info = $mInfo(n);
-    if (info !== null && ok(info)) return info;
+    if (info !== null) {
+      if (live && $mOff(info.node)) return null;
+      if (ok(info)) return info;
+    }
   }
   return null;
 }
@@ -6394,6 +7133,7 @@ function $mOnPress(e) {
     $mDown = inRoot ? target : null;
     $mDownOut = info !== null && info.layer !== null && $mOutside(e, target);
     $mPressing = true;
+    if ($qRun !== null) $qRun.press(e, target);
     if (inRoot) $mNoteControl(target);
     // The page has no light dismiss for these (a popup is a manual
     // popover). A press on the anchor is the click's. A manual popover
@@ -6401,15 +7141,25 @@ function $mOnPress(e) {
     for (let i = $mStack.n - 1; i >= 0; i--) {
       const x = $mStackAt(i);
       if (x === undefined || x.layer.kind !== "popover" || !x.layer.open || x.layer.manual || ($mNative(x) && !x.popup)) continue;
+      // A popover in the flow with no anchor: its `popovertarget` button is not outside, and focus goes
+      // back to its opener if the press lands on nothing that takes it (see $mOnRelease). No other
+      // layer gets either.
+      const f = x.layer.flow && !x.anchor;
       const a = $mAnchorEl(x);
-      if (!$mInside(x.node, target) && !(a !== null && $mInside(a, target))) $mShut(x, false, true);
+      if ($mInside(x.node, target) || (f ? $mPressedOn(x, a, target) : a !== null && $mInside(a, target))) continue;
+      if (f) $mLate = x.layer.back;
+      $mShut(x, false, true);
     }
   } catch (err) {
     $domConsoleLine("lsc: the membrane dropped a pointerdown event: " + $errorText(err));
   }
 }
+let $mLate = null;
 function $mOnRelease() {
   $mPressing = false;
+  const a = $mActiveEl();
+  if ($mLate !== null && (a === null || a === $mBodyEl())) $mTakesFocus($mLate, true);
+  $mLate = null;
 }
 // Notes the control a press or a key landed on, for focus to go back to.
 function $mNoteControl(target) {
@@ -6423,12 +7173,13 @@ function $mOnBackdrop(e, target) {
   if (info === null || info.layer === null || $mDown !== target || !info.layer.open) return false;
   const L = info.layer;
   if (L.kind === "dialog" ? !($mDownOut && $mOutside(e, target)) : L.kind !== "sheet") return false;
+  if (info.dismissible === false) return true;
   $mShut(info, true, true);
   return true;
 }
 function $mOnClick(e, target) {
   if ($mOnBackdrop(e, target)) return;
-  const info = $mUp(target, (i) => $mListens(i, "click"));
+  const info = $mUp(target, (i) => $mListens(i, "click"), true);
   if (info === null) return;
   // A link anywhere above the target, the listener's own or one around it.
   const link = $mUp(target, (i) => i.tag === "a");
@@ -6447,16 +7198,30 @@ function $mOnClick(e, target) {
   }
   $mEnqueue("click", info, "", false, "", null, 0, "");
 }
-function $mOnInput(type, target) {
+// A control's or a focusable element's own focus or blur, which do not bubble
+// (the root hears them in capture): a control's value as it stands, or the
+// text a composition holds, and "" and false for any other element. Taking a
+// blur record sets a control's `known` text, as a change record does; a focus
+// record changes nothing.
+function $mOnFocus(type, target) {
+  const info = $mInfo(target);
+  if (info === null || !$mListens(info, type)) return;
+  const c = info.ctl;
+  if (c === null) $mEnqueue(type, info, "", false, "", null, 0, "");
+  else $mEnqueue(type, info, c.held !== null ? c.held : $mValueOf(info), $mCheckedOf(info), "", null, 0, "");
+}
+function $mOnInput(type, target, ev) {
   const info = $mInfo(target);
   if (info === null || info.ctl === null) return;
   const c = info.ctl;
   const now = $mValueOf(info);
+  const sel = $cRun && $cRun.sel(type, info, ev);
   let value = now;
   if (c.held !== null) {
-    // A composition's edit, made to the text held for its end.
+    // A composition's edit, made to the text held for its end, and the
+    // selection with it.
     if (type === "input") {
-      value = $mRebase(c.seen, now, c.held);
+      value = $mRebase(c.seen, now, c.held, sel);
       c.caret = $mAt;
     } else value = c.held;
     c.held = value;
@@ -6464,42 +7229,78 @@ function $mOnInput(type, target) {
   c.seen = now;
   if (!$mListens(info, type)) return;
   c.seq++;
-  $mEnqueue(type, info, value, $mCheckedOf(info), "", null, c.seq, c.base);
+  $mEnqueue(type, info, value, $mCheckedOf(info), "", null, c.seq, c.base, sel);
   c.base = value;
+}
+// A paste into a field that listens for it. A plain or consuming listener gets
+// the clipboard's plain text as the record's value, with the record's key
+// "files" when the clipboard holds files (an image), and a consuming listener
+// keeps the browser from inserting it. An accepting listener (`ui.onPasteOnly`)
+// hands the paste to the paste runtime (`$pRun`), which takes it or leaves it
+// to the browser.
+function $mOnPaste(e, target) {
+  const info = $mUp(target, (i) => $mListens(i, "paste"));
+  if (info === null || $mClipData === undefined || $mDataGet === null) return;
+  const data = $apply($mClipData, e, []);
+  const text = data === null ? "" : $apply($mDataGet, data, ["text/plain"]);
+  const mode = $mGet(info.events, "paste");
+  const files = data === null || $mDataFiles === undefined || $mFilesLength === undefined ? null : $apply($mDataFiles, data, []);
+  const kind = files !== null && $apply($mFilesLength, files, []) > 0 ? "files" : "";
+  if ($mStarts(mode, "accept:")) {
+    if ($pRun !== null) $pRun.paste(e, info, mode, kind, typeof text === "string" ? text : "");
+    return;
+  }
+  if (mode === "consume") $apply($mPrevent, e, []);
+  $mEnqueue("paste", info, typeof text === "string" ? text : "", false, kind, null, 0, "");
 }
 // Keys that repeat as they are held, for a list's or a menu's moves.
 const $mRepeats = $mNames("ArrowUp ArrowDown ArrowLeft ArrowRight PageUp PageDown");
 // The keys that scroll a page with focus on nothing, with Space.
 const $mScrolls = $mNames("ArrowUp ArrowDown ArrowLeft ArrowRight PageUp PageDown Home End");
-// `page`: focus is on nothing, and `target` is the view's top element.
+// Enter in a one-line field under `ui.noImplicitSubmit()` submits nothing, held or not.
+function $mNoSubmit(e, target) {
+  const at = $mInfo(target);
+  const t = at === null ? "" : $mInputType(at);
+  if ($mHas($mCarried, t) && $mUp(target, (i) => i.noSubmit === true) !== null) $apply($mPrevent, e, []);
+}
+// `page`: focus is on nothing, and `target` is the view's top element (1), or a
+// nested node with a body-only binding (2): only its `Page+` bindings.
+// True when a binding took the key.
 function $mOnKey(e, target, page) {
   if ($apply($mComposing, e, []) || $apply($mKeyCode, e, []) === 229) return;
   const mods = $mKeyMods(e);
   const key = $apply($mKey, e, []);
   const code = $apply($mCode, e, []);
   const repeat = $apply($mRepeat, e, []);
-  // A held Tab still goes round a sheet.
+  // A held Tab still goes round a sheet or a modal.
   if (key === "Tab" && !mods.ctrl && !mods.alt && !mods.meta) $mWrapTab(e, mods.shift);
+  if (key === "Enter" && !page) $mNoSubmit(e, target);
   if (repeat && !(typeof key === "string" && $mHas($mRepeats, key))) return;
+  if (!page && !repeat) $keyCopy(e, target, mods, key, code);
   // A field types characters (lib/ui's typedKey): punctuation, a letter,
   // a digit or a space with no Meta, and no Ctrl but Windows' AltGr.
   const at = $mInfo(target);
-  const typing = at !== null && $mHas($mControls, at.tag) && !$mIsBox(at);
+  const typing = !page && at !== null && $mHas($mControls, at.tag) && !$mIsBox(at);
   // The chord a layout types a character with: Option (Alt) on macOS, and
   // Ctrl and Alt (AltGr) on Windows; no Meta. Linux's is a chord.
   const win = $mOs === 2;
   const layout = mods.alt && !mods.meta && ($mApple ? !mods.ctrl : mods.ctrl && win);
   let hit = "";
+  // A bare Enter on a link, a button or a summary inside a bound element is the
+  // control's: only a binding on the control itself, or below it, takes it.
+  const own = key === "Enter" && !page && !mods.ctrl && !mods.alt && !mods.meta && !mods.shift ? $apply($mClosest, target, ["a[href], button, summary"]) : null;
   const info = $mUp(target, (i) => {
-    if (i.keys === null) return false;
+    if (i.keys === null || (page === 2 && i.node !== target)) return false;
+    if (own !== null && i.node !== own && $apply($mContains, i.node, [own])) return false;
     let found = false;
+    const nest = page === 2;
     // A punctuation binding with no Ctrl, Alt or Meta fires for its
     // character typed with the layout's chord, as `[` on a German
     // keyboard, unless the element binds that exact chord.
     let typed = "";
     $apply($mapForEachFn, i.keys, [
       (k, spec) => {
-        if (found || (typing && (k.punct || k.code !== "" || k.key === " ") && !k.meta && (!k.ctrl || (k.alt && win)))) return;
+        if (found || (k.page ? !page : nest) || (typing && (k.punct || k.code !== "" || k.key === " ") && !k.meta && (!k.ctrl || (k.alt && win)))) return;
         if ($mKeyMatches(k, mods, key, code)) {
           found = true;
           hit = spec;
@@ -6513,9 +7314,9 @@ function $mOnKey(e, target, page) {
       hit = typed;
     }
     return found;
-  });
+  }, !page);
   if (info === null) {
-    if (page) return;
+    if (page) return false;
     // A typed character, for the nearest typeahead listener: its default
     // runs. The layout's chord types one too, as `ą` with AltGr.
     // One character: one UTF-16 unit, or a surrogate pair.
@@ -6523,14 +7324,16 @@ function $mOnKey(e, target, page) {
     const one = typeof key === "string" && (key.length === 1 || (key.length === 2 && c0 >= 0xd800 && c0 <= 0xdbff));
     const typed = one && key !== " " && c0 >= 32;
     if (!typed || repeat || mods.meta || ((mods.ctrl || mods.alt) && !layout)) return;
-    const to = $mUp(target, (i) => $mListens(i, "typeahead"));
+    const to = $mUp(target, (i) => $mListens(i, "typeahead"), true);
     if (to !== null) $mEnqueue("typeahead", to, "", false, key, mods, 0, "");
-    return;
+    return false;
   }
   // Escape and Tab keep their defaults: closing the top layer, and moving
   // focus.
-  if (key !== "Escape" && key !== "Tab") $apply($mPrevent, e, []);
+  // A binding that consumes Escape ("Consume+Escape") keeps it from the top layer.
+  if ((key !== "Escape" && key !== "Tab") || $mStarts(hit, "Consume+")) $apply($mPrevent, e, []);
   $mEnqueue("keydown", info, "", false, hit, mods, 0, "");
+  return true;
 }
 // Whether a layer other than a manual popover is open: a toast holds no
 // page shortcut back.
@@ -6542,7 +7345,8 @@ function $mLayerOpen() {
   return false;
 }
 // A key with focus on nothing (the body) is for the view's top element's
-// bindings, the page's shortcuts (F29), while no layer (but a manual
+// bindings, the page's shortcuts (F29), then for the `Page+` bindings of nested
+// nodes in document order (`ui.onPageKey`), while no layer (but a manual
 // popover) or page modal is open and the page draws the view, unless the
 // page took it first. Escape, Tab and the keys that scroll the page stay
 // the browser's.
@@ -6561,68 +7365,116 @@ function $mOnPageKey(e) {
     const top = $apply($mFirstEl, $domRoot, []);
     // Not while the page hides the view or makes it inert.
     if (top === null || $apply($mClosest, top, ["[inert], [hidden]"]) !== null || !$mVisible($domRoot)) return;
-    $mOnKey(e, top, true);
+    if ($mOnKey(e, top, 1)) return;
+    // The nodes with a `Page+` binding, earliest in the document first, each drawn.
+    const done = $mMap();
+    for (;;) {
+      let n = null;
+      $apply($mapForEachFn, $mPages, [(x) => {
+        if (!$mHas(done, x) && (n === null || ($apply($mCompareDoc, x, [n]) & 4) !== 0)) n = x;
+      }]);
+      if (n === null) return;
+      $mPut(done, n, true);
+      if ($apply($mClosest, n, ["[inert], [hidden]"]) === null && $mVisible(n) && $mOnKey(e, n, 2)) return;
+    }
   } catch (err) {
     $domConsoleLine("lsc: the membrane dropped a key: " + $errorText(err));
   }
 }
-// Tab in the top layer, a sheet with focus in it, wraps around its
-// tabbable elements: the page outside its frame is not inert, and
-// the frame's other children are.
-// The elements of `list` in no open layer that sheet `s` holds.
+// Tab in the top layer, a sheet or a modal with focus in it, wraps around
+// its tabbable elements: outside a sheet's frame the page is not inert,
+// and the frame's other children are; a modal's Tab would leave the page.
+// The elements of `list` in no open layer that sheet or modal `s` holds.
+function $mInOpenLayer(n, el) {
+  for (let i = $mStack.n - 1; i >= 0; i--) {
+    const x = $mStackAt(i);
+    if (x !== undefined && x.node !== n && x.layer.open && $mInside(n, x.node) && $mInside(x.node, el)) return true;
+  }
+  return false;
+}
 function $mOutsideLayers(list, s) {
   const out = $mList();
   for (let j = 0; j < list.n; j++) {
     const el = $mGet(list.m, j);
-    let held = false;
-    for (let i = $mStack.n - 1; i >= 0 && !held; i--) {
-      const x = $mStackAt(i);
-      held = x !== undefined && x !== s && x.layer.open && $mInside(s.node, x.node) && $mInside(x.node, el);
-    }
-    if (!held) $mAdd(out, el);
+    if (!$mInOpenLayer(s.node, el)) $mAdd(out, el);
   }
   return out;
 }
 function $mWrapTab(e, back) {
   const top = $mTop();
   if (top === null) return;
-  // The top sheet, or the newest one that holds the top popover (a
-  // field's popup in the sheet), with no modal opened over it: a modal
-  // keeps Tab itself.
+  // The top sheet or modal, or the newest one that holds the top popover
+  // (a field's popup in it). A modal goes round too: the browser's own
+  // Tab leaves a modal <dialog> for the window's toolbar (the body where
+  // there is none), as the inert page behind it does not hold focus.
   let s = null;
   for (let i = $mStack.n - 1; i >= 0 && s === null; i--) {
     const x = $mStackAt(i);
     if (x === undefined || !x.layer.open) continue;
-    if (x.layer.modal) return;
-    if (x.layer.kind === "sheet" && (x === top || $mInside(x.node, top.node))) s = x;
+    const holds = x === top || $mInside(x.node, top.node);
+    if (x.layer.modal) {
+      if (!holds) return;
+      s = x;
+    } else if (x.layer.kind === "sheet" && holds) s = x;
   }
   if (s === null) return;
   const n = s.node;
   const active = $mActiveEl();
   if (!$mInside(n, active)) return;
-  // In a popover open in the sheet, Tab is the browser's: the popover
+  // In a popover open in the sheet or modal, Tab is the browser's: the popover
   // closes as focus leaves it, and its own tabbables come after its
   // anchor in Tab order, not where the tree has them.
-  for (let i = $mStack.n - 1; i >= 0; i--) {
-    const x = $mStackAt(i);
-    if (x !== undefined && x !== s && x.layer.open && $mInside(n, x.node) && $mInside(x.node, active)) return;
-  }
+  if ($mInOpenLayer(n, active)) return;
   const all = $mOutsideLayers($mTabbables(n), s);
   if (all.n === 0) {
     $apply($mPrevent, e, []);
     $mFocusOn(n);
     return;
   }
-  const first = $mGet(all.m, 0);
-  const last = $mGet(all.m, all.n - 1);
-  // Whether no tabbable is past focus that way, as on the last one, or on
-  // an element Tab skips (`tabindex="-1"`) after it. `b` follows `a`:
+  const stops = $mTabStops(all, active);
+  const first = $mGet(stops.m, 0);
+  const last = $mGet(stops.m, stops.n - 1);
+  // The stop focus is on, if any: on a radio, its whole group.
+  const at = stops.at;
+  const lo = at !== null ? at.lo : active;
+  const hi = at !== null ? at.hi : active;
+  // Whether no stop is past focus that way, as on the last one, or on an
+  // element Tab skips (`tabindex="-1"`) after it. `b` follows `a`:
   // DOCUMENT_POSITION_FOLLOWING.
   const follows = (a, b) => ($apply($mCompareDoc, a, [b]) & 4) !== 0;
-  const wrap = back ? active === n || !follows(first, active) : !follows(active, last);
+  const wrap = back ? active === n || at === first || !follows(first.lo, lo) : at === last || !follows(hi, last.lo);
   if (!wrap) return;
   $apply($mPrevent, e, []);
-  $mFocusOn(back ? last : first);
+  // Into a radio group the browser goes to its checked radio, else to the
+  // end it comes in at.
+  $mFocusOn(back ? (last.checked !== null ? last.checked : last.hi) : first.checked !== null ? first.checked : first.lo);
+}
+// Tab's stops among tabbable elements `list`, in tree order: an element,
+// or, as the browser has it, a radio group (the radios of `list` with one
+// name and one form) as one stop. Each has its first and last element and,
+// for a group, its checked radio; `at` is the one that holds `active`.
+function $mTabStops(list, active) {
+  const stops = $mList();
+  stops.at = null;
+  for (let j = 0; j < list.n; j++) {
+    const el = $mGet(list.m, j);
+    const radio = $apply($domLocalName, el, []) === "input" && $apply($mInType, el, []) === "radio";
+    const name = (radio && $apply($mInName, el, [])) || null;
+    const form = name === null ? null : $apply($mInForm, el, []);
+    let s = null;
+    for (let k = 0; k < stops.n && s === null && name !== null; k++) {
+      const x = $mGet(stops.m, k);
+      if (x.name === name && x.form === form) s = x;
+    }
+    if (s === null) {
+      s = { __proto__: null, name, form, lo: el, hi: el, checked: null };
+      $mAdd(stops, s);
+    }
+    s.hi = el;
+    if (el === active) stops.at = s;
+    if (name !== null && s.checked === null && $apply($mInChecked, el, [])) s.checked = el;
+  }
+  return stops;
 }
 // Escape closes the top layer that no modal blocks, from the
 // document, wherever focus is, as the browser's own close request would,
@@ -6664,7 +7516,8 @@ function $mOnEscape(e) {
     if (!$mInside($domRoot, target) && $islandsOthersTop() > $islandsTop) return;
     $apply($mPrevent, e, []);
     // A held Escape closes one layer, not each in turn.
-    if (!$apply($mRepeat, e, [])) $mShut(top, true, true);
+    // A layer that is not dismissible takes the Escape and does nothing: the one below stays open too.
+    if (!$apply($mRepeat, e, []) && top.dismissible !== false) $mShut(top, true, true);
   } catch (err) {
     $domConsoleLine("lsc: the membrane dropped an Escape: " + $errorText(err));
   }
@@ -6759,12 +7612,12 @@ function $mOnFocusOut(e, target) {
   const anchor = info === null ? null : $mAnchorEl(info);
   const pressed =
     $mPressing && info !== null && ($mPressedOn(info, anchor, to) || ($mDown !== null && $mPressedOn(info, anchor, $mDown)));
-  if (info !== null && !$mInside(info.node, to) && !(info.popup && anchor === to) && !pressed) $mShut(info, false, true);
+  if (info !== null && !$mInside(info.node, to) && !(info.popup && $mInside(anchor, to)) && !pressed) $mShut(info, false, true);
   for (let i = $mStack.n - 1; i >= 0; i--) {
     const x = $mStackAt(i);
     if (x === undefined || !x.popup || !x.layer.open) continue;
     const field = $mFieldOf(x);
-    if (field === target && to !== field && !$mInside(x.node, to)) $mShut(x, false, true);
+    if ($mInside(field, target) && !$mInside(field, to) && !$mInside(x.node, to)) $mShut(x, false, true);
   }
 }
 function $mOnComposition(type, target) {
@@ -6784,6 +7637,122 @@ function $mOnComposition(type, target) {
   $mSelect(info, c.caret, c.caret);
 }
 
+// An element's own animation end (`ui.onAnimationEnd`), exactly once for each
+// time it is listened for. The first frame after the listen decides whether
+// the named animation runs on the element: if it does not (no such
+// `animation-name`, a zero `animation-duration`, or reduced motion), that
+// frame sends the end; else the browser's own animationend or animationcancel
+// on the element itself does. "Runs" is the browser's own CSS animation of
+// that name, running on the element (`getAnimations`). An animation that
+// never ends (infinite, or paused later) sends no end, which is its nature. A bubbled one from a descendant, another
+// name, or one after the listener went or the element died sends nothing.
+const $mAnimationName = $mGetter($mProto("AnimationEvent"), "animationName");
+const $mMediaMatches = $mGetter($mProto("MediaQueryList"), "matches");
+const $mGetAnimations = $mMethod($mProto("Element"), "getAnimations");
+const $mCssAnimP = $mProto("CSSAnimation");
+const $mIsProtoOf = Object.prototype.isPrototypeOf;
+const $mAnimationNameOf = $mGetter($mCssAnimP, "animationName");
+const $mPlayState = $mGetter($mProto("Animation"), "playState");
+const $mMatchMedia = typeof globalThis.matchMedia === "function" ? globalThis.matchMedia : null;
+function $mAnimRuns(info, tok) {
+  if ($mGetAnimations === null || $mAnimationNameOf === undefined || $mPlayState === undefined) return false;
+  if ($mMatchMedia !== null && $mMediaMatches !== undefined) {
+    const q = $apply($mMatchMedia, $mGlobal, ["(prefers-reduced-motion: reduce)"]);
+    if ($apply($mMediaMatches, q, [])) return false;
+  }
+  // The element's own CSS animations, as the browser made them: none for
+  // a name with no @keyframes, under display: none, or with no duration.
+  const list = $apply($mGetAnimations, info.node, []);
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i];
+    // A transition or a script's animation is no CSSAnimation: its name getter would throw.
+    if (!$apply($mIsProtoOf, $mCssAnimP, [a])) continue;
+    if ($apply($mAnimationNameOf, a, []) === tok.name && $apply($mPlayState, a, []) === "running") return true;
+  }
+  return false;
+}
+function $mAnimDone(info, tok) {
+  if (tok.done || info.dead || info.anim !== tok || !$mListens(info, "animationend")) return;
+  tok.done = true;
+  $mEnqueue("animationend", info, "", false, tok.name, null, 0, "");
+}
+function $mAnimWatch(info, name) {
+  const tok = { __proto__: null, name, done: false };
+  info.anim = tok;
+  const check = () => {
+    try {
+      if (!tok.done && info.anim === tok && !info.dead && !$mAnimRuns(info, tok)) $mAnimDone(info, tok);
+    } catch (e) {
+      $domConsoleLine("lsc: the membrane dropped an animation's end: " + $errorText(e));
+    }
+  };
+  if ($mFrame === null) check();
+  else $apply($mFrame, $mGlobal, [check]);
+}
+function $mOnAnimationEnd(e, target) {
+  const info = $mInfo(target);
+  if (info === null || info.anim === null || $mAnimationName === undefined) return;
+  if ($apply($mAnimationName, e, []) !== info.anim.name) return;
+  $mAnimDone(info, info.anim);
+}
+// Whether a mounted form's trusted submit without an app `submit` listener may
+// navigate as a browser-native POST to a path declared in `data-lsc-form-posts`.
+function $mFormPostOk(info, e) {
+  if (info === null || info.tag !== "form" || $mUrl === null || $mSubmitP === null || $mSubmitter === undefined) return false;
+  if (!$apply($mIsProtoOf, $mSubmitP, [e]) || e.isTrusted !== true) return false;
+  const n = info.node;
+  if ($apply($mHasAttr, n, ["target"]) || $apply($mHasAttr, n, ["enctype"])) return false;
+  if ($mLower($apply($domGetAttribute, n, ["method"]) || "") !== "post") return false;
+  let raw = $apply($domGetAttribute, n, ["action"]);
+  const sub = $apply($mSubmitter, e, []);
+  if (sub !== null) {
+    if ($apply($mHasAttr, sub, ["formtarget"]) || $apply($mHasAttr, sub, ["formenctype"])) return false;
+    if ($apply($mHasAttr, sub, ["formmethod"]) && $mLower($apply($domGetAttribute, sub, ["formmethod"]) || "") !== "post") return false;
+    if ($apply($mHasAttr, sub, ["formaction"])) raw = $apply($domGetAttribute, sub, ["formaction"]);
+  }
+  if (!raw) return false;
+  const origin = $apply($mUrlOrigin, new $mUrl($apply($mDocUrl, $domDocument, [])), []);
+  if (origin === "null") return false;
+  const u = new $mUrl(raw, $apply($mBaseUri, $domDocument, []));
+  const path = $apply($mUrlPath, u, []) + $apply($mUrlSearch, u, []);
+  return $apply($mUrlHref, u, []) === origin + path && $mStarts(path, "/") && !$mStarts(path, "//") && $mGranted($mFormPosts, path);
+}
+// Rewrite a mounted form's rooted `<input type="radio">` entries back to
+// their unprefixed `info.rn` names in place on `formdata`, preserving DOM
+// entry order so native form POSTs and `new FormData(form)` match SSR while
+// DOM radios stay isolated from outside page radio groups.
+function $mOnFormData(e, target) {
+  const info = $mInfo(target);
+  if (info === null || info.tag !== "form" || $mFdEvP === null || $mFdEvData === undefined || $mFdForEach === null || $mFdDelete === null || $mFdAppend === null) return;
+  if (!$apply($mIsProtoOf, $mFdEvP, [e])) return;
+  const radios = $apply($mQueryAll, $domRoot, ['input[type="radio"][name]']);
+  const map = $mMap();
+  let any = false;
+  for (let i = 0; i < $apply($domListLength, radios, []); i++) {
+    const el = $apply($domListItem, radios, [i]);
+    const ri = $mInfo(el);
+    if (ri === null || ri.rn === undefined || !$apply($mInChecked, el, []) || $apply($mInForm, el, []) !== target || $apply($mMatches, el, [":disabled"])) continue;
+    $mPut(map, $mRooted(ri.rn), { __proto__: null, rn: ri.rn, val: $apply($mInValue, el, []) });
+    any = true;
+  }
+  if (!any) return;
+  const fd = $apply($mFdEvData, e, []);
+  const out = $mList();
+  $apply($mFdForEach, fd, [(v, k) => {
+    const hit = $mGet(map, k);
+    let nk = k;
+    if (hit !== undefined && hit.val === v) {
+      $mDrop(map, k);
+      nk = hit.rn;
+    }
+    $mAdd(out, { __proto__: null, k, nk, v });
+  }]);
+  for (let i = 0; i < out.n; i++) $apply($mFdDelete, fd, [$mGet(out.m, i).k]);
+  for (let i = 0; i < out.n; i++) {
+    const row = $mGet(out.m, i);
+    $apply($mFdAppend, fd, [row.nk, row.v]);
+  }
+}
 function $mHandle(e) {
   let type = "";
   try {
@@ -6793,35 +7762,96 @@ function $mHandle(e) {
       $mNoteControl(target);
       $mOnClick(e, target);
       $copyClick(target);
-    } else if (type === "input" || type === "change") $mOnInput(type, target);
+    } else if (type === "input" || type === "change") $mOnInput(type, target, e);
     else if (type === "submit") {
-      // A form's submit never navigates.
-      $apply($mPrevent, e, []);
       const info = $mInfo(target);
-      if (info !== null && $mListens(info, "submit")) $mEnqueue("submit", info, "", false, "", null, 0, "");
-    } else if (type === "keydown") {
+      if (info !== null && $mListens(info, "submit")) {
+        $apply($mPrevent, e, []);
+        $mEnqueue("submit", info, "", false, "", null, 0, "");
+      } else {
+        let ok = false;
+        try {
+          ok = $mFormPostOk(info, e);
+        } catch (_) {}
+        if (!ok) $apply($mPrevent, e, []);
+      }
+    } else if (type === "formdata") $mOnFormData(e, target);
+    else if (type === "paste") $mOnPaste(e, target);
+    else if (type === "keydown") {
       $mNoteControl(target);
       $mOnKey(e, target, false);
-    } else if (type === "close") $mOnClose(target);
-    else if (type === "toggle") $mOnToggle(target);
+    } else if (type === "animationend" || type === "animationcancel") $mOnAnimationEnd(e, target);
+    else if (type === "close") $mOnClose(target);
+    else if (type === "cancel") {
+      // A modal that is not dismissible takes no close request of the browser's own.
+      const info = $mInfo(target);
+      if (info !== null && info.layer !== null && info.dismissible === false) $apply($mPrevent, e, []);
+    } else if (type === "toggle") $mOnToggle(target);
     else if (type === "beforetoggle") $mOnBeforeToggle(e, target);
+    else if (type === "focus" || type === "blur") $mOnFocus(type, target);
     else if (type === "focusout") $mOnFocusOut(e, target);
     else if (type === "mousedown") $mOnMouseDown(e, target);
+    else if (type === "error") {
+      const info = $mInfo(target);
+      if (info !== null && info.native !== null) {
+        const path = info.native;
+        info.native = null;
+        $mLoadImage(info, path);
+      }
+    }
     else $mOnComposition(type, target);
   } catch (err) {
     $domConsoleLine("lsc: the membrane dropped a " + type + " event: " + $errorText(err));
   }
 }
 
+// The visibility runtime's entries (jsgen-runtime-visible.js), which set
+// this once it loads; null on a page whose code calls neither
+// `ui.onVisible` nor `ui.scrollRoot`, which carries none of it
+// (node_build.lsc), where a patch that listens for visibility is refused.
+let $vRun = null;
+const $vMissing = "ui.onVisible needs lsc's visibility runtime, which a page carries only when its code calls ui.onVisible";
+
+// The scroll runtime's entries (jsgen-runtime-scroll.js), which set `$sRun`
+// once it loads; null on a page whose code makes no `ui.Scrolled`,
+// `ui.AnchorEnd` or `ui.ScrollTo`, where a patch that listens for a scroll
+// is refused.
+let $sRun = null;
+
+// The pointer runtime's entries (jsgen-runtime-pointer.js), which set `$uRun`
+// once it loads; null on a page whose code never calls `ui.onPointer`, where
+// a patch that listens for a pointer event is refused, as any event lsc/ui
+// does not deliver is.
+let $uRun = null;
+
+// The files runtime's entries (jsgen-runtime-files.js), which set `$fRun`
+// once it loads; null on a page whose code never references `ui.onFiles` (a
+// `ui.fileInput`), where an input of type file, its accept, capture and
+// multiple, and a files listener are refused.
+let $fRun = null;
+// The caret runtime's entries (jsgen-runtime-caret.js), which set `$cRun`
+// once it loads; null on a page whose code never references `ui.onInput`
+// (no text field listens for input) or a builder's `selection:`, whose
+// records carry no selection and which takes no `range` patch.
+let $cRun = null;
+
 // The drag runtime's entries (jsgen-runtime-drag.js), which set this
 // once it loads; null on a page whose code makes no `ui.Drag`, which
 // carries none of it (node_build.lsc), where a patch that listens for a
 // drag is refused.
 let $gRun = null;
+
+// The SVG attribute value check: `$mValueProblem` (the extra arguments are
+// ignored) until the geometry runtime (jsgen-runtime-geometry.js) replaces it
+// on a page whose code references `ui.svgAttr`, which takes a path's d and a
+// polygon's or polyline's points to 262144 bytes and asks `$mValueProblem` for
+// the rest.
+let $kRun = $mValueProblem;
 const $gMissing = "a drag needs lsc's drag runtime, which a page carries only when its code makes a ui.Drag";
 
 // Mounting (j1 item 2): the controls the user typed into before the app
-// mounted, then the server's first paint goes. A field of a component
+// mounted, and the declared image paths the paint shows (`$mPainted`),
+// then the server's first paint goes. A field of a component
 // instance's (its id `lsc-<root>-<mount>-<id>`) is kept only when the
 // paint's print of its instances, its `<!--lsc-parts <print>-->`, is the
 // first list's (`parts`): where the server's instances are not the
@@ -6883,25 +7913,40 @@ function $mMount(parts) {
   $apply($mSetProp, rootStyle, ["filter", "none", "important"]);
   $apply($mSetProp, rootStyle, ["-webkit-box-reflect", "none", "important"]);
   $apply($mSetProp, rootStyle, ["clip-path", "inset(0)", "important"]);
+  const imgs = $apply($mQueryAll, $domRoot, ["img[src^='/']"]);
+  for (let i = 0; i < $apply($domListLength, imgs, []); i++) {
+    // Only an image that loaded or still loads: one the paint could not
+    // show (a CSP refusal, a 404) goes straight to `fetch`.
+    const img = $apply($domListItem, imgs, [i]);
+    const src = $apply($domGetAttribute, img, ["src"]);
+    const shows = !$apply($mImgDone, img, []) || $apply($mImgWidth, img, []) > 0;
+    if (shows && !$mStarts(src, "//") && $mGranted($mImages, src)) $mPut($mPainted, src, true);
+  }
+  // The files the user chose in the paint (jsgen-runtime-files.js).
+  if ($fRun) $fRun.mount(instances);
   $apply($domReplaceChildren, $domRoot, []);
   if (!$mListening) {
     $mListening = true;
-    $mEachWord("click input change submit keydown", (t) => {
+    $mEachWord("click input change submit formdata keydown paste animationend animationcancel", (t) => {
       $islandListen($domRoot, t, $mHandle);
       return true;
     });
     // These do not bubble, or must be seen before the page's own.
-    $mEachWord("close toggle beforetoggle focusout mousedown compositionstart compositionend", (t) => {
+    $mEachWord("cancel close toggle beforetoggle focus blur focusout mousedown compositionstart compositionend error", (t) => {
       $islandListen($domRoot, t, $mHandle, true);
       return true;
     });
     // Escape and presses, wherever focus or the pointer is: a modal's
     // backdrop, and the body that focus falls to, are outside the root.
+    // First, in the capture phase, the app takes what waits ($pageCatchUp).
+    $islandListen($domDocument, "keydown", $pageCatchUp, true);
     $islandListen($domDocument, "keydown", $mOnEscape);
     $islandListen($domDocument, "keydown", $mOnPageKey);
     $islandListen($domDocument, "pointerdown", $mOnPress, true);
     $islandListen($domDocument, "pointerup", $mOnRelease, true);
     $islandListen($domDocument, "pointercancel", $mOnRelease, true);
+    // A page sheet's press outside and focus.
+    if ($qRun !== null) $qRun.mount();
   }
   $mMounted = true;
   $mEverMounted = true;
@@ -6953,7 +7998,7 @@ function $mHydrate(typed) {
 
 // Patch lists (j1's Scope and item 2).
 const $mOps = $mNames(
-  "create createText text attr clear style unstyle listen unlisten value checked insert move remove focus " +
+  "create createText text attr clear style unstyle listen unlisten value checked indeterminate insert move remove focus " +
     "showModal close showPopover hidePopover showSheet hideSheet parts"
 );
 // The kind of layer a layer op opens or closes.
@@ -7108,14 +8153,20 @@ function $mRead(r, plan, i) {
     else if (op === "style") {
       const p = $mValueProblem(o.value, false);
       if (p !== "") problem = "style " + o.name + " \"" + o.value + "\" " + p;
+      else if (o.name === "object-fit" && !$mObjectFitOk(o.value))
+        problem = "style object-fit \"" + o.value + "\" is fill, contain, cover, none, scale-down, a CSS global keyword or var(--...)";
+      else if (o.name === "object-position" && !$mObjectPositionOk(o.value))
+        problem = "style object-position \"" + o.value + "\" is not a valid CSS position (keywords left, center, right, top, bottom, lengths or percentages)";
+      else if (o.name === "touch-action" && !$mTouchActionOk(o.value))
+        problem = "style touch-action \"" + o.value + "\" is auto, none, manipulation, or pan-x, pan-left or pan-right, pan-y, pan-up or pan-down and pinch-zoom between spaces";
     }
   } else if (op === "unlisten" && (o.name === "lsc-drag" || $mStarts(o.name, "lsc-snap-"))) {
     // An unlisten carries no spec: taking a drag off is always allowed on
     // the tags that may hold one.
     problem = $gRun === null ? $gMissing : $gRun.tagProblem(tag);
-  } else if (op === "listen" || op === "unlisten") problem = $mEventProblem(tag, o.name, o.value);
+  } else if (op === "listen" || op === "unlisten") problem = op === "unlisten" && (o.name === "animationend" || o.name === "lsc-visible" || (o.name === "lsc-keycopy" && o.value === "")) ? "" : $mEventProblem(tag, o.name, o.value);
   else if (op === "value") problem = $mHas($mControls, tag) ? "" : "value is a control's";
-  else if (op === "checked") problem = tag !== "input" ? "checked is a box's" : o.value === "true" || o.value === "false" ? "" : "checked is true or false";
+  else if (op === "checked" || op === "indeterminate") problem = tag !== "input" ? (op === "checked" ? "checked is a box's" : "indeterminate is only for a checkbox") : o.value === "true" || o.value === "false" ? "" : op + " is true or false";
   else if (op === "showModal" || op === "close") problem = tag === "dialog" ? "" : op + " is a dialog's";
   else if (op === "showPopover" || op === "hidePopover" || op === "showSheet" || op === "hideSheet") {
     const kind = $mOpKind(op);
@@ -7195,12 +8246,31 @@ function $mApply(o) {
     const k = keyed ? o.value : o.name;
     if (op === "unlisten") $mDrop(m, k);
     else $mPut(m, k, keyed ? $mKeySpec(o.value) : o.value);
+    if (keyed) {
+      let some = false;
+      $apply($mapForEachFn, info.keys, [(x) => (some = some || x.page)]);
+      if (some) $mPut($mPages, info.id, info.node);
+      else $mDrop($mPages, info.id);
+    }
+    if (o.name === "animationend") {
+      if (op === "unlisten") info.anim = null;
+      else $mAnimWatch(info, o.value);
+    }
     if (o.name === "lsc-drag") {
       if (op === "unlisten") $gRun.drop(info);
       else $gRun.listen(info, o.value);
     }
+    if (($sRun && $sRun.listen(info, o.name, o.value, op)) || ($uRun && $uRun.listen(info, o.name, o.value, op)) || ($fRun && $fRun.listen(info, o.name, o.value, op))) {
+    } else if (o.name === "lsc-visible") {
+      if (op === "unlisten") {
+        if ($vRun !== null) $vRun.drop(info);
+      } else $vRun.listen(info, o.value);
+    } else if (o.name === "lsc-root") {
+      if ($vRun !== null) $vRun.rootSet(info, op !== "unlisten");
+    }
   } else if (op === "value") $mSetValue(info, o.value);
   else if (op === "checked") $mSetChecked(info, o.value);
+  else if (op === "indeterminate") $mSetIndeterminate(info, o.value);
   // U4: focus moves only from the root, the body or nowhere.
   else if (op === "focus") {
     if ($mFocusFree()) $mFocusOn(n);
@@ -7224,7 +8294,8 @@ function $mApply(o) {
 // Applies one patch list (`lsc/ui`'s `List<Patch>`): `null`, or a String
 // that says what was refused. A list refused at its check changes
 // nothing (but that the first one stops the root's transitions); one that
-// fails as it applies (a DOM call that throws) stops there.
+// fails as it applies (a DOM call that throws) stops there, and settles
+// what it applied as a whole list does.
 function $domPatch(patches) {
   if ($domRoot === null) return "the page granted no root";
   if (!$mReady) return "this browser lacks a DOM feature the membrane needs";
@@ -7268,35 +8339,44 @@ function $mPatchList(patches) {
   $mInPatch = true;
   $mPatchProblem = "";
   try {
-    for (let i = 0; i < n; i++) {
+    let i = 0;
+    // A layer a patch opens is placed as it applies, and its placed record
+    // is of this list's render, which counts after the loop: it waits, so
+    // the records stay in the order of their renders. The other records a
+    // patch enqueues as it applies, a catch-up of the user's own act among
+    // them, are of the render before the list.
+    $mWait = [];
+    for (; i < n; i++) {
       try {
         $mApply($mGet(checked, i));
       } catch (e) {
-        $mRenders++;
-        // The server's paint is gone either way; its typed text is kept.
-        if (typed !== null) $mHydrate(typed);
-        // The patches before it hold, so the layers settle as after any
-        // list: a sheet's new frame children, placement, and an open modal
-        // the page does not draw. (A failed move closed what it took.)
-        try {
-          $mSettle();
-        } catch (e2) {
-          // The stop is the list's result.
-        }
-        return "the membrane stopped at patch " + $String(i) + ": " + $errorText(e);
+        $mPatchProblem = "the membrane stopped at patch " + $String(i) + ": " + $errorText(e);
+        break;
       }
     }
     $mRenders++;
+    for (let k = 0; k < $mWait.length; k++) $mEnqueue("placed", $mWait[k][0], $mWait[k][1], false, "", null, 0, "");
+    $mWait = $mWaitOpen = null;
+    // The server's paint is gone either way; its typed text is kept.
     if (typed !== null) $mHydrate(typed);
+    // The patches before a stop hold, so a list settles as any list does,
+    // stopped or not: the layers (a sheet's new frame children, placement,
+    // and an open modal the page does not draw; a failed move closed what
+    // it took), then the drag, visibility and files parts, so a new file
+    // input sends its first record and an asked edit runs now, not at the
+    // next list. A stop is the list's result, whatever comes after it.
     try {
       $mSettle();
     } catch (e) {
-      return "the membrane could not settle the layers: " + $errorText(e);
+      if (i === n) $mPatchProblem = "the membrane could not settle the layers: " + $errorText(e);
     }
     if ($gRun !== null) $gRun.afterRender();
+    if ($vRun !== null) $vRun.refresh();
+    if ($fRun) $fRun.settle();
     return $mPatchProblem === "" ? null : $mPatchProblem;
   } finally {
     $mInPatch = false;
+    $mWait = null;
     $mPatchProblem = "";
   }
 }

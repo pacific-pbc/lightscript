@@ -27,7 +27,8 @@
 //!   them run (a PR build host, Nov 26).
 //!   The test asks for 20,000.
 //!
-//! - `lock`, `unlock` (F_SETLK) and `size` (fstat) run on the worker.
+//! - `lock`, `unlock` (F_SETLK), `flock` and `unflock` (LOCK_NB), and `size`,
+//!   `info` and `linked` (fstat) run on the worker.
 //!
 //! The strace checks run where strace is on PATH and are skipped, with a
 //! line saying so, where it isn't; the bytes and the ticker are checked
@@ -809,7 +810,12 @@ fn eagain_on_a_mapped_page_clears_the_map_and_counts_a_drop() {
     let p = path.to_str().unwrap();
     let steps =
         ["script", p, "1", "1", "4096", "0", "65", "4096", "1", "0", "0", "1", "1", "4096", "0", "2", "4096"];
-    let (out, trace) = run(&exe, &steps, &[("LSC_IO_DIRECT_LOG", "1")], Some(base.join("trace").as_path()));
+    let (out, trace) = run(
+        &exe,
+        &steps,
+        &[("LSC_IO_DIRECT_LOG", "1"), ("LSC_CPU_WORKERS", "1")],
+        Some(base.join("trace").as_path()),
+    );
     assert_eq!(text(&out.stdout), format!("bytes {}\n", 69 * 4096), "{}", text(&out.stderr));
     let page1: String = reads_at(&trace, 4096).iter().map(|(c, _)| *c).collect();
     assert_eq!(page1, "PEp", "page 1: a probe, then EAGAIN and an I/O thread's read:\n{trace}");
@@ -834,14 +840,38 @@ fn eagain_on_a_mapped_page_clears_the_map_and_counts_a_drop() {
     assert_eq!(field("plain-drops="), 1, "the exit line: {line:?}");
     assert_eq!(field("timed-plain-reads="), 4, "the exit line: {line:?}");
     // The timer reads the vDSO's clock (`monotonicNs`, `lsc.clock_read`), so
-    // its 4 timed reads make no clock_gettime system call. With the system
-    // call they made two each, 8, on the thread that ran them; that thread
-    // makes 2 others here (Nov 28), so fewer than 8 in all.
-    let clock_calls = trace
-        .lines()
+    // its 4 timed reads make no clock_gettime system call. Count only inside
+    // the 64 plain reads' span on `worker`, not during the later
+    // `proc.output("/bin/sh", "dd ...")` drop step where allocator-lock
+    // contention (`allocatorNap`, runtime/heap.lsc) legitimately calls
+    // `clock_gettime(CLOCK_MONOTONIC)` on a loaded host. With the system call
+    // instead of vDSO, reads 16, 32, 48 and 64 emit 7 clock_gettime calls
+    // strictly inside `first_plain..=last_plain` (two around reads 16, 32 and
+    // 48, plus the start read before 64).
+    let lines: Vec<&str> = trace.lines().collect();
+    let plain_lines: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            (l.contains("pread64(")
+                && l.contains(", 4096, 0) = ")
+                && l.split_whitespace().next() == Some(worker.as_str()))
+            .then_some(i)
+        })
+        .collect();
+    assert!(
+        plain_lines.len() >= 64,
+        "expected at least 64 page-0 plain reads on worker {worker}, got {}:\n{trace}",
+        plain_lines.len()
+    );
+    let clock_calls = lines[plain_lines[0]..=plain_lines[63]]
+        .iter()
         .filter(|l| l.contains("clock_gettime(") && l.split_whitespace().next() == Some(worker.as_str()))
         .count();
-    assert!(clock_calls < 8, "the plain reads' thread called clock_gettime {clock_calls} times:\n{trace}");
+    assert!(
+        clock_calls < 7,
+        "the plain reads' thread called clock_gettime {clock_calls} times during the 64 plain reads:\n{trace}"
+    );
     assert!(field("slowest-plain-us=") > 0, "the exit line: {line:?}");
     std::fs::remove_dir_all(&base).unwrap();
 }
@@ -1059,8 +1089,8 @@ fn a_close_racing_reads_of_the_handle_waits_for_them_and_closes_once() {
 /// as a pread64 that got the 1,308 bytes left.
 #[test]
 fn a_read_past_the_end_gives_only_the_bytes_there() {
-    let base =
-        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("file_direct_io-e-{}", std::process::id()));
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("file_direct_io-tail-{}", std::process::id()));
     let exe = build(&base);
     let path = base.join("tail.bin");
     std::fs::write(&path, (0..9500u32).map(|i| (i % 251) as u8).collect::<Vec<u8>>()).unwrap();

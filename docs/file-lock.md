@@ -44,7 +44,7 @@ our CI's mirror lock did.
 lock reads and writes its own lock file, on its own descriptor, so a holder
 can name itself in the file it locks, with no file beside it.
 
-- `text <= lock.readText()` gives `String | IoError`: the file's bytes from
+- `text <= lock.readText()` gives `str | IoError`: the file's bytes from
   its start to its end, checked as UTF-8 as `fs.readTextStrict` checks
   them (an `InvalidDataError` names where they stop being UTF-8).
 - `await lock.writeText(text)!` gives `null | IoError`: afterwards the file
@@ -81,34 +81,58 @@ instant never finds the check in its way, as it would a take and release.
 - It opens the path read only, never creating or truncating it, with the
   walk, narrowing and refusals `fs.tryLock` has (a directory is
   `IsDirError`, a link at the last name `IsLinkError`).
-- On Linux it reads /proc/locks, the kernel's list of locks, and looks
+- On Linux it first checks this process's live `FileLock` list by `fstat`
+  `(st_dev, st_ino)` (so a `FileLock` held by this process reads `true`
+  immediately without touching `/proc/locks`, even under heavy lock churn).
+  Otherwise it reads /proc/locks, the kernel's list of locks, and looks
   for a held FLOCK line naming the file's device and inode (a waiter's
   "->" line holds nothing). fcntl's F_GETLK and F_OFD_GETLK never see a
   flock lock there. The device is the file system's own, from the
   descriptor's mount (/proc/self/fdinfo's `mnt_id`, then
   /proc/self/mountinfo), as /proc/locks names it, so a lock held on a
   btrfs subvolume, whose files fstat gives a device of the subvolume's
-  own, reads true too. One limit follows from /proc/locks, where the answer is `false`
-  while `fs.tryLock` would get `null`: it lists only locks whose taker is
-  visible in the reader's pid namespace. In a container, a lock held from
-  outside it, or by an open whose taking process has exited inside it,
-  reads `false`.
-  A second: the kernel hands /proc/locks out a page (about 4 KB) a read
-  call at a time, each under its own hold of the lock list, so a list
-  longer than a page is read in pieces. Each piece resumes the list by
-  position, so a lock dropped before a held lock's line, between two
-  pieces, can shift that line into the piece already read and skip it:
-  the answer is then `false` for a lock that is held. On a Linux 6.8 host, with 300 flock locks held, /proc/locks was 18,327 bytes and one
-  1 MiB read gave 4,079. A skip is rare and was not caught on demand
-  (none in 2,000 reads under a churning `flock` loop, Nov 27
-  2026), so read this as a limit to design for, not a measured rate. A
-  caller that acts on `false` (removes a lock holder's files, starts a
-  holder of its own, or counts the holder gone) confirms it with
-  `fs.tryLock` and drops the lock at once, as compiler/lsc's server
-  does (server.lsc, `serverLockHeld`, after
-  `a_server_that_answers_but_keeps_its_lock_stops_the_asks` turned main
-  red on busy CI hosts, Nov 27 2026). `true` needs no confirming: a
-  skipped line can only hide a lock, never invent one.
+  own, reads true too. Two kernel limits follow from /proc/locks, where the
+  answer can be `false` while `fs.tryLock` would get `null`:
+  1. /proc/locks lists only locks whose taker is visible in the reader's
+     pid namespace. In a container, a cross-process lock held from outside
+     it, or by an open whose taking process has exited inside it, reads
+     `false`.
+  2. The kernel hands /proc/locks out as a `seq_file` a page (about 4 KB)
+     per read call, each under its own hold of the lock list, so a list
+     longer than a page is read in pieces. Each piece resumes the list by
+     position, so a lock dropped before a held lock's line, between two
+     pieces, can shift that line into the piece already read and skip it.
+     On a Linux 6.8 host (Dec 8 2026) under 1,000 churning flocks
+     across 4 threads (/proc/locks ~60–63 KB, 16 chunks), a single-pass
+     `fs.lockHeld` missed 26 of 10,000 cross-process reads and 99 of 10,000
+     same-process reads (and 1,105 of 10,000 cross-process reads on a
+     boundary-aligned target on a Linux 7.0 host under 800 churning
+     flocks). To harden against this without taking a lock or requiring
+     `fs.write`, `heldBy` re-opens and re-reads /proc/locks afresh up to 32
+     passes total whenever a pass finds no match and either spanned more
+     than one `pread` chunk or returned at least 3,584 bytes in one chunk
+     (where a shifted tail line could make the second `pread` hit EOF),
+     stopping after pass 2 when two consecutive passes return byte-identical
+     /proc/locks contents (so a steady multi-page host pays 2 reads rather
+     than 32 on a free lock). A hit on pass 1 or a single-page /proc/locks
+     (< 3,584 bytes in 1 chunk) adds zero extra opens or reads; for a
+     worst-case page-boundary lock, 32 passes should cut the per-call skip
+     probability to about 2.3e-10, a model estimate that assumes independent
+     passes under stationary churn (8 passes still missed 2 of 10,000 reads
+     on a boundary-aligned target under 800-lock churn). Under 1,000-lock
+     churn on a Linux 6.8 host (Dec 8 2026, boundary-aligned cross-process
+     target), this reduced misses to 0 of 50,000 cross-process reads and 0
+     of 50,000 same-process reads (0 of 500 false positives on a free lock).
+     Because each /proc/locks pass is still non-atomic across `seq_file`
+     pages, missing on every pass under extreme continuous churn remains
+     theoretically non-zero for cross-process locks: a caller that acts on
+     `false` (removes a lock holder's files, starts a holder of its own, or
+     counts the holder gone) confirms it with `fs.tryLock` and drops the
+     lock at once, as compiler/lsc's server does (server.lsc,
+     `serverLockHeld`, after
+     `a_server_that_answers_but_keeps_its_lock_stops_the_asks` turned main
+     red on busy CI hosts, Nov 27 2026). `true` needs no confirming: a
+     skipped line can only hide a lock, never invent one.
 - On macOS it asks fcntl F_GETLK for a whole-file write lock, which an
   open's flock lock answers: macOS keeps both in one list (checked on
   a macOS CI host against another process's `flock`, Nov 24 2026). Another
@@ -125,6 +149,11 @@ instant never finds the check in its way, as it would a take and release.
 closes every copy, and repeated closes do nothing. Dropping the final copy also
 releases it. Process exit, including SIGKILL, releases it without cleanup code.
 The descriptor is close-on-exec. A child started by `proc.start` does not retain it.
+A `proc.fork()` child holds a copy of each `FileLock` its parent held, on the
+same open file, so one flock lock covers both; the lock stays the parent's: the
+child's close or drop only closes its own descriptor and never unlocks (the
+payload records the pid that took the lock, runtime/file-locks.lsc,
+`releaseOwned`).
 
 The runtime opens or creates a regular file without truncating it, with mode
 0600 when it creates it (subject to umask). It refuses a symbolic link at the last

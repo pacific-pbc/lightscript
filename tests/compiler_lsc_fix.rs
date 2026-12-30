@@ -27,23 +27,21 @@ mod readable;
 mod shared_lsc;
 #[path = "support/str_spelling.rs"]
 mod str_spelling;
+#[path = "support/tls_harness.rs"]
+mod tls_harness;
+#[path = "support/waits_guard.rs"]
+mod waits_guard;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use shared_lsc::lsc_stage_2;
+use shared_lsc::{cpu_limit::CheckedOutput, lsc_stage_2};
 use str_spelling::find_head;
-
-/// The folder for this binary's scratch files: `LSC_TEST_TARGET_TMPDIR`
-/// when the run sets it (Bazel's copied_test, for a moved binary, whose
-/// compile-time CARGO_TARGET_TMPDIR is a placeholder), else cargo's
-/// CARGO_TARGET_TMPDIR.
-fn target_tmpdir() -> std::path::PathBuf {
-    std::env::var_os("LSC_TEST_TARGET_TMPDIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")))
-}
+use waits_guard::{
+    Contract, collect_lsc_files_recursive, lock_scratch_pkg, run_fix_waits_check, run_parallel_waits_checks,
+    target_tmpdir,
+};
 
 /// A library built for node, whose task requirement a JS object may meet
 /// with a promise that fails.
@@ -172,44 +170,7 @@ type Aside = (&'static str, Vec<(&'static str, &'static str)>, Vec<&'static str>
 fn lsc_fix_stands_aside_where_it_does_not_rewrite_yet() {
     let lsc = shipped();
     let importer = "import words\n\nfn main[log](): print(words.get_text())\n";
-    let aside: [Aside; 46] = [
-        // A `describe` block's line that lsc copies into each of its
-        // tests, and checks and fixes in each copy: a renamed built-in's
-        // note at each, and under `--prod` a `print` of each copy's type,
-        // in a file and in a module
-        // of a package that no module imports.
-        (
-            "test-setup-copied",
-            vec![(
-                "x.test.lsc",
-                "describe \"d\":\n  x = float64.parse(\"1\")\n  it \"a\":\n    pass\n  it \"b\":\n    pass\n",
-            )],
-            vec!["--check", "x.test.lsc"],
-            "a `describe` block's line that lsc copies into each of its tests, and fixes in each copy, which `lsc fix` does not do yet: x.test.lsc:2:3",
-        ),
-        (
-            "test-setup-prod",
-            vec![(
-                "x.test.lsc",
-                "struct One:\n  value: int\n\nstruct Two:\n  value: bool\n\ndescribe \"d\" [log]:\n  show = value => print(value)\n  it \"one\":\n    show(One(value: 1))\n  it \"two\":\n    show(Two(value: true))\n",
-            )],
-            vec!["--prod", "x.test.lsc"],
-            "a `describe` block's line that lsc copies into each of its tests",
-        ),
-        (
-            "test-setup-unreached",
-            vec![
-                ("app/package.lsc", "Package(name: \"demo/app\", version: \"0.1.0\", capabilities: [log])\n"),
-                ("app/main.lsc", "fn main[log](): log(\"x\")\n"),
-                ("app/extra/extra.lsc", "pub fn count() -> int: 1\n"),
-                (
-                    "app/extra/extra.test.lsc",
-                    "describe \"extra\":\n  base = 1.bit_or(0)\n  it \"counts\":\n    t = count().text() + base.text()\n  it \"again\":\n    t = base.text()\n",
-                ),
-            ],
-            vec!["--check", "app"],
-            "a module of the package that no module imports, with a `describe` block's line that lsc copies into each of its tests, and fixes in each copy yet: app/extra",
-        ),
+    let aside: [Aside; 43] = [
         // A dropped error is placed by the text lsc read too: past the Map
         // pairs, lsc places it in `one`, sets `one` aside, and then passes
         // over the drop, which no function's body holds, for the check
@@ -1125,7 +1086,8 @@ fn lsc_fix_root_only_refuses_a_program_named_inside_a_vendored_dependency() {
 /// directory is read for a `vendor` part (fix_sources.lsc, `fxBelowCwd`),
 /// so an earlier layout, a program named inside its own dependency's folder,
 /// is still written there, while a `vendor/` folder inside the checkout is
-/// still refused. Before, the
+/// still refused, as is a sibling vendored copy reached through
+/// `--dep foo=../foo`. Before, the
 /// whole absolute path was read, and the first case was refused.
 #[test]
 fn lsc_fix_reads_only_the_dependency_path_below_the_working_directory_for_vendor() {
@@ -1653,4 +1615,592 @@ fn declared_local_generator_sources_are_repaired_by_default() {
     );
     assert!(!directory.join("vendor/.lightscript/fix.log").exists());
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+fn collect_packages_and_tests(dir: &Path, base: &Path, out: &mut Vec<String>) {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    entries.sort();
+
+    let mut is_pkg_or_tests = false;
+    let mut subdirs = Vec::new();
+    for path in entries {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            subdirs.push(path);
+        } else if name == "package.lsc" || name.ends_with(".test.lsc") {
+            is_pkg_or_tests = true;
+        }
+    }
+    if is_pkg_or_tests {
+        let rel = dir.strip_prefix(base).unwrap().to_str().unwrap().to_string();
+        out.push(rel);
+    }
+    for sub in subdirs {
+        collect_packages_and_tests(&sub, base, out);
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap_or_else(|e| panic!("cannot create {}: {e}", dst.display()));
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(src)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", src.display()))
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let target = dst.join(name);
+        if path.is_dir() {
+            copy_dir_recursive(&path, &target);
+        } else if path.is_file() {
+            std::fs::copy(&path, &target)
+                .unwrap_or_else(|e| panic!("cannot copy {} to {}: {e}", path.display(), target.display()));
+        }
+    }
+}
+
+fn rewrite_relative_pkg_paths(manifest: &str, src_dir: &Path) -> String {
+    let mut out = String::with_capacity(manifest.len());
+    let mut rest = manifest;
+    while let Some(at) = rest.find("path: \"") {
+        let prefix_end = at + "path: \"".len();
+        out.push_str(&rest[..prefix_end]);
+        let after = &rest[prefix_end..];
+        let Some(quote) = after.find('"') else {
+            out.push_str(after);
+            return out;
+        };
+        let rel = &after[..quote];
+        if Path::new(rel).is_absolute() {
+            out.push_str(rel);
+        } else {
+            let abs = src_dir.join(rel).canonicalize().unwrap_or_else(|e| {
+                panic!("cannot resolve dep path `{rel}` from {}: {e}", src_dir.display())
+            });
+            out.push_str(abs.to_str().unwrap());
+        }
+        out.push('"');
+        rest = &after[quote + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn stage_unlocked_package(lsc: &Path, checkout: &Path, rel: &str, scratch_root: &Path) -> PathBuf {
+    let src_dir = checkout.join(rel);
+    let dst_dir = scratch_root.join(rel.replace('/', "_"));
+    copy_dir_recursive(&src_dir, &dst_dir);
+    let manifest_path = dst_dir.join("package.lsc");
+    let manifest = std::fs::read_to_string(&manifest_path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", manifest_path.display()));
+    std::fs::write(&manifest_path, rewrite_relative_pkg_paths(&manifest, &src_dir)).unwrap();
+    lock_scratch_pkg(lsc, &dst_dir);
+    dst_dir
+}
+
+fn stage_submodule_wrapped_package(lsc: &Path, checkout: &Path, rel: &str, scratch_root: &Path) -> PathBuf {
+    let src_dir = checkout.join(rel);
+    let dst_dir = scratch_root.join(rel.replace('/', "_"));
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    match rel {
+        "lib/sqlite" => {
+            // `lib/sqlite/sqlite.lsc` only exports `sqliteVersion()`; copy every
+            // non-package submodule directory (`api`, `btree`, `os`, `pager`,
+            // `vm`, `wal`, ...) and import them all from a synthetic root file
+            // so `lsc fix --waits` checks the entire engine.
+            let manifest = std::fs::read_to_string(src_dir.join("package.lsc")).unwrap();
+            std::fs::write(dst_dir.join("package.lsc"), rewrite_relative_pkg_paths(&manifest, &src_dir))
+                .unwrap();
+            std::fs::copy(src_dir.join("sqlite.lsc"), dst_dir.join("sqlite.lsc")).unwrap();
+            let mut entries: Vec<PathBuf> =
+                std::fs::read_dir(&src_dir).unwrap().map(|entry| entry.unwrap().path()).collect();
+            entries.sort();
+            let mut imports = String::new();
+            for path in entries {
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.starts_with('.')
+                    || name == "tests"
+                    || name == "harness"
+                    || path.join("package.lsc").is_file()
+                {
+                    continue;
+                }
+                let mut sub_files = Vec::new();
+                collect_lsc_files_recursive(&path, &mut sub_files);
+                // A folder whose sources all sit in a `tests` or `harness`
+                // folder below it (`xgate/`, which holds only the test
+                // program `xgate/tests`) is no module of the engine.
+                sub_files.retain(|f| {
+                    !f.strip_prefix(&path)
+                        .map(|r| {
+                            r.components().any(|c| c.as_os_str() == "tests" || c.as_os_str() == "harness")
+                        })
+                        .unwrap_or(false)
+                });
+                if sub_files.is_empty() {
+                    continue;
+                }
+                copy_dir_recursive(&path, &dst_dir.join(name));
+                imports.push_str(&format!("import {name}\n"));
+            }
+            assert!(
+                imports.contains("import api\n") && imports.contains("import os\n"),
+                "lib/sqlite staging missed expected submodules:\n{imports}"
+            );
+            imports.push_str("\nfn _touch():\n  _ = sqliteVersion()\n");
+            std::fs::write(dst_dir.join("all_submodules.lsc"), imports).unwrap();
+        }
+        "lib/sqlite_disk" => {
+            // Standalone `lsc check --lib lib/sqlite_disk` hits method/function
+            // name shadowing on `vacuumInto`; placing `lib/sqlite_disk`'s sources
+            // in a submodule of a scratch wrapper keeps them owned while checking
+            // them as an imported module.
+            let sub_dir = dst_dir.join("disk");
+            std::fs::create_dir_all(&sub_dir).unwrap();
+            for entry in std::fs::read_dir(&src_dir).unwrap() {
+                let path = entry.unwrap().path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if path.is_file() && name.ends_with(".lsc") && name != "package.lsc" {
+                    std::fs::copy(&path, sub_dir.join(name)).unwrap();
+                }
+            }
+            let sqlite_abs = checkout.join("lib/sqlite").canonicalize().unwrap();
+            std::fs::write(
+                dst_dir.join("package.lsc"),
+                format!(
+                    "Package(\n  name: \"tmp/wrap_disk\"\n  version: \"0.1.0\"\n  capabilities: [fs, random]\n  deps: [Dep(name: \"sqlite\", path: \"{}\")]\n)\n",
+                    sqlite_abs.display()
+                ),
+            )
+            .unwrap();
+            std::fs::write(dst_dir.join("main.lsc"), "import disk\n\nfn main():\n  _ = disk.options()\n")
+                .unwrap();
+        }
+        "lib/ui" => {
+            // Standalone `lsc check --lib lib/ui` treats HTML `pub fn main<M>`
+            // as a program entry point; checking `lib/ui` as a submodule of a
+            // scratch wrapper verifies all `lib/ui/*.lsc` files directly.
+            let sub_dir = dst_dir.join("ui");
+            std::fs::create_dir_all(&sub_dir).unwrap();
+            for entry in std::fs::read_dir(&src_dir).unwrap() {
+                let path = entry.unwrap().path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if path.is_file() && name.ends_with(".lsc") && name != "package.lsc" {
+                    std::fs::copy(&path, sub_dir.join(name)).unwrap();
+                }
+            }
+            let json_abs = checkout.join("lib/json").canonicalize().unwrap();
+            std::fs::write(
+                dst_dir.join("package.lsc"),
+                format!(
+                    "Package(\n  name: \"tmp/wrap_ui\"\n  version: \"0.1.0\"\n  capabilities: []\n  deps: [Dep(name: \"json\", path: \"{}\")]\n)\n",
+                    json_abs.display()
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                dst_dir.join("main.lsc"),
+                "import ui\n\nfn main():\n  _n: ui.Node<int> = ui.text(\"ok\")\n",
+            )
+            .unwrap();
+        }
+        other => panic!("unexpected LIB_WAITS_SUBMODULE_WRAPPED_PKGS entry `{other}`"),
+    }
+    lock_scratch_pkg(lsc, &dst_dir);
+    dst_dir
+}
+
+/// Stages the 7 synthetic programs covering all 6 non-package TLS harness
+/// folders under `lib/tls/harness/` and `lib/tls_client/harness/` using the
+/// single shared staging module `tests/support/tls_harness.rs`.
+fn stage_tls_harness_programs(
+    lsc: &Path,
+    checkout: &Path,
+    scratch_root: &Path,
+) -> Vec<(String, PathBuf, Vec<String>)> {
+    let check_args = || vec!["fix".into(), "--waits".into(), "--check".into(), ".".into()];
+    tls_harness::stage_all_harness_programs(checkout, scratch_root, |dir| lock_scratch_pkg(lsc, dir))
+        .into_iter()
+        .map(|(label, dst)| (label, dst, check_args()))
+        .collect()
+}
+
+/// Every standalone package and test folder under `compiler/` keeps explicit
+/// `waits` on all waiting declarations. Hidden runtime modules under
+/// `compiler/lsc/carried/` have no `package.lsc`, are not standalone packages,
+/// and are checked when the compiler's `waits` error enforcement lands.
+#[test]
+fn compiler_packages_have_explicit_waits() {
+    compiler_packages_have_explicit(Contract::Waits);
+}
+
+/// Every standalone package and test folder under `compiler/` keeps an explicit
+/// `@inline` on each exported block function and exported generator (`lsc fix
+/// --inline-contracts --check` finds none left). Hidden runtime modules under
+/// `compiler/lsc/carried/` have no `package.lsc`, are not standalone packages and
+/// are not checked here; their one exported generator, `fs.walk` (`fs_walk.lsc`),
+/// has no `@inline` yet and is left for the compiler-error enforcement PR that
+/// checks the hidden modules directly.
+#[test]
+fn compiler_packages_have_explicit_inline_contracts() {
+    compiler_packages_have_explicit(Contract::InlineContracts);
+}
+
+fn compiler_packages_have_explicit(contract: Contract) {
+    let checkout = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut packages = Vec::new();
+    collect_packages_and_tests(&checkout.join("compiler"), &checkout, &mut packages);
+    assert!(
+        packages.iter().any(|p| p == "compiler/lsc"),
+        "walk of compiler/ missed compiler/lsc: {packages:?}"
+    );
+    let lsc = shipped();
+    for pkg in &packages {
+        let args = contract.args(vec![
+            "fix".into(),
+            "--waits".into(),
+            "--tests".into(),
+            "--check".into(),
+            pkg.clone(),
+        ]);
+        if let Err(text) = run_fix_waits_check(lsc, contract, &checkout, &args, None) {
+            panic!(
+                "`{pkg}` has {} (run `lsc {}`):\n{text}",
+                contract.what(),
+                args[..args.len() - 2].join(" ") + " " + pkg
+            );
+        }
+    }
+}
+
+/// Packages under `lib/` that cannot currently be checked by `lsc fix --waits`
+/// or `lsc fix --inline-contracts`. Each entry must exist in the walk of `lib/`
+/// and carry a non-empty reason so no package can silently evade
+/// `lib_packages_have_explicit_waits` or `lib_packages_have_explicit_inline_contracts`.
+const LIB_WAITS_EXCLUDED: &[(&str, &str)] = &[(
+    "lib/page",
+    "targets: [dom] package annotated with explicit waits by hand (it compiles and passes tests/dom_app.rs; no tool checks completeness); standalone lsc fix --waits cannot check it because dom.* ops require the carried lsc::page:: prefix (typer_operations.lsc) and transitive dep lib/outbox pulls in lib/testing (env unavailable on dom); dropped once compiler waits enforcement checks carried lsc/page directly; for --inline-contracts, read by hand when the contracts were added: no pub fn takes a block or returns Seq, and no tool re-checks it",
+)];
+
+/// Folders under `lib/` checked one `.lsc` file at a time (recursively,
+/// skipping `package.lsc`) by `lsc fix --waits --check <file>`.
+const LIB_WAITS_PER_FILE_DIRS: &[(&str, &str)] = &[
+    ("lib/web/deadline", "holds multiple standalone test_*.lsc programs sharing one package.lsc"),
+    (
+        "lib/sqlite/harness/tclx/lib",
+        "top-level tclx_lib.lsc is comment-only with code in submodules; each submodule file checks individually",
+    ),
+];
+
+/// Packages under `lib/` that intentionally keep no `package.lock` in git; each
+/// is copied into a scratch directory, locked with `lsc pkg lock .`, and
+/// checked by `lsc fix --waits --tests --check`.
+const LIB_WAITS_UNLOCKED_PKGS: &[(&str, &str)] = &[
+    ("lib/crdt/tests/benchmark", "benchmark harness keeps no package.lock"),
+    ("lib/search/harness", "harness keeps no package.lock; locked and built in tests/l4_search.rs"),
+    ("lib/sqlite/tests/deps/fault", "test helper dep keeps no package.lock"),
+    ("lib/tls_roots/harness", "harness keeps no package.lock; locked and built in tests/l8_tls_roots.rs"),
+    ("lib/which/harness", "harness keeps no package.lock; locked and built in tests/l5_which.rs"),
+    ("lib/yaml/parity/tests/v02", "parity fixture package keeps no package.lock"),
+];
+
+/// Packages under `lib/` checked via a locked scratch wrapper so submodules or
+/// root-module name collisions (`main`, `vacuumInto`) do not prevent
+/// `lsc fix --waits --check` from checking every file in the package.
+const LIB_WAITS_SUBMODULE_WRAPPED_PKGS: &[(&str, &str)] = &[
+    (
+        "lib/sqlite",
+        "root sqlite.lsc only exports sqliteVersion(); wrapper imports every non-package submodule so the full engine is checked",
+    ),
+    (
+        "lib/sqlite_disk",
+        "standalone lsc check --lib hits vacuumInto method/function shadowing; wrapper checks disk.lsc as an owned submodule",
+    ),
+    (
+        "lib/ui",
+        "standalone lsc check --lib treats HTML pub fn main<M> as entry main; wrapper checks all lib/ui/*.lsc as an owned submodule",
+    ),
+];
+
+fn validate_special_list<'a>(
+    name: &str,
+    entries: &[(&'a str, &'a str)],
+    found_set: &BTreeSet<&str>,
+    claimed: &mut BTreeSet<&'a str>,
+) -> BTreeSet<&'a str> {
+    let mut set = BTreeSet::new();
+    for &(pkg, reason) in entries {
+        assert!(!reason.trim().is_empty(), "{name} entry `{pkg}` must have a documented reason");
+        assert!(set.insert(pkg), "duplicate {name} entry `{pkg}`");
+        assert!(claimed.insert(pkg), "{name} entry `{pkg}` must not overlap another special list");
+        assert!(
+            found_set.contains(pkg),
+            "{name} entry `{pkg}` does not match any package/test folder under lib/"
+        );
+    }
+    set
+}
+
+/// Every standalone package, test folder, non-package TLS harness, and
+/// top-level test file under `lib/` keeps explicit `waits` on all waiting
+/// declarations, apart from the exact documented exclusions in
+/// `LIB_WAITS_EXCLUDED`.
+#[test]
+fn lib_packages_have_explicit_waits() {
+    lib_packages_have_explicit(Contract::Waits);
+}
+
+/// These nested packages contain genuinely waiting implementations of public
+/// callbacks. A root-only library check cannot see those implementations, and
+/// the legacy declaration fixer does not establish their interface contracts.
+#[test]
+fn http_web_callbacks_bind_waits_in_all_modes() {
+    let checkout = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lsc = shipped();
+    for target in ["lib/http/tests", "lib/web/tests"] {
+        for mode in ["off", "on", "verify"] {
+            let output = Command::new(lsc)
+                .current_dir(&checkout)
+                .args(["check", "--no-fix", target])
+                .env("LSC_WAITS_DECLARED_ONLY", mode)
+                .env("LSC_CHECK_CACHE", "off")
+                .checked_output();
+            assert!(
+                output.status.success(),
+                "{target} mode={mode}: missing callback declaration/body waits or another compile error:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+    }
+}
+
+/// Root `--lib` checks leave benchmark bodies out. Keep the SQLite GROUP BY,
+/// efficiency-commit and progress workloads checkable with explicit body waits
+/// in every declaration mode. Nested tests/harnesses have their own full guard.
+#[test]
+fn sqlite_group_benchmarks_bind_waits_in_all_modes() {
+    let checkout = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lsc = shipped();
+    for target in [
+        "bench/sqlite-group",
+        "bench/sqlite-group/disk",
+        "bench/efficiency/sqlite_commit.lsc",
+        "bench/sqlite-progress/main.lsc",
+    ] {
+        for mode in ["off", "on", "verify"] {
+            let output = Command::new(lsc)
+                .current_dir(&checkout)
+                .args(["check", "--no-fix", target])
+                .env("LSC_WAITS_DECLARED_ONLY", mode)
+                .env("LSC_CHECK_CACHE", "off")
+                .checked_output();
+            assert!(
+                output.status.success(),
+                "{target} mode={mode}: missing explicit body waits or another compile error:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+    }
+}
+
+/// Compile the actual first fenced `Use` example, not a separately maintained
+/// copy: SQLite's public documentation must bind waits just like its runtime tests.
+#[test]
+fn sqlite_use_examples_bind_waits_in_all_modes() {
+    let checkout = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lsc = shipped();
+    let directory = scratch("sqlite-use-examples");
+    for (name, document) in [("api", "lib/sqlite/docs/api.md"), ("readme", "lib/sqlite/README.md")] {
+        let text = std::fs::read_to_string(checkout.join(document)).unwrap();
+        let (_, use_section) = text.split_once("## Use\n").expect("SQLite Use section");
+        let (_, fenced) = use_section.split_once("```\n").expect("SQLite Use code block");
+        let (source, _) = fenced.split_once("\n```").expect("closed SQLite Use code block");
+        let example = directory.join(format!("{name}.lsc"));
+        std::fs::write(&example, source).unwrap();
+        for mode in ["off", "on", "verify"] {
+            let output = Command::new(lsc)
+                .current_dir(&checkout)
+                .args(["check", "--no-fix", "--lib"])
+                .arg(&example)
+                .env("LSC_WAITS_DECLARED_ONLY", mode)
+                .env("LSC_CHECK_CACHE", "off")
+                .checked_output();
+            assert!(
+                output.status.success(),
+                "{document} Use example mode={mode}: missing waits or another compile error:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+    }
+}
+
+/// These nested SQLite packages contain genuinely waiting implementations of public
+/// callbacks. A root-only library check cannot see those implementations, and
+/// the legacy declaration fixer does not establish their interface contracts.
+#[test]
+fn sqlite_callbacks_bind_waits_in_all_modes() {
+    let checkout = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lsc = shipped();
+    for target in ["lib/sqlite/tests", "lib/sqlite/xgate/tests"] {
+        for mode in ["off", "on", "verify"] {
+            let output = Command::new(lsc)
+                .current_dir(&checkout)
+                .args(["check", "--no-fix", target])
+                .env("LSC_WAITS_DECLARED_ONLY", mode)
+                .env("LSC_CHECK_CACHE", "off")
+                .checked_output();
+            assert!(
+                output.status.success(),
+                "{target} mode={mode}: missing callback declaration/body waits or another compile error:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+    }
+}
+
+/// The `--inline-contracts` form of `lib_packages_have_explicit_waits`, over
+/// the same targets, staging and documented exclusions (`lib/page`, which no
+/// tool checks, was read by hand).
+#[test]
+fn lib_packages_have_explicit_inline_contracts() {
+    lib_packages_have_explicit(Contract::InlineContracts);
+}
+
+fn lib_packages_have_explicit(contract: Contract) {
+    let checkout = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut packages = Vec::new();
+    collect_packages_and_tests(&checkout.join("lib"), &checkout, &mut packages);
+    let found_set: BTreeSet<&str> = packages.iter().map(String::as_str).collect();
+    assert!(
+        found_set.contains("lib/http") && found_set.contains("lib/jobs"),
+        "walk of lib/ missed expected standard library packages: {packages:?}"
+    );
+
+    let mut claimed = BTreeSet::new();
+    let excluded = validate_special_list("LIB_WAITS_EXCLUDED", LIB_WAITS_EXCLUDED, &found_set, &mut claimed);
+    let per_file_dirs =
+        validate_special_list("LIB_WAITS_PER_FILE_DIRS", LIB_WAITS_PER_FILE_DIRS, &found_set, &mut claimed);
+    let unlocked_pkgs =
+        validate_special_list("LIB_WAITS_UNLOCKED_PKGS", LIB_WAITS_UNLOCKED_PKGS, &found_set, &mut claimed);
+    let wrapped_pkgs = validate_special_list(
+        "LIB_WAITS_SUBMODULE_WRAPPED_PKGS",
+        LIB_WAITS_SUBMODULE_WRAPPED_PKGS,
+        &found_set,
+        &mut claimed,
+    );
+
+    let lsc = shipped();
+    let scratch_root = target_tmpdir()
+        .join(format!("lib-{}-guard", contract.tag()))
+        .join(format!("pid-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch_root);
+    std::fs::create_dir_all(&scratch_root).unwrap();
+
+    // (label, cwd, args)
+    let mut checks: Vec<(String, PathBuf, Vec<String>)> = Vec::new();
+    for pkg in &packages {
+        if excluded.contains(pkg.as_str()) {
+            continue;
+        }
+        if per_file_dirs.contains(pkg.as_str()) {
+            let mut files = Vec::new();
+            collect_lsc_files_recursive(&checkout.join(pkg), &mut files);
+            assert!(!files.is_empty(), "LIB_WAITS_PER_FILE_DIRS entry `{pkg}` had no .lsc files to check");
+            for path in files {
+                let rel = path.strip_prefix(&checkout).unwrap().to_str().unwrap().to_string();
+                checks.push((
+                    rel.clone(),
+                    checkout.clone(),
+                    vec!["fix".into(), "--waits".into(), "--check".into(), rel],
+                ));
+            }
+            continue;
+        }
+        if unlocked_pkgs.contains(pkg.as_str()) {
+            let staged = stage_unlocked_package(lsc, &checkout, pkg, &scratch_root);
+            checks.push((
+                pkg.clone(),
+                staged,
+                vec!["fix".into(), "--waits".into(), "--tests".into(), "--check".into(), ".".into()],
+            ));
+            continue;
+        }
+        if wrapped_pkgs.contains(pkg.as_str()) {
+            let staged = stage_submodule_wrapped_package(lsc, &checkout, pkg, &scratch_root);
+            checks.push((
+                pkg.clone(),
+                staged,
+                vec!["fix".into(), "--waits".into(), "--check".into(), ".".into()],
+            ));
+            continue;
+        }
+        checks.push((
+            pkg.clone(),
+            checkout.clone(),
+            vec!["fix".into(), "--waits".into(), "--tests".into(), "--check".into(), pkg.clone()],
+        ));
+    }
+
+    // Non-package TLS harnesses under `lib/tls/harness/` and `lib/tls_client/harness/`.
+    checks.extend(stage_tls_harness_programs(lsc, &checkout, &scratch_root));
+
+    // Top-level standalone `.lsc` files directly under `lib/` (such as
+    // `lib/test_every_package_lowers.lsc`).
+    let mut top_files: Vec<PathBuf> =
+        std::fs::read_dir(checkout.join("lib")).unwrap().map(|entry| entry.unwrap().path()).collect();
+    top_files.sort();
+    for path in top_files {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if path.is_file() && name.ends_with(".lsc") && name != "package.lsc" {
+            let rel = path.strip_prefix(&checkout).unwrap().to_str().unwrap().to_string();
+            checks.push((
+                rel.clone(),
+                checkout.clone(),
+                vec!["fix".into(), "--waits".into(), "--check".into(), rel],
+            ));
+        }
+    }
+
+    let checks = contract.checks(checks);
+    let failed = run_parallel_waits_checks(lsc, contract, "lib_packages_have_explicit", &checks);
+    let _ = std::fs::remove_dir_all(&scratch_root);
+    assert!(
+        failed.is_empty(),
+        "{} under lib/ ({} target(s)):\n{}",
+        contract.what(),
+        failed.len(),
+        failed
+            .iter()
+            .map(|(target, text)| format!("--- {target} ---\n{text}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
 }

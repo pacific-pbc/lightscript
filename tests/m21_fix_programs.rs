@@ -42,8 +42,8 @@ fn lsc() -> Command {
 /// build --dev of tests/programs/root-names-capability.lsc, 8.9 s on a build host
 /// with an empty cache and the CPU workers the cargo runner gave a run of
 /// 2 to 8 cores at one test thread, and 6.9 s on another with LSC_CPU_WORKERS
-/// 2 (Nov 22 2026; a scan-flake investigation). The next largest build took 4.3 s, a fix
-/// 5.0 s and a program's run 3.0 s.
+/// 2 (Nov 22 2026; a scan-flake investigation). The next largest build took
+/// 4.3 s, a fix 5.0 s and a program's run 3.0 s.
 const QUIET_LARGEST: Duration = Duration::from_secs(9);
 
 /// The CPU time a command may take: at least `cpu_limit::LOADED_SMT_FACTOR`

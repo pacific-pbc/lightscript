@@ -1,0 +1,229 @@
+// Guarded CAS on real files and the store's real flock. No sleeps or FD sampling.
+// targets: native
+import testing.{expect, expectEqual}
+
+// A read-only injected clock, including its read/parse failures. The guard
+// intentionally waits for fs.readTextStrict, like a consumer's file clock.
+struct DeadlineGuard impl SwapGuard:
+  path: str
+  deadline_ms: int
+
+  fn allow[fs.read, clock](self) waits -> bool | StoreError:
+    text <= fs.readTextStrict(self.path)
+    if text is IoError: return StoreError(key: "clock", message: text.message)
+    n = int.parse(text.trim())
+    if n is ParseError: return StoreError(key: "clock", message: "invalid clock")
+    n < self.deadline_ms
+
+struct FixedGuard impl SwapGuard:
+  allowed: bool
+
+  fn allow[fs.read, clock](self) -> bool | StoreError:
+    self.allowed
+
+struct FailedGuard impl SwapGuard:
+  fn allow[fs.read, clock](self) -> bool | StoreError:
+    StoreError(key: "guard", message: "guard unavailable")
+
+describe "guarded records":
+  it "rechecks the injected deadline after real lock contention" [fs, clock, task]:
+    for release_at in [99, 100]:
+      opened <= rcOpen()
+      s = opened!
+      await create(s, "state", rc("before"))!
+      before <= fs.readTextStrict(s.dir + "/state.json")
+      original = before!
+      clock_path = s.dir + "/fake-clock"
+      await fs.writeText(clock_path, "99")!
+      guard = DeadlineGuard(path: clock_path, deadline_ms: 100) as SwapGuard
+      held <= takeLock(s.dir + "/.lock", "unchanged holder", timeout_ms: 0)
+      h = held!
+      if h is Held:
+        busy = Channel<str>(capacity: 1)
+        pending = task swapWithGuard(
+          s
+          "state"
+          1
+          rc("after")
+          guard
+          "guarded waiter"
+          30_000
+          busy
+        )
+        // The helper signals ONLY after a real timeout-0 flock returns Busy.
+        // The unchanged holder is still held, and this operation is outstanding
+        // across the fake deadline. This does not locate an instruction inside
+        // fs.lock's opaque timed wait.
+        signal <= busy.receive()
+        clock_written <= fs.writeText(clock_path, release_at.text())
+        released <= releaseLock(h)
+        result <= pending
+        clock_written!
+        released!
+        expect(signal is str and signal == "state", "observed real Busy")!
+        after <= get(s, "state")
+        if release_at == 100:
+          expect(result is GuardRejected, "expired waiter must reject after real Busy")!
+          expect(
+            after is Got and after.version == 1 and rcOf(after).name == "before"
+            "expired waiter keeps value and version"
+          )!
+          bytes <= fs.readTextStrict(s.dir + "/state.json")
+          expectEqual(bytes!, original)!
+        else:
+          expect(
+            result is Wrote and result.version == 2
+            "waiter released before deadline writes once"
+          )!
+          expect(
+            after is Got and after.version == 2 and rcOf(after).name == "after"
+            "successful waiter writes value and next version"
+          )!
+      else:
+        expect(false, "test owns the real store lock")!
+      await fs.removeTree(s.dir + "/..")!
+
+  it "checks the version before the guard and fails closed without changing bytes" [fs, clock]:
+    opened <= rcOpen()
+    s = opened!
+    await create(s, "state", rc("before"))!
+    before <= fs.readTextStrict(s.dir + "/state.json")
+    original = before!
+    failed = FailedGuard() as SwapGuard
+    stale <= swapGuarded(s, "state", 0, rc("after"), failed)
+    expect(stale is Conflict and stale.version == 1, "version conflict wins over a failing guard")!
+    rejected <= swapGuarded(s, "state", 1, rc("after"), FixedGuard(allowed: false) as SwapGuard)
+    expect(
+      rejected is GuardRejected and rejected.key == "state"
+      "false has its own typed rejection"
+    )!
+    failure <= swapGuarded(s, "state", 1, rc("after"), failed)
+    expect(
+      failure is StoreError and failure.key == "guard" and failure.message == "guard unavailable"
+      "guard error is preserved"
+    )!
+    path = s.dir + "/clock"
+    await fs.writeText(path, "not a time")!
+    invalid_clock <= swapGuarded(
+      s
+      "state"
+      1
+      rc("after")
+      DeadlineGuard(path: path, deadline_ms: 100) as SwapGuard
+    )
+    expect(
+      invalid_clock is StoreError and invalid_clock.message == "invalid clock"
+      "clock parse failure is closed"
+    )!
+    absent_clock <= swapGuarded(
+      s
+      "state"
+      1
+      rc("after")
+      DeadlineGuard(path: path + "-absent", deadline_ms: 100) as SwapGuard
+    )
+    expect(absent_clock is StoreError, "clock read failure is closed")!
+    invalid_record <= swapGuarded(s, "state", 1, "not JSON", FixedGuard(allowed: true) as SwapGuard)
+    expect(invalid_record is StoreError, "normal record validation is preserved")!
+    after <= fs.readTextStrict(s.dir + "/state.json")
+    expectEqual(after!, original)!
+    got <= get(s, "state")
+    expect(
+      got is Got and got.version == 1 and rcOf(got).name == "before"
+      "all refusals keep value and version"
+    )!
+    ok <= swapGuarded(
+      s
+      "state"
+      1
+      rc("after")
+      FixedGuard(allowed: true) as SwapGuard
+      wait_ms: 0
+    )
+    expect(ok is Wrote and ok.version == 2, "all refusal paths release the lock")!
+    await fs.removeTree(s.dir + "/..")!
+
+  it "preserves missing, bare, removed and corrupt-record behavior" [fs, clock]:
+    opened <= rcOpen()
+    s = opened!
+    yes = FixedGuard(allowed: true) as SwapGuard
+    no = FixedGuard(allowed: false) as SwapGuard
+    refused <= swapGuarded(s, "none", 0, rc("new"), no)
+    expect(refused is GuardRejected, "missing key can be rejected")!
+    absent <= get(s, "none")
+    expect(absent is Missing, "rejected missing key stays missing")!
+    made <= swapGuarded(s, "none", 0, rc("new"), yes)
+    expect(made is Wrote and made.version == 1, "missing at zero starts version one")!
+    await fs.writeText(s.dir + "/bare.json", rc("bare"))!
+    wrapped <= swapGuarded(s, "bare", 0, rc("wrapped"), yes)
+    expect(wrapped is Wrote and wrapped.version == 1, "bare version zero wraps normally")!
+    await swap(s, "none", 1, rc("two"))!
+    await remove(s, "none", 2)!
+    tomb_before <= fs.readTextStrict(s.dir + "/.removed/none.v")
+    rejected <= swapGuarded(s, "none", 0, rc("three"), no)
+    expect(rejected is GuardRejected, "removed key can be rejected")!
+    tomb_after <= fs.readTextStrict(s.dir + "/.removed/none.v")
+    expectEqual(tomb_after!, tomb_before!)!
+    restored <= swapGuarded(s, "none", 0, rc("three"), yes)
+    expect(
+      restored is Wrote and restored.version == 3
+      "removed version continues with the existing envelope path"
+    )!
+    await fs.writeText(s.dir + "/bad.json", "not JSON")!
+    corrupt <= swapGuarded(s, "bad", 0, rc("new"), FailedGuard() as SwapGuard)
+    expect(
+      corrupt is StoreError and corrupt.key == "bad"
+      "corrupt record is refused before guard"
+    )!
+    bytes <= fs.readTextStrict(s.dir + "/bad.json")
+    expectEqual(bytes!, "not JSON")!
+    invalid_key <= swapGuarded(s, "../bad", 0, rc("new"), yes)
+    expect(invalid_key is StoreError, "key validation is preserved")!
+    await fs.removeTree(s.dir + "/..")!
+
+  it "keeps the production lock-timeout behavior before evaluating the guard" [fs, clock]:
+    opened <= rcOpen()
+    s = opened!
+    await create(s, "state", rc("before"))!
+    held <= takeLock(s.dir + "/.lock", "other writer", timeout_ms: 0)
+    h = held!
+    if h is Held:
+      result <= swapGuarded(s, "state", 1, rc("after"), FailedGuard() as SwapGuard, wait_ms: 0)
+      await releaseLock(h)!
+      expect(
+        result is StoreError and result.key == "state" and result.message.contains("other writer")
+        "busy uses existing lock error and never evaluates guard"
+      )!
+    else:
+      expect(false, "test owns the lock")!
+    got <= get(s, "state")
+    expect(got is Got and got.version == 1 and rcOf(got).name == "before", "busy does not write")!
+    await fs.removeTree(s.dir + "/..")!
+
+describe "guarded typed records":
+  it "forwards success, conflict, typed rejection and guard error" [fs, clock]:
+    opened <= tyOpen()
+    t = opened!
+    await t.createItem("s", TyState(name: "before"))!
+    no <= t.swapItemGuarded("s", 1, TyState(name: "after"), FixedGuard(allowed: false) as SwapGuard)
+    expect(no is GuardRejected, "typed rejection remains distinguishable")!
+    fail <= t.swapItemGuarded("s", 1, TyState(name: "after"), FailedGuard() as SwapGuard)
+    expect(
+      fail is StoreError and fail.message == "guard unavailable"
+      "typed guard errors fail closed"
+    )!
+    stale <= t.swapItemGuarded("s", 0, TyState(name: "after"), FailedGuard() as SwapGuard)
+    expect(stale is Conflict and stale.version == 1, "typed conflict precedes guard")!
+    kept <= t.getItem("s")
+    expect(
+      kept is Item<TyState> and kept.version == 1 and kept.value.name == "before"
+      "typed refusals keep value and version"
+    )!
+    ok <= t.swapItemGuarded("s", 1, TyState(name: "after"), FixedGuard(allowed: true) as SwapGuard)
+    expect(ok is Wrote and ok.version == 2, "typed allow writes once")!
+    got <= t.getItem("s")
+    expect(
+      got is Item<TyState> and got.version == 2 and got.value.name == "after"
+      "typed allow stores the encoded value"
+    )!
+    await fs.removeTree(t.records.dir + "/..")!

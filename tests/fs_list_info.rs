@@ -5,6 +5,9 @@
 //! be what `fs.list` and an `fs.info` of each path give, field for field,
 //! for every kind of entry, a name that is not UTF-8 included, and for a
 //! directory large enough to grow the reply many times.
+
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
@@ -15,8 +18,9 @@ mod kind_of;
 #[path = "support/socket_link.rs"]
 mod socket_link;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
 fn invoke(directory: &Path, arguments: &[&str]) -> Output {
     Command::new(lsc_test_compiler::path()).current_dir(directory).args(arguments).output().unwrap()
@@ -31,13 +35,6 @@ fn succeeded(output: Output) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 fn scratch(name: &str) -> PathBuf {

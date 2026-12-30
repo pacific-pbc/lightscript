@@ -5,7 +5,8 @@ lsc is built as CI's `lsc stages` phase builds it (BUILD.bazel): stage 1
 with the seed, then the home, stages 2 and 3 and their comparison.
 
 The seed is the first of these whose sha256 is the pin's for this
-platform: the file `LSC_BAZEL_SEED` names; the `lsc` on PATH and the
+platform: the file `LSC_BAZEL_SEED` names; <workspace>/.lsc-seed/lsc, which
+the macOS confinement check's upload stages in the tree; the `lsc` on PATH and the
 `lsc.prev` beside it; ~/lanes/bin/lsc and ~/lanes/bin/lsc.prev;
 /usr/local/bin/lsc; and, last, the root-owned seed store lsc-follow-host keeps
 on every PR host, /usr/local/lib/lsc/by-key/seeds/<release>/lsc, with
@@ -18,7 +19,7 @@ compiler hold holds, an older release of the same compiler, which the pin
 never names (tools/lsc-follow/README.md, "The compiler hold"). On a held
 host its lsc files lack the pin's sha256, so a run stops here unless
 `LSC_BAZEL_SEED` names the pinned release's lsc, as CI's runs pass it,
-or, on a PR host, the by-key seed store holds it. The rule looks for the seed by
+the tree's .lsc-seed/lsc holds it, or, on a PR host, the by-key seed store holds it. The rule looks for the seed by
 sha256. The
 seed is so the same bytes on every host, and Bazel runs the rule again when the release
 bot moves the pin. The forge's release download needs a login a build host
@@ -81,6 +82,12 @@ def _candidates(rctx, release):
     named = rctx.getenv("LSC_BAZEL_SEED", "")
     if named != "":
         out.append(rctx.path(named))
+
+    # The macOS confinement check's upload stages the sha256-verified pinned seed
+    # at the top of the uploaded tree as .lsc-seed/lsc. The macOS prep runs
+    # `bazel fetch` without LSC_BAZEL_SEED, so the rule finds it here. Like
+    # every candidate it is only used if its sha256 is the pin's.
+    out.append(rctx.workspace_root.get_child(".lsc-seed").get_child("lsc"))
 
     # Read PATH and HOME through getenv, so that Bazel runs the rule again
     # when either changes.

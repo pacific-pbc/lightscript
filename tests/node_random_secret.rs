@@ -6,6 +6,8 @@
 //!
 //! The whole file skips cleanly when `node` is not on PATH, except on CI.
 
+#[path = "support/ci.rs"]
+mod ci;
 mod random_secret_common;
 
 #[path = "support/lsc_test_compiler.rs"]
@@ -24,9 +26,7 @@ fn text(bytes: &[u8]) -> String {
 }
 
 fn node_available() -> bool {
-    let found = Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success());
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
+    let found = ci::node_available();
     if !found {
         eprintln!("skipping: node is not installed");
     }

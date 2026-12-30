@@ -1,0 +1,4 @@
+$boot();
+
+// --- runtime ready ---
+$run();

@@ -1,0 +1,124 @@
+// A connection with no head gate and no body deadline writes the bytes it
+// always has (`Connection.head_gate`, `Connection.body_timeout_ms`, both
+// null by default): a `100 Continue` and the reply to a body it takes; a
+// 413 with no `100 Continue` for a body over its limit; a 408 to a body
+// that trickles past the request deadline. It uses no new name, so it
+// passes before those options came and after.
+//
+// lsc test lib/web/deadline/test_head_gate_null.lsc
+// targets: native
+
+import http
+import web
+
+error struct NullFailure:
+  message: str
+
+fn nullCheck(ok: bool, what: str) -> null | NullFailure:
+  if ok: null else: NullFailure(message: what)
+
+struct Pair:
+  server: Stream
+  client: Stream
+
+fn loopbackPair[net, listen]() waits -> Pair | IoError:
+  listener <= listen.tcp(Port(0))
+  l = listener!
+  connected <= net.connect("127.0.0.1", l.port(), timeout_ms: 5000)
+  if connected is IoError:
+    now l.close()
+    return connected
+  accepted <= l.accept(timeout_ms: 5000)
+  now l.close()
+  if accepted is IoError:
+    now connected.close()
+    return accepted
+  Pair(server: accepted, client: connected)
+
+fn readToEnd(s: Stream, first: Bytes) waits -> Bytes:
+  mut answer = first
+  while true:
+    got <= s.read(max: 65536, timeout_ms: 5000)
+    if got is Bytes: now answer.append(got) else: return answer
+  answer
+
+// Sends `head`; after a `100 Continue` sends `body`; reads to the end.
+fn continueClient(s: Stream, head: Bytes, body: Bytes) waits -> Bytes:
+  _ <= s.write(head, timeout_ms: 5000)
+  first <= s.read(max: 65536, timeout_ms: 5000)
+  if first is Bytes:
+    if first.textLossy() == "HTTP/1.1 100 Continue\r\n\r\n": _ <= s.write(body, timeout_ms: 5000)
+    return await readToEnd(s, first)
+  Bytes()
+
+// Sends `head`, then `trickle` a byte per 100 ms until the answer starts.
+fn trickleClient(s: Stream, head: Bytes, trickle: Bytes) waits -> Bytes:
+  _ <= s.write(head, timeout_ms: 5000)
+  let i = 0
+  while i < trickle.length():
+    got <= s.read(max: 65536, timeout_ms: 100)
+    if got is Bytes: return await readToEnd(s, got)
+    if got == null: return Bytes()
+    _ <= s.write(trickle.slice(i, i + 1) ?: Bytes(), timeout_ms: 5000)
+    now i = i + 1
+  await readToEnd(s, Bytes())
+
+fn serveOne[clock](mut conn: web.Connection) waits:
+  got <= now conn.next()
+  if got is web.Request: _ <= now conn.send(got, web.textReply(200, "got " + got.body.textLossy()))
+
+// The bytes a client read from a connection with a 16-byte body limit, a
+// 1 s per-read timeout and a 500 ms request deadline.
+fn nullCase[net, listen, clock, task](kind: str, sent: str, body: str) waits -> Bytes | IoError:
+  pair <= loopbackPair()!
+  limits = http.RequestLimits(...http.requestLimits(), body_bytes: 16, read_timeout_ms: 1000)
+  mut conn = web.connectionWith(pair.server, limits, request_timeout_ms: 500)
+  client = if kind == "trickle":
+    task trickleClient(pair.client, sent.bytes(), body.bytes())
+  else:
+    task continueClient(pair.client, sent.bytes(), body.bytes())
+  await serveOne(mut conn)
+  now conn.close()
+  answer <= client
+  now pair.client.close()
+  answer
+
+fn escaped(b: Bytes) -> str:
+  b.textLossy().replace("\r", "\\r").replace("\n", "\\n").replace("\"", "\\\"")
+
+fn main[net, listen, clock, task]() waits -> null | IoError | NullFailure:
+  waits = "Expect: 100-continue\r\nConnection: close\r\n"
+  taken = task nullCase(
+    "continue"
+    "POST /ok HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n" + waits + "\r\n"
+    "hello"
+  )
+  over = task nullCase(
+    "continue"
+    "POST /big HTTP/1.1\r\nHost: a\r\nContent-Length: 40\r\n" + waits + "\r\n"
+    "x".repeat(40)
+  )
+  slow = task nullCase(
+    "trickle"
+    "POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: 12\r\nConnection: close\r\n\r\n"
+    "y".repeat(12)
+  )
+  a <= taken
+  b <= over
+  c <= slow
+
+  // (1) `100 Continue`, then the reply.
+  one = a!
+  want_one = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: 9\r\n\r\ngot hello"
+  nullCheck(one.textLossy() == want_one, f'the taken body read "${escaped(one)}"')!
+
+  // (2) A 413 problem from the head, with no `100 Continue`.
+  two = b!
+  want_two = "HTTP/1.1 413 Content Too Large\r\nConnection: close\r\nContent-Type: application/problem+json\r\nContent-Length: 145\r\n\r\n{\"type\":\"about:blank\",\"title\":\"Content Too Large\",\"status\":413,\"detail\":\"the body is longer than 16 bytes\",\"code\":\"content_too_large\",\"limit\":16}"
+  nullCheck(two.textLossy() == want_two, f'the body over the limit read "${escaped(two)}"')!
+
+  // (3) A body that trickles past the request deadline: lsc/web's 408.
+  three = c!
+  want_three = "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Type: application/problem+json\r\nContent-Length: 138\r\n\r\n{\"type\":\"about:blank\",\"title\":\"Request Timeout\",\"status\":408,\"detail\":\"the request did not arrive whole in time\",\"code\":\"request_timeout\"}"
+  nullCheck(three.textLossy() == want_three, f'the trickled body read "${escaped(three)}"')!
+  null

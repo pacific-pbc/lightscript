@@ -8,11 +8,11 @@ pr: 30066
 
 1. What changed. Every TCP stream lsc's native runtime connects
    (`net.connect`) or a listener accepts (`listen.tcp`) has TCP_NODELAY
-   set, on Linux and macOS, as Go and node do. Unix sockets are unchanged.
+   set, on Linux and macOS, as Go does and node's http does. Unix sockets are unchanged.
 2. What you notice. Small request and reply exchanges over TCP no longer
    stall about 40 ms each on Nagle's algorithm and the peer's delayed
    ACK: 200 round trips of two one-byte writes each way over loopback
-   took 16.3 s before and under 50 ms after.
+   took 16.3 s before and under 50 ms after, measured on two different hosts.
 3. What to do. Nothing. A program that writes many tiny pieces and wants
    fewer packets should buffer its writes into one.
 

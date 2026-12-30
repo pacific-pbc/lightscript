@@ -13,7 +13,7 @@ import parse
 import gen
 import record
 import os
-import value.{Value, SqlInt, SqlText, SqlNull}
+import value.{Value, SqlInt, SqlText, SqlBlob, SqlNull}
 
 // SQLite's result code, extended included (19, 2067, 1...), and its message.
 pub error struct EngineError:
@@ -68,36 +68,83 @@ pub struct Db:
   // in ops (db->nProgressOps), null and 0 for none.
   mut progress: os.Progress | null
   mut progress_ops: int
+  // api.openObserved's observer, told of each error before its cleanup
+  // (os/observer.lsc); null for none.
+  mut observer: os.ErrorObserver | null = null
 
 // A connection on `main`, with the schema read from its root 1. A failure
 // closes main, its lock and files with it.
-pub fn newDb(main: btree.Btree) -> Db | EngineError:
-  openDb(main, true)
+pub fn newDb(main: btree.Btree) waits -> Db | EngineError:
+  _w <= openDb(main, true, null)
+  _w
+
+// newDb, with `observer` told of each error before its cleanup
+// (os/observer.lsc), from the open's first `beginTrans` on; it goes on
+// main's pager too, for the Btree's, the pager's and the log's own. For
+// btree.openPaged's errors, open main with btree.openPagedObserved and
+// the same observer (api.openObservedPager). A failure the
+// observer was told of fails the open, so a connection never comes back
+// after one: here that adds the read transaction's end, which newDb
+// ignores.
+pub fn newDbObserved(main: btree.Btree, observer: os.ErrorObserver) waits -> Db | EngineError:
+  _w <= openDb(main, true, observer)
+  _w
 
 // newDb; `close` says whether a failure closes main, its lock and files
 // with it. VACUUM INTO's copy stays open, for vacuumInto's caller to close.
-fn openDb(main: btree.Btree, close: bool) -> Db | EngineError:
+fn openDb(
+  main: btree.Btree
+  close: bool
+  observer: os.ErrorObserver | null
+) waits -> Db | EngineError:
+  let obs = observer
   mut bt = main
-  mut temp = btree.memory(btree.OpenFlags(omit_journal: true, single: false, unordered: false))
-  began = now temp.beginTrans(true)
+  // On main's pager too, unless btree.openPagedObserved put it there.
+  if observer is os.ErrorObserver and not bt.observed():
+    now bt.setObserver(observer)
+  mut temp <= btree.memory(btree.OpenFlags(omit_journal: true, single: false, unordered: false))
+  // With an observer, the first code told during the open, which the open
+  // fails with: the pager's or the log's (Btree.toldCode), read after each
+  // call on main, since they tell before this layer does, or this layer's.
+  let first = 0
+  began <= now temp.beginTrans(true)
   if began is btree.Rc:
-    if close: now bt.close()
+    now obs <= told(obs, began.code, "open")
+    if close: await now bt.close()
     return rcError(began.code)
   // A file another connection holds (SQLITE_BUSY), or one that can't be
   // read, fails here.
-  reading = now bt.beginTrans(false)
+  reading <= now bt.beginTrans(false)
+  if obs != null: now first = bt.toldCode()
   if reading is btree.Rc:
-    if close: now bt.close()
-    return rcError(reading.code)
-  loaded = loadSchema(mut bt)
+    now obs <= told(obs, reading.code, "open")
+    if close: await now bt.close()
+    return rcError(if first != 0: first else: reading.code)
+  loaded <= loadSchema(mut bt)
+  if obs != null and first == 0: now first = bt.toldCode()
+  if loaded is EngineError:
+    now obs <= told(obs, loaded.code, "open")
+    if obs != null and first == 0: now first = loaded.code
   // sqlite3InitOne: the cache size from meta 3, BTREE_DEFAULT_CACHE_SIZE.
   m3 = bt.getMeta(3).max(-2147483647).min(2147483647)
   dflt_cache = if m3 < 0: 0 - m3 else: m3
   cache_size = if dflt_cache == 0: -2000 else: dflt_cache
-  now bt.commit()
+  ended <= now bt.commit()
+  if obs != null and first == 0: now first = bt.toldCode()
   if loaded is EngineError:
-    if close: now bt.close()
+    if close: await now bt.close()
+    if first != 0 and first != loaded.code: return rcError(first)
     return loaded
+  if ended is btree.Rc and obs != null:
+    now obs <= told(obs, ended.code, "open")
+    if close: await now bt.close()
+    return rcError(if first != 0: first else: ended.code)
+  // An error the pager or the log told and dropped during the open (a
+  // failed unlock as the read ends) fails it too, with the first code
+  // told: no connection comes back after a tell.
+  if first != 0:
+    if close: await now bt.close()
+    return rcError(first)
   now bt.setCacheSize(cache_size)
   Db(
     main: bt
@@ -119,13 +166,16 @@ fn openDb(main: btree.Btree, close: bool) -> Db | EngineError:
     lock_mode: 0
     progress: null
     progress_ops: 0
+    observer: obs
   )
 
 // One statement from byte `at` of `sql`; null when only spaces, comments
 // or semicolons remain.
-pub fn prepare(mut db: Db, sql: str, at: int) -> Prepared | null | EngineError:
+pub fn prepare(mut db: Db, sql: str, at: int) waits -> Prepared | null | EngineError:
   one = parse.parseOne(sql, at)
-  if one is parse.SyntaxError: return EngineError(code: 1, message: one.message)
+  if one is parse.SyntaxError:
+    await observe(mut db, 1, "prepare")
+    return EngineError(code: 1, message: one.message)
   if one == null: return null
   o = one ?: return null
   program = gen.compile(
@@ -135,7 +185,9 @@ pub fn prepare(mut db: Db, sql: str, at: int) -> Prepared | null | EngineError:
     db.flags.bitAnd(ops.flagWriteSchema()) != 0
     db.flags.bitAnd(ops.flagNoTriggers()) == 0
   )
-  if program is gen.GenError: return EngineError(code: program.code, message: program.message)
+  if program is gen.GenError:
+    await observe(mut db, program.code, "prepare")
+    return EngineError(code: program.code, message: program.message)
   Prepared(program: program, tail: o.tail)
 
 // What a compiled program depends on besides its SQL: the schema, by its
@@ -208,22 +260,35 @@ pub fn setTime(mut db: Db, julian_ms: int):
   now ctx.now_ms = julian_ms.max(0)
   now db.ctx = ctx
 
+// sqlite3_limit(db, SQLITE_LIMIT_LENGTH, n): lowers or raises the
+// connection's maximum byte length for strings, blobs and records, and
+// returns the previous limit (-1 if the connection has no context). Negative
+// `n` queries without changing.
+pub fn setLengthLimit(mut db: Db, n: int) -> int:
+  mut ctx = db.ctx ?: return -1
+  now db.ctx = null
+  prev = func.setLengthLimit(mut ctx, n)
+  now db.ctx = ctx
+  prev
+
 // sqlite3_close: a transaction still open rolls back, then main closes,
 // then temp. Calling it again does nothing, since both are null after it.
-pub fn close(mut db: Db):
+pub fn close(mut db: Db) waits:
   m = db.main
   if m is btree.Btree:
     mut main = m
     now db.main = null
-    if not db.autocommit: r = now main.rollback(0, false)
-    now main.close()
+    if not db.autocommit:
+      r <= now main.rollback(0, false)
+      if r is btree.Rc: await observe(mut db, r.code, "cleanup")
+    await now main.close()
   t = db.temp
   if t is btree.Btree:
     mut temp = t
     now db.temp = null
-    now temp.close()
+    await now temp.close()
   now db.autocommit = true
-  setProgress(mut db, 0, null)
+  await setProgress(mut db, 0, null)
 
 // A statement's run: its program, its parameters, and the machine's state.
 pub struct Run:
@@ -236,10 +301,12 @@ pub struct Run:
   // The registers that have a subtype (MEM_Subtype), and its value.
   mut subs: Map<int, int>
   mut curs: List<VCursor>
-  // Each cursor's KeyInfo, cached record and its header, at its number.
+  // Each cursor's KeyInfo, cached record prefix, header and deferred-seek
+  // index-column map, at its number.
   mut infos: List<record.KeyInfo>
   mut rows: List<Bytes>
   mut hdrs: List<List<int>>
+  mut def_cols: List<List<int>>
   mut sorters: List<Sorter>
   mut scans: List<null | func.JsonEachCursor | PragmaScan>  // each virtual table cursor's scan
   mut accs: Map<int, func.Acc>
@@ -277,6 +344,7 @@ pub fn startSplit(p: ops.Program, sp: Split, params: List<Value>) -> Run:
     infos: []
     rows: []
     hdrs: []
+    def_cols: []
     sorters: []
     scans: []
     accs: Map<int, func.Acc>()
@@ -296,14 +364,14 @@ pub fn startSplit(p: ops.Program, sp: Split, params: List<Value>) -> Run:
 // had halted. A run that ended already needs nothing, except an EXPLAIN,
 // which is in progress until it ends here. A caller that drops a run ends
 // it here. Start the statement again with `start`.
-pub fn finish(mut db: Db, run: Run):
+pub fn finish(mut db: Db, run: Run) waits:
   if run.state != 1: return
   mut main = db.main ?: return
   now db.main = null
-  mut temp = takeTemp(mut db)
+  mut temp <= takeTemp(mut db)
   for vc in run.curs:
-    btClose(mut main, mut temp, vc)
-  ended = endStatement(
+    await btClose(mut main, mut temp, vc)
+  ended <= endStatement(
     mut db
     mut main
     run.split.reader
@@ -326,26 +394,26 @@ pub fn finish(mut db: Db, run: Run):
 // this connection runs, and a true from it ends the statement with
 // SQLITE_INTERRUPT. `n` below 1, or no handler, turns it off, as SQLite's
 // nOps < 1 does. The handler this replaces is closed.
-pub fn setProgress(mut db: Db, n: int, p: os.Progress | null):
+pub fn setProgress(mut db: Db, n: int, p: os.Progress | null) waits:
   old = db.progress
   if old is os.Progress:
     mut o = old
     now db.progress = null
-    now o.close()
+    await now o.close()
   if n > 0 and p is os.Progress:
     now db.progress = p
     now db.progress_ops = n
   else:
     if p is os.Progress:
       mut q = p
-      now q.close()
+      await now q.close()
     now db.progress_ops = 0
 
 // check_for_interrupt's progress loop (vdbe.c): while the run's ops have
 // reached the limit, the limit moves on by the period and the handler is
 // asked; true when it says stop, and the limit then goes out of reach, as
 // SQLite sets nProgressLimit to LARGEST_UINT64.
-pub fn progressStop(mut db: Db, mut run: Run) -> bool:
+pub fn progressStop(mut db: Db, mut run: Run) waits -> bool:
   n = db.progress_ops
   if n < 1: return false
   while run.vm_steps >= run.progress_limit:
@@ -354,7 +422,7 @@ pub fn progressStop(mut db: Db, mut run: Run) -> bool:
     if h is os.Progress:
       mut handler = h
       now db.progress = null
-      stop = now handler.stop()
+      stop <= now handler.stop()
       now db.progress = handler
       if stop:
         now run.progress_limit = 9223372036854775807
@@ -368,15 +436,15 @@ pub fn interrupted() -> Stop:
   Stop(code: 9, message: "interrupted", action: 2)
 
 // The next row, or the end, or the error that stopped the statement.
-pub fn step(mut db: Db, mut run: Run) -> Row | Done | EngineError:
+pub fn step(mut db: Db, mut run: Run) waits -> Row | Done | EngineError:
   if run.program.explain > 0: return listNext(mut db, mut run)
   if run.state == 2: reset(mut run)
   let tries = 0
   while true:
-    r = stepOnce(mut db, mut run)
+    r <= stepOnce(mut db, mut run)
     if r is Reprepare:
       now tries = tries.add(1, saturate)
-      failed = reprepare(mut db, mut run, run.program.sql, tries)
+      failed <= reprepare(mut db, mut run, run.program.sql, tries)
       if failed is EngineError: return failed
       continue
     if r is Row: return r
@@ -397,11 +465,11 @@ pub struct Ran:
 // field of each Btree and its Pagers: on a write-heavy service's commit
 // about 30 of 50 such copies were stepOnce's (callgrind, Nov 26). The rows
 // are kept if `keep`. EXPLAIN lists through step.
-pub fn runAll(mut db: Db, mut run: Run, keep: bool) -> Ran:
+pub fn runAll(mut db: Db, mut run: Run, keep: bool) waits -> Ran:
   mut rows: List<List<Value>> = []
   if run.program.explain > 0:
     while true:
-      s = step(mut db, mut run)
+      s <= step(mut db, mut run)
       if s is Row:
         if keep: now rows.push(s.values)
         continue
@@ -410,20 +478,20 @@ pub fn runAll(mut db: Db, mut run: Run, keep: bool) -> Ran:
   if run.state == 2: reset(mut run)
   mut main = db.main ?: return Ran(rows: rows, out: misuseError())
   now db.main = null
-  mut temp = takeTemp(mut db)
+  mut temp <= takeTemp(mut db)
   mut ctx = db.ctx ?: func.newContext(Bytes.withCapacity(0))
   now db.ctx = null
   let tries = 0
   let out: Done | EngineError = EngineError(code: 1, message: "unreachable")
   while true:
-    r = stepWith(mut db, mut run, mut main, mut temp, mut ctx)
+    r <= stepWith(mut db, mut run, mut main, mut temp, mut ctx)
     if r is Row:
       if keep: now rows.push(r.values)
       continue
     if r is Reprepare:
       // prepare reads only the schema and flags, which stay in `db`.
       now tries = tries.add(1, saturate)
-      failed = reprepare(mut db, mut run, run.program.sql, tries)
+      failed <= reprepare(mut db, mut run, run.program.sql, tries)
       if failed is EngineError:
         now out = failed
         break
@@ -495,6 +563,7 @@ fn reset(mut run: Run):
   now run.infos = []
   now run.rows = []
   now run.hdrs = []
+  now run.def_cols = []
   now run.sorters = []
   now run.scans = []
   now run.accs = Map<int, func.Acc>()
@@ -527,10 +596,10 @@ fn nestedRows(
   mut temp: btree.Btree
   mut ctx: func.Context
   sql: str
-) -> Nested:
+) waits -> Nested:
   changes = ctx.changes
   total = ctx.total_changes
-  out = nestedRun(mut db, mut main, mut temp, mut ctx, sql)
+  out <= nestedRun(mut db, mut main, mut temp, mut ctx, sql)
   now ctx.changes = changes
   now ctx.total_changes = total
   out
@@ -541,22 +610,22 @@ fn nestedRun(
   mut temp: btree.Btree
   mut ctx: func.Context
   sql: str
-) -> Nested:
+) waits -> Nested:
   mut rows: List<List<Value>> = []
-  p = prepare(mut db, sql, 0)
+  p <= prepare(mut db, sql, 0)
   if p is EngineError: return Nested(rows: rows, prep: p, err: null)
   prep = p ?: return Nested(rows: rows, prep: null, err: null)
   mut run = start(prep.program, [])
   let tries = 0
   while true:
-    r = stepWith(mut db, mut run, mut main, mut temp, mut ctx)
+    r <= stepWith(mut db, mut run, mut main, mut temp, mut ctx)
     if r is Row:
       now rows.push(r.values)
     elif r is EngineError:
       return Nested(rows: rows, prep: null, err: r)
     elif r is Reprepare:
       now tries = tries.add(1, saturate)
-      failed = reprepare(mut db, mut run, sql, tries)
+      failed <= reprepare(mut db, mut run, sql, tries)
       if failed is EngineError: return Nested(rows: rows, prep: null, err: failed)
     else:
       break
@@ -566,15 +635,18 @@ fn nestedRun(
 // again and the run started again on it, null when it was. `tries` counts
 // this run's Reprepares so far; past 50 it is SQLITE_SCHEMA, as is a
 // compile that finds no statement. A compile error is given as it is.
-fn reprepare(mut db: Db, mut run: Run, sql: str, tries: int) -> EngineError | null:
-  if tries > 50: return schemaChanged()
-  again = prepare(mut db, sql, 0)
+fn reprepare(mut db: Db, mut run: Run, sql: str, tries: int) waits -> EngineError | null:
+  if tries > 50:
+    await observe(mut db, 17, "prepare")
+    return schemaChanged()
+  again <= prepare(mut db, sql, 0)
   if again is EngineError: return again
   if again is Prepared:
     now run.program = again.program
     now run.split = split(again.program)
     reset(mut run)
     return null
+  await observe(mut db, 17, "prepare")
   schemaChanged()
 
 fn schemaChanged() -> EngineError:
@@ -584,20 +656,21 @@ fn schemaChanged() -> EngineError:
 // a new empty one when it has none (finish, stepOnce, runAll). Not
 // `db.temp ?: btree.memory(...)`: with disk linked the call yields, and
 // node refuses a `?:` fallback that does.
-fn takeTemp(mut db: Db) -> btree.Btree:
+fn takeTemp(mut db: Db) waits -> btree.Btree:
   t = db.temp
   now db.temp = null
   if t is btree.Btree: return t
-  btree.memory(btree.OpenFlags(omit_journal: true, single: false, unordered: false))
+  _w <= btree.memory(btree.OpenFlags(omit_journal: true, single: false, unordered: false))
+  _w
 
 // One step, with the machine's state moved into locals and back.
-fn stepOnce(mut db: Db, mut run: Run) -> Row | Done | EngineError | Reprepare:
+fn stepOnce(mut db: Db, mut run: Run) waits -> Row | Done | EngineError | Reprepare:
   mut main = db.main ?: return EngineError(code: 21, message: "bad parameter or other API misuse")
   now db.main = null
-  mut temp = takeTemp(mut db)
+  mut temp <= takeTemp(mut db)
   mut ctx = db.ctx ?: func.newContext(Bytes.withCapacity(0))
   now db.ctx = null
-  out = stepWith(mut db, mut run, mut main, mut temp, mut ctx)
+  out <= stepWith(mut db, mut run, mut main, mut temp, mut ctx)
   now db.main = main
   now db.temp = temp
   now db.ctx = ctx
@@ -611,10 +684,17 @@ fn stepWith(
   mut main: btree.Btree
   mut temp: btree.Btree
   mut ctx: func.Context
-) -> Row | Done | EngineError | Reprepare:
+) waits -> Row | Done | EngineError | Reprepare:
   // db->busyHandler.nBusy = 0, as each sqlite3VdbeExec begins (vdbe.c 958).
   now main.resetBusy()
   if run.state == 0:
+    // sqlite3_bind_text / sqlite3_bind_blob check SQLITE_LIMIT_LENGTH before
+    // the statement steps.
+    for p in run.params:
+      if p is SqlText and p.v.length() > ctx.length_limit:
+        return EngineError(code: 18, message: errorText(18))
+      if p is SqlBlob and p.v.length() > ctx.length_limit:
+        return EngineError(code: 18, message: errorText(18))
     now run.regs = nulls(run.program.n_mem.add(1, saturate))
     now run.subs = Map<int, int>()
     mut cs: List<VCursor> = []
@@ -624,13 +704,16 @@ fn stepWith(
     mut infos: List<record.KeyInfo> = []
     mut rows: List<Bytes> = []
     mut hdrs: List<List<int>> = []
+    mut def_cols: List<List<int>> = []
     while infos.length() < run.program.n_cursor:
       now infos.push(noKeyInfo())
       now rows.push(Bytes.withCapacity(0))
       now hdrs.push([])
+      now def_cols.push([])
     now run.infos = infos
     now run.rows = rows
     now run.hdrs = hdrs
+    now run.def_cols = def_cols
     mut on: List<bool> = []
     while on.length() < run.program.n_once:
       now on.push(false)
@@ -649,6 +732,8 @@ fn stepWith(
   now run.rows = []
   let mut hdrs = run.hdrs
   now run.hdrs = []
+  let mut def_cols = run.def_cols
+  now run.def_cols = []
   let mut sorters = run.sorters
   now run.sorters = []
   let mut scans = run.scans
@@ -661,7 +746,7 @@ fn stepWith(
   // above the ops this statement has run.
   k = db.progress_ops
   if k > 0: now run.progress_limit = run.vm_steps.add(k.sub(run.vm_steps % k, saturate), saturate)
-  r0 = exec(
+  r0 <= exec(
     mut db
     mut run
     mut main
@@ -673,6 +758,7 @@ fn stepWith(
     mut infos
     mut rows
     mut hdrs
+    mut def_cols
     mut sorters
     mut scans
     mut accs
@@ -683,24 +769,26 @@ fn stepWith(
   let r: Row | Stop | Reprepare = r0
   if db.progress_ops > 0:
     if r0 is Row or (r0 is Stop and r0.code == 0):
-      stopped = progressStop(mut db, mut run)
+      stopped <= progressStop(mut db, mut run)
       if stopped: now r = interrupted()
   let out: Row | Done | EngineError | Reprepare = Done(changes: 0)
+  if r is Stop and r.code != 0: await observe(mut db, r.code, "step")
   if r is Row:
     now out = r
   else:
     // The statement ended: close its cursors and end its transaction.
     for vc in curs:
-      btClose(mut main, mut temp, vc)
+      await btClose(mut main, mut temp, vc)
     now curs = []
     now infos = []
     now rows = []
     now hdrs = []
+    now def_cols = []
     now sorters = []
     now scans = []
     now accs = Map<int, func.Acc>()
     if r is Stop:
-      ended = endStatement(mut db, mut main, run.split.reader, run.wrote, run.savepoint, r)
+      ended <= endStatement(mut db, mut main, run.split.reader, run.wrote, run.savepoint, r)
       now run.state = 2
       // sqlite3VdbeHalt: an INSERT, UPDATE or DELETE sets changes() as it
       // ends, to 0 if its statement or transaction was rolled back. Any
@@ -713,7 +801,7 @@ fn stepWith(
           saturate
         ).add(run.trigger_changes, saturate)
         now out = Done(changes: run.changes)
-        if db.autocommit: autoCheckpoint(mut main)
+        if db.autocommit: await autoCheckpoint(mut db, mut main)
       else:
         if ended.action == 3:
           now db.total_changes = db.total_changes.add(
@@ -722,7 +810,7 @@ fn stepWith(
           ).add(run.trigger_changes, saturate)
         now out = EngineError(code: ended.code, message: ended.message)
     else:
-      ended = endStatement(
+      ended <= endStatement(
         mut db
         mut main
         run.split.reader
@@ -739,6 +827,7 @@ fn stepWith(
   now run.infos = infos
   now run.rows = rows
   now run.hdrs = hdrs
+  now run.def_cols = def_cols
   now run.sorters = sorters
   now run.scans = scans
   now run.accs = accs
@@ -767,7 +856,7 @@ fn endStatement(
   wrote: bool
   savepoint: int
   r: Stop
-) -> Stop:
+) waits -> Stop:
   // A rollback can take away the entry another statement's cursor is on.
   now db.writes = db.writes.add(1, saturate)
   now db.active = db.active.sub(1, saturate).max(0)
@@ -780,14 +869,15 @@ fn endStatement(
   if reader and not db.autocommit and not ok:
     stmt_only = if special: (mrc == 7 or mrc == 13) and savepoint > 0 else: r.action == 2
     if not stmt_only:
-      rollbackAll(mut db, mut main, 516)
+      await rollbackAll(mut db, mut main, 516)
       now out = Stop(code: r.code, message: r.message, action: 1)
   if db.autocommit:
     if wrote:
       let undo = not ok
       if ok:
-        c = now main.commit()
+        c <= now main.commit()
         if c is btree.Rc:
+          await observe(mut db, c.code, "end")
           // vdbeCommit failed: the statement takes its code, and the
           // transaction rolls back (sqlite3RollbackAll with SQLITE_OK). An
           // OR FAIL constraint's message stays, as p->zErrMsg does.
@@ -795,43 +885,53 @@ fn endStatement(
           now out = Stop(code: c.code, message: msg, action: 1)
           now undo = true
       if undo:
-        rb = now main.rollback(0, false)
-        reloaded = reloadIfChanged(mut db, mut main)
-    if db.active == 0: e = now main.commit()
+        rb <= now main.rollback(0, false)
+        if rb is btree.Rc: await observe(mut db, rb.code, "cleanup")
+        reloaded <= reloadIfChanged(mut db, mut main)
+    if db.active == 0:
+      e <= now main.commit()
+      if e is btree.Rc: await observe(mut db, e.code, "cleanup")
     return out
   if savepoint > 0:
     depth = savepoint.sub(1, saturate)
     let s: null | btree.Rc = null
     if not ok:
-      now s = now main.savepoint(btree.RollbackTo(), depth)
-      reloaded = reloadIfChanged(mut db, mut main)
-    if s == null: now s = now main.savepoint(btree.Release(), depth)
+      now s <= now main.savepoint(btree.RollbackTo(), depth)
+      if s is btree.Rc: await observe(mut db, s.code, "savepoint")
+      reloaded <= reloadIfChanged(mut db, mut main)
+    if s == null:
+      now s <= now main.savepoint(btree.Release(), depth)
+      if s is btree.Rc: await observe(mut db, s.code, "savepoint")
     if s is btree.Rc:
       // sqlite3VdbeCloseStatement failed: its error replaces none or a
       // constraint's, and the whole transaction goes.
       code = if r.code == 0 or mrc == 19: s.code else: r.code
       message = if r.code == 0 or mrc == 19: errorText(s.code) else: r.message
-      rollbackAll(mut db, mut main, 516)
+      await rollbackAll(mut db, mut main, 516)
       now out = Stop(code: code, message: message, action: 1)
   out
 
 // doWalCallbacks with sqlite3WalDefaultHook, after a statement ends in
 // autocommit mode: a PASSIVE checkpoint once the log held this many frames
-// at the last commit (wal_autocheckpoint). Its errors are ignored.
-fn autoCheckpoint(mut main: btree.Btree):
+// at the last commit (wal_autocheckpoint). Its errors are ignored, but
+// for the observer.
+fn autoCheckpoint(mut db: Db, mut main: btree.Btree) waits:
   n = now main.walCallback()
   limit = main.autocheckpoint()
-  if n > 0 and limit > 0 and n >= limit: c = now main.checkpoint(0)
+  if n > 0 and limit > 0 and n >= limit:
+    c <= now main.checkpoint(0)
+    if c is btree.Rc: await observe(mut db, c.code, "checkpoint")
 
 // sqlite3RollbackAll, for ROLLBACK or an error that ends the transaction:
 // every change since BEGIN goes, and autocommit mode is back. With `trip`
 // SQLITE_ABORT_ROLLBACK (516), other runs' write cursors trip with it, and
 // their read cursors too if the schema changed; with 0 (a failed COMMIT)
 // they are saved.
-fn rollbackAll(mut db: Db, mut main: btree.Btree, trip: int):
+fn rollbackAll(mut db: Db, mut main: btree.Btree, trip: int) waits:
   changed = main.getMeta(1) != db.trans_cookie
-  rb = now main.rollback(trip, not changed)
-  reloaded = reloadIfChanged(mut db, mut main)
+  rb <= now main.rollback(trip, not changed)
+  if rb is btree.Rc: await observe(mut db, rb.code, "cleanup")
+  reloaded <= reloadIfChanged(mut db, mut main)
   now db.writes = db.writes.add(1, saturate)
   now db.autocommit = true
 
@@ -841,14 +941,35 @@ fn rollbackAll(mut db: Db, mut main: btree.Btree, trip: int):
 // endStatement's commit ends the one begun here. On an error the old
 // schema stays, with its cookie unlike the file's, so the next
 // statement's OP_Transaction reads it again and reports the error.
-fn reloadIfChanged(mut db: Db, mut main: btree.Btree) -> null | EngineError:
+fn reloadIfChanged(mut db: Db, mut main: btree.Btree) waits -> null | EngineError:
   if main.getMeta(1) == db.schema.cookie: return null
-  began = now main.beginTrans(false)
-  if began is btree.Rc: return rcError(began.code)
-  loaded = loadSchema(mut main)
-  if loaded is EngineError: return loaded
+  began <= now main.beginTrans(false)
+  if began is btree.Rc:
+    await observe(mut db, began.code, "schema")
+    return rcError(began.code)
+  loaded <= loadSchema(mut main)
+  if loaded is EngineError:
+    await observe(mut db, loaded.code, "schema")
+    return loaded
   setSchema(mut db, withTemp(loaded, db.schema.temp_tables))
   null
+
+// Tells the connection's observer, if it has one, of `code` at `phase`,
+// before the cleanup that code sets off (os/observer.lsc). Code 0 is no
+// error, and tells nothing.
+fn observe(mut db: Db, code: int, phase: str) waits:
+  if code == 0 or db.observer == null: return
+  now db.observer <= told(db.observer, code, phase)
+
+// observe, for an observer held outside a Db (openDb): the observer to
+// keep, as beforeError left it.
+fn told(o: os.ErrorObserver | null, code: int, phase: str) waits -> os.ErrorObserver | null:
+  if code == 0: return o
+  if o is os.ErrorObserver:
+    mut ob = o
+    await now ob.beforeError(code, phase)
+    return ob
+  o
 
 fn nulls(n: int) -> List<Value>:
   mut out: List<Value> = []

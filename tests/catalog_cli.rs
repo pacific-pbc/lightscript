@@ -80,7 +80,7 @@ fn main[stdio, args, fs.write, net, log.stderr, random, clock]() -> null | IoErr
   call = step.call
   if call is Call:
     result <= dispatch.dispatch(server, call, "")
-    now out <= finishCall(server, call, result)
+    now out = finishCall(server, call, result)
   await respond(out)!
   null
 "#;

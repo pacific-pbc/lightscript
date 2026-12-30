@@ -1,5 +1,5 @@
 // The file handle's native half (docs/file-handle.md, "Native"): `fs.open`,
-// `fs.syncDir` and a `FileHandle`'s methods, for codegen/files.rs. A program
+// `fs.syncDir` and a `FileHandle`'s methods, for the generated code. A program
 // that opens a file gets this unit in its own module, as a program with a
 // service gets runtime/services.lsc.
 //
@@ -19,8 +19,10 @@
 // and at 40 (int32) 1 once a direct read on it was refused (`readChunk`),
 // at 44 (int32) 1 where one plain read in `plainTimeEvery()` is timed
 // (`plainReadWork`);
-// at 48 its map of the pages a probe found cached, 0 for none, and at 56
-// its plain reads since the last probe (`plainAfterProbe`).
+// at 48 its map of the pages a probe found cached, 0 for none, at 56
+// its plain reads since the last probe (`plainAfterProbe`), and at 64 1
+// where it may set the file's modified time (`setModifiedNs`): a handle
+// that writes, or one opened with `setTimes: true`, which reads only.
 // A close while some run leaves the descriptor open until the last one ends
 // (item 11 of "The handle").
 
@@ -49,8 +51,8 @@ fn systemCall(callback: Addr, packet: Addr)
 // `d.open`, `d.openDir` without `write` or `create`, `d.openBeneath`, and
 // `d.openDirBeneath` on a handle that does not write), `d.infoAt`, which is
 // `fs.info` in a held directory, `d.readLink`, which is `fs.readLink` in
-// one, and the close of a handle that does not write, run on the task's
-// own worker. Each is a few system calls on one name, or, for
+// one, and the close of a handle that does not write, run on
+// the task's own worker. Each is a few system calls on one name, or, for
 // `openBeneath` and `openDirBeneath`, one openat2 of a path of at most
 // 4,095 bytes, which never wait for another program or the
 // network (O_NONBLOCK keeps a FIFO's open from waiting for a writer, and
@@ -62,9 +64,12 @@ fn systemCall(callback: Addr, packet: Addr)
 // a read or write of more than 64 KiB, which can wait on the disk, stay on
 // the I/O threads; on Linux a `readAt` of 64 KiB or less tries the worker
 // first (`readChunk`), a `writeAt` of 64 KiB or less runs there as a plain
-// pwrite (`writeChunk`), and an fstat, a LOCK_NB flock and, where the lock
+// pwrite (`writeChunk`), `d.remove` (one fstatat and one unlinkat of a single
+// name in a held directory) runs there under `directOn()` (`dirRemove`), and
+// an fstat, a LOCK_NB flock and, where the lock
 // table's guards are free, an F_SETLK lock run there (`statusOn`,
-// `flockOn`, `setLock`). A close goes through the lock table, whose guard
+// `flockOn`, `setLock`). `LSC_IO_DIRECT=off` keeps those Linux direct calls
+// on the I/O threads. A close goes through the lock table, whose guard
 // another thread may hold across a slow close(2) of a written file; on the
 // worker a close only tries the guard, and hands itself to an I/O thread
 // where it is taken (`closeQuickly`, `closeKept`), so a worker never spins
@@ -112,7 +117,8 @@ fn closeLeft(packet: Addr, at: int, fd_at: int, status_at: int, r_at: int):
   stated = packet.offset(r_at).load(int) >= 0
   device = if stated: deviceOf(status) else: uint64(0)
   inode = if stated: inodeOf(status) else: uint64(0)
-  closeQuickly(false, packet.offset(fd_at).load(int), device, inode)
+  // Not a write handle: a descriptor the open did not keep.
+  closeQuickly(false, false, packet.offset(fd_at).load(int), device, inode)
 
 @extern("lsc_lock")
 fn spinLock(word: Addr)
@@ -120,10 +126,27 @@ fn spinLock(word: Addr)
 @extern("lsc_unlock")
 fn spinUnlock(word: Addr)
 
+// runtime/io.lsc's, for a write handle's close of a program
+// (`closeWork`): the open file's mode where it is a regular file (Linux;
+// 0 on macOS and on a failed fstat), and the drain of the starts in
+// flight where that mode has an execute bit.
+@extern("lsc.program_close_mode")
+fn programCloseMode(fd: int32) -> int
+
+@extern("lsc.program_drain")
+fn programDrain(mode: int)
+
+// runtime/heap.lsc's drain of the starts in flight, for a held-back close
+// of a program (`lockRun`).
+@extern("lsc.spawn_drain")
+fn spawnDrain()
+
 // runtime/io.lsc's lock table ("Native", item 5), on Linux and macOS
 // alike: io.lsc alone exports these, as it does each `lsc.io.` call below.
+// `lsc.io.lock_count` stores 1 at `programs` where a descriptor it closed
+// was a write of a program, whose drain its caller owes (`lockRun`).
 @extern("lsc.io.lock_count")
-fn ioLockCount(device: uint64, inode: uint64, delta: int) -> int
+fn ioLockCount(device: uint64, inode: uint64, delta: int, programs: Addr) -> int
 
 // The lock table's guard for a lock made on the worker (`lockRun`): 1
 // taken, 0 busy, 2 a change that could close a descriptor; then the count
@@ -213,6 +236,12 @@ fn systemFtruncate(fd: int32, length: int) -> int
 @extern("lsc_sys_fsync")
 fn systemFsync(fd: int32) -> int
 
+// The times of descriptor `fd`: `times` is two `struct timespec`s, access
+// then modified, and a nanosecond count of `timeOmitted()` leaves that
+// time as it is (runtime/linux.lsc and runtime/darwin.lsc).
+@extern("lsc_sys_futimens")
+fn systemFutimens(fd: int32, times: Addr) -> int
+
 @extern("lsc_sys_fcntl")
 fn systemFcntl(fd: int32, command: int32, argument: int) -> int
 
@@ -229,6 +258,14 @@ fn systemMkdirat(dir: int32, path: Addr, mode: int32) -> int
 
 @extern("lsc_sys_fchmod")
 fn systemFchmod(fd: int32, mode: int32) -> int
+
+// runtime/io.lsc's shared descriptor-relative chmod: fstatat(AT_SYMLINK_NOFOLLOW)
+// precheck (retried on EINTR; symlink -> ELOOP), fchmodat2 / pre-6.6 fallback /
+// macOS fchmodat, and drainForProgram for regular files. Writes 1 to `phase_out`
+// only while a mutating syscall runs. Gives 0, a positive errno, or 4098
+// (`noProcMode`).
+@extern("lsc.io.chmod_at")
+fn ioChmodAt(dir: int32, name: Addr, mode: int32, phase_out: Addr) -> int
 
 @extern("lsc_sys_fchown")
 fn systemFchown(fd: int32, owner: int, group: int) -> int
@@ -304,7 +341,7 @@ fn fillInfo(info: Addr, status: Addr)
 @extern("lsc.io.close_result")
 fn ioCloseResult(fd: int32, device: uint64, inode: uint64) -> int
 
-// The failures, numbered as codegen/files.rs's MESSAGES.
+// The failures, numbered as the Rust lsc's `MESSAGES` numbered them.
 fn notFound() -> int:
   1
 
@@ -483,6 +520,33 @@ fn leaseConflict() -> int:
 fn seccompRefused() -> int:
   43
 
+// 44: `f.setModifiedNs(ns)` set the time, but the fstat after it reads
+// another: the file system keeps a narrower range or a coarser step than
+// the time asked for, as Linux clamps a time past what ext4 holds
+// (`timestamp_truncate`), or a write raced the call. An `OtherIoError`.
+fn modifiedNotKept() -> int:
+  44
+
+// 45: `d.rename(..., noReplace: true)` cannot do a single no-replace
+// rename on this kernel or file system. Never fall back to link/unlink.
+fn noReplaceUnsupported() -> int:
+  45
+
+// 46: `d.removeDir(name, device: d, inode: i)` found another directory
+// at `name` than the one `d` and `i` name.
+fn dirIdentityDiffers() -> int:
+  46
+
+// 47: `d.chmod(name, mode: m)` with `m` outside 0..0o7777 at run time.
+fn invalidChmodMode() -> int:
+  47
+
+// 48: `d.chmod(name, mode: m)` on Linux before 6.6 (no fchmodat2) when the
+// entry is not a regular file or directory, or cannot be opened O_RDONLY,
+// and /proc/self/fd is unreachable.
+fn noProcChmod() -> int:
+  48
+
 // `ioFailed` for the path `path` that `cString` refused: `emptyPath` when
 // it is empty.
 fn noPath(path: Addr) -> int:
@@ -567,6 +631,15 @@ fn symlinkNoFollowAt() -> int32:
 fn symlinkNoFollowAt() -> int32:
   32
 
+// AT_REMOVEDIR: 0x200 on Linux, 0x80 on macOS.
+@target("linux-x86_64", "linux-arm64")
+fn removeDirectoryAt() -> int32:
+  512
+
+@target("macos-arm64")
+fn removeDirectoryAt() -> int32:
+  128
+
 // ENOTEMPTY: 39 on Linux, 66 on macOS. EXDEV (18) and EROFS (30) are the
 // same on both.
 @target("linux-x86_64", "linux-arm64")
@@ -615,6 +688,15 @@ fn errorNotSupported() -> int:
 @target("macos-arm64")
 fn errorNotSupported() -> int:
   -102
+
+// ENOTSUP: the same as EOPNOTSUPP on Linux, but distinct on macOS.
+@target("linux-x86_64", "linux-arm64")
+fn errorNotSup() -> int:
+  -95
+
+@target("macos-arm64")
+fn errorNotSup() -> int:
+  -45
 
 // An open's: ELOOP at the last name, under O_NOFOLLOW, is a link there.
 fn openErrorCode(number: int) -> int:
@@ -709,11 +791,25 @@ fn descriptor(data: Addr) -> int32:
 // while the process holds an fcntl lock on the file, and the descriptor's
 // flock would stay with it ("Whole-file locks"), as runtime/file-locks.lsc's
 // `releaseFile` unlocks before its close.
+//
+// A write handle's close (1 at 40) of a program drains the starts in
+// flight after it, as fs.writeText does (runtime/io.lsc,
+// `drainForProgram`): a child cloned while the handle was open may still
+// hold its descriptor (Linux's ETXTBSY). The mode is read before the
+// close (`programCloseMode`); a close that fails has still let the
+// descriptor go on Linux, so the drain runs either way. A close the lock
+// table holds back (`lsc.io.close_result`'s 1) keeps the descriptor until
+// the file's locks go, so a drain now would not help, and on a start
+// that stays counted it would wait out its bound for nothing: that later
+// close drains in its turn (`lockRun`), as in `closeResultWork`. The
+// answer at 8 stays `lsc.io.close`'s, 0 for a held-back close.
 fn closeWork(packet: Addr):
   fd = packet.load(int).to(int32, wrap)
+  mode = if packet.offset(40).load(int) != 0: programCloseMode(fd) else: 0
   unflockCall(fd)
-  closed = closeOn(fd, packet.offset(16).load(uint64), packet.offset(24).load(uint64))
-  packet.offset(8).store(int, closed)
+  closed = ioCloseResult(fd, packet.offset(16).load(uint64), packet.offset(24).load(uint64))
+  packet.offset(8).store(int, if closed == 1: 0 else: closed)
+  if closed != 1: programDrain(mode)
 
 // `closeWork` on the task's worker, which never spins on the lock table's
 // guard: where another thread holds it, as across a slow close(2) of a
@@ -735,13 +831,16 @@ fn busyGuard() -> int:
 
 // The close of descriptor `fd` on the file `device` and `inode`, through
 // the lock table: on the task's worker where `quick` and the guard is
-// free (`tryCloseWork`), else on an I/O thread (`closeWork`).
-fn closeQuickly(quick: bool, fd: int, device: uint64, inode: uint64):
-  packet = rt.frame(int, 5)
+// free (`tryCloseWork`), else on an I/O thread (`closeWork`). `writes`:
+// a write handle's descriptor, whose close drains for a program.
+fn closeQuickly(quick: bool, writes: bool, fd: int, device: uint64, inode: uint64):
+  packet = rt.frame(int, 6)
   packet.store(int, fd)
   packet.offset(16).store(uint64, device)
   packet.offset(24).store(uint64, inode)
   packet.offset(32).store(int, 0)
+  // Whether the handle writes, for `closeWork`'s drain.
+  packet.offset(40).store(int, if writes: 1 else: 0)
   if quick:
     workerCall(rt.function(tryCloseWork), packet)
     if packet.offset(32).load(int) == 0: return
@@ -750,6 +849,7 @@ fn closeQuickly(quick: bool, fd: int, device: uint64, inode: uint64):
 fn release(data: Addr):
   closeQuickly(
     data.offset(8).load(int) == 0
+    data.offset(8).load(int) != 0
     data.load(int)
     data.offset(24).load(uint64)
     data.offset(32).load(uint64)
@@ -774,9 +874,10 @@ fn closeOn(fd: int32, device: uint64, inode: uint64) -> int:
   ioClose(fd, device, inode)
 
 // Adds `delta` to the table's count of this process's locks on the file:
-// the new count, or -1 when no memory is left.
-fn countLocks(device: uint64, inode: uint64, delta: int) -> int:
-  ioLockCount(device, inode, delta)
+// the new count, or -1 when no memory is left; 1 at `programs` where a
+// descriptor held back for the locks closed and was a write of a program.
+fn countLocks(device: uint64, inode: uint64, delta: int, programs: Addr) -> int:
+  ioLockCount(device, inode, delta, programs)
 
 // The check and realpath(3), for a walk under a narrowing.
 fn checkPath(cap: Addr, path: Span, canonical: Addr) -> int32:
@@ -927,7 +1028,8 @@ fn inPlaceReads() -> bool:
 // costs about 185 ns a read more than pread64 in the kernel (read_at on
 // a bench host: the vectored path and its extra page-cache walk), so
 // a read whose every page a NOWAIT read on this handle found cached is a
-// plain pread64 (`plainReadWork`), on the task's own stack too. The handle
+// plain pread64 (`readChunk` calls `readWork`; `plainReadWork` for a timed
+// one), on the task's own stack too. The handle
 // keeps a map of those pages at 48, a bit for each 4 KiB page of the
 // file's first 64 MiB (`pageMapBytes`), made at the first probe that gets
 // bytes (`probed`), and the plain reads since the last probe at 56
@@ -1876,6 +1978,95 @@ fn fileTruncate(slot: Addr, handle: Addr, size: int):
   if r < 0: return failed(slot, errorCode(r))
   done(slot)
 
+// utimensat's UTIME_OMIT, which leaves that time as it is: Linux's, and
+// runtime/darwin.lsc's -2 on macOS (runtime/io.lsc's `timeOmitted`).
+@target("linux-x86_64", "linux-arm64")
+fn timeOmitted() -> int:
+  1073741822
+
+@target("macos-arm64")
+fn timeOmitted() -> int:
+  -2
+
+// st_mtim's seconds in the kernel's `struct stat`, its nanoseconds 8 bytes
+// on: 88 on both Linux targets, st_mtimespec at 48 on macOS
+// (runtime/io.lsc's `modifiedAt`).
+@target("linux-x86_64", "linux-arm64")
+fn modifiedAt() -> int in 48..88:
+  88
+
+@target("macos-arm64")
+fn modifiedAt() -> int in 48..88:
+  48
+
+// The whole seconds of `ns` nanoseconds since the epoch, rounded toward
+// negative infinity, so that `ns` is exactly `modifiedSeconds(ns)` seconds
+// and `modifiedNanos(ns)` (0..999999999) nanoseconds: -1 is second -1
+// and 999999999 nanoseconds. `/` and `%` truncate toward zero, and
+// neither overflows for a divisor of 10^9, the least int too.
+fn modifiedSeconds(ns: int) -> int:
+  whole = ns / 1000000000
+  if ns % 1000000000 < 0: return whole.sub(1, wrap)
+  whole
+
+fn modifiedNanos(ns: int) -> int in 0..999999999:
+  part = ns % 1000000000
+  let nanos = part
+  if part < 0: now nanos = part.add(1000000000, wrap)
+  if nanos < 0 or nanos > 999999999: return 0
+  nanos
+
+// `f.setModifiedNs(ns)`'s work: the packet holds the descriptor at 0 and
+// two `struct timespec`s from 8, the access time (omitted) then the
+// modified time; it gets 0, a negated error number, or
+// `modifiedNotKept()`'s code (positive) at 40, and the `struct stat` from
+// 48. The time is set on the descriptor (utimensat with no path on
+// Linux, the kernel's futimens; fsetattrlist on macOS), never through a
+// path, then read back with fstat: a file system that clamps the time
+// to its range, as Linux does past what ext4 holds, or keeps a coarser
+// step, is an error, never a time other than the one asked for.
+fn modifiedWork(packet: Addr):
+  fd = packet.load(int).to(int32, wrap)
+  times = packet.offset(8)
+  let r = systemFutimens(fd, times)
+  while r == errorInterrupted():
+    now r = systemFutimens(fd, times)
+  if r == 0:
+    status = packet.offset(48)
+    stated = systemFstat(fd, status)
+    if stated < 0:
+      now r = stated
+    elif (
+      status.offset(modifiedAt()).load(int) != times.offset(16).load(int)
+      or status.offset(modifiedAt().add(8, wrap)).load(int) != times.offset(24).load(int)
+    ):
+      now r = modifiedNotKept()
+  packet.offset(40).store(int, r)
+
+// `f.setModifiedNs(ns)` (docs/file-handle.md, "Times"): the held file's
+// modified time, `ns` nanoseconds since the epoch, any int, its access
+// time left as it is. It needs a handle that may set times: one opened
+// with `write: true` or `setTimes: true` (the word at 64).
+@export("lsc_file_set_modified")
+fn fileSetModified(slot: Addr, handle: Addr, ns: int):
+  data = rt.data(handle)
+  if not enter(data): return failed(slot, closed())
+  if data.offset(64).load(int) == 0:
+    leave(data)
+    return failed(slot, readOnly())
+  packet = rt.frame(int, 24)
+  packet.store(int, data.load(int))
+  packet.offset(8).store(int, 0)
+  packet.offset(16).store(int, timeOmitted())
+  packet.offset(24).store(int, modifiedSeconds(ns))
+  packet.offset(32).store(int, modifiedNanos(ns))
+  systemCall(rt.function(modifiedWork), packet)
+  r = packet.offset(40).load(int)
+  leave(data)
+  if r < 0: return failed(slot, errorCode(r))
+  if r > 0: return failed(slot, r)
+  done(slot)
+
 // `statusWork` on the task's worker where direct calls are on: fstat of
 // an open descriptor never waits on the disk (SQLite's shared commits
 // made about 9 a commit, each a hand-off).
@@ -2066,6 +2257,11 @@ fn lockRun(packet: Addr, direct: bool):
     if not spare.isNull(): rt.release(spare.offset(24).load(Addr))
     return packet.offset(8).store(int, errorNoMemory())
   let spare_used = false
+  // 1 where the count's change closed a descriptor held back for the
+  // locks that was a write of a program (`countLocks`): its drain runs
+  // after both guards are let go, at the end.
+  programs = rt.frame(int, 1)
+  programs.store(int, 0)
   if direct and not rangeGuard().compareSwap(int32, 0, 1, acquire):
     return lockBusy(packet, fresh, spare)
   if not direct: spinLock(rangeGuard())
@@ -2085,8 +2281,8 @@ fn lockRun(packet: Addr, direct: bool):
       now spare_used = removeRange(entry, start, end, spare)
       if entry.offset(24).load(Addr).isNull():
         dropNode(lockedFiles(), entry, 32)
-        countBy(counting, device, inode, -1)
-  elif entry.isNull() and countBy(counting, device, inode, 1) < 0:
+        countBy(counting, device, inode, -1, programs)
+  elif entry.isNull() and countBy(counting, device, inode, 1, programs) < 0:
     now r = errorNoMemory()
   else:
     now r = setLockCall(fd, lock)
@@ -2101,11 +2297,16 @@ fn lockRun(packet: Addr, direct: bool):
         now fresh = rt.null()
       now spare_used = addRange(entry, start, end, spare)
     elif entry.isNull():
-      countBy(counting, device, inode, -1)
+      countBy(counting, device, inode, -1, programs)
   if counting: ioLockCountDone()
   spinUnlock(rangeGuard())
   if not fresh.isNull(): rt.release(fresh.offset(32).load(Addr))
   if not spare_used: rt.release(spare.offset(24).load(Addr))
+  // A held-back write of a program closed: the drain its close owed
+  // (runtime/io.lsc, `lsc.io.lock_count`), with neither guard held, so no
+  // other lock, unlock or close waits behind it.
+  if programs.load(int) != 0:
+    spawnDrain()
   packet.offset(8).store(int, r)
   packet.offset(88).store(int, 0)
 
@@ -2117,9 +2318,14 @@ fn lockBusy(packet: Addr, fresh: Addr, spare: Addr):
   packet.offset(88).store(int, 1)
 
 // The count's change by `delta`, under the lock table's guard where
-// `counting` (`lockRun`), else taking it.
-fn countBy(counting: bool, device: uint64, inode: uint64, delta: int) -> int:
-  if counting: ioLockCountHeld(device, inode, delta) else: countLocks(device, inode, delta)
+// `counting` (`lockRun`), else taking it; 1 at `programs` where it closed
+// a held-back write of a program (only without `counting`:
+// `lsc.io.lock_count_held` closes nothing).
+fn countBy(counting: bool, device: uint64, inode: uint64, delta: int, programs: Addr) -> int:
+  if counting:
+    ioLockCountHeld(device, inode, delta)
+  else:
+    countLocks(device, inode, delta, programs)
 
 // Whether the file's entry `entry` (null for none) has ranges, each of
 // them inside `start` to `end`, so an unlock of those drops the entry.
@@ -2377,11 +2583,13 @@ fn closeWaited(slot: Addr, data: Addr):
     if state.compareSwap(uint64, s, s.bitOr(closedBit()).bitOr(closerBit())): break
   while runningOf(state.loadAcquire(uint64)) != 0:
     taskYield()
-  packet = rt.frame(int, 5)
+  packet = rt.frame(int, 6)
   packet.store(int, data.load(int))
   packet.offset(16).store(uint64, data.offset(24).load(uint64))
   packet.offset(24).store(uint64, data.offset(32).load(uint64))
   packet.offset(32).store(int, 0)
+  // Whether the handle writes, for `closeResultWork`'s drain.
+  packet.offset(40).store(int, data.offset(8).load(int))
   // A waited close of a handle that does not write runs where `release`
   // runs its close: on the task's worker, unless the lock table's guard
   // is taken (`tryCloseResultWork`).
@@ -2396,13 +2604,21 @@ fn closeWaited(slot: Addr, data: Addr):
 
 // The packet: the descriptor at 0, the device at 16 and the inode at 24;
 // the close's result at 8: 0, a negated error number, or 1 where the lock
-// table held it back.
+// table held it back; 1 at 32 where the lock table's guard was taken
+// (`tryCloseResultWork`), and at 40 whether the handle writes
+// (`closeWaited`).
 fn closeResultWork(packet: Addr):
   fd = packet.load(int).to(int32, wrap)
+  // A write handle's program drains after the close, as in `closeWork`.
+  // A close the lock table holds back (1 at 8) keeps the descriptor open,
+  // so a drain now would not help: it drains at its later close
+  // (`lockRun`).
+  mode = if packet.offset(40).load(int) != 0: programCloseMode(fd) else: 0
   // The handle's flock goes first, as in `closeWork` ("Whole-file locks").
   unflockCall(fd)
   closed = ioCloseResult(fd, packet.offset(16).load(uint64), packet.offset(24).load(uint64))
   packet.offset(8).store(int, closed)
+  if closed != 1: programDrain(mode)
 
 // `closeResultWork` on the task's worker, which never spins on the lock
 // table's guard, as `tryCloseWork`: 1 at 32 where it was taken.
@@ -2617,6 +2833,24 @@ fn cString(path: Addr) -> Addr:
     now i = i.add(1, saturate)
   at.offset(n).store(uint8, 0)
   name
+
+// Copies `path` as a NUL-terminated C string into `dst` (capacity `cap`
+// bytes, including the NUL) when non-empty, shorter than `cap`, and free of
+// interior NUL bytes; returns false otherwise so callers can fall back to
+// `cString` or reject it.
+fn cStringInto(path: Addr, dst: Addr, cap: int) -> bool:
+  word = path.offset(8).load(int)
+  n = textLength(word)
+  if n == 0 or n >= cap: return false
+  from = textData(path.load(Addr), word)
+  let i = 0
+  while i < n:
+    byte = from.offset(i).load(uint8)
+    if byte == 0: return false
+    dst.offset(i).store(uint8, byte)
+    now i = i.add(1, saturate)
+  dst.offset(n).store(uint8, 0)
+  true
 
 // The length of the NUL-terminated text at `at`.
 fn cLength(at: Addr) -> int:
@@ -2848,11 +3082,17 @@ fn openWork(packet: Addr):
   elif int(status.offset(modeAt()).load(uint32)).bitAnd(61440) != wanted:
     closeKept(packet, 248, fd.to(int32, wrap), deviceOf(status), inodeOf(status))
 
-// `fs.open(path, write: w, create: c, noFollow: n)`: `read_cap` is
-// `fs.read`'s capability, and `write_cap` `fs.write`'s for a handle that
-// writes, else null. A capability with no narrowing is null. A path that
-// ends in "/" names a directory, so it is `not a directory` before any
-// check, as on node.
+// `fs.open(path, write: w, create: c, noFollow: n, setTimes: t)`:
+// `read_cap` is `fs.read`'s capability, and `write_cap` `fs.write`'s for a
+// handle that writes or sets times, else null. A capability with no
+// narrowing is null. A path that ends in "/" names a directory, so it is
+// `not a directory` before any check, as on node. `set_times` opens to
+// read only (O_RDONLY), as a plain open does, and the handle may set the
+// file's modified time (`setModifiedNs`), as one that writes may: futimens
+// with a time asks for the file's ownership, not a descriptor that
+// writes, so an owned file of mode 0o400 opens this way where `write:
+// true` is `permission denied`. The checker holds `setTimes: true` to
+// `write: false`; the unit holds to it again.
 @export("lsc_file_open")
 fn fileOpen(
   slot: Addr
@@ -2860,9 +3100,11 @@ fn fileOpen(
   write: int
   create: int
   no_follow: int
+  set_times: int
   read_cap: Addr
   write_cap: Addr
 ):
+  if set_times != 0 and write != 0: return failed(slot, ioFailed())
   word = path.offset(8).load(int)
   length = textLength(word)
   if length > 0 and textData(path.load(Addr), word).offset(length.sub(1, wrap)).load(uint8) == 47:
@@ -2904,7 +3146,7 @@ fn fileOpen(
   if status < 0: return failed(slot, errorCode(status))
   kind = int(packet.offset(32 + modeAt()).load(uint32)).bitAnd(61440)
   if kind != 32768: return failed(slot, if kind == 16384: isDirectory() else: notRegular())
-  madeHandle(slot, fd, write != 0, packet.offset(32))
+  madeHandle(slot, fd, write != 0, write != 0 or set_times != 0, packet.offset(32))
 
 // A new handle on descriptor `fd`, whose `struct stat` is at `status`,
 // into the result at `slot`: a `FileHandle`'s or a `DirHandle`'s, whose
@@ -2912,12 +3154,15 @@ fn fileOpen(
 // state at 16, the device at 24, the inode at 32, at 40 1 once a
 // direct read on it was refused, `readChunk`, at 44 1 where one plain
 // read in `plainTimeEvery()` is timed, `plainReadWork`, at 48 its page
-// map, 0 for none, and at 56 the plain reads since the last probe, `plainReadFits`).
-fn madeHandle(slot: Addr, fd: int, write: bool, status: Addr):
-  handle = taskMust(rt.alloc(64, rt.function(handleDrop)))
+// map, 0 for none, at 56 the plain reads since the last probe,
+// `plainReadFits`, and at 64 whether it may set the file's times,
+// `times`, which a `DirHandle`'s never does).
+fn madeHandle(slot: Addr, fd: int, write: bool, times: bool, status: Addr):
+  handle = taskMust(rt.alloc(72, rt.drop(handleDrop)))
   data = rt.data(handle)
   data.store(int, fd)
   data.offset(8).store(int, if write: 1 else: 0)
+  data.offset(64).store(int, if times: 1 else: 0)
   data.offset(16).store(uint64, 0)
   data.offset(24).store(uint64, deviceOf(status))
   data.offset(32).store(uint64, inodeOf(status))
@@ -3085,7 +3330,7 @@ fn dirOpenPath(slot: Addr, trimmed: Addr, write: int, search: int, read_cap: Add
   if status < 0: return failed(slot, errorCode(status))
   kind = int(packet.offset(32 + modeAt()).load(uint32)).bitAnd(61440)
   if kind != 16384: return failed(slot, notDirectory())
-  madeHandle(slot, fd, write != 0, packet.offset(32))
+  madeHandle(slot, fd, write != 0, false, packet.offset(32))
 
 // An open of a directory that failed: ENOTDIR is `not a directory`, as
 // `fs.syncDir` gives it, and ELOOP a link at the last name.
@@ -3198,7 +3443,7 @@ fn dirOpenDir(slot: Addr, handle: Addr, name: Addr, search: int):
   r = packet.offset(48).load(int)
   if r < 0: return failed(slot, errorCode(r))
   if packet.offset(56).load(int) != 0: return failed(slot, notDirectory())
-  madeHandle(slot, fd, writes, packet.offset(64))
+  madeHandle(slot, fd, writes, false, packet.offset(64))
 
 // `d.openBeneath(path)` and `d.openDirBeneath(path)` (docs/file-handle.md,
 // "Opening beneath a held directory"): a relative path of names, each a
@@ -3256,7 +3501,7 @@ fn openBeneath(slot: Addr, handle: Addr, path: Addr, dirs: bool):
   if kind != 0:
     if dirs: return failed(slot, notDirectory())
     return failed(slot, if kind == 16384: isDirectory() else: notRegular())
-  madeHandle(slot, fd, dirs and writes, packet.offset(64))
+  madeHandle(slot, fd, dirs and writes, false, packet.offset(64))
 
 // tests/open_beneath.rs's hook (`a_renamed_child_never_leads_out`), so the
 // test reaches RESOLVE_BENEATH's refusal with no race: 0, or, where
@@ -3478,6 +3723,13 @@ fn beneathWork(packet: Addr):
 // names the call `$open:createMode`; the checker takes 8 operands only for
 // that name, typer_operations.lsc, `dirHandleMethod`). Without either mode
 // option, a new file is requested with 0o644.
+//
+// `set_times` (`setTimes: true`, which the parser names
+// `$open:setTimes`, 0 for any other `open`) opens to read only, as a
+// plain `open` does, through a handle that writes, as a create needs one,
+// and the new handle may set the file's modified time (`setModifiedNs`),
+// as `fs.open`'s with `setTimes: true` may (`fileOpen`). The checker holds
+// it to `write: false` and no other option; the unit holds to it again.
 @export("lsc_dir_open_file")
 fn dirOpenFile(
   slot: Addr
@@ -3490,7 +3742,9 @@ fn dirOpenFile(
   owner: int
   group: int
   createMode: int
+  set_times: int
 ):
+  if set_times != 0 and (write != 0 or create != 0): return failed(slot, ioFailed())
   // The checker holds `owner:` and `group:` to 0..4294967294; the unit
   // holds to it again, before anything is made, since fchown would take
   // a larger one modulo 2^32 and 4294967295 as "leave it as it is".
@@ -3501,7 +3755,7 @@ fn dirOpenFile(
   if createMode > 511 or (asked and create == 0): return failed(slot, ioFailed())
   data = rt.data(handle)
   if not enter(data): return failed(slot, dirClosed())
-  bad = nameChecked(data, name, write != 0 or create != 0)
+  bad = nameChecked(data, name, write != 0 or create != 0 or set_times != 0)
   if bad != 0:
     leave(data)
     return failed(slot, bad)
@@ -3552,7 +3806,7 @@ fn dirOpenFile(
     systemCall(rt.function(madeWork), fix)
     code = fix.offset(40).load(int)
     if code != 0: return failed(slot, code)
-  madeHandle(slot, fd, write != 0, status)
+  madeHandle(slot, fd, write != 0, write != 0 or set_times != 0, status)
 
 // On a file `d.open` just made under O_EXCL: the packet holds the
 // descriptor at 0, the owner at 8 and the group at 16 (-1 for neither),
@@ -3628,7 +3882,7 @@ fn dirMakeDir(slot: Addr, handle: Addr, name: Addr, mode: int):
   if fd < 0: return failed(slot, madeOpenFailed())
   r = packet.offset(40).load(int)
   if r < 0: return failed(slot, errorCode(r))
-  madeHandle(slot, fd, true, packet.offset(48))
+  madeHandle(slot, fd, true, false, packet.offset(48))
 
 // mkdirat, then openat and fstat: the packet holds the directory at 0,
 // the name's address at 8 and the mode at 16; it gets mkdirat's answer at
@@ -3667,15 +3921,21 @@ fn dirInfoAt(slot: Addr, handle: Addr, name: Addr, info: Addr):
   if bad != 0:
     leave(data)
     return failed(slot, bad)
-  c = cString(name)
-  if c.isNull():
-    leave(data)
-    return failed(slot, notSingle())
-  packet = rt.frame(int, 22)
+  // 22 int words (176 bytes) for fd/ptr/result/stat, plus 34 int words (272
+  // bytes) for the inline NUL-terminated name when shorter than 272 bytes.
+  packet = rt.frame(int, 56)
+  let c = rt.null()
+  let name_ptr = rt.null()
+  if not cStringInto(name, packet.offset(176), 272):
+    now c = cString(name)
+    if c.isNull():
+      leave(data)
+      return failed(slot, notSingle())
+    now name_ptr = rt.data(c)
   packet.store(int, data.load(int))
-  packet.offset(8).store(Addr, rt.data(c))
+  packet.offset(8).store(Addr, name_ptr)
   workerCall(rt.function(statAtWork), packet)
-  rt.release(c)
+  if not c.isNull(): rt.release(c)
   leave(data)
   r = packet.offset(16).load(int)
   if r < 0: return failed(slot, errorCode(r))
@@ -3683,11 +3943,13 @@ fn dirInfoAt(slot: Addr, handle: Addr, name: Addr, info: Addr):
   done(slot)
 
 // fstatat without following: the packet holds the directory at 0 and
-// the name's address at 8, and gets the answer at 16 and the `struct
-// stat` from 24.
+// the name's address at 8 (or null when the name sits inline at 176),
+// and gets the answer at 16 and the `struct stat` from 24.
 fn statAtWork(packet: Addr):
   dir = packet.load(int).to(int32, wrap)
-  r = systemFstatat(dir, packet.offset(8).load(Addr), packet.offset(24), symlinkNoFollowAt())
+  given = packet.offset(8).load(Addr)
+  name = if given.isNull(): packet.offset(176) else: given
+  r = systemFstatat(dir, name, packet.offset(24), symlinkNoFollowAt())
   packet.offset(16).store(int, r)
 
 // `d.readLink(name)`: readlinkat in the held directory, the link's text
@@ -3778,15 +4040,61 @@ fn nameCallCode(number: int) -> int:
   if number == -30: return readOnlyFileSystem()
   errorCode(number)
 
-// renameat(2) of `from` to `to`, both in the held directory: the packet
-// holds its descriptor at 0 and the names, C strings, at 8 and 16, and
-// gets 0 or a negated error number at 24. It runs once and is never
+// Linux's RENAME_NOREPLACE refuses aliases too, with no precheck.
+@target("linux-x86_64", "linux-arm64")
+fn exclusiveRenameCheck(from_dir: int32, from: Addr, to_dir: int32, to: Addr, status: Addr) -> int:
+  0
+
+// Darwin's RENAME_EXCL allows same-vnode, same-parent aliases on an
+// insensitive volume. Check the source first in `from_dir`, then reject any
+// existing destination in `to_dir` without following links. Both checks are
+// non-mutating; their failures are definite. The single exclusive rename still
+// refuses a concurrent distinct-vnode destination. A concurrent writer
+// creating a source alias or substituting the source can reach Darwin's
+// same-vnode exception; callers needing to exclude that edge must own both
+// names.
+@target("macos-arm64")
+fn exclusiveRenameCheck(from_dir: int32, from: Addr, to_dir: int32, to: Addr, status: Addr) -> int:
+  let source = systemFstatat(from_dir, from, status, symlinkNoFollowAt())
+  while source == errorInterrupted():
+    now source = systemFstatat(from_dir, from, status, symlinkNoFollowAt())
+  if source < 0: return source
+  let destination = systemFstatat(to_dir, to, status, symlinkNoFollowAt())
+  while destination == errorInterrupted():
+    now destination = systemFstatat(to_dir, to, status, symlinkNoFollowAt())
+  if destination >= 0: return -17
+  if destination == -2: return 0
+  destination
+
+// renameat2(2) of `from` in `from_dir` to `to` in `to_dir`: `from_dir` at 0,
+// names at 8 and 16, result at 24, flags at 32, provenance at 40 (0 precheck,
+// 1 rename ran), `to_dir` at 48, struct stat from 56.
+// Linux flag 1 maps to Darwin RENAME_EXCL, 4. Rename runs once, never
 // retried, EINTR included: an interrupted rename may have renamed.
 fn renameWork(packet: Addr):
-  dir = packet.load(int).to(int32, wrap)
+  from_dir = packet.load(int).to(int32, wrap)
   from = packet.offset(8).load(Addr)
   to = packet.offset(16).load(Addr)
-  packet.offset(24).store(int, systemRenameat2(dir, from, dir, to, uint32(0)))
+  flags = packet.offset(32).load(int).to(uint32, wrap)
+  to_dir = packet.offset(48).load(int).to(int32, wrap)
+  packet.offset(40).store(int, 0)
+  if flags != 0:
+    checked = exclusiveRenameCheck(from_dir, from, to_dir, to, packet.offset(56))
+    if checked < 0: return packet.offset(24).store(int, checked)
+  packet.offset(40).store(int, 1)
+  packet.offset(24).store(int, systemRenameat2(from_dir, from, to_dir, to, flags))
+
+// `d.chmod(name, mode: m)` on an I/O thread: delegates to runtime/io.lsc's
+// shared `lsc.io.chmod_at` (fstatat precheck retried on EINTR, symlink refusal,
+// fchmodat2 / pre-6.6 fallback / macOS fchmodat, and drainForProgram).
+// Packet: fd at 0, name at 8, mode at 16, answer at 24 (0, positive errno, or
+// 4098 for missing /proc), phase at 32 (0 precheck/fallback, 1 mutating call).
+fn chmodWork(packet: Addr):
+  dir = packet.load(int).to(int32, wrap)
+  name = packet.offset(8).load(Addr)
+  mode = packet.offset(16).load(int).to(int32, wrap)
+  phase_out = packet.offset(32)
+  packet.offset(24).store(int, ioChmodAt(dir, name, mode, phase_out))
 
 // Whether the `struct stat` at `status` is a directory's.
 fn directoryStatus(status: Addr) -> bool:
@@ -3795,7 +4103,8 @@ fn directoryStatus(status: Addr) -> bool:
 // `remove`'s: fstatat(2) of the name with AT_SYMLINK_NOFOLLOW, retried on
 // EINTR since it changes nothing, then, for anything but a directory,
 // unlinkat(2) with no flags, once, never retried. The packet: the held
-// directory's descriptor at 0 and the name at 8; at 16 the answer, 0 or a
+// directory's descriptor at 0 and the name's address at 8, or null when
+// the name sits inline at 176; at 16 the answer, 0 or a
 // negated error number, -21 (EISDIR) for a directory; at 24 1 once
 // unlinkat ran; a `struct stat` from 32. macOS's unlinkat refuses a
 // directory with EPERM where Linux's gives EISDIR, so after an EPERM a
@@ -3804,7 +4113,8 @@ fn directoryStatus(status: Addr) -> bool:
 // interrupted one would call a directory "permission denied".
 fn removeWork(packet: Addr):
   dir = packet.load(int).to(int32, wrap)
-  name = packet.offset(8).load(Addr)
+  given = packet.offset(8).load(Addr)
+  name = if given.isNull(): packet.offset(176) else: given
   status = packet.offset(32)
   packet.offset(24).store(int, 0)
   let r = systemFstatat(dir, name, status, symlinkNoFollowAt())
@@ -3821,35 +4131,109 @@ fn removeWork(packet: Addr):
     if again >= 0 and directoryStatus(status): return packet.offset(16).store(int, -21)
   packet.offset(16).store(int, removed)
 
-// `d.rename(from, to)`: renameat in the held directory, which replaces an
-// existing `to` in one step. It needs a handle that writes.
-@export("lsc_dir_rename")
-fn dirRename(slot: Addr, handle: Addr, from: Addr, to: Addr):
+// `d.chmod(name, mode: m)`: sets the mode of one name in the held directory
+// without following symbolic links. Needs a handle opened with `write: true`.
+// The fstatat precheck runs before anything changes, so its failures are
+// definite; an EIO or EINTR from the mutating chmod syscall itself is
+// uncertain, never retried.
+@export("lsc_dir_chmod")
+fn dirChmod(slot: Addr, handle: Addr, name: Addr, mode: int):
   data = rt.data(handle)
   if not enter(data): return failed(slot, dirClosed())
-  let bad = nameChecked(data, from, true)
-  if bad == 0: now bad = nameChecked(data, to, true)
+  bad = nameChecked(data, name, true)
   if bad != 0:
     leave(data)
+    return failed(slot, bad)
+  if mode < 0 or mode > 4095:
+    leave(data)
+    return failed(slot, invalidChmodMode())
+  c = cString(name)
+  if c.isNull():
+    leave(data)
+    return failed(slot, notSingle())
+  packet = rt.frame(int, 5)
+  packet.store(int, data.load(int))
+  packet.offset(8).store(Addr, rt.data(c))
+  packet.offset(16).store(int, mode)
+  systemCall(rt.function(chmodWork), packet)
+  rt.release(c)
+  leave(data)
+  r = packet.offset(24).load(int)
+  if r == 0: return done(slot)
+  if r == 4098: return failed(slot, noProcChmod())
+  neg = 0.sub(r, wrap)
+  if neg == errorLoop(): return failed(slot, isLink())
+  if neg == errorNotSup() or neg == errorNotSupported(): return failed(slot, noReplaceUnsupported())
+  if packet.offset(32).load(int) == 0: return failed(slot, errorCode(neg))
+  failed(slot, nameCallCode(neg))
+
+// Shared implementation for `d.rename(from, to[, noReplace: b])` and
+// `d.rename(from, to, toDir: dst[, noReplace: b])`. Both handles must be open
+// and writable; both names must be single names.
+fn dirRenameBetween(
+  slot: Addr
+  handle: Addr
+  from: Addr
+  to: Addr
+  to_handle: Addr
+  no_replace: int
+):
+  from_data = rt.data(handle)
+  to_data = rt.data(to_handle)
+  same = from_data.same(to_data)
+  if not enter(from_data): return failed(slot, dirClosed())
+  if not same and not enter(to_data):
+    leave(from_data)
+    return failed(slot, dirClosed())
+  let bad = nameChecked(from_data, from, true)
+  if bad == 0: now bad = nameChecked(to_data, to, true)
+  if bad != 0:
+    if not same: leave(to_data)
+    leave(from_data)
     return failed(slot, bad)
   from_name = cString(from)
   to_name = cString(to)
   if from_name.isNull() or to_name.isNull():
-    leave(data)
+    if not same: leave(to_data)
+    leave(from_data)
     if not from_name.isNull(): rt.release(from_name)
     if not to_name.isNull(): rt.release(to_name)
     return failed(slot, notSingle())
-  packet = rt.frame(int, 4)
-  packet.store(int, data.load(int))
+  packet = rt.frame(int, 25)
+  packet.store(int, from_data.load(int))
   packet.offset(8).store(Addr, rt.data(from_name))
   packet.offset(16).store(Addr, rt.data(to_name))
+  packet.offset(32).store(int, if no_replace != 0: 1 else: 0)
+  packet.offset(48).store(int, to_data.load(int))
   systemCall(rt.function(renameWork), packet)
   rt.release(from_name)
   rt.release(to_name)
-  leave(data)
+  if not same: leave(to_data)
+  leave(from_data)
   r = packet.offset(24).load(int)
+  phase = packet.offset(40).load(int)
+  if phase == 0:
+    if r == -17: return failed(slot, existsAlready())
+    return failed(slot, errorCode(r))
+  if (
+    no_replace != 0
+    and (r == errorNotSup() or r == errorNotSupported() or r == errorNoSystem() or r == -22)
+  ):
+    return failed(slot, noReplaceUnsupported())
   if r < 0: return failed(slot, nameCallCode(r))
   done(slot)
+
+// `d.rename(from, to, noReplace: b)`: one rename in the held directory,
+// replacing `to` unless `noReplace` is true. It needs a handle that writes.
+@export("lsc_dir_rename")
+fn dirRename(slot: Addr, handle: Addr, from: Addr, to: Addr, no_replace: int):
+  dirRenameBetween(slot, handle, from, to, handle, no_replace)
+
+// `d.rename(from, to, toDir: dst[, noReplace: b])`: one rename from `from` in
+// `handle` to `to` in `to_handle`. Both handles must be open and writable.
+@export("lsc_dir_rename_to")
+fn dirRenameTo(slot: Addr, handle: Addr, from: Addr, to: Addr, to_handle: Addr, no_replace: int):
+  dirRenameBetween(slot, handle, from, to, to_handle, no_replace)
 
 // `d.remove(name)`: a file, or a link itself, never a directory. It needs
 // a handle that writes. The fstatat's failures come before anything
@@ -3862,21 +4246,107 @@ fn dirRemove(slot: Addr, handle: Addr, name: Addr):
   if bad != 0:
     leave(data)
     return failed(slot, bad)
-  c = cString(name)
-  if c.isNull():
-    leave(data)
-    return failed(slot, notSingle())
-  packet = rt.frame(int, 22)
+  packet = rt.frame(int, 56)
+  let c = rt.null()
+  let name_ptr = rt.null()
+  if not cStringInto(name, packet.offset(176), 272):
+    now c = cString(name)
+    if c.isNull():
+      leave(data)
+      return failed(slot, notSingle())
+    now name_ptr = rt.data(c)
   packet.store(int, data.load(int))
-  packet.offset(8).store(Addr, rt.data(c))
-  systemCall(rt.function(removeWork), packet)
-  rt.release(c)
+  packet.offset(8).store(Addr, name_ptr)
+  // `d.remove` is one fstatat and one unlinkat of a single name in a held
+  // directory; running on the worker on Linux avoids two I/O-thread wakeups
+  // per eviction in cache prune, while `directOn()` lets `LSC_IO_DIRECT=off`
+  // keep it on an I/O thread as documented in docs/file-handle.md.
+  callOn(directOn(), rt.function(removeWork), packet)
+  if not c.isNull(): rt.release(c)
   leave(data)
   r = packet.offset(16).load(int)
   if r >= 0: return done(slot)
   if r == -21: return failed(slot, isDirectory())
   if packet.offset(24).load(int) == 1: return failed(slot, nameCallCode(r))
   failed(slot, errorCode(r))
+
+// `removeDir`'s: fstatat(2) of the name with AT_SYMLINK_NOFOLLOW, retried
+// on EINTR since it changes nothing, refusing anything other than a plain
+// directory (symbolic link -> 2, any other non-directory -> 1) and, where
+// `pinned` is 1, verifying `device` and `inode` before unlinking (mismatch
+// -> 3); then unlinkat(2) with AT_REMOVEDIR, once, never retried.
+// Packet: fd at 0, name at 8, answer at 16, phase at 24 (0 precheck, 1
+// unlinkat ran), pinned at 32, expected device at 40, expected inode at 48,
+// `struct stat` from 56.
+fn removeDirWork(packet: Addr):
+  dir = packet.load(int).to(int32, wrap)
+  name = packet.offset(8).load(Addr)
+  status = packet.offset(56)
+  packet.offset(24).store(int, 0)
+  let r = systemFstatat(dir, name, status, symlinkNoFollowAt())
+  while r == errorInterrupted():
+    now r = systemFstatat(dir, name, status, symlinkNoFollowAt())
+  if r < 0: return packet.offset(16).store(int, r)
+  kind = int(status.offset(modeAt()).load(uint32)).bitAnd(61440)
+  if kind == 40960: return packet.offset(16).store(int, 2)
+  if kind != 16384: return packet.offset(16).store(int, 1)
+  if packet.offset(32).load(int) != 0:
+    expected_dev = packet.offset(40).load(int)
+    expected_ino = packet.offset(48).load(int)
+    if (
+      deviceOf(status).to(int, wrap) != expected_dev
+      or inodeOf(status).to(int, wrap) != expected_ino
+    ):
+      return packet.offset(16).store(int, 3)
+  packet.offset(24).store(int, 1)
+  removed = systemUnlinkat(dir, name, removeDirectoryAt())
+  packet.offset(16).store(int, removed)
+
+// `d.removeDir(name[, device: d, inode: i])`: one empty directory in the
+// held directory, never following a link and never recursing. Needs a
+// handle that writes. The fstatat precheck runs before anything changes, so
+// its failures are definite; an EIO or EINTR from unlinkat(AT_REMOVEDIR)
+// itself is uncertain, never retried.
+@export("lsc_dir_remove_dir")
+fn dirRemoveDir(
+  slot: Addr
+  handle: Addr
+  name: Addr
+  pinned: int
+  expected_dev: int
+  expected_ino: int
+):
+  data = rt.data(handle)
+  if not enter(data): return failed(slot, dirClosed())
+  bad = nameChecked(data, name, true)
+  if bad != 0:
+    leave(data)
+    return failed(slot, bad)
+  c = cString(name)
+  if c.isNull():
+    leave(data)
+    return failed(slot, notSingle())
+  packet = rt.frame(int, 26)
+  packet.store(int, data.load(int))
+  packet.offset(8).store(Addr, rt.data(c))
+  packet.offset(32).store(int, if pinned != 0: 1 else: 0)
+  packet.offset(40).store(int, expected_dev)
+  packet.offset(48).store(int, expected_ino)
+  systemCall(rt.function(removeDirWork), packet)
+  rt.release(c)
+  leave(data)
+  r = packet.offset(16).load(int)
+  if r == 0: return done(slot)
+  if packet.offset(24).load(int) == 0:
+    if r == 1: return failed(slot, notDirectory())
+    if r == 2: return failed(slot, isLink())
+    if r == 3: return failed(slot, dirIdentityDiffers())
+    return failed(slot, errorCode(r))
+  // POSIX allows unlinkat(AT_REMOVEDIR) to return either ENOTEMPTY or
+  // EEXIST (-17) when the directory is not empty.
+  if r == -17 or r == errorNotEmpty():
+    return failed(slot, notEmpty())
+  failed(slot, nameCallCode(r))
 
 // `list`'s: a new open file description of the held directory,
 // openat(dir, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC), never a dup, so

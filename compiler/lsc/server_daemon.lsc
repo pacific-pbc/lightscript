@@ -1,0 +1,279 @@
+// The build server's daemon planner, run in its shadow
+// (`LSC_SERVER_DAEMON_SHADOW_EVERY=<n>`): while it is set, after each
+// successful served build the server reads the build's modules' files from
+// disk and keeps a `DaemonWorkspace` (daemon_deps.lsc) of them current.
+// The server's first such build, or one whose modules or files changed,
+// builds the workspace; each later one plans the files whose text changed
+// since with `daemonPlanEdits`, and the workspace takes the edits. Every
+// nth plan, counted across the servers of the server's name in
+// `<name>.daemon-plans` (servers recycle, so a count per process would
+// never reach a sparse rate, and a count of builds could land on a build
+// that only builds the workspace), runs with the shadow parity check on.
+// Each step is a line of `daemon.log` beside the server's other logs: the
+// plan's number and path, how many files and modules it dirties, its time
+// and, when checked, how many differences the shadow found, with its lines
+// below (`DaemonShadow`: a line per difference, except a module's symbol
+// mismatches past the fifth, which one line counts).
+// After each fast plan, whether or not the shadow is due, the per-file
+// check (check_file.lsc, `checkDirtyFiles`) checks the plan's dirty files
+// against the workspace and a `CfWaitStore` of its wait facts, which the
+// server keeps beside it (built with the workspace, built again with it,
+// dropped with it). Its line follows the plan's: how many files and
+// functions it checked natively, its time, and how many diagnostics it gave,
+// each a difference against the cold check, since the served build passed
+// the full typer; up to ten of them follow, a line each.
+// None of this changes what the build does: the plan is measured against a
+// cold rebuild and check_file against the full typer, until the server
+// reads their results (W1c).
+
+// Unset or empty is off; any other value that is no whole number of 1 or
+// more is refused by name, as the client checks before it asks a server
+// (`serverClient`).
+fn serverDaemonEveryOf(given: str) -> int | str:
+  if given == "": return 0
+  n = int.parse(given)
+  if n is int and n >= 1: return n
+  f'LSC_SERVER_DAEMON_SHADOW_EVERY=${given} is not a whole number of 1 or more'
+
+// One module of a build: its name as its importers write it, and its
+// files.
+struct ServerDaemonModule:
+  path: str
+  files: List<str>
+
+// What the server keeps between builds.
+struct ServerDaemon:
+  ws: DaemonWorkspace | null = null
+  // By file path: the text the workspace holds.
+  texts: Map<str, str> = Map<str, str>()
+  // The modules and files the workspace was built from, as one text.
+  layout: str = ""
+  // The wait facts of the workspace's files, as check_file keeps them.
+  store: CfWaitStore = cfWaitStoreNew()
+  // `cfWaitBoundsOf(store)`, kept from the prime and each check that passed
+  // (`CfBatch.bounds`), or null to work out.
+  bounds: CfWaitBounds | null = null
+
+// What one step did: its lines for `daemon.log`, and whether it planned
+// (only a plan counts toward the rate).
+struct ServerDaemonStepped:
+  lines: List<str>
+  planned: bool
+
+// The count of plans across the servers of `name`, beside its
+// `<name>.shadows`.
+fn serverDaemonPlansPath(dir: str, name: str) -> str:
+  f'${dir}/${name}.daemon-plans'
+
+// Whether the plan numbered `plan` (1 for the first) runs with the shadow
+// parity check at the rate `every`.
+fn serverDaemonShadowDue(plan: int, every: int) -> bool:
+  every >= 1 and plan % every == 0
+
+fn sdLines(lines: List<str>) -> ServerDaemonStepped:
+  ServerDaemonStepped(lines: lines, planned: false)
+
+// A module's name as an import writes it: a dependency's by its name
+// (`json`), with its folder below (`json/path`); the root package's by its
+// folder (`app/core`), the root itself "".
+fn serverDaemonModuleName(package: str, path: List<str>) -> str:
+  below = path.join("/")
+  if package == "": return below
+  if below == "": return package
+  package + "/" + below
+
+// The modules a served build loaded, each with its `.lsc` files on disk
+// (not `package.lsc`, and no module the loader made in memory), sorted.
+fn serverDaemonModulesOf(loaded: Loaded) -> List<ServerDaemonModule>:
+  mut out: List<ServerDaemonModule> = []
+  for u in loaded.units:
+    if u.logical: continue
+    mut files: List<str> = []
+    for f in u.files:
+      if f.endsWith(".lsc") and not f.endsWith("/package.lsc") and f != "package.lsc":
+        now files.push(f)
+    if files.length() == 0: continue
+    now out.push(
+      ServerDaemonModule(path: serverDaemonModuleName(u.package, u.path), files: files.sorted())
+    )
+  out.sortedBy(m => m.path)
+
+// The modules of the last build in `building` that kept its sources, or
+// none.
+fn serverDaemonModulesKept(building: List<KeptBuild>) -> List<ServerDaemonModule>:
+  last = building.last() ?: return []
+  sources = last.sources ?: return []
+  serverDaemonModulesOf(sources.loaded)
+
+// The workspace of `modules`, whose files' texts are `texts`.
+fn serverDaemonBuild(
+  modules: List<ServerDaemonModule>
+  texts: Map<str, str>
+) -> DaemonWorkspace | DaemonError:
+  mut built: List<DaemonModule> = []
+  for m in modules:
+    mut files: List<DaemonFile> = []
+    for path in m.files:
+      f = daemonFileOf(path, texts.get(path) ?: "")
+      if f is DaemonError: return f
+      now files.push(f)
+    now built.push(daemonModuleOf(m.path, files))
+  daemonWorkspaceOf(built)
+
+fn serverDaemonMs(from_ns: int, to_ns: int) -> int:
+  to_ns.sub(from_ns, saturate) / 1000000
+
+// The most diagnostics of check_file's a step writes out.
+fn serverDaemonCheckShown() -> int:
+  10
+
+// check_file's lines for a plan: its counts and time, then its diagnostics,
+// at most `serverDaemonCheckShown`, and how many more.
+fn serverDaemonCheckLines(r: CfBatch | CheckFileError, ms: int) -> List<str>:
+  if r is CheckFileError: return [f'check_file failed: ${r.message}; ${ms} ms']
+  count = r.diags.length()
+  mut lines = [
+    f'check_file: ${r.files} files (${r.files_native} wholly native), ${r.fns_native}/${r.fns} functions native, ${count} differences against the cold check, ${ms} ms'
+  ]
+  shown = serverDaemonCheckShown()
+  for i, d in r.diags.enumerate():
+    if i >= shown:
+      now lines.push(f'  and ${count.sub(shown, saturate)} more')
+      break
+    now lines.push(f'  ${d.path}:${d.line}:${d.col}: ${d.message}')
+  lines
+
+// One step for a served build whose modules are `modules` (see the file's
+// head): reads their files, then builds the workspace or plans the edits.
+// A plan is numbered `plans + 1`, `plans` the plans counted before it, and
+// runs with the shadow parity check when `serverDaemonShadowDue` says so
+// at the rate `every`. After a fast plan check_file checks its dirty files.
+fn serverDaemonStep[clock, fs.read, task](
+  mut sd: ServerDaemon
+  modules: List<ServerDaemonModule>
+  plans: int
+  every: int
+  waits_mode: str = "off"
+) waits -> ServerDaemonStepped:
+  if modules.length() == 0: return sdLines(["no modules: the build kept no sources"])
+  t0 = clock.monoNs()
+  mut texts = Map<str, str>()
+  mut read: List<ServerDaemonModule> = []
+  let unread = 0
+  for m in modules:
+    mut files: List<str> = []
+    for path in m.files:
+      text <= fs.readTextStrict(path)
+      if text is IoError:
+        now unread = unread.add(1, saturate)
+        continue
+      now texts[path] = text
+      now files.push(path)
+    if files.length() > 0: now read.push(ServerDaemonModule(path: m.path, files: files))
+  layout = [for m in read: m.path + ": " + m.files.join(",")].join("\n")
+  let file_count = 0
+  for m in read:
+    now file_count = file_count.add(m.files.length(), saturate)
+  held = sd.ws
+  if held is null or layout != sd.layout:
+    why = if held is null: "first" else: "the build's modules or files changed"
+    built = serverDaemonBuild(read, texts)
+    t1 = clock.monoNs()
+    if built is DaemonError:
+      now sd.ws = null
+      now sd.layout = ""
+      now sd.texts = Map<str, str>()
+      now sd.store = cfWaitStoreNew()
+      return sdLines([f'workspace not built (${why}): ${built.message}'])
+    now sd.store = cfWaitStoreOf(built, texts)
+    t2 = clock.monoNs()
+    now sd.ws = built
+    now sd.texts = texts
+    now sd.layout = layout
+    return sdLines(
+      [
+        f'workspace built (${why}): ${read.length()} modules, ${file_count} files, ${unread} unread, ${serverDaemonMs(t0, t1)} ms; wait facts ${serverDaemonMs(t1, t2)} ms'
+      ]
+    )
+  mut ws = held
+  mut edits: List<DaemonEdit> = []
+  for m in read:
+    for path in m.files:
+      text = texts.get(path) ?: ""
+      if text != (sd.texts.get(path) ?: ""):
+        now edits.push(DaemonEdit(module: m.path, file_path: path, new_source: text))
+  if edits.length() == 0: return sdLines(["no edits"])
+  now sd.ws = null
+  number = plans.add(1, saturate)
+  shadow = serverDaemonShadowDue(number, every)
+  t1 = clock.monoNs()
+  planned = daemonPlanEdits(mut ws, edits, DaemonLimits(shadow: shadow))
+  t2 = clock.monoNs()
+  if planned is DaemonError:
+    now sd.layout = ""
+    now sd.texts = Map<str, str>()
+    now sd.store = cfWaitStoreNew()
+    return ServerDaemonStepped(
+      lines: [f'plan ${number} failed: ${planned.message}; the workspace is built again next time']
+      planned: true
+    )
+  if planned.path == daemonPathSlow():
+    // A slow plan leaves the workspace as it was: build it again whole.
+    rebuilt = serverDaemonBuild(read, texts)
+    t3 = clock.monoNs()
+    if rebuilt is DaemonError:
+      now sd.layout = ""
+      now sd.texts = Map<str, str>()
+      now sd.store = cfWaitStoreNew()
+      return ServerDaemonStepped(
+        lines: [
+          f'plan ${number} slow_path (${planned.slow_path_reason}); workspace not built: ${rebuilt.message}'
+        ]
+        planned: true
+      )
+    // check_file does not run on a slow plan: its wait facts are built
+    // again with the workspace.
+    now sd.store = cfWaitStoreOf(rebuilt, texts)
+    now sd.ws = rebuilt
+    now sd.texts = texts
+    return ServerDaemonStepped(
+      lines: [
+        f'plan ${number} slow_path (${planned.slow_path_reason}): ${planned.files_rechecked} files in ${planned.modules_rechecked} modules, ${edits.length()} edited, ${serverDaemonMs(t1, t2)} ms; workspace built again, ${serverDaemonMs(t2, t3)} ms; check_file not run'
+      ]
+      planned: true
+    )
+  mut store = sd.store
+  now sd.store = cfWaitStoreNew()
+  t3 = clock.monoNs()
+  files_checked <= checkDirtyFiles(
+    mut ws
+    planned
+    texts
+    mut store
+    CfLimits(waits_declared_only: waits_mode == "on")
+  )
+  t4 = clock.monoNs()
+  now sd.store = store
+  now sd.ws = ws
+  now sd.texts = texts
+  checked = if shadow: f'shadow: ${planned.shadow_differences} differences' else: "shadow not due"
+  mut lines = [
+    f'plan ${number} ${planned.path}: ${planned.files_rechecked} files in ${planned.modules_rechecked} modules, ${edits.length()} edited, ${serverDaemonMs(t1, t2)} ms; ${checked}'
+  ]
+  for d in planned.shadow_diffs:
+    now lines.push("  " + d)
+  for line in serverDaemonCheckLines(files_checked, serverDaemonMs(t3, t4)):
+    now lines.push(line)
+  ServerDaemonStepped(lines: lines, planned: true)
+
+// `lines`, each with the time, the server and its working folder, at the
+// end of the user's `daemon.log`.
+fn serverDaemonLog[clock, env, fs.write](dir: str, name: str, lines: List<str>) waits -> null:
+  cwd = env.cwd()
+  here = if cwd is str: cwd else: ""
+  stamp = clock.nowMs()
+  let text = ""
+  for line in lines:
+    now text = text + f'${stamp} ${name} ${here}: ${line}\n'
+  _ <= fs.appendText(dir + "/daemon.log", text)
+  null

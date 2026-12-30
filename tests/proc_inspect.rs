@@ -42,6 +42,10 @@ mod strace_tool;
 mod overflow_user;
 use overflow_user::runs_as_overflow;
 
+#[path = "support/key_value.rs"]
+mod key_value;
+use key_value::{field, fields};
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -93,21 +97,6 @@ fn lines_with(exe: &Path, arguments: &[&str]) -> Vec<String> {
     let out = Command::new(exe).args(arguments).output().unwrap();
     assert!(out.status.success(), "{:?}: {}{}", out.status, text(&out.stdout), text(&out.stderr));
     text(&out.stdout).lines().map(str::to_string).collect()
-}
-
-/// The value after `key=` on `lines`' line that starts with `key=`.
-fn field<'a>(lines: &'a [String], key: &str) -> &'a str {
-    let prefix = format!("{key}=");
-    lines
-        .iter()
-        .find_map(|line| line.strip_prefix(prefix.as_str()))
-        .unwrap_or_else(|| panic!("no {key}= in {lines:?}"))
-}
-
-/// Each value after `key=`, in order.
-fn fields<'a>(lines: &'a [String], key: &str) -> Vec<&'a str> {
-    let prefix = format!("{key}=");
-    lines.iter().filter_map(|line| line.strip_prefix(prefix.as_str())).collect()
 }
 
 /// How this user sees pid 1 (Linux's /proc; on macOS, always `Other`).
@@ -813,19 +802,19 @@ fn info(uid: int in 0..4294967295, user: str | null) -> ProcInfo:
 
 fn main[log]():
   fffd = \"acct\\u{{fffd}}\"
-  a <= facts(\"{a}\")
+  a = facts(\"{a}\")
   log(f'show 1001=${{readUserName(a, 1001) ?: \"null\"}} 1002=${{readUserName(a, 1002) ?: \"null\"}} 1006=${{readUserName(a, 1006) ?: \"null\"}}')
   log(f'inspect fffd: 1001=${{inspectAllowed(a, [1001], -1)}} 1002=${{inspectAllowed(a, [1002], -1)}} 1006=${{inspectAllowed(a, [1006], -1)}} known=${{inspectKnown(a, fffd)}}')
   log(f'read fffd: 1001=${{readAllowed(a, info(1001, readUserName(a, 1001)), -1)}} 1002=${{readAllowed(a, info(1002, readUserName(a, 1002)), -1)}} 1006=${{readAllowed(a, info(1006, readUserName(a, 1006)), -1)}}')
-  b <= facts(\"{b}\")
+  b = facts(\"{b}\")
   log(f'inspect builder: 1004=${{inspectAllowed(b, [1004], -1)}} 1005=${{inspectAllowed(b, [1005], -1)}} known=${{inspectKnown(b, \"builder\")}} read=${{readAllowed(b, info(1004, \"builder\"), -1)}}')
-  c <= facts(\"{c}\")
-  d <= facts(\"{d}\")
+  c = facts(\"{c}\")
+  d = facts(\"{d}\")
   log(f'first line decides: builder2=${{inspectAllowed(c, [1005], -1)}} own=${{inspectAllowed(d, [1005], -1)}} known=${{inspectKnown(c, \"builder2\")}}')
-  e <= facts(\"{e}\")
+  e = facts(\"{e}\")
   log(f'own exact: inspect=${{inspectAllowed(e, [1007], -1)}} known=${{inspectKnown(e, \"solo\")}} read=${{readAllowed(e, info(1007, readUserName(e, 1007)), -1)}}')
   log(f'every id: all=${{inspectAllowed(b, [1004, 1004, 1004, 1004], -1)}} first=${{inspectAllowed(b, [1002, 1004, 1004, 1004], -1)}} second=${{inspectAllowed(b, [1004, 1002, 1004, 1004], -1)}} third=${{inspectAllowed(b, [1004, 1004, 1001, 1004], -1)}} last=${{inspectAllowed(b, [1004, 1004, 1004, 1005], -1)}}')
-  h <= facts(\"{g}\")
+  h = facts(\"{g}\")
   log(f'overflow: plain=${{inspectAllowed(h, [65534, 65534, 65534, 65534], -1)}} nobody=${{inspectAllowed(h, [65534, 65534, 65534, 65534], 65534)}} one=${{inspectAllowed(b, [1004, 1004, 1004, 1004], 1004)}} other=${{inspectAllowed(b, [1004, 1004, 1004, 1004], 65534)}}')
   log(f'read overflow: plain=${{readAllowed(h, info(65534, \"nobody\"), -1)}} nobody=${{readAllowed(h, info(65534, \"nobody\"), 65534)}} one=${{readAllowed(b, info(1004, \"builder\"), 1004)}} other=${{readAllowed(b, info(1004, \"builder\"), 65534)}}')
 "

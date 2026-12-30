@@ -15,7 +15,7 @@ use forge::*;
 
 /// The lsc these tests run (forge.rs, `tool`): the lsc under test here
 /// (tests/support/lsc_test_compiler.rs). Unused
-/// where tests/compiler_lsc_update.rs includes this file, which names lsc2.
+/// where tests/compiler_lsc_update.rs includes this file, which names lsc-bound.
 #[allow(dead_code)]
 fn lsc_under_test() -> PathBuf {
     PathBuf::from(lsc_test_compiler::path())

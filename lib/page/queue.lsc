@@ -3,17 +3,31 @@
 // What the page shows as waiting, what it sends next and how an answer
 // settles a send are the queue's; this file does the I/O:
 //
-// 1. `QueueStore`, where the queue's text lives: keyed text, `get`, `set`
-//    and `remove`, each a wait (`<=`) that gives a union with an error, as
-//    an IndexedDB store must. `PageStorage` is the page's own `storage`
-//    (its prefix, on IndexedDB, 4,194,304 UTF-16 units a value).
+// 1. `QueueStore`, where the queue's text lives: keyed text, `get`, `set`,
+//    `remove` and `setIf` (a compare-and-set: it writes only while the key
+//    holds the text it expects), each a wait (`<=`) that gives a union
+//    with an error, as an IndexedDB store must. `PageStorage` is the
+//    page's own `storage` (its prefix, on IndexedDB, 4,194,304 UTF-16
+//    units a value). A call IndexedDB holds back for 5 s behind another
+//    tab, such as an open queued behind that tab's delete or a
+//    transaction behind its own, is a `TimedOutError`, so the page goes
+//    on in page-only mode as for a failed open; a write that timed out
+//    may still land later.
 // 2. `loadQueue(store, key, owner, online, policy, known:)` reads it back for
 //    `owner`, the app's signed-in user, empty when nothing is saved; a
-//    value saved under another owner is removed from the store and given
-//    back as `outbox.Dropped` (its count, and an empty queue for `owner`),
-//    so nothing is ever posted for the next person to sign in.
+//    value saved under another owner is written over, with an empty queue
+//    for `owner`, and given back as `outbox.Dropped` (its count, and that
+//    queue), so nothing is ever posted for the next person to sign in. It
+//    writes only while the key still holds that value (`setIf`), so a
+//    page of `owner` that saved in between keeps its sends.
 //    `saveQueue(store, key, q)` writes it after each change, so a reload
-//    resumes the queue.
+//    resumes the queue, and gives back the queue as storage now holds it.
+//    Two tabs saving at once both keep their sends: a save writes only
+//    while storage holds the value `q` was read from (`q.stored`), and
+//    otherwise reads it again, merges by send key (`outbox.merge`; lib/outbox/queue.lsc,
+//    item 8) and tries again, up to `save_tries` times. A page that
+//    goes on with the queue it gives back (`now q = saved`) sees the
+//    other tab's sends at once, and its next save writes at the first try.
 // 3. `post(entry, header)` makes one attempt: a `POST` of the entry's JSON
 //    body to its path, with its idempotency key in `header` (a name the
 //    script's `data-lsc-headers` grants, such as `Idempotency-Key`), read
@@ -44,10 +58,12 @@
 //   // the user sends: shown at once from q.waiting()
 //   got = now q.enqueue(key, "chat-42", outbox.Post(path: "/api/send", body: text), clock.nowMs())
 //   saved <= page.saveQueue(store, "sends", q)
+//   if saved is outbox.Queue: now q = saved // with any other tab's sends
 //   // a `dom.status.next()` subscription's "online" or "offline":
 //   now q.setOnline(dom.status.online(), clock.nowMs())
 //   _ = now q.keep()
 //   saved <= page.saveQueue(store, "sends", q)
+//   if saved is outbox.Queue: now q = saved
 //   // then, and on a timer when q.nextAt() comes (a retry's wait): read
 //   // the queue back over q (`known: q`, so its own text costs no decode)
 //   // and go on with what was read: a Queue, or a Dropped's .queue; on an
@@ -62,6 +78,7 @@
 //     _ = now q.settle(e.key, outcome, clock.nowMs())
 //   _ = now q.keep()
 //   saved <= page.saveQueue(store, "sends", q)
+//   if saved is outbox.Queue: now q = saved
 //
 // tests/dom_queue/queue.dom.lsc is this loop in full.
 
@@ -69,32 +86,41 @@ import outbox
 
 // Where a page keeps its queue's text, by key. Each call waits and gives a
 // union with an error, as an IndexedDB store must; the page's `storage` is
-// one.
+// one. `setIf` writes `value` only while `key` holds `expected` (null: no
+// value), checking and writing as one step, and says whether it wrote.
 pub interface QueueStore:
-  fn get[storage](self, key: str) -> str | null | IoError
-  fn set[storage](self, key: str, value: str) -> null | IoError
-  fn remove[storage](self, key: str) -> null | IoError
+  fn get[storage](self, key: str) waits -> str | null | IoError
+  fn set[storage](self, key: str, value: str) waits -> null | IoError
+  fn remove[storage](self, key: str) waits -> null | IoError
+  fn setIf[storage](self, key: str, expected: str | null, value: str) waits -> bool | IoError
 
 // The page's own `storage`: its prefix, kept in IndexedDB (4,194,304 UTF-16
 // units a value), as its script's `data-lsc-storage` names it.
 pub struct PageStorage impl QueueStore:
-  fn get[storage](self, key: str) -> str | null | IoError:
+  fn get[storage](self, key: str) waits -> str | null | IoError:
     got <= storage.get(key)
     got
 
-  fn set[storage](self, key: str, value: str) -> null | IoError:
+  fn set[storage](self, key: str, value: str) waits -> null | IoError:
     r <= storage.set(key, value)
     r
 
-  fn remove[storage](self, key: str) -> null | IoError:
+  fn remove[storage](self, key: str) waits -> null | IoError:
     r <= storage.remove(key)
+    r
+
+  fn setIf[storage](self, key: str, expected: str | null, value: str) waits -> bool | IoError:
+    r <= storage.setIf(key, expected, value)
     r
 
 // The queue saved under `key` in `store` for `owner`, or an empty one when
 // nothing is saved there; a text it cannot read is an `outbox.QueueError`.
-// A queue saved under another owner is removed from the store and given
-// back as `outbox.Dropped`, never as a queue that could be posted; an
-// error removing it is the `IoError`. An empty `owner` (who is signed in
+// A queue saved under another owner is written over with an empty queue
+// for `owner`, only while the key still holds it (`store.setIf`), and
+// given back as `outbox.Dropped`, never as a queue that could be posted;
+// when another page saved in between, the Dropped's queue is what that
+// page saved for `owner`. An error writing it is the `IoError`; losing
+// `save_tries` rounds is an `outbox.QueueError`. An empty `owner` (who is signed in
 // is not known) is an `outbox.QueueError`, and the store is not touched.
 // `known`, the queue the page holds, is given back without decoding when
 // the store holds its own text, with no send in flight (`outbox.restore`):
@@ -106,7 +132,7 @@ pub fn loadQueue[storage](
   online: bool
   policy: outbox.Policy
   known: outbox.Queue | null = null
-) -> outbox.Queue | outbox.Dropped | outbox.QueueError | IoError:
+) waits -> outbox.Queue | outbox.Dropped | outbox.QueueError | IoError:
   // An unknown user reads nothing and removes nothing (outbox.restore).
   if owner == "":
     return outbox.restore(null, owner, online, policy)
@@ -114,32 +140,114 @@ pub fn loadQueue[storage](
   if got is IoError: return got
   q = outbox.restore(got, owner, online, policy, known: known)
   if q is outbox.Dropped:
-    gone <= store.remove(key)
-    if gone is IoError: return gone
+    out <= dropOther(store, key, got, q, owner, online, policy)
+    return out
   q
 
-// Writes `q` under `key` in `store`; a queue too large for one value, or
-// with no owner, is an `outbox.QueueError`, and nothing is written. The
-// text `q` kept, from the enqueue before, a `q.keep()` or the read it came
-// from, is written while it is still the queue's, so the save encodes
-// nothing more.
+// Writes an empty queue for `owner` over `seen`, another owner's value
+// under `key` (`loadQueue`'s `dropped`), only while the key still holds
+// it. When another page wrote or removed the value in between, it reads
+// it again: a queue of `owner` there is kept and given back in the
+// Dropped; nothing there is left as it is; another owner's value again is
+// written over in the next round.
+fn dropOther[storage](
+  store: QueueStore
+  key: str
+  seen: str | null
+  dropped: outbox.Dropped
+  owner: str
+  online: bool
+  policy: outbox.Policy
+) waits -> outbox.Dropped | outbox.QueueError | IoError:
+  let was = seen
+  let mut out = dropped
+  let tries = 0
+  while tries < save_tries:
+    now tries = tries + 1
+    let mut empty = out.queue
+    text = now empty.keep()
+    if text is outbox.QueueError: return text
+    wrote <= store.setIf(key, was, text)
+    if wrote is IoError: return wrote
+    if wrote:
+      return outbox.Dropped(
+        ...out
+        queue: outbox.Queue(...empty, stored: outbox.Stored(text: text))
+      )
+    got <= store.get(key)
+    if got is IoError: return got
+    if got == null:
+      return outbox.Dropped(
+        ...out
+        queue: outbox.Queue(...empty, stored: outbox.Stored(text: null))
+      )
+    r = outbox.restore(got, owner, online, policy)
+    if r is outbox.QueueError: return r
+    if r is outbox.Queue: return outbox.Dropped(...out, queue: r)
+    if r is outbox.Dropped:
+      now out = outbox.Dropped(
+        count: out.count.add(r.count, saturate)
+        settled: out.settled.add(r.settled, saturate)
+        queue: r.queue
+      )
+    now was = got
+  outbox.QueueError(
+    message: f'a queue of another account was not dropped: other pages of this site saved it ${save_tries} times while this one wrote'
+  )
+
+// How many rounds `saveQueue`, and `loadQueue`'s write over another
+// owner's queue, make before they give up, so a page never loops for ever
+// against tabs that keep saving: each round after the first follows
+// another page's save, or removal, between its read and its write. Losing
+// them all is an `outbox.QueueError` for the caller.
+pub const save_tries = 8
+
+// Writes `q` under `key` in `store`, and gives back the queue storage then
+// holds: `q`, or `q` merged with what another page saved since `q` was
+// read (`outbox.merge`), with its `stored` and kept text set, so a page
+// that goes on with it saves next at the first try. It writes only while
+// storage holds `q.stored` (`store.setIf`); when it does not, it reads
+// storage, merges and tries again. A queue that did not come from storage
+// (`q.stored` null) reads first. A queue too large for one value, or with
+// no owner, is an `outbox.QueueError`, and nothing is written; so is
+// losing to other pages' saves `save_tries` times. The text `q` kept,
+// from the enqueue before, a `q.keep()` or the read it came from, is
+// written while it is still the queue's, so the save encodes nothing more.
+// A `TimedOutError` from `setIf` may still have been written.
 pub fn saveQueue[storage](
   store: QueueStore
   key: str
   q: outbox.Queue
-) -> null | outbox.QueueError | IoError:
+) waits -> outbox.Queue | outbox.QueueError | IoError:
   if q.owner == "":
     return outbox.QueueError(
       message: "a queue with no owner is never saved: who is signed in is not known"
     )
-  text = q.encode()
-  if text is outbox.QueueError: return text
-  r <= store.set(key, text)
-  r
+  let mut mine = q
+  let tries = 0
+  while tries < save_tries:
+    text = now mine.keep()
+    if text is outbox.QueueError: return text
+    if (was := mine.stored):
+      wrote <= store.setIf(key, was.text, text)
+      if wrote is IoError: return wrote
+      if wrote: return outbox.Queue(...mine, stored: outbox.Stored(text: text))
+    now tries = tries + 1
+    got <= store.get(key)
+    if got is IoError: return got
+    if got == text: return outbox.Queue(...mine, stored: outbox.Stored(text: text))
+    // Another page saved, or removed the value, since `mine` was read.
+    if (other := got):
+      now mine = outbox.merge(mine, other)
+    else:
+      now mine = outbox.Queue(...mine, stored: outbox.Stored(text: null))
+  outbox.QueueError(
+    message: f'the queue was not saved: other pages of this site saved it ${save_tries} times while this one merged'
+  )
 
 // One attempt at `e`: its body posted as JSON to its path, with its key in
 // the request header `header`, and the answer as an outcome.
-pub fn post[net](e: outbox.Entry<outbox.Post>, header: str) -> outbox.Outcome:
+pub fn post[net](e: outbox.Entry<outbox.Post>, header: str) waits -> outbox.Outcome:
   r <= send(
     Request(
       method: "POST"

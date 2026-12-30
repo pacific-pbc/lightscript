@@ -10,8 +10,8 @@
 //! 1. Every directory of this checkout with two or more module files
 //!    (`.lsc` files but its package.lsc and deps.lsc, which lsc's loader
 //!    leaves out: `module_file`): all of them, and all but its test files,
-//!    each sorted. That covers compiler/lsc itself, a private tool folder
-//!    (`FUZZED`) where the checkout has it, and the test fixtures, broken
+//!    each sorted. That covers compiler/lsc itself, a library folder
+//!    (`FUZZED`), and the test fixtures, broken
 //!    ones too. Each comparison must also be over
 //!    a tree: one that says "same, 0 nodes" compared nothing and fails,
 //!    unless `UNPARSED` lists its module as a fixture that does not parse
@@ -22,8 +22,9 @@
 //!    parameter's name in a comment, a doc comment and a string; a file
 //!    between them that is empty, blank or only a comment; the second
 //!    starting indented; the first ending in a block's `:`. The suite runs
-//!    it over `FUZZED` (a private tool folder outside the public copy) and every
-//!    tenth directory but compiler/lsc, whose fuzz takes minutes, each
+//!    it over `FUZZED` (lib/sqlite/gen) and every
+//!    fifth multi-file non-test directory (excluding `UNPARSED` fixtures and
+//!    compiler/lsc, whose fuzz takes minutes), each
 //!    without its test files, which always go to one parse, and enough of
 //!    the changes must join;
 //!    `LSC_PARSE_PARTS_ALL=1` runs it over every directory.
@@ -71,8 +72,8 @@ use shared_lsc::lsc as lsc_bound;
 /// The two tests over the checkout's directories ran their lsc processes
 /// one after another and took 204 s and 233 s in CI, past
 /// 240 s on a loaded host. The items run on `workers::each_bounded`'s
-/// pool (one thread per CPU at most, and no more than the jobs the host reserved), each holding one of the run's slots while it runs
-/// (`shared_lsc::run_slot`). The shared lsc build comes first, on the
+/// pool (one thread per CPU at most, and no more than the jobs the host reserved), each holding one of the
+/// run's slots while it runs (`shared_lsc::run_slot`). The shared lsc build comes first, on the
 /// test's own thread and holding no slot, so a build that fails fails the
 /// test once, not once per item. Where `run` panics, as `checked_output`
 /// does where lsc cannot start or dies by a fault signal, every item still
@@ -259,7 +260,7 @@ const UNPARSED: &[(&str, &str)] = &[
 const PRIVATE_UNPARSED: &str = "tests/compiler_lsc_parse_parts_private.txt";
 
 /// Whether `root` is the public copy, which the export marks with
-/// .public-copy: it leaves out `PRIVATE_UNPARSED` and `FUZZED`. Anywhere
+/// .public-copy: it leaves out `PRIVATE_UNPARSED`. Anywhere
 /// else a missing one fails the test rather than skipping it.
 fn public_copy(root: &Path) -> bool {
     root.join(".public-copy").exists()
@@ -356,9 +357,26 @@ fn shard_split(weights: &[u64], shards: usize) -> Vec<usize> {
 
 /// The joins a shard must see: its share of `least` for all of them, by
 /// its count of `of` (items or pairs) out of `all`, halved, as the shares
-/// of joins are not even, and at least 1.
+/// of joins are not even, and at least 1 when it has any joinable items;
+/// a shard with no joinable items has no join floor.
 fn least_share(least: usize, of: usize, all: usize) -> usize {
-    (least * of / all.max(1) / 2).max(1)
+    if of == 0 {
+        // A shard holding only whole-parse comparisons cannot join any:
+        // the two compiler/lsc (all) comparisons
+        // each fill such a shard. Every comparison still checks its tree.
+        0
+    } else {
+        (least * of / all.max(1) / 2).max(1)
+    }
+}
+
+#[test]
+fn only_a_shard_with_no_joinable_comparisons_has_no_join_floor() {
+    assert_eq!(least_share(100, 0, 300), 0);
+    assert_eq!(least_share(100, 0, 0), 0);
+    assert_eq!(least_share(100, 1, 300), 1);
+    assert_eq!(least_share(100, 60, 300), 10);
+    assert_eq!(least_share(100, 300, 300), 50);
 }
 
 /// What one module comparison, `what`, gives its shard: whether it counts
@@ -441,7 +459,7 @@ fn a_listed_fixture_whose_parts_join_fails_and_is_no_join() {
 struct Compared {
     /// The comparison judged: over the files still there, if any had gone.
     out: Output,
-    /// Listed files gone by the time the parse read them.
+    /// Listed files gone once the first parse returned.
     gone: Vec<PathBuf>,
     /// The first run, over every listed file, when the comparison ran again.
     first: Option<Output>,
@@ -600,11 +618,10 @@ fn a_folder_s_lists_are_not_its_module_files() {
     assert_eq!(node_counts(&all), Some(vec![0, 0]), "the lists parsed as a module:\n{}", text(&all.stdout));
 }
 
-/// The directory the suite fuzzes besides every tenth: the largest module
-/// of several files but compiler/lsc, whose fuzz takes minutes (the
-/// module shards compare compiler/lsc as it is). The public copy of the
-/// tree does not have this folder, so there it is not fuzzed.
-const FUZZED: &str = "tools/ci/core";
+/// The directory the suite fuzzes besides every tenth: a medium multi-file
+/// module outside compiler/lsc, whose fuzz takes minutes (the module
+/// shards compare compiler/lsc as it is).
+const FUZZED: &str = "lib/sqlite/gen";
 
 /// `lsc --parse-parts --fuzz` of `files`, from the checkout: how many of
 /// the changed modules joined and how many went to one parse, or where it
@@ -631,7 +648,7 @@ fn fuzzed(what: &str, files: &[PathBuf]) -> Result<(u64, u64), String> {
 /// How many files a fuzz item takes: a window of a folder's files, the
 /// next window starting at this one's last file, so each two files side by
 /// side are fuzzed in exactly one window (`partsFuzzed` fuzzes each pair
-/// alone). The `FUZZED` folder's 248 files took 280 s of one CPU as one item
+/// alone). tools/ci/core's 248 files, then `FUZZED`, took 280 s of one CPU as one item
 /// (a PR build host, Nov 22 2026); in windows of 12 the largest window of
 /// any folder took 34 s (another PR build host). Windows of 24 left a shard
 /// at 121 s.
@@ -644,13 +661,15 @@ const FUZZ_WINDOW: usize = 12;
 const FUZZ_SHARDS: usize = 24;
 
 /// The folders to fuzz, by their path from the checkout, and their files:
-/// FUZZED, every tenth folder of several files but compiler/lsc, whose
-/// fuzz takes minutes (the module comparisons compare compiler/lsc as it
-/// is), or, with LSC_PARSE_PARTS_ALL=1, every folder of several files.
-/// The folders are picked by all their `.lsc` files; each one's files are
-/// then those but its test files (`*.test.lsc`), as a module's "no tests"
-/// set is. A file with test blocks sends its module to one parse at every
-/// change, so a pair with one joins nothing and only weighs down the
+/// FUZZED, every fifth folder of several non-test files (excluding
+/// `UNPARSED` fixtures and compiler/lsc, whose fuzz takes minutes; the module
+/// comparisons compare compiler/lsc as it is), or, with LSC_PARSE_PARTS_ALL=1,
+/// every such folder.
+/// Filtering out `*.test.lsc` before counting `>= 2` and skipping `UNPARSED`
+/// folders ensures adding a single-file tool + `.test.lsc` never shifts the
+/// sample onto unparseable fixtures or drops the window count down to one
+/// window per shard. A file with test blocks sends its module to one parse at
+/// every change, so a pair with one joins nothing and only weighs down the
 /// shard's share of joins (`least_share`): a folder of a module and its
 /// tests side by side, as one tools folder is, gave a window of
 /// test files alone: 0 changes joined, 143 whole (CI, at
@@ -661,12 +680,27 @@ fn fuzzed_folders(root: &Path) -> Vec<(String, Vec<PathBuf>)> {
     let mut dirs = BTreeMap::new();
     lsc_directories(root, &mut dirs);
     let every = std::env::var("LSC_PARSE_PARTS_ALL").as_deref() == Ok("1");
-    let mut chosen = Vec::new();
-    for (k, (dir, files)) in dirs.iter().filter(|(_, files)| files.len() >= 2).enumerate() {
-        let name = dir.strip_prefix(root).unwrap_or(dir).to_string_lossy().into_owned();
-        if every || name == FUZZED || (k % 10 == 0 && name != "compiler/lsc") {
+    let unparsed_dirs: std::collections::HashSet<String> = unparsed(root)
+        .into_iter()
+        .filter_map(|(m, _)| {
+            m.strip_suffix(" (all)").or_else(|| m.strip_suffix(" (no tests)")).map(str::to_string)
+        })
+        .collect();
+    let candidates: Vec<(String, Vec<PathBuf>)> = dirs
+        .iter()
+        .filter_map(|(dir, files)| {
+            let name = dir.strip_prefix(root).unwrap_or(dir).to_string_lossy().into_owned();
+            if unparsed_dirs.contains(&name) {
+                return None;
+            }
             let lone: Vec<PathBuf> =
                 files.iter().filter(|f| !f.to_string_lossy().ends_with(".test.lsc")).cloned().collect();
+            if lone.len() >= 2 { Some((name, lone)) } else { None }
+        })
+        .collect();
+    let mut chosen = Vec::new();
+    for (k, (name, lone)) in candidates.into_iter().enumerate() {
+        if every || name == FUZZED || (k % 5 == 0 && name != "compiler/lsc") {
             chosen.push((name, lone));
         }
     }
@@ -788,8 +822,8 @@ fn the_shards_cover_every_module_line_and_fuzzed_pair_once() {
     }
     let folders = fuzzed_folders(&root);
     assert!(folders.len() >= 15, "only {} folders fuzzed", folders.len());
-    // FUZZED is fuzzed everywhere but the public copy, which leaves it out.
-    assert!(public_copy(&root) || folders.iter().any(|(n, _)| n == FUZZED), "{FUZZED} is not fuzzed");
+    // FUZZED is fuzzed everywhere, the public copy included.
+    assert!(folders.iter().any(|(n, _)| n == FUZZED), "{FUZZED} is not fuzzed");
     let items = fuzz_items(&root);
     for (name, files) in &folders {
         let mut pairs = Vec::new();

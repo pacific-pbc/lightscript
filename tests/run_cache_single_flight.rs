@@ -180,7 +180,9 @@ const WAITING: &str = "lsc run: another run is building this entry; waiting for 
 const WAITED_HIT: &str = "ms for another run's build of the entry";
 
 fn workspace(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("run-cache-single-flight").join(name);
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("run-cache-single-flight")
+        .join(format!("{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("a.lsc"), A).unwrap();
@@ -255,7 +257,8 @@ fn cold_key_of(dir: &Path, name: &str, command: &[&str]) -> String {
     }
     let key = key.expect("the first run kept an entry");
     std::fs::remove_dir_all(run_dir(dir).join(&key)).unwrap();
-    std::fs::remove_file(run_dir(dir).join(format!("{key}.meta"))).unwrap();
+    std::fs::remove_file(run_dir(dir).join(format!("{key}.{name}.meta"))).unwrap();
+    let _ = std::fs::remove_file(run_dir(dir).join(format!("{key}.{name}.meta.id")));
     key
 }
 
@@ -1012,11 +1015,60 @@ fn children_of(parent: u32) -> Vec<u32> {
         // The fields after the command's closing parenthesis: state, ppid.
         let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r) else { continue };
         let fields: Vec<&str> = rest.split_whitespace().collect();
-        if fields.len() > 1 && fields[1].parse::<u32>().ok() == Some(parent) {
+        if fields.len() > 1
+            && !matches!(fields[0], "Z" | "X")
+            && fields[1].parse::<u32>().ok() == Some(parent)
+        {
             found.push(pid);
         }
     }
     found
+}
+
+/// The process state character of `pid` from `/proc/{pid}/stat`, e.g. `'T'`
+/// when stopped by SIGSTOP.
+#[cfg(target_os = "linux")]
+fn proc_state(pid: u32) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.rsplit_once(')')?.1;
+    rest.split_whitespace().next()?.chars().next()
+}
+
+/// Parses a hexadecimal signal bitmask line (`SigIgn:`, `SigCgt:`, `SigBlk:`)
+/// from `/proc/{pid}/status` or `/proc/{pid}/task/{tid}/status`.
+#[cfg(target_os = "linux")]
+fn proc_sig_mask(status: &str, field: &str) -> Option<u64> {
+    status.lines().find_map(|line| {
+        let hex = line.strip_prefix(field)?.trim();
+        u64::from_str_radix(hex, 16).ok()
+    })
+}
+
+/// True when `pid` will terminate on SIGINT: SIGINT (signal 2, bit 1) is
+/// neither caught nor ignored, and at least one thread has it unblocked.
+/// Every `lsc` child starts with `lsc_signals_init` catching SIGINT (and
+/// blocking it on the main thread) until `lsc build` calls
+/// `signals.stop()`, which drops any earlier SIGINT and restores `SIG_DFL`
+/// while its delivery thread unblocks SIGINT in `sigsuspend`.
+#[cfg(target_os = "linux")]
+fn sigint_will_kill(pid: u32) -> bool {
+    const SIGINT_BIT: u64 = 1 << (2 - 1);
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else { return false };
+    let (Some(ign), Some(cgt)) = (proc_sig_mask(&status, "SigIgn:"), proc_sig_mask(&status, "SigCgt:"))
+    else {
+        return false;
+    };
+    if (ign | cgt) & SIGINT_BIT != 0 {
+        return false;
+    }
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return false };
+    for entry in tasks.flatten() {
+        let Ok(tstatus) = std::fs::read_to_string(entry.path().join("status")) else { continue };
+        if proc_sig_mask(&tstatus, "SigBlk:").is_some_and(|blk| blk & SIGINT_BIT == 0) {
+            return true;
+        }
+    }
+    false
 }
 
 /// An `lsc test` builder whose build child alone gets SIGINT, as Ctrl-C
@@ -1035,7 +1087,14 @@ fn a_test_build_child_ended_by_sigint_leaves_the_flight_unmarked() {
     std::fs::write(dir.join("c.lsc"), big_program(2000)).unwrap();
     let mut builder = Killed(start_test(&dir, "c", "builder"));
     let deadline = Instant::now() + Duration::from_secs(300);
-    let key = loop {
+    let flight_locked = |key: &str| {
+        let probe = std::fs::OpenOptions::new()
+            .write(true)
+            .open(run_dir(&dir).join(format!("{key}.flight")))
+            .unwrap();
+        probe.try_lock().is_err()
+    };
+    let (key, built_by) = loop {
         assert!(
             try_reap(&mut builder.0).is_none(),
             "the builder ended first:\n{}",
@@ -1043,26 +1102,44 @@ fn a_test_build_child_ended_by_sigint_leaves_the_flight_unmarked() {
         );
         assert!(
             Instant::now() < deadline,
-            "the builder never took the flight:\n{}",
+            "the builder never took the flight with an interruptible build child:\n{}",
             read(&dir, "builder.err")
         );
         if let Some(key) = flight_key(&dir) {
-            let probe = std::fs::OpenOptions::new()
-                .write(true)
-                .open(run_dir(&dir).join(format!("{key}.flight")))
-                .unwrap();
-            if probe.try_lock().is_err() && !children_of(builder.0.id()).is_empty() {
-                break key;
+            let kids = children_of(builder.0.id());
+            if flight_locked(&key) && !kids.is_empty() && kids.iter().all(|&p| sigint_will_kill(p)) {
+                signal("STOP", &builder.0, true);
+                loop {
+                    assert!(
+                        try_reap(&mut builder.0).is_none(),
+                        "the builder ended before SIGSTOP:\n{}",
+                        read(&dir, "builder.err")
+                    );
+                    assert!(
+                        Instant::now() < deadline,
+                        "the builder did not stop on SIGSTOP:\n{}",
+                        read(&dir, "builder.err")
+                    );
+                    let frozen = children_of(builder.0.id());
+                    if proc_state(builder.0.id()) == Some('T')
+                        && frozen.iter().all(|&p| proc_state(p) == Some('T'))
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let frozen = children_of(builder.0.id());
+                if flight_locked(&key) && !frozen.is_empty() && frozen.iter().all(|&p| sigint_will_kill(p)) {
+                    break (key, frozen);
+                }
+                signal("CONT", &builder.0, true);
             }
         }
         std::thread::sleep(Duration::from_millis(5));
     };
-    signal("STOP", &builder.0, true);
     let tags = vec!["waiter".to_string()];
     let mut children = vec![start_test(&dir, "c", "waiter")];
     until_saying(&dir, &tags, &mut children, &[TEST_WAITING]);
-    let built_by = children_of(builder.0.id());
-    assert!(!built_by.is_empty(), "the builder has a build child");
     for pid in &built_by {
         let sent = Command::new("kill").args(["-INT", &pid.to_string()]).status().unwrap();
         assert!(sent.success(), "SIGINT to the build child {pid}");
@@ -1165,4 +1242,460 @@ fn a_test_waiting_on_another_spellings_warned_entry_says_why_it_builds() {
     assert!(said[0].contains(TEST_OTHER_WORDS), "{}", said[0]);
     assert!(!said[0].contains("ended without keeping the program"), "{}", said[0]);
     assert!(!said[0].contains(WAITED_HIT), "{}", said[0]);
+}
+
+/// Concurrent `lsc run` processes sharing one run-cache key under
+/// `LSC_RUN_CACHE_WAIT_S=0` (as CI sets it) from folders with different
+/// names (so each installs `<key>/<run_name>` with its own `run_name`, as
+/// `tests/fs_glob.rs` does) all succeed without `changed after its check`.
+#[test]
+fn concurrent_runs_with_wait_zero_and_different_names_succeed() {
+    let _cleanup = Cleanup;
+    let dir = workspace("wait-zero-different-names");
+    let count = 8;
+    let mut tags = Vec::new();
+    let mut children = Vec::new();
+    for i in 0..count {
+        let sub = dir.join(format!("under-{i}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        let src = sub.join("main.lsc");
+        std::fs::write(&src, A).unwrap();
+        let tag = format!("diff-{i}");
+        children.push(spawn_grouped(
+            lsc_command(&dir, &["run", src.to_str().unwrap()], &[("LSC_RUN_CACHE_WAIT_S", "0")])
+                .stdin(Stdio::null())
+                .stdout(File::create(dir.join(format!("{tag}.out"))).unwrap())
+                .stderr(File::create(dir.join(format!("{tag}.err"))).unwrap()),
+        ));
+        tags.push(tag);
+    }
+    let errs = finished(&dir, children, &tags, "a ran\n");
+    for (tag, err) in tags.iter().zip(&errs) {
+        assert!(!err.contains("changed after its check"), "{tag}:\n{err}");
+    }
+}
+
+/// Concurrent `lsc run` processes sharing both the same run-cache key and
+/// the same `run_name` under `LSC_RUN_CACHE_WAIT_S=0` all succeed without
+/// clobbering each other's installed inode or failing `keptAsChecked`.
+#[test]
+fn concurrent_runs_with_wait_zero_and_same_name_succeed() {
+    let _cleanup = Cleanup;
+    let dir = workspace("wait-zero-same-name");
+    let count = 8;
+    let mut tags = Vec::new();
+    let mut children = Vec::new();
+    for i in 0..count {
+        let tag = format!("same-{i}");
+        children.push(start_run(&dir, "a", &tag, &[("LSC_RUN_CACHE_WAIT_S", "0")]));
+        tags.push(tag);
+    }
+    let errs = finished(&dir, children, &tags, "a ran\n");
+    for (tag, err) in tags.iter().zip(&errs) {
+        assert!(!err.contains("changed after its check"), "{tag}:\n{err}");
+    }
+}
+
+/// Concurrent `lsc run` processes starting with a warm build cache and a cold
+/// run cache (`builtEntry`): under default single flight, all runs wait on
+/// `<key>.flight` before `builtEntry` runs, exactly one stores the entry
+/// from the build cache into `<key>/` and the other `N - 1` take the
+/// waited run-cache hit with zero full builds (`cache miss`); under
+/// `LSC_RUN_CACHE_WAIT_S=0`, all concurrent runs also succeed with zero
+/// `changed after its check` failures.
+#[test]
+fn concurrent_runs_from_warm_build_cache_succeed() {
+    let _cleanup = Cleanup;
+    // 1. Deterministic single-flight verification: hold `<key>.flight` with
+    //    `lsc/build` warm and `lsc/run` cold. Running relative `main.lsc`
+    //    from `seed/` and each `run-<i>/` shares both the build-cache key and
+    //    the run-cache key while giving each run its own `run_name` (`seed`,
+    //    `run-0`, ...). If `builtEntry` ran before `runFlightCheck`, every
+    //    run would hit `builtEntry` immediately and never wait on
+    //    `<key>.flight`.
+    {
+        let dir = workspace("warm-build-single-flight");
+        let seed_dir = dir.join("seed");
+        std::fs::create_dir_all(&seed_dir).unwrap();
+        std::fs::write(seed_dir.join("main.lsc"), A).unwrap();
+        // Run once to learn the shared run-cache key for `main.lsc`, then
+        // clear the run cache completely so it starts cold.
+        let mut first = spawn_grouped(
+            lsc_command(&dir, &["run", "main.lsc"], &[])
+                .current_dir(&seed_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(File::create(dir.join("seed.first.err")).unwrap()),
+        );
+        let status = wait_bounded(&mut first, "seed first run", 300);
+        assert!(status.success(), "seed first run: {}", read(&dir, "seed.first.err"));
+        let mut key = None;
+        for entry in std::fs::read_dir(run_dir(&dir)).unwrap() {
+            let path = entry.unwrap().path();
+            let file = path.file_name().unwrap().to_str().unwrap().to_string();
+            if file.len() == 64 && path.is_dir() && path.join("seed").exists() {
+                key = Some(file);
+            }
+        }
+        let key = key.expect("seed first run kept an entry");
+        std::fs::remove_dir_all(run_dir(&dir)).unwrap();
+        std::fs::create_dir_all(run_dir(&dir)).unwrap();
+        let built_out = dir.join("built-bin");
+        let mut build = spawn_grouped(
+            lsc_command(&dir, &["build", "main.lsc", "-o", built_out.to_str().unwrap()], &[])
+                .current_dir(&seed_dir)
+                .stdin(Stdio::null())
+                .stdout(File::create(dir.join("build.out")).unwrap())
+                .stderr(File::create(dir.join("build.err")).unwrap()),
+        );
+        let status = wait_bounded(&mut build, "lsc build", 300);
+        assert!(status.success(), "single-flight build: {}", read(&dir, "build.err"));
+        assert!(!run_dir(&dir).join(&key).exists(), "run cache key should start cold");
+        let lock = hold_build_lock(&dir, &key);
+        let count = 4;
+        let mut tags = Vec::new();
+        let mut children = Vec::new();
+        for i in 0..count {
+            let sub = dir.join(format!("run-{i}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("main.lsc"), A).unwrap();
+            let tag = format!("warm-sf-{i}");
+            children.push(spawn_grouped(
+                lsc_command(&dir, &["run", "main.lsc"], &[])
+                    .current_dir(&sub)
+                    .stdin(Stdio::null())
+                    .stdout(File::create(dir.join(format!("{tag}.out"))).unwrap())
+                    .stderr(File::create(dir.join(format!("{tag}.err"))).unwrap()),
+            ));
+            tags.push(tag);
+        }
+        until_waiting(&dir, &tags, &mut children);
+        drop(lock);
+        let errs = finished(&dir, children, &tags, "a ran\n");
+        let waited_hits = errs.iter().filter(|e| e.contains(WAITED_HIT)).count();
+        let cache_hits = errs.iter().filter(|e| e.contains("lsc run: cache hit")).count();
+        let cache_misses = errs.iter().filter(|e| e.contains("lsc run: cache miss")).count();
+        assert_eq!(
+            waited_hits,
+            count - 1,
+            "expected exactly 1 builtEntry store and N-1 waited hits:\n{errs:#?}"
+        );
+        assert_eq!(
+            cache_hits, count,
+            "all runs should be hits (1 via builtEntry, N-1 via flight):\n{errs:#?}"
+        );
+        assert_eq!(cache_misses, 0, "no run should fall through to a full compile:\n{errs:#?}");
+        let stored_names: Vec<_> =
+            std::fs::read_dir(run_dir(&dir).join(&key)).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(stored_names.len(), 1, "only one winner stored into <key>/: {stored_names:?}");
+        for (tag, err) in tags.iter().zip(&errs) {
+            assert!(!err.contains("changed after its check"), "single-flight {tag}:\n{err}");
+        }
+    }
+    // 2. Concurrent warm-build runs under `LSC_RUN_CACHE_WAIT_S=0`.
+    {
+        let dir = workspace("warm-build-wait-zero");
+        let seed_dir = dir.join("seed");
+        std::fs::create_dir_all(&seed_dir).unwrap();
+        std::fs::write(seed_dir.join("main.lsc"), A).unwrap();
+        let built_out = dir.join("built-bin");
+        let mut build = spawn_grouped(
+            lsc_command(&dir, &["build", "main.lsc", "-o", built_out.to_str().unwrap()], &[])
+                .current_dir(&seed_dir)
+                .stdin(Stdio::null())
+                .stdout(File::create(dir.join("build.out")).unwrap())
+                .stderr(File::create(dir.join("build.err")).unwrap()),
+        );
+        let status = wait_bounded(&mut build, "lsc build", 300);
+        assert!(status.success(), "wait-zero build: {}", read(&dir, "build.err"));
+        assert!(!run_dir(&dir).exists(), "wait-zero: run cache should start cold");
+        let count = 6;
+        let mut tags = Vec::new();
+        let mut children = Vec::new();
+        for i in 0..count {
+            let sub = dir.join(format!("run-{i}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("main.lsc"), A).unwrap();
+            let tag = format!("warm-wz-{i}");
+            children.push(spawn_grouped(
+                lsc_command(&dir, &["run", "main.lsc"], &[("LSC_RUN_CACHE_WAIT_S", "0")])
+                    .current_dir(&sub)
+                    .stdin(Stdio::null())
+                    .stdout(File::create(dir.join(format!("{tag}.out"))).unwrap())
+                    .stderr(File::create(dir.join(format!("{tag}.err"))).unwrap()),
+            ));
+            tags.push(tag);
+        }
+        let errs = finished(&dir, children, &tags, "a ran\n");
+        let cache_hits = errs.iter().filter(|e| e.contains("lsc run: cache hit")).count();
+        let cache_misses = errs.iter().filter(|e| e.contains("lsc run: cache miss")).count();
+        assert_eq!(cache_hits, count, "wait-zero warm build should hit for every run:\n{errs:#?}");
+        assert_eq!(cache_misses, 0, "wait-zero warm build should never miss:\n{errs:#?}");
+        for (tag, err) in tags.iter().zip(&errs) {
+            assert!(!err.contains("changed after its check"), "wait-zero {tag}:\n{err}");
+        }
+    }
+}
+
+/// Deterministic regression test for `runMiss`, `builtEntry`, and
+/// `buildNativeTest` returning their installed identity directly instead of
+/// re-reading `<key>.<name>.meta`: `LSC_TEST_RUN_TAMPER=meta-other` (gated on
+/// `LSC_TEST_COMPILER`) overwrites and reseals `<key>.<name>.meta` to a
+/// different identity right after the install. All three callers still start
+/// their own installed binary with zero `changed after its check` failures.
+#[test]
+fn meta_overwritten_after_install_still_starts_for_run_built_entry_and_test() {
+    let _cleanup = Cleanup;
+    let compiler = lsc_test_compiler::path();
+    let hook = [("LSC_TEST_COMPILER", compiler), ("LSC_TEST_RUN_TAMPER", "meta-other")];
+    let assert_meta_overwritten = |dir: &Path, label: &str| {
+        let mut saw_other = false;
+        for entry in std::fs::read_dir(run_dir(dir)).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) == Some("meta") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                if text.lines().nth(1) == Some("0 0 0 0") {
+                    saw_other = true;
+                }
+            }
+        }
+        assert!(saw_other, "{label}: expected metaOverwriteTamper to overwrite <key>.<name>.meta");
+    };
+
+    // 1. Cold `lsc run` (`runMiss`).
+    {
+        let dir = workspace("meta-other-run-miss");
+        let mut child = start_run(&dir, "a", "miss", &hook);
+        let status = wait_bounded(&mut child, "runMiss meta-other", 300);
+        let err = read(&dir, "miss.err");
+        assert!(status.success(), "runMiss failed:\n{err}");
+        assert_eq!(read(&dir, "miss.out"), "a ran\n", "runMiss stdout:\n{err}");
+        assert!(!err.contains("changed after its check"), "runMiss:\n{err}");
+        assert_meta_overwritten(&dir, "runMiss");
+    }
+
+    // 2. Warm `lsc build` + cold `lsc/run` (`builtEntry`).
+    {
+        let dir = workspace("meta-other-built-entry");
+        let built_out = dir.join("built-bin");
+        let mut build = spawn_grouped(
+            lsc_command(&dir, &["build", "a.lsc", "-o", built_out.to_str().unwrap()], &[])
+                .stdin(Stdio::null())
+                .stdout(File::create(dir.join("build.out")).unwrap())
+                .stderr(File::create(dir.join("build.err")).unwrap()),
+        );
+        let status = wait_bounded(&mut build, "builtEntry build", 300);
+        assert!(status.success(), "builtEntry build:\n{}", read(&dir, "build.err"));
+        assert!(!run_dir(&dir).exists(), "builtEntry: run cache should start cold");
+        let mut child = start_run(&dir, "a", "built", &hook);
+        let status = wait_bounded(&mut child, "builtEntry meta-other", 300);
+        let err = read(&dir, "built.err");
+        assert!(status.success(), "builtEntry failed:\n{err}");
+        assert_eq!(read(&dir, "built.out"), "a ran\n", "builtEntry stdout:\n{err}");
+        assert!(err.contains("lsc run: cache hit"), "builtEntry should hit build cache:\n{err}");
+        assert!(!err.contains("changed after its check"), "builtEntry:\n{err}");
+        assert_meta_overwritten(&dir, "builtEntry");
+    }
+
+    // 3. Cold `lsc test` (`buildNativeTest`).
+    {
+        let dir = workspace("meta-other-build-native-test");
+        let mut child = spawn_grouped(
+            lsc_command(&dir, &["test", "--timeout", "10m", "a.lsc"], &hook)
+                .stdin(Stdio::null())
+                .stdout(File::create(dir.join("test.out")).unwrap())
+                .stderr(File::create(dir.join("test.err")).unwrap()),
+        );
+        let status = wait_bounded(&mut child, "buildNativeTest meta-other", 300);
+        let out = read(&dir, "test.out");
+        let err = read(&dir, "test.err");
+        assert!(status.success(), "buildNativeTest failed:\nstdout:\n{out}\nstderr:\n{err}");
+        assert!(!out.contains("changed after its check"), "buildNativeTest stdout:\n{out}");
+        assert!(!err.contains("changed after its check"), "buildNativeTest stderr:\n{err}");
+        assert_meta_overwritten(&dir, "buildNativeTest");
+    }
+}
+
+/// Two distinct run names (`alpha` and `beta`) sharing the same run-cache key
+/// each keep their own `<key>.<name>.meta` and `<key>.<name>.meta.id`, so
+/// installing the second never invalidates the first, both subsequent runs
+/// hit without rebuilding, and pruning evicts the key folder together with
+/// every per-run-name meta and seal file.
+#[test]
+fn distinct_run_names_under_one_key_both_hit_and_prune_cleans_all_metas() {
+    let _cleanup = Cleanup;
+    let dir = workspace("distinct-names-per-meta");
+    let alpha_dir = dir.join("alpha");
+    let beta_dir = dir.join("beta");
+    std::fs::create_dir_all(&alpha_dir).unwrap();
+    std::fs::create_dir_all(&beta_dir).unwrap();
+    std::fs::write(alpha_dir.join("main.lsc"), A).unwrap();
+    std::fs::write(beta_dir.join("main.lsc"), A).unwrap();
+
+    let run_in = |sub: &Path, tag: &str, extra: &[(&str, &str)]| -> String {
+        let mut child = spawn_grouped(
+            lsc_command(&dir, &["run", "main.lsc"], extra)
+                .current_dir(sub)
+                .stdin(Stdio::null())
+                .stdout(File::create(dir.join(format!("{tag}.out"))).unwrap())
+                .stderr(File::create(dir.join(format!("{tag}.err"))).unwrap()),
+        );
+        let status = wait_bounded(&mut child, tag, 300);
+        let err = read(&dir, &format!("{tag}.err"));
+        assert!(status.success(), "{tag} failed:\n{err}");
+        assert_eq!(read(&dir, &format!("{tag}.out")), "a ran\n", "{tag}:\n{err}");
+        err
+    };
+
+    // 1. Install `alpha` under `<key>/alpha` + `<key>.alpha.meta`.
+    let err1 = run_in(&alpha_dir, "alpha-1", &[("LSC_RUN_CACHE_WAIT_S", "0")]);
+    assert!(err1.contains("lsc run: cache miss"), "alpha-1:\n{err1}");
+    let mut key = None;
+    for entry in std::fs::read_dir(run_dir(&dir)).unwrap() {
+        let path = entry.unwrap().path();
+        let file = path.file_name().unwrap().to_str().unwrap().to_string();
+        if file.len() == 64 && path.is_dir() && path.join("alpha").exists() {
+            key = Some(file);
+        }
+    }
+    let key = key.expect("alpha-1 kept an entry");
+    let alpha_meta = run_dir(&dir).join(format!("{key}.alpha.meta"));
+    let alpha_seal = run_dir(&dir).join(format!("{key}.alpha.meta.id"));
+    assert!(alpha_meta.exists(), "missing {}", alpha_meta.display());
+    assert!(alpha_seal.symlink_metadata().is_ok(), "missing {}", alpha_seal.display());
+
+    // 2. Hide `alpha`'s meta temporarily (without touching `<key>/alpha`'s
+    //    inode or ctime) so `beta` deterministically installs `<key>/beta`
+    //    and `<key>.beta.meta` under the same `<key>`, as happens when two
+    //    names build concurrently under `LSC_RUN_CACHE_WAIT_S=0`.
+    let saved_alpha_meta = run_dir(&dir).join("saved-alpha-meta");
+    std::fs::rename(&alpha_meta, &saved_alpha_meta).unwrap();
+    let err2 = run_in(&beta_dir, "beta-1", &[("LSC_RUN_CACHE_WAIT_S", "0")]);
+    assert!(err2.contains("lsc run: cache miss"), "beta-1:\n{err2}");
+    std::fs::rename(&saved_alpha_meta, &alpha_meta).unwrap();
+
+    let beta_meta = run_dir(&dir).join(format!("{key}.beta.meta"));
+    let beta_seal = run_dir(&dir).join(format!("{key}.beta.meta.id"));
+    assert!(run_dir(&dir).join(&key).join("alpha").exists(), "alpha binary missing");
+    assert!(run_dir(&dir).join(&key).join("beta").exists(), "beta binary missing");
+    assert!(beta_meta.exists(), "missing {}", beta_meta.display());
+    assert!(beta_seal.symlink_metadata().is_ok(), "missing {}", beta_seal.display());
+
+    // Clear manifests so both subsequent runs exercise the run-cache lookup
+    // directly (checking `<key>/<name>` against `<key>.<name>.meta`).
+    for entry in std::fs::read_dir(run_dir(&dir)).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if name.ends_with(".manifest") || name.ends_with(".manifest.id") {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    // 3. Both `alpha` and `beta` must hit their own `<key>/<name>` without
+    //    rebuilding: each hit renews only its own `<key>.<name>.meta` inode
+    //    (`renew_window: false`) while leaving the other name's meta untouched.
+    use std::os::unix::fs::MetadataExt;
+    let alpha_ino_before = std::fs::metadata(&alpha_meta).unwrap().ino();
+    let beta_ino_before = std::fs::metadata(&beta_meta).unwrap().ino();
+    let err3 = run_in(&alpha_dir, "alpha-2", &[]);
+    assert!(err3.contains("lsc run: cache hit"), "alpha-2 should hit:\n{err3}");
+    assert!(!err3.contains("lsc run: cache miss"), "alpha-2 rebuilt:\n{err3}");
+    let alpha_ino_after = std::fs::metadata(&alpha_meta).unwrap().ino();
+    let beta_ino_mid = std::fs::metadata(&beta_meta).unwrap().ino();
+    assert_ne!(alpha_ino_after, alpha_ino_before, "alpha-2 did not hit/renew alpha.meta");
+    assert_eq!(beta_ino_mid, beta_ino_before, "alpha-2 unexpectedly touched beta.meta");
+
+    let err4 = run_in(&beta_dir, "beta-2", &[]);
+    assert!(err4.contains("lsc run: cache hit"), "beta-2 should hit:\n{err4}");
+    assert!(!err4.contains("lsc run: cache miss"), "beta-2 rebuilt:\n{err4}");
+    let alpha_ino_final = std::fs::metadata(&alpha_meta).unwrap().ino();
+    let beta_ino_after = std::fs::metadata(&beta_meta).unwrap().ino();
+    assert_ne!(beta_ino_after, beta_ino_mid, "beta-2 did not hit/renew beta.meta");
+    assert_eq!(alpha_ino_final, alpha_ino_after, "beta-2 unexpectedly touched alpha.meta");
+
+    // 4. Prune by running another program with `LSC_RUN_CACHE_MAX_BYTES=1`:
+    //    `<key>/` and all per-run-name meta and seal files must be removed.
+    let other_dir = dir.join("other");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    std::fs::write(other_dir.join("main.lsc"), "fn main[log]():\n  log(\"other\")\n").unwrap();
+    let mut other = spawn_grouped(
+        lsc_command(&dir, &["run", "main.lsc"], &[("LSC_RUN_CACHE_MAX_BYTES", "1")])
+            .current_dir(&other_dir)
+            .stdin(Stdio::null())
+            .stdout(File::create(dir.join("other.out")).unwrap())
+            .stderr(File::create(dir.join("other.err")).unwrap()),
+    );
+    let status = wait_bounded(&mut other, "prune-other", 300);
+    assert!(status.success(), "prune-other:\n{}", read(&dir, "other.err"));
+    assert!(!run_dir(&dir).join(&key).exists(), "pruned key folder still present");
+    assert!(!alpha_meta.exists(), "pruned alpha meta still present");
+    assert!(alpha_seal.symlink_metadata().is_err(), "pruned alpha seal still present");
+    assert!(!beta_meta.exists(), "pruned beta meta still present");
+    assert!(beta_seal.symlink_metadata().is_err(), "pruned beta seal still present");
+}
+
+/// Concurrent same-name `lsc run` processes under `LSC_RUN_CACHE_WAIT_S=0`
+/// upgrading an existing legacy entry (`<key>/a` with only legacy `<key>.meta`
+/// and `<key>.id`, no `<key>.a.meta`) must all succeed with zero
+/// `changed after its check` errors and leave `<key>.a.meta` sealed to the
+/// winning `<key>/a` inode so the next run hits immediately.
+#[test]
+fn concurrent_same_name_upgrade_from_legacy_meta_with_wait_zero_succeeds() {
+    let _cleanup = Cleanup;
+    let dir = workspace("wait-zero-legacy-upgrade");
+    // 1. Seed once to discover `<key>` and create `<key>/a`.
+    let mut seed = start_run(&dir, "a", "seed", &[]);
+    let status = wait_bounded(&mut seed, "legacy seed", 300);
+    assert!(status.success(), "legacy seed:\n{}", read(&dir, "seed.err"));
+    let mut key = None;
+    for entry in std::fs::read_dir(run_dir(&dir)).unwrap() {
+        let path = entry.unwrap().path();
+        let file = path.file_name().unwrap().to_str().unwrap().to_string();
+        if file.len() == 64 && path.is_dir() && path.join("a").exists() {
+            key = Some(file);
+        }
+    }
+    let key = key.expect("legacy seed kept <key>/a");
+    // Convert `<key>.a.meta` / `.a.meta.id` to legacy `<key>.meta` / `<key>.id`
+    // and clear manifests so `<key>/a` exists on disk without `<key>.a.meta`.
+    let run = run_dir(&dir);
+    std::fs::rename(run.join(format!("{key}.a.meta")), run.join(format!("{key}.meta"))).unwrap();
+    std::fs::rename(run.join(format!("{key}.a.meta.id")), run.join(format!("{key}.id"))).unwrap();
+    for entry in std::fs::read_dir(run_dir(&dir)).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if name.ends_with(".manifest") || name.ends_with(".manifest.id") {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    // 2. Launch 8 concurrent same-name runs with `LSC_RUN_CACHE_WAIT_S=0`.
+    let count = 8;
+    let mut tags = Vec::new();
+    let mut children = Vec::new();
+    for i in 0..count {
+        let tag = format!("legacy-{i}");
+        children.push(start_run(&dir, "a", &tag, &[("LSC_RUN_CACHE_WAIT_S", "0")]));
+        tags.push(tag);
+    }
+    let errs = finished(&dir, children, &tags, "a ran\n");
+    for (tag, err) in tags.iter().zip(&errs) {
+        assert!(!err.contains("changed after its check"), "{tag}:\n{err}");
+    }
+
+    // 3. Clear manifests and verify the next run hits `<key>/a` + `<key>.a.meta`.
+    for entry in std::fs::read_dir(run_dir(&dir)).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if name.ends_with(".manifest") || name.ends_with(".manifest.id") {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    let mut after = start_run(&dir, "a", "after", &[]);
+    let status = wait_bounded(&mut after, "after legacy upgrade", 300);
+    let err = read(&dir, "after.err");
+    assert!(status.success(), "after:\n{err}");
+    assert_eq!(read(&dir, "after.out"), "a ran\n", "after:\n{err}");
+    assert!(err.contains("lsc run: cache hit"), "after should hit upgraded entry:\n{err}");
+    assert!(!err.contains("lsc run: cache miss"), "after should not rebuild:\n{err}");
 }

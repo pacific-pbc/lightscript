@@ -1,0 +1,1465 @@
+// Durable regression tests for `lsc fix --waits` (`waitsSigTool`,
+// `fwWaitingFrom`, `fwFnNeedsWaits`, `fwCallSitesScanWith`, and transactional
+// `fcaRunTool(..., transactional: true)`).
+//
+// Executes the real `waitsSigTool` entry point on temporary multi-file
+// directories, verifying:
+// - comprehensive multi-file migration (methods, conditions, loops, `return`,
+//   nested calls, operators, `!`, capability lists, multiline calls, across-
+//   file callees, concrete waiting iterators, interface propagation, `Task`
+//   factories with and without non-task waits, and already-declared `waits`
+//   callees)
+// - post-migration checks pass under `off`, `verify`, and `on`
+// - idempotence (second `waitsSigTool` run leaves every file byte-identical)
+// - read-only `--check` (exit 3 when pending, 0 when clean, 1 when unplaced,
+//   byte-identical in all cases)
+// - transactional zero-write failure on unplaced `Task`-returning waiting
+//   callee and optional method call (`?.`)
+
+error struct FwsTestError:
+  message: str
+
+fn fwsExpect(what: str, ok: bool) -> null | FwsTestError:
+  if ok: return null
+  FwsTestError(message: what)
+
+fn fwsWriteFiles[fs.write](dir: str, files: List<(str, str)>) waits -> null | FwsTestError:
+  for (name, text) in files:
+    wrote <= fs.writeText(dir + "/" + name, text)
+    if wrote is IoError: return FwsTestError(message: f'write ${name}: ${wrote.message}')
+  null
+
+fn fwsReadFiles[fs.read](dir: str, names: List<str>) waits -> List<(str, str)> | FwsTestError:
+  mut out: List<(str, str)> = []
+  for name in names:
+    got <= fs.readTextStrict(dir + "/" + name)
+    if got is IoError: return FwsTestError(message: f'read ${name}: ${got.message}')
+    now out.push((name, got))
+  out
+
+fn fwsTextOf(files: List<(str, str)>, name: str) -> str:
+  for (k, v) in files:
+    if k == name: return v
+  ""
+
+fn fwsSameFiles(what: str, a: List<(str, str)>, b: List<(str, str)>) -> null | FwsTestError:
+  if a.length() != b.length(): return FwsTestError(message: f'${what}: file count mismatch')
+  for (name, text) in a:
+    if fwsTextOf(b, name) != text:
+      return FwsTestError(message: f'${what}: ${name} changed unexpectedly')
+  null
+
+fn fwsMakeTempDir[clock, env, fs.write](label: str) waits -> str | FwsTestError:
+  base = env.tempDir()
+  dir = f'${base}/lsc-fix-waits-sig-${label}-${clock.nowMs()}'
+  made <= fs.makeDir(dir, mode: 0o700)
+  if made is IoError: return FwsTestError(message: f'makeDir ${dir}: ${made.message}')
+  dir
+
+fn fwsCheckDirMode[args, clock, env, fs.read, fs.write, log, task](
+  dir: str
+  mode: str
+) waits -> null | FwsTestError:
+  mut notes = diagNotes("")
+  loaded <= flLoadOwned(
+    [dir],
+    []
+    "native"
+    f'check failed under ${mode}'
+    mut notes
+    tests: false
+    waits_mode: mode
+  )
+  if loaded is int: return FwsTestError(message: f'flLoadOwned failed for ${dir} under ${mode}')
+  program = loaded.found.program
+  checked <= checkLinkedFor(program, unreadOverrides(), true, "on", "on", waits_mode: mode)
+  if checked is Diagnostic:
+    return FwsTestError(
+      message: f'check mode=${mode} failed at ${checked.line}:${checked.col}: ${checked.message}'
+    )
+  null
+
+describe "lsc fix --waits (waitsSigTool)":
+  it "migrates multi-file sources cleanly across off/verify/on, idempotently, with read-only --check" [
+    args
+    clock
+    env
+    fs.read
+    fs.write
+    log
+    task
+  ]:
+    dir <= fwsMakeTempDir("ok")!
+    names = ["types.lsc", "helper.lsc", "main.lsc"]
+    types_src = joinTexts(
+      [
+        "error struct MyErr:"
+        "  msg: str"
+        ""
+        "struct MyWriter:"
+        "  tag: str"
+        ""
+        "  fn flush[fs.read](self) -> null:"
+        "    _ <= fs.readTextStrict(\"a\")"
+        "    null"
+        ""
+        "  fn check[fs.read](self) -> bool:"
+        "    _ <= fs.readTextStrict(\"a\")"
+        "    true"
+        ""
+        "  fn bang[fs.read](self) -> int | MyErr:"
+        "    _ <= fs.readTextStrict(\"a\")"
+        "    7"
+        ""
+        "struct Counter:"
+        "  mut left: int"
+        ""
+        "  fn next[fs.read](mut self) -> int | null:"
+        "    if self.left <= 0: return null"
+        "    _ <= fs.readTextStrict(\"a\")"
+        "    now self.left = self.left.sub(1, saturate)"
+        "    self.left"
+        ""
+        "interface Sink:"
+        "  fn send[fs.read](self, x: int) -> null"
+        ""
+        "struct FileSink impl Sink:"
+        "  name: str"
+        ""
+        "  fn send[fs.read](self, x: int) -> null:"
+        "    _ <= fs.readTextStrict(\"a\")"
+        "    null"
+        ""
+        "fn work[task]() -> int:"
+        "  1"
+        ""
+        "fn makeTask[task]() -> Task<int>:"
+        "  task work()"
+        ""
+        "fn makeTaskWithLoop[task, fs.read](n: int) -> Task<int>:"
+        "  mut c = Counter(left: n)"
+        "  while true:"
+        "    v <= now c.next()"
+        "    if v is null: break"
+        "  task work()"
+        ""
+        "fn stopOnlyHelper[task]() -> null:"
+        "  t = task work()"
+        "  _ <= t.cancel()"
+        "  null"
+        ""
+        "fn makeTaskWithClosure[task]() -> Task<int>:"
+        "  f = () => stopOnlyHelper().await"
+        "  f()"
+        "  task work()"
+        ""
+        "fn makeTaskWithStopOnly[task]() -> Task<int>:"
+        "  await stopOnlyHelper()"
+        "  task work()"
+        ""
+        "fn pureWait() waits -> int:"
+        "  1"
+        ""
+        "fn pureCheck() waits -> bool:"
+        "  true"
+        ""
+        "fn pureItems() waits -> List<int>:"
+        "  [1, 2, 3]"
+        ""
+        "struct PureWriter:"
+        "  tag: str"
+        ""
+        "  fn flush(self) waits -> null:"
+        "    null"
+        ""
+        "  fn check(self) waits -> bool:"
+        "    true"
+        ""
+        "  fn bang(self) waits -> int | MyErr:"
+        "    7"
+      ]
+      "\n"
+    )
+    helper_src = joinTexts(
+      [
+        "fn crossWait[fs.read]() -> int:"
+        "  _ <= fs.readTextStrict(\"b\")"
+        "  10"
+        ""
+        "fn withCaps[fs.read]() waits -> int:"
+        "  3"
+        ""
+        "fn multiArg(a: int, b: int) waits -> int:"
+        "  a.add(b, saturate)"
+        ""
+        "fn dropTaskCaller[task]() -> int:"
+        "  h = makeTask()"
+        "  _ <= h.cancel()"
+        "  0"
+        ""
+        "fn useSink[fs.read](s: Sink) -> null:"
+        "  s.send(1).await"
+        "  null"
+        ""
+        "fn useStoredClosure[fs.read]() -> int:"
+        "  f = () => crossWait().await"
+        "  f()"
+      ]
+      "\n"
+    )
+    main_src = joinTexts(
+      [
+        "fn addOne(x: int) -> int:"
+        "  x.add(1, saturate)"
+        ""
+        "fn retWait() -> int:"
+        "  return pureWait()"
+        ""
+        "fn runAll[fs.read, task](w: MyWriter, pw: PureWriter) -> int | MyErr:"
+        "  w.flush().await"
+        "  if pw.check():"
+        "    _ = 1"
+        "  for x in pureItems():"
+        "    _ = x"
+        "  a = addOne(pureWait())"
+        "  b = 1.add(pureWait(), saturate)"
+        "  c = not pw.check()"
+        "  if c:"
+        "    _ = 2"
+        "  d = pw.bang()!"
+        "  e <= withCaps[fs.read]()"
+        "  f = multiArg("
+        "    1"
+        "    2"
+        "  )"
+        "  g = pureWait()"
+        "  h = pw.flush()"
+        "  _ = h"
+        "  k = pw.bang()!"
+        "  _ = k"
+        "  pw.flush()"
+        "  _ <= crossWait()"
+        "  _ <= dropTaskCaller()"
+        "  t1 <= makeTaskWithLoop(1)"
+        "  _ <= t1.cancel()"
+        "  t2 <= makeTaskWithClosure()"
+        "  _ <= t2.cancel()"
+        "  t3 <= makeTaskWithStopOnly()"
+        "  _ <= t3.cancel()"
+        "  _ <= useStoredClosure()"
+        "  _ = retWait()"
+        "  a.add(b, saturate).add(d, saturate).add(e, saturate).add(f, saturate).add(g, saturate)"
+      ]
+      "\n"
+    )
+    await fwsWriteFiles(
+      dir,
+      [("types.lsc", types_src), ("helper.lsc", helper_src), ("main.lsc", main_src)]
+    )!
+    before <= fwsReadFiles(dir, names)!
+    await fwsCheckDirMode(dir, "off")!
+
+    // 1. Read-only --check returns exit 3 and modifies no file.
+    mut chk_notes = diagNotes("")
+    chk_rc <= waitsSigTool(
+      ["fix", "--waits", "--calls", "--check", dir],
+      [dir],
+      []
+      "native"
+      false
+      true
+      false
+      mut chk_notes
+      include_calls: true
+    )
+    fwsExpect(f'--check rc expected 3, got ${chk_rc}', chk_rc == 3)!
+    after_chk <= fwsReadFiles(dir, names)!
+    fwsSameFiles("--check byte-identical", before, after_chk)!
+
+    // 2. Apply migration.
+    mut fix_notes = diagNotes("")
+    fix_rc <= waitsSigTool(
+      ["fix", "--waits", "--calls", dir],
+      [dir],
+      []
+      "native"
+      false
+      false
+      false
+      mut fix_notes
+      include_calls: true
+    )
+    fwsExpect(f'fix rc expected 0, got ${fix_rc}', fix_rc == 0)!
+    after <= fwsReadFiles(dir, names)!
+    types_after = fwsTextOf(after, "types.lsc")
+    helper_after = fwsTextOf(after, "helper.lsc")
+    main_after = fwsTextOf(after, "main.lsc")
+    fwsExpect(
+      "makeTask stays unannotated"
+      types_after.contains("fn makeTask[task]() -> Task<int>:")
+    )!
+    fwsExpect(
+      "makeTaskWithLoop gets waits"
+      types_after.contains("fn makeTaskWithLoop[task, fs.read](n: int) waits -> Task<int>:")
+    )!
+    fwsExpect(
+      "makeTaskWithClosure gets waits"
+      types_after.contains("fn makeTaskWithClosure[task]() waits -> Task<int>:")
+    )!
+    fwsExpect(
+      "makeTaskWithStopOnly gets waits"
+      types_after.contains("fn makeTaskWithStopOnly[task]() waits -> Task<int>:")
+    )!
+    fwsExpect(
+      "Sink.send gets waits"
+      types_after.contains("fn send[fs.read](self, x: int) waits -> null")
+    )!
+    fwsExpect(
+      "dropTaskCaller gets waits"
+      helper_after.contains("fn dropTaskCaller[task]() waits -> int:")
+    )!
+    fwsExpect("retWait gets waits", main_after.contains("fn retWait() waits -> int:"))!
+    fwsExpect("no wawait regression", not main_after.contains("wawait"))!
+    fwsExpect("pw.flush().await", main_after.contains("pw.flush().await"))!
+    fwsExpect("if pw.check().await:", main_after.contains("if pw.check().await:"))!
+    fwsExpect("for x in pureItems().await:", main_after.contains("for x in pureItems().await:"))!
+    fwsExpect("return pureWait().await", main_after.contains("return pureWait().await"))!
+    fwsExpect("d <= pw.bang()!", main_after.contains("d <= pw.bang()!"))!
+    fwsExpect("g <= pureWait()", main_after.contains("g <= pureWait()"))!
+    fwsExpect("h <= pw.flush()", main_after.contains("h <= pw.flush()"))!
+    fwsExpect("k <= pw.bang()!", main_after.contains("k <= pw.bang()!"))!
+    fwsExpect("_ <= retWait()", main_after.contains("_ <= retWait()"))!
+
+    // 3. Resulting multi-file project checks cleanly under off, verify, and on.
+    await fwsCheckDirMode(dir, "off")!
+    await fwsCheckDirMode(dir, "verify")!
+    await fwsCheckDirMode(dir, "on")!
+
+    // 4. Second run is idempotent (exit 0, byte-identical).
+    mut fix2_notes = diagNotes("")
+    fix2_rc <= waitsSigTool(
+      ["fix", "--waits", "--calls", dir],
+      [dir],
+      []
+      "native"
+      false
+      false
+      false
+      mut fix2_notes
+      include_calls: true
+    )
+    fwsExpect(f'fix2 rc expected 0, got ${fix2_rc}', fix2_rc == 0)!
+    after2 <= fwsReadFiles(dir, names)!
+    fwsSameFiles("fix2 byte-identical", after, after2)!
+
+    // 5. Second --check exits 0 and is byte-identical.
+    mut chk2_notes = diagNotes("")
+    chk2_rc <= waitsSigTool(
+      ["fix", "--waits", "--calls", "--check", dir],
+      [dir],
+      []
+      "native"
+      false
+      true
+      false
+      mut chk2_notes
+      include_calls: true
+    )
+    fwsExpect(f'chk2 rc expected 0, got ${chk2_rc}', chk2_rc == 0)!
+    after_chk2 <= fwsReadFiles(dir, names)!
+    fwsSameFiles("chk2 byte-identical", after, after_chk2)!
+
+  it "writes no files when an unplaced Task-returning waiting callee is present" [
+    args
+    clock
+    env
+    fs.read
+    fs.write
+    log
+    task
+  ]:
+    dir <= fwsMakeTempDir("tx-task")!
+    names = ["a.lsc", "b.lsc"]
+    a_src = joinTexts(
+      [
+        "fn cleanWait[fs.read]() -> int:"
+        "  _ <= fs.readTextStrict(\"a\")"
+        "  1"
+        ""
+        "fn cleanCaller[fs.read]() -> int:"
+        "  x <= cleanWait()"
+        "  x"
+      ]
+      "\n"
+    )
+    b_src = joinTexts(
+      [
+        "fn work[task]() -> int:"
+        "  1"
+        ""
+        "fn waitAndMakeTask[task]() waits -> Task<int>:"
+        "  task work()"
+        ""
+        "fn taskCaller[task]() -> Task<int>:"
+        "  waitAndMakeTask()"
+      ]
+      "\n"
+    )
+    await fwsWriteFiles(dir, [("a.lsc", a_src), ("b.lsc", b_src)])!
+    before <= fwsReadFiles(dir, names)!
+    await fwsCheckDirMode(dir, "off")!
+
+    mut chk_notes = diagNotes("")
+    chk_rc <= waitsSigTool(
+      ["fix", "--waits", "--calls", "--check", dir],
+      [dir],
+      []
+      "native"
+      false
+      true
+      false
+      mut chk_notes
+      include_calls: true
+    )
+    fwsExpect(f'tx task --check rc expected 1, got ${chk_rc}', chk_rc == 1)!
+    after_chk <= fwsReadFiles(dir, names)!
+    fwsSameFiles("tx task --check byte-identical", before, after_chk)!
+
+    mut fix_notes = diagNotes("")
+    fix_rc <= waitsSigTool(
+      ["fix", "--waits", "--calls", dir],
+      [dir],
+      []
+      "native"
+      false
+      false
+      false
+      mut fix_notes
+      include_calls: true
+    )
+    fwsExpect(f'tx task fix rc expected 1, got ${fix_rc}', fix_rc == 1)!
+    after_fix <= fwsReadFiles(dir, names)!
+    fwsSameFiles("tx task fix zero writes", before, after_fix)!
+
+  it "writes no files when an optional method call site is unplaceable" [
+    args
+    clock
+    env
+    fs.read
+    fs.write
+    log
+    task
+  ]:
+    dir <= fwsMakeTempDir("tx-opt")!
+    names = ["a.lsc", "b.lsc"]
+    a_src = joinTexts(
+      ["fn cleanWait[fs.read]() -> int:", "  _ <= fs.readTextStrict(\"a\")", "  1"]
+      "\n"
+    )
+    b_src = joinTexts(
+      [
+        "struct W:"
+        "  id: int"
+        ""
+        "  fn flush(self) waits -> null:"
+        "    null"
+        ""
+        "fn optCaller(w: W | null) -> null:"
+        "  w?.flush()"
+        "  null"
+      ]
+      "\n"
+    )
+    await fwsWriteFiles(dir, [("a.lsc", a_src), ("b.lsc", b_src)])!
+    before <= fwsReadFiles(dir, names)!
+    await fwsCheckDirMode(dir, "off")!
+
+    mut fix_notes = diagNotes("")
+    fix_rc <= waitsSigTool(
+      ["fix", "--waits", "--calls", dir],
+      [dir],
+      []
+      "native"
+      false
+      false
+      false
+      mut fix_notes
+      include_calls: true
+    )
+    fwsExpect(f'tx opt fix rc expected 1, got ${fix_rc}', fix_rc == 1)!
+    after_fix <= fwsReadFiles(dir, names)!
+    fwsSameFiles("tx opt fix zero writes", before, after_fix)!
+
+  it "writes no files when a later file rewrite fails to reparse (transactional)" [
+    env
+    fs.read
+    fs.write
+    log
+    clock
+  ]:
+    dir <= fwsMakeTempDir("tx-reparse")!
+    names = ["a.lsc", "b.lsc"]
+    a_src = "fn ok() -> int:\n  1\n"
+    b_src = "fn bad() -> int:\n  2\n"
+    await fwsWriteFiles(dir, [("a.lsc", a_src), ("b.lsc", b_src)])!
+    before <= fwsReadFiles(dir, names)!
+    files = [flFile(dir + "/a.lsc", a_src, true), flFile(dir + "/b.lsc", b_src, true)]
+    scan = FcaScanResult(
+      sites: [
+        FcaSite(
+          node: 0
+          name: "ok"
+          file: 0
+          line: 1
+          col: 1
+          insert_at: 7
+          insert_text: " waits"
+          kind: "fn"
+        )
+        FcaSite(
+          node: 1
+          name: "bad"
+          file: 1
+          line: 1
+          col: 1
+          insert_at: 0
+          insert_text: "@@@ ("
+          kind: "fn"
+        )
+      ]
+      unplaced: []
+    )
+    rc <= fcaRunTool(
+      fwToolSpec(),
+      ["fix", "--waits", dir],
+      []
+      files
+      null
+      scan
+      false
+      false
+      transactional: true
+    )
+    fwsExpect(f'tx reparse rc expected 1, got ${rc}', rc == 1)!
+    after <= fwsReadFiles(dir, names)!
+    fwsSameFiles("tx reparse zero writes", before, after)!
+
+  it "places postfix .await on generic, capability-list, method, and module-qualified calls":
+    cases = [
+      ("f(1)", 1, 1, false, "f(1).await"),
+      ("f<int>(1)", 1, 1, false, "f<int>(1).await"),
+      ("f[fs.read](1)", 1, 1, false, "f[fs.read](1).await"),
+      ("mod.f(1)", 1, 1, false, "mod.f(1).await"),
+      ("mod.f<int>(1)", 1, 1, false, "mod.f<int>(1).await"),
+      ("mod.f[fs.read](1)", 1, 1, false, "mod.f[fs.read](1).await"),
+      ("w.flush()", 1, 2, true, "w.flush().await"),
+      ("w.flush[fs.write]()", 1, 2, true, "w.flush[fs.write]().await")
+    ]
+    for (src, line, col, is_method, expected) in cases:
+      tokens = fcaTokens(src)
+      if tokens is Diagnostic:
+        FwsTestError(message: f'lex ${src}: ${tokens.message}')!
+        continue
+      bytes = src.bytes()
+      starts = rfLineStarts(bytes)
+      placed = fwPlaceCallPostfixAwait(tokens, bytes, starts, line, col, is_method)
+      if placed is str:
+        FwsTestError(message: f'place ${src}: ${placed}')!
+        continue
+      got = fxApplySpans(
+        src,
+        [FxSpan(start: placed.offset, end: placed.offset, text: placed.insert)]
+      )
+      fwsExpect(f'${src}: expected ${expected}, got ${got}', got == expected)!
+
+  it "rewrites real parser-produced module-qualified mod.f() calls via waitsSigTool" [
+    args
+    clock
+    env
+    fs.read
+    fs.write
+    log
+    task
+  ]:
+    dir <= fwsMakeTempDir("mod-qual")!
+    sub_made <= fs.makeDir(dir + "/shared", mode: 0o700)
+    fwsExpect(f'makeDir shared failed', not (sub_made is IoError))!
+    names = ["shared/shared.lsc", "main.lsc"]
+    shared_src = joinTexts(
+      ["pub fn modWait() waits -> int:", "  5", "", "pub fn modCheck() waits -> bool:", "  true"]
+      "\n"
+    )
+    main_src = joinTexts(
+      [
+        "import shared"
+        ""
+        "fn callMod() -> int:"
+        "  if shared.modCheck():"
+        "    return shared.modWait()"
+        "  0"
+      ]
+      "\n"
+    )
+    await fwsWriteFiles(dir, [("shared/shared.lsc", shared_src), ("main.lsc", main_src)])!
+    await fwsCheckDirMode(dir, "off")!
+
+    mut fix_notes = diagNotes("")
+    fix_rc <= waitsSigTool(
+      ["fix", "--waits", "--calls", dir],
+      [dir],
+      []
+      "native"
+      false
+      false
+      false
+      mut fix_notes
+      include_calls: true
+    )
+    fwsExpect(f'mod-qual fix rc expected 0, got ${fix_rc}', fix_rc == 0)!
+    after <= fwsReadFiles(dir, names)!
+    main_after = fwsTextOf(after, "main.lsc")
+    fwsExpect("callMod gets waits", main_after.contains("fn callMod() waits -> int:"))!
+    fwsExpect("if shared.modCheck().await:", main_after.contains("if shared.modCheck().await:"))!
+    fwsExpect(
+      "return shared.modWait().await"
+      main_after.contains("return shared.modWait().await")
+    )!
+    await fwsCheckDirMode(dir, "off")!
+    await fwsCheckDirMode(dir, "verify")!
+    await fwsCheckDirMode(dir, "on")!
+
+  it "annotates task-only factory with waits when the program splits mem" [
+    args
+    clock
+    env
+    fs.read
+    fs.write
+    log
+    task
+  ]:
+    dir <= fwsMakeTempDir("mem-split")!
+    names = ["main.lsc"]
+    src = joinTexts(
+      [
+        "fn memWorker[mem]() -> int:"
+        "  0"
+        ""
+        "fn useSplit[mem]() -> int:"
+        "  memWorker[mem.split(1024)]()"
+        ""
+        "fn work[task]() -> int:"
+        "  1"
+        ""
+        "fn splitTaskFactory[task]() -> Task<int>:"
+        "  task work()"
+      ]
+      "\n"
+    )
+    await fwsWriteFiles(dir, [("main.lsc", src)])!
+    await fwsCheckDirMode(dir, "off")!
+
+    mut fix_notes = diagNotes("")
+    fix_rc <= waitsSigTool(
+      ["fix", "--waits", dir],
+      [dir],
+      []
+      "native"
+      false
+      false
+      false
+      mut fix_notes
+    )
+    fwsExpect(f'mem-split fix rc expected 0, got ${fix_rc}', fix_rc == 0)!
+    after <= fwsReadFiles(dir, names)!
+    main_after = fwsTextOf(after, "main.lsc")
+    fwsExpect(
+      "splitTaskFactory gets waits under mem.split"
+      main_after.contains("fn splitTaskFactory[task]() waits -> Task<int>:")
+    )!
+    await fwsCheckDirMode(dir, "off")!
+    await fwsCheckDirMode(dir, "verify")!
+    await fwsCheckDirMode(dir, "on")!
+
+  it "annotates signatures only by default without rewriting call sites, idempotently" [
+    args
+    clock
+    env
+    fs.read
+    fs.write
+    log
+    task
+  ]:
+    dir <= fwsMakeTempDir("sig-only")!
+    names = ["main.lsc"]
+    src = joinTexts(
+      ["fn helper() waits -> int:", "  1", "", "fn caller() -> int:", "  helper()"]
+      "\n"
+    )
+    await fwsWriteFiles(dir, [("main.lsc", src)])!
+    mut chk_notes = diagNotes("")
+    chk_rc <= waitsSigTool(
+      ["fix", "--waits", "--check", dir],
+      [dir],
+      []
+      "native"
+      false
+      true
+      false
+      mut chk_notes
+    )
+    fwsExpect(f'sig-only --check rc expected 3, got ${chk_rc}', chk_rc == 3)!
+    mut fix_notes = diagNotes("")
+    fix_rc <= waitsSigTool(
+      ["fix", "--waits", dir],
+      [dir],
+      []
+      "native"
+      false
+      false
+      false
+      mut fix_notes
+    )
+    fwsExpect(f'sig-only fix rc expected 0, got ${fix_rc}', fix_rc == 0)!
+    after <= fwsReadFiles(dir, names)!
+    text = fwsTextOf(after, "main.lsc")
+    fwsExpect("caller gets waits", text.contains("fn caller() waits -> int:"))!
+    fwsExpect("call site left untouched by default", text.contains("  helper()"))!
+    mut chk2_notes = diagNotes("")
+    chk2_rc <= waitsSigTool(
+      ["fix", "--waits", "--check", dir],
+      [dir],
+      []
+      "native"
+      false
+      true
+      false
+      mut chk2_notes
+    )
+    fwsExpect(f'sig-only second --check rc expected 0, got ${chk2_rc}', chk2_rc == 0)!
+
+  it "migrates a library with an optional capability under declared_only" [
+    args
+    clock
+    env
+    fs.read
+    fs.write
+    log
+    task
+  ]:
+    dir <= fwsMakeTempDir("opt-cap-lib")!
+    names = ["package.lsc", "lib.lsc"]
+    pkg_src = "Package(name: \"acme/optcaplib\", version: \"0.1.0\", capabilities: [fs.read?], deps: [])\n"
+    lib_src = joinTexts(
+      [
+        "pub fn maybeExists[fs.read?](p: str) -> bool:"
+        "  if fs.read != null:"
+        "    r <= fs.exists(p)"
+        "    return r catch false"
+        "  false"
+      ]
+      "\n"
+    )
+    await fwsWriteFiles(dir, [("package.lsc", pkg_src), ("lib.lsc", lib_src)])!
+    mut fix_notes = diagNotes("")
+    fix_rc <= waitsSigTool(
+      ["fix", "--waits", dir],
+      [dir],
+      []
+      "native"
+      false
+      false
+      false
+      mut fix_notes
+    )
+    fwsExpect(f'opt-cap-lib fix rc expected 0, got ${fix_rc}', fix_rc == 0)!
+    after <= fwsReadFiles(dir, names)!
+    lib_after = fwsTextOf(after, "lib.lsc")
+    fwsExpect(
+      "maybeExists gets waits"
+      lib_after.contains("pub fn maybeExists[fs.read?](p: str) waits -> bool:")
+    )!
+    await fwsCheckDirMode(dir, "off")!
+    await fwsCheckDirMode(dir, "verify")!
+    await fwsCheckDirMode(dir, "on")!
+
+  it "preserves Task-returning call-waits when migrating exchangeRelayStart" [
+    args
+    clock
+    env
+    fs.read
+    fs.write
+    log
+    task
+  ]:
+    dir <= fwsMakeTempDir("spawner")!
+    src = joinTexts(
+      [
+        "fn one() -> int:"
+        "  1"
+        "fn work[task]() waits -> int:"
+        "  t = task one()"
+        "  v <= t"
+        "  v"
+        "fn exchangeRelayStart[proc, net, task, clock]() -> Task<int>:"
+        "  task work()"
+        "fn main[proc, net, task, clock]() waits:"
+        "  started <= exchangeRelayStart()"
+        "  _ <= started"
+      ]
+      "\n"
+    )
+    await fwsWriteFiles(dir, [("main.lsc", src)])!
+    for with_stack in [false, true]:
+      variant = if with_stack: src.replace("task work()", "task(stack: 65536) work()") else: src
+      for with_calls in [false, true]:
+        await fwsWriteFiles(dir, [("main.lsc", variant)])!
+        mut notes = diagNotes("")
+        rc <= waitsSigTool(
+          ["fix", "--waits", dir],
+          [dir],
+          []
+          "native"
+          false
+          false
+          false
+          mut notes
+          include_calls: with_calls
+        )
+        fwsExpect(f'factory migration rc ${rc}', rc == 0)!
+        after <= fwsReadFiles(dir, ["main.lsc"])!
+        text = fwsTextOf(after, "main.lsc")
+        expected = variant.replace("clock]() -> Task<int>", "clock]() waits -> Task<int>")
+        fwsExpect("only the factory signature changes, never its waits", text == expected)!
+        for mode in ["off", "verify", "on"]:
+          await fwsCheckDirMode(dir, mode)!
+        mut again = diagNotes("")
+        rc_again <= waitsSigTool(
+          ["fix", "--waits", dir],
+          [dir],
+          []
+          "native"
+          false
+          true
+          false
+          mut again
+          include_calls: with_calls
+        )
+        fwsExpect("migration is idempotent", rc_again == 0)!
+    _ <= fs.removeTree(dir)
+
+  it "migrates a task entry's arguments but not its entry call with stack" [
+    args
+    clock
+    env
+    fs.read
+    fs.write
+    log
+    task
+  ]:
+    dir <= fwsMakeTempDir("spawner-args")!
+    src = joinTexts(
+      [
+        "fn one() -> int:"
+        "  1"
+        "fn work[task](n: int) waits -> int:"
+        "  t = task one()"
+        "  _ <= t"
+        "  n"
+        "fn pureArg() waits -> int:"
+        "  1"
+        "fn spawn[task]() -> Task<int>:"
+        "  task(stack: 65536) work(pureArg())"
+        "fn main[task]() waits:"
+        "  h <= spawn()"
+        "  _ <= h"
+      ]
+      "\n"
+    )
+    await fwsWriteFiles(dir, [("main.lsc", src)])!
+    await fwsCheckDirMode(dir, "off")!
+    mut notes = diagNotes("")
+    rc <= waitsSigTool(
+      ["fix", "--waits", dir],
+      [dir],
+      []
+      "native"
+      false
+      false
+      false
+      mut notes
+      include_calls: true
+    )
+    fwsExpect("nested task migration succeeds", rc == 0)!
+    after <= fwsReadFiles(dir, ["main.lsc"])!
+    expected = src.replace(
+      "fn spawn[task]() ->"
+      "fn spawn[task]() waits ->"
+    ).replace("work(pureArg())", "work(pureArg().await)")
+    fwsExpect("only argument and signature change", fwsTextOf(after, "main.lsc") == expected)!
+    for mode in ["off", "verify", "on"]:
+      await fwsCheckDirMode(dir, mode)!
+    _ <= fs.removeTree(dir)
+
+  it "migrates direct pipe and specialized generic custom equality" [
+    args
+    clock
+    env
+    fs.read
+    fs.write
+    log
+    task
+  ]:
+    for route in ["==", "!=", "contains", "indexOf", "pipe==", "pipe!="]:
+      for generic in [false, true]:
+        dir <= fwsMakeTempDir("custom-equality")!
+        base = wdCustomEquality(route, "plain", "plain", true)
+        source = if generic:
+          (
+            base.replace(
+              "fn caller() -> bool:"
+              "fn same<T: Equal>(subject: T) -> bool:"
+            ).replace("  subject = Item(value: 1)\n", "")
+            + "\nfn caller() -> bool:\n  same(Item(value: 1))\nfn pureCaller() -> bool:\n  same(1)\n"
+          )
+        else:
+          base
+        await fwsWriteFiles(dir, [("lib.lsc", source)])!
+        mut notes = diagNotes("")
+        rc <= waitsSigTool(
+          ["fix", "--waits", dir],
+          [dir],
+          []
+          "native"
+          false
+          false
+          false
+          mut notes
+        )
+        fwsExpect("equality migration succeeds " + route, rc == 0)!
+        after <= fwsReadFiles(dir, ["lib.lsc"])!
+        fwsExpect(
+          "caller gets waits " + route
+          fwsTextOf(after, "lib.lsc").contains("fn caller() waits -> bool:")
+        )!
+        if generic:
+          fwsExpect(
+            "generic helper stays unannotated"
+            fwsTextOf(after, "lib.lsc").contains("fn same<T: Equal>(subject: T) -> bool:")
+          )!
+          fwsExpect(
+            "pure instantiation stays unannotated"
+            fwsTextOf(after, "lib.lsc").contains("fn pureCaller() -> bool:")
+          )!
+        for mode in ["off", "on", "verify"]:
+          await fwsCheckDirMode(dir, mode)!
+        again <= waitsSigTool(
+          ["fix", "--waits", dir],
+          [dir],
+          []
+          "native"
+          false
+          false
+          false
+          mut notes
+        )
+        fwsExpect("equality migration idempotent", again == 0)!
+        repeated <= fwsReadFiles(dir, ["lib.lsc"])!
+        fwsSameFiles("equality repeat", after, repeated)!
+        _ <= fs.removeTree(dir)
+
+  it "leaves pure equality and compare-subject pipes unannotated" [
+    args
+    clock
+    env
+    fs.read
+    fs.write
+    log
+    task
+  ]:
+    compare_source = "
+      struct Item:
+        fn equals(self, other: Item) waits -> bool:
+          true
+        fn compare(self, other: Item) -> int:
+          0
+      fn caller(subject: Item) -> bool:
+        if subject.compare(subject):
+          | < 0: false
+          | == 0: true
+          | else: false
+    "
+    for source in [wdCustomEquality("==", "plain", "plain", false), compare_source]:
+      dir <= fwsMakeTempDir("pure-equality")!
+      await fwsWriteFiles(dir, [("lib.lsc", source)])!
+      mut notes = diagNotes("")
+      rc <= waitsSigTool(
+        ["fix", "--waits", dir],
+        [dir],
+        []
+        "native"
+        false
+        false
+        false
+        mut notes
+      )
+      fwsExpect("pure equality migration succeeds", rc == 0)!
+      after <= fwsReadFiles(dir, ["lib.lsc"])!
+      fwsExpect("pure equality remains byte-identical", fwsTextOf(after, "lib.lsc") == source)!
+      for mode in ["off", "on", "verify"]:
+        await fwsCheckDirMode(dir, mode)!
+      _ <= fs.removeTree(dir)
+
+// Exercise the real transactional entry point and its repeat-run contract.
+fn fwsMigrateCalls[args, clock, env, fs.read, fs.write, log, task](
+  dir: str
+  source: str
+) waits -> str | FwsTestError:
+  await fwsWriteFiles(dir, [("lib.lsc", source)])!
+  mut notes = diagNotes("")
+  rc <= waitsSigTool(
+    ["fix", "--waits", "--calls", dir],
+    [dir],
+    []
+    "native"
+    false
+    false
+    false
+    mut notes
+    include_calls: true
+  )
+  fwsExpect(f'call migration rc ${rc}', rc == 0)!
+  after <= fwsReadFiles(dir, ["lib.lsc"])!
+  for mode in ["off", "verify", "on"]:
+    await fwsCheckDirMode(dir, mode)!
+  again <= waitsSigTool(
+    ["fix", "--waits", "--calls", dir],
+    [dir],
+    []
+    "native"
+    false
+    true
+    false
+    mut notes
+    include_calls: true
+  )
+  fwsExpect("call migration is idempotent", again == 0)!
+  repeated <= fwsReadFiles(dir, ["lib.lsc"])!
+  fwsSameFiles("repeat call migration", after, repeated)!
+  fwsTextOf(after, "lib.lsc")
+
+// The loader intentionally rejects missing waits on already-known builtin I/O
+// before migration. Check eligibility on valid waited calls as well as the
+// transactional entry point, so constructor and real-I/O rules are both tested.
+fn fwsCheckCallRules[args, clock, env, fs.read, fs.write, log, task](
+  dir: str
+  rules: List<(str, bool)>
+) waits -> null | FwsTestError:
+  mut notes = diagNotes("")
+  loaded <= flLoadOwned([dir], [], "native", "call rules fixture", mut notes, waits_mode: "off")
+  if loaded is int: return FwsTestError(message: "could not load call rules fixture")
+  found = loaded.found
+  waiting <= fwWaitingSet(found.program, found.typed, call_sites: true)
+  if waiting is Diagnostic: return FwsTestError(message: waiting.message)
+  mut seen = Map<str, bool>()
+  for id, node in found.program.nodes.enumerate():
+    if not fcaOwnedNode(loaded.owned, id): continue
+    if node.kind != "call" and node.kind != "method": continue
+    for (name, waits) in rules:
+      if (
+        node.text != name
+        and not node.text.endsWith("." + name)
+        and not node.text.endsWith("::" + name)
+      ):
+        continue
+      actual = fwWaitingCallee(found.typed, waiting, id, node) != ""
+      fwsExpect(f'call eligibility for ${name}', actual == waits)!
+      now seen[name] = true
+  for (name, _) in rules:
+    fwsExpect(f'observed call ${name}', seen.get(name) ?: false)!
+  null
+
+describe "lsc fix --waits --calls checker-aligned call sites":
+  it "leaves builtin and user Seq factories synchronous in loops and bindings" [
+    args
+    clock
+    env
+    fs.read
+    fs.write
+    log
+    task
+  ]:
+    dir <= fwsMakeTempDir("seq-calls")!
+    source = "
+      fn gen[fs.read]() waits -> Seq<int>:
+        _ <= fs.readTextStrict(\"a\")
+        yield 1
+      fn consume[fs.read](dir: str):
+        for e in fs.walk(dir, follow: true):
+          _ = e
+        for e in gen():
+          _ = e
+        seq = gen()
+        _ = seq
+    "
+    after <= fwsMigrateCalls(dir, source)!
+    fwsExpect(
+      "Seq calls untouched",
+      (
+        after
+        == source.replace("fn consume[fs.read](dir: str):", "fn consume[fs.read](dir: str) waits:")
+      )
+    )!
+    _ <= fs.removeTree(dir)
+
+  it "creates Stream readers and writers synchronously but waits for their operations" [
+    args
+    clock
+    env
+    fs.read
+    fs.write
+    log
+    task
+  ]:
+    dir <= fwsMakeTempDir("stream-calls")!
+    source = "
+      fn use(s: Stream):
+        r = s.reader()
+        w = s.writer()
+        w2 = s.writer(buffer_bytes: 1024)
+        line <= r.readLine(max_bytes: 4096)
+        _ <= w.flush()
+        _ = line
+        _ = w2
+    "
+    after <= fwsMigrateCalls(dir, source)!
+    expected = source.replace("fn use(s: Stream):", "fn use(s: Stream) waits:")
+    fwsExpect("Stream constructors stay synchronous and operations stay waited", after == expected)!
+    await fwsCheckCallRules(
+      dir,
+      [("reader", false), ("writer", false), ("readLine", true), ("flush", true)]
+    )!
+    _ <= fs.removeTree(dir)
+
+  it "does not follow stop-only short-name collisions through pure interface methods" [
+    args
+    clock
+    env
+    fs.read
+    fs.write
+    log
+    task
+  ]:
+    dir <= fwsMakeTempDir("method-collision")!
+    source = "
+      interface Painter:
+        fn draw(self) -> int
+      struct PurePainter impl Painter:
+        fn draw(self) -> int:
+          1
+      struct SlowPainter:
+        fn draw(self, work: Task<int>) -> int:
+          value <= work
+          value
+      fn render(p: Painter) -> int:
+        p.draw()
+      fn show() -> int:
+        render(PurePainter() as Painter)
+      fn slow(p: SlowPainter, work: Task<int>) -> int:
+        value <= p.draw(work)
+        value
+    "
+    // Prove the legacy stop walk really has the ambiguous `.draw` edge.
+    await fwsWriteFiles(dir, [("lib.lsc", source)])!
+    mut notes = diagNotes("")
+    loaded <= flLoadOwned([dir], [], "native", "collision fixture", mut notes, waits_mode: "off")
+    if loaded is int: FwsTestError(message: "could not load collision fixture")!
+    iw <= ifaceWaitsOf(loaded.found.typed, force_legacy: true)
+    fwsExpect("stop-only render seed reproduced", iw.stops.get("render") ?: false)!
+    fwsExpect("checker does not wait for render", not (iw.checker.get("render") ?: false))!
+    after <= fwsMigrateCalls(dir, source)!
+    expected = source.replace(
+      "fn slow(p: SlowPainter, work: Task<int>) -> int:"
+      "fn slow(p: SlowPainter, work: Task<int>) waits -> int:"
+    ).replace(
+      "fn draw(self, work: Task<int>) -> int:"
+      "fn draw(self, work: Task<int>) waits -> int:"
+    )
+    fwsExpect("only the waiting concrete caller changes", after == expected)!
+    _ <= fs.removeTree(dir)
+
+  it "places await outside now calls, preserving existing waits and nested argument edits" [
+    args
+    clock
+    env
+    fs.read
+    fs.write
+    log
+    task
+  ]:
+    dir <= fwsMakeTempDir("now-calls")!
+    source = "
+      struct Pauser:
+        mut n: int
+        fn pause(mut self, n: int) waits -> null:
+          now self.n = n
+          null
+      fn arg() waits -> int:
+        1
+      fn exercise():
+        mut p = Pauser(n: 0)
+        now p.pause(arg())
+        _ = now p.pause(2)
+        await now p.pause(3)
+        _ <= now p.pause(4)
+    "
+    after <= fwsMigrateCalls(dir, source)!
+    expected = source.replace(
+      "fn exercise():"
+      "fn exercise() waits:"
+    ).replace(
+      "now p.pause(arg())"
+      "await now p.pause(arg().await)"
+    ).replace("_ = now p.pause(2)", "_ <= now p.pause(2)")
+    fwsExpect("await wraps now, not its call result", after == expected)!
+    _ <= fs.removeTree(dir)
+
+  it "parenthesizes now calls inside arguments, operators, returns and parentheses" [
+    args
+    clock
+    env
+    fs.read
+    fs.write
+    log
+    task
+  ]:
+    dir <= fwsMakeTempDir("now-expressions")!
+    source = "
+      error struct BumpError:
+        message: str
+      struct Bumper:
+        mut n: int
+        fn bump(mut self, n: int) waits -> int in 0..10:
+          now self.n = n
+          1
+        fn maybe(mut self, n: int) waits -> int in 0..10 | BumpError:
+          now self.n = n
+          1
+      fn nested(mut p: Bumper, mut q: Bumper) -> int:
+        now p.bump(now q.bump(1))
+      fn operator(mut p: Bumper) -> int:
+        x = now p.bump(2) + 1
+        x
+      fn returned(mut p: Bumper) -> int:
+        return now p.bump(3) + 1
+      fn parenthesized(mut p: Bumper) -> int:
+        (now p.bump(4))
+      fn bubbled(mut p: Bumper) -> int | BumpError:
+        return (now p.maybe(5)!) + 1
+    "
+    after <= fwsMigrateCalls(dir, source)!
+    expected = source.replace(
+      ") -> int:"
+      ") waits -> int:"
+    ).replace(
+      ") -> int | BumpError:"
+      ") waits -> int | BumpError:"
+    ).replace(
+      "now p.bump(now q.bump(1))"
+      "await now p.bump((now q.bump(1)).await)"
+    ).replace(
+      "x = now p.bump(2) + 1"
+      "x = (now p.bump(2)).await + 1"
+    ).replace(
+      "return now p.bump(3) + 1"
+      "return (now p.bump(3)).await + 1"
+    ).replace(
+      "(now p.bump(4))"
+      "((now p.bump(4)).await)"
+    ).replace("now p.maybe(5)!", "(now p.maybe(5)).await!")
+    fwsExpect("expression-position now waits stay inside their operators", after == expected)!
+    _ <= fs.removeTree(dir)
+
+  it "retains declared and inferred interface waits and service call eligibility" [
+    args
+    clock
+    env
+    fs.read
+    fs.write
+    log
+    task
+  ]:
+    dir <= fwsMakeTempDir("dispatch-calls")!
+    source = "
+      interface Conn:
+        fn write(self) waits -> null
+        fn close(self) waits
+      interface Beat:
+        fn tick(self, work: Task<int>) -> int
+      struct SlowBeat impl Beat:
+        fn tick(self, work: Task<int>) -> int:
+          value <= work
+          value
+      service Counter:
+        fn get(work: Task<int>) -> int:
+          value <= work
+          value
+      fn dispatch(c: Conn, t: Beat, counter: Counter, work: Task<int>):
+        _ <= c.write()
+        await c.close()
+        _ = t.tick(work)
+        _ <= counter.get(work)
+    "
+    after <= fwsMigrateCalls(dir, source)!
+    expected = source.replace(
+      "fn tick(self, work: Task<int>) -> int"
+      "fn tick(self, work: Task<int>) waits -> int"
+    ).replace(
+      "fn get(work: Task<int>) -> int:"
+      "fn get(work: Task<int>) waits -> int:"
+    ).replace(
+      "counter: Counter, work: Task<int>):"
+      "counter: Counter, work: Task<int>) waits:"
+    ).replace("_ = t.tick(work)", "_ <= t.tick(work)")
+    fwsExpect("all real dispatch waits retained", after == expected)!
+    await fwsCheckCallRules(dir, [("write", true), ("close", true), ("tick", true), ("get", true)])!
+    _ <= fs.removeTree(dir)
+
+  it "retains capability, host, process, prompt and held-handle builtin waits" [
+    args
+    clock
+    env
+    fs.read
+    fs.write
+    log
+    task
+  ]:
+    dir <= fwsMakeTempDir("builtin-calls")!
+    source = "
+      fn operations[fs.read, random, env.host, proc, stdio](dir: str, h: proc.Handle):
+        _ <= fs.listInfo(dir)
+        _ <= uuid.v4()
+        _ <= env.load()
+        _ <= proc.list()
+        _ <= proc.output(\"true\", args: [], timeout_ms: 1)
+        _ <= stdio.prompt(\"ready?\")
+        _ <= h.wait(timeout_ms: 1)
+    "
+    after <= fwsMigrateCalls(dir, source)!
+    expected = source.replace("dir: str, h: proc.Handle):", "dir: str, h: proc.Handle) waits:")
+    fwsExpect("all real builtin waits retained", after == expected)!
+    await fwsCheckCallRules(
+      dir,
+      [
+        ("listInfo", true),
+        ("v4", true),
+        ("load", true),
+        ("list", true),
+        ("output", true),
+        ("prompt", true),
+        ("wait", true)
+      ]
+    )!
+    _ <= fs.removeTree(dir)
+
+  it "propagates waits through structural generic interface boxing" [
+    args
+    clock
+    env
+    fs.read
+    fs.write
+    log
+    task
+  ]:
+    dir <= fwsMakeTempDir("structural-calls")!
+    source = "
+      interface Sink<T>:
+        fn send(self, t: Task<T>) -> T
+      struct Sender<T>:
+        value: T
+        fn send(self, t: Task<T>) -> T:
+          value <= t
+          value
+      fn box(value: int) -> Sink<int>:
+        Sender(value: value) as Sink<int>
+      fn dispatch(s: Sink<int>, t: Task<int>) -> int:
+        s.send(t)
+    "
+    expected = source.replace(
+      "fn send(self, t: Task<T>) -> T"
+      "fn send(self, t: Task<T>) waits -> T"
+    ).replace(
+      "fn dispatch(s: Sink<int>, t: Task<int>) -> int:"
+      "fn dispatch(s: Sink<int>, t: Task<int>) waits -> int:"
+    ).replace("  s.send(t)", "  s.send(t).await")
+    after <= fwsMigrateCalls(dir, source)!
+    fwsExpect("structural waiting interface and caller migrated", after == expected)!
+    _ <= fs.removeTree(dir)
+
+  it "does not taint a pure boxed interface with an unboxed waiting lookalike" [
+    args
+    clock
+    env
+    fs.read
+    fs.write
+    log
+    task
+  ]:
+    dir <= fwsMakeTempDir("unboxed-lookalike")!
+    source = "
+      interface Page:
+        fn render(self, work: Channel<int>) -> int
+      struct PureView:
+        fn render(self, work: Channel<int>) -> int: 0
+      struct WaitingView:
+        fn render(self, work: Channel<int>) -> int:
+          value <= work.receive()
+          value ?: 0
+      fn box() -> Page: PureView() as Page
+      fn dispatch(page: Page, work: Channel<int>) -> int:
+        page.render(work)
+    "
+    expected = source.replace(
+      "  fn render(self, work: Channel<int>) -> int:\n    value <= work.receive()"
+      "  fn render(self, work: Channel<int>) waits -> int:\n    value <= work.receive()"
+    )
+    after <= fwsMigrateCalls(dir, source)!
+    fwsExpect(
+      "only the actual waiting body migrates, not the pure interface/caller"
+      after == expected
+    )!
+    _ <= fs.removeTree(dir)
+
+  it "propagates observed interface reboxing beyond body-bearing functions" [
+    args
+    clock
+    env
+    fs.read
+    fs.write
+    log
+    task
+  ]:
+    dir <= fwsMakeTempDir("interface-reboxing")!
+    source = "
+      interface Super:
+        fn render(self, work: Task<int>) -> int
+      interface Sub:
+        fn render(self, work: Task<int>) -> int
+      struct WaitingView:
+        fn render(self, work: Task<int>) -> int:
+          value <= work
+          value
+      fn box() -> Sub: WaitingView() as Sub
+      fn widen(sub: Sub) -> Super: sub as Super
+      fn dispatch(page: Super, work: Task<int>) -> int:
+        page.render(work)
+    "
+    expected = source.replace(
+      "fn render(self, work: Task<int>) -> int"
+      "fn render(self, work: Task<int>) waits -> int"
+    ).replace(
+      "fn dispatch(page: Super, work: Task<int>) -> int:"
+      "fn dispatch(page: Super, work: Task<int>) waits -> int:"
+    ).replace("  page.render(work)", "  page.render(work).await")
+    after <= fwsMigrateCalls(dir, source)!
+    fwsExpect("both interface contracts and the real caller migrate", after == expected)!
+    _ <= fs.removeTree(dir)

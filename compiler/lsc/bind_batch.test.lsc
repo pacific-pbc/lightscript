@@ -1,11 +1,13 @@
 // Unit tests of `bindInTasks` (bind_batch.lsc): binding the ordinary
 // functions in batches of tasks gives `bind`'s `Bindings`, or its error,
-// on programs whose batches join (closures, generators, `is` tests,
-// waits, a service) and on programs that make it bind the whole program
-// with `bind` instead: a closure copied into block calls, an `Env` a
-// batch changes, and a function whose binding fails. `envChanged`
-// compares every field `Env` declares. `lsc test compiler/lsc` runs
-// them (tests/compiler_lsc_unit.rs).
+// on programs whose batches join (closures, closures copied into block
+// calls across batches, generators, `is` tests, waits, a service) and on
+// programs that make it bind the whole program with `bind` instead:
+// copied closures whose call frames disagree across batches, an `Env`
+// field other than its field cache that a batch changes, or a field cache
+// a batch shrinks or rewrites, and a function whose binding fails.
+// `envChanged` compares every field `Env` declares. `lsc test
+// compiler/lsc` runs them (tests/compiler_lsc_unit.rs).
 import codegen
 
 // A check of these tests that failed.
@@ -31,21 +33,11 @@ fn bindBatchPadNamed(name: str, count: int) -> str:
     now i = i.add(1, saturate)
   out
 
-fn bindBatchInput[args, fs.read, task](source: str) -> BindBatchInput | BindBatchCheck:
-  program = syntax(source)
-  if program is Diagnostic:
-    return BindBatchCheck(
-      message: f'the program: ${program.line}:${program.col} ${program.message}'
-    )
-  hidden <= hiddenFor(program)
-  if hidden is CompileError:
-    return BindBatchCheck(message: f'its hidden modules: ${hidden.message}')
-  checking <= checkWithHidden(program, hidden, unreadOverrides(), ["batch.lsc"], [1])
-  typed = checking.typed
-  if typed is Diagnostic:
-    return BindBatchCheck(message: f'the check: ${typed.line}:${typed.col} ${typed.message}')
-  fused = fuseGenerators(typed)
-  gathered = nativeProgram(expandSpreads(checking.program), fused)
+fn bindBatchInput[args, fs.read, task](source: str) waits -> BindBatchInput | BindBatchCheck:
+  checked <= testTypedProgram(source, file: "batch.lsc")
+  if checked is LowerPipelineError: return BindBatchCheck(message: checked.message)
+  fused = fuseGenerators(checked.typed)
+  gathered = nativeProgram(expandSpreads(checked.program), fused)
   if gathered is codegen.CodegenError:
     return BindBatchCheck(message: f'the native program: ${gathered.message}')
   generic = instantiate(gathered, caseLiteralTypes(gathered, fused))
@@ -55,7 +47,7 @@ fn bindBatchInput[args, fs.read, task](source: str) -> BindBatchInput | BindBatc
 
 // `bindInTasks` on `input`: its result must be `bind`'s, and it must have
 // joined batches where `why` is "", else bound with `bind` for `why`.
-fn bindBatchSame[task](what: str, input: BindBatchInput, why: str) -> null | BindBatchCheck:
+fn bindBatchSame[task](what: str, input: BindBatchInput, why: str) waits -> null | BindBatchCheck:
   outcome <= bindInTasks(input.program, input.typed)
   serial = bind(input.program, input.typed)
   if outcome.result != serial:
@@ -96,26 +88,115 @@ describe "binding in batches":
     input <= bindBatchInput("fn one() -> int:\n  1\n\nfn main():\n  pass\n")
     await bindBatchSame("a short program", input!, "no run of ordinary functions long enough")!
 
-  it "falls back to bind where a batch writes copied_closures" [args, fs.read, task]:
+  it "joins batches where a batch writes copied_closures" [args, fs.read, task]:
     source = "fn value<R>(body: () -> R) -> R:\n  body()\n\nfn made() -> int:\n  g = value():\n    => 7\n  g()\n\nfn main():\n  pass\n"
     input <= bindBatchInput(bindBatchPad(40) + source)
-    await bindBatchSame(
-      "a closure copied into a block call"
-      input!
-      "a batch wrote copied_closures"
-    )!
+    await bindBatchCopiedSame("a closure copied into a block call", input!, false)!
 
-  it "falls back to bind where a batch fills an env cache" [args, fs.read, task]:
-    // The check fills the field cache for the destructured struct; with it
-    // emptied, the batch that binds `fields` fills it again.
-    source = "struct P:\n  a: int\n  b: str\n\nfn fields(p: P | null) -> int:\n  if {a, b} := p:\n    return a\n  0\n\nfn main():\n  pass\n"
-    built <= bindBatchInput(bindBatchPad(40) + source)
+  it "joins batches where a batch fills env.field_cache, matching bind's key order" [
+    args
+    fs.read
+    task
+  ]:
+    // The check fills the field cache for destructured structs; with it
+    // emptied, multiple batches fill entries for `P`, `Q` and `P` again
+    // and join in batch order with identical `field_cache` keys and entries.
+    source = (
+      "struct P:\n  a: int\n  b: str\n\n"
+      + "struct Q:\n  x: int\n\n"
+      + "fn readP1(p: P | null) -> int:\n  if {a, b} := p:\n    return a\n  0\n\n"
+      + bindBatchPad(20)
+      + "fn readQ(q: Q | null) -> int:\n  if {x} := q:\n    return x\n  0\n\n"
+      + bindBatchPadNamed("tail", 20)
+      + "fn readP2(p: P | null) -> int:\n  if {a, b} := p:\n    return a\n  0\n\n"
+      + "fn main():\n  pass\n"
+    )
+    built <= bindBatchInput(source)
     input = built!
     emptied = Env(...input.typed.env, field_cache: Map<int, List<FieldInfo>>())
-    await bindBatchSame(
-      "an emptied field cache"
-      BindBatchInput(program: input.program, typed: Typed(...input.typed, env: emptied))
+    empty_input = BindBatchInput(program: input.program, typed: Typed(...input.typed, env: emptied))
+    await bindBatchSame("an emptied field cache across batches", empty_input, "")!
+    outcome <= bindInTasks(empty_input.program, empty_input.typed)
+    serial = bind(empty_input.program, empty_input.typed)
+    batched_res = outcome.result
+    if batched_res is not Bindings or serial is not Bindings:
+      BindBatchCheck(message: "emptied field cache: expected Bindings")!
+    if batched_res.facts.env.field_cache.length() < 2:
+      BindBatchCheck(
+        message: f'expected at least 2 field_cache entries, got ${batched_res.facts.env.field_cache.length()}'
+      )!
+    if batched_res.facts.env.field_cache.keys() != serial.facts.env.field_cache.keys():
+      BindBatchCheck(message: "field_cache key order differs from bind's")!
+
+  it "falls back where a batch changes another env field, or shrinks or rewrites field_cache" [
+    args
+    fs.read
+    task
+  ]:
+    source = "struct P:\n  a: int\n\nfn readP(p: P | null) -> int:\n  if {a} := p:\n    return a\n  0\n\nfn main():\n  pass\n"
+    built <= bindBatchInput(bindBatchPad(40) + source)
+    input = built!
+    b = binderOf(input.program, input.typed)
+    env = input.typed.env
+    // Changing a non-field_cache Env field still falls back.
+    mut other_stored = env.stored_types
+    now other_stored[999999] = true
+    env_stored = Env(...env, stored_types: other_stored)
+    bindBatchReason(
+      "changed stored_types"
+      batchApart(BatchBound(binder: b, env: env_stored, bound: []), b, env)
+      "a batch changed the env's stored_types"
+    )!
+    // Shrinking field_cache still falls back.
+    if env.field_cache.length() == 0:
+      BindBatchCheck(message: "expected non-empty field_cache before shrink test")!
+    env_shrunk = Env(...env, field_cache: Map<int, List<FieldInfo>>())
+    bindBatchReason(
+      "shrunk field_cache"
+      batchApart(BatchBound(binder: b, env: env_shrunk, bound: []), b, env)
       "a batch changed the env's field_cache"
+    )!
+    // Replacing an existing entry at the same length falls back.
+    first_key = env.field_cache.keys().get(0) ?: -1
+    if first_key < 0: BindBatchCheck(message: "expected at least one key in field_cache")!
+    fake_field = [FieldInfo(name: "rewritten", declared: env.plain(tyInt()), mutable: false)]
+    mut replaced_same = env.field_cache
+    now replaced_same[first_key] = fake_field
+    env_same = Env(...env, field_cache: replaced_same)
+    bindBatchReason(
+      "rewritten field_cache at same length"
+      batchApart(BatchBound(binder: b, env: env_same, bound: []), b, env)
+      "a batch changed the env's field_cache"
+    )!
+    // Replacing an existing entry while also appending a new key falls back.
+    mut replaced_grown = env.field_cache
+    now replaced_grown[first_key] = fake_field
+    now replaced_grown[999999] = fake_field
+    env_grown = Env(...env, field_cache: replaced_grown)
+    bindBatchReason(
+      "rewritten field_cache while growing"
+      batchApart(BatchBound(binder: b, env: env_grown, bound: []), b, env)
+      "a batch changed the env's field_cache"
+    )!
+    // Rebuilding field_cache with a different key order while growing falls back.
+    mut reordered_grown = Map<int, List<FieldInfo>>()
+    now reordered_grown[999999] = fake_field
+    for ty, fields in env.field_cache:
+      now reordered_grown[ty] = fields
+    env_reordered = Env(...env, field_cache: reordered_grown)
+    bindBatchReason(
+      "reordered field_cache while growing"
+      batchApart(BatchBound(binder: b, env: env_reordered, bound: []), b, env)
+      "a batch changed the env's field_cache"
+    )!
+    // Appending a new key without touching existing entries passes batchApart.
+    mut appended = env.field_cache
+    now appended[999999] = fake_field
+    env_appended = Env(...env, field_cache: appended)
+    bindBatchReason(
+      "appended field_cache"
+      batchApart(BatchBound(binder: b, env: env_appended, bound: []), b, env)
+      ""
     )!
 
   it "falls back to bind where a function fails to bind, with bind's error" [args, fs.read, task]:
@@ -170,7 +251,7 @@ fn envFieldsIn(types: str) -> List<str>:
 
 // `Env`'s fields, read from its declaration in types.lsc, must be
 // `envFieldNames()`, in order, and `envChanged` must compare each one.
-fn bindBatchEnvFields[fs.read]() -> null | BindBatchCheck:
+fn bindBatchEnvFields[fs.read]() waits -> null | BindBatchCheck:
   types_read <= fs.readTextStrict("compiler/lsc/types.lsc")
   if types_read is IoError:
     return BindBatchCheck(message: f'compiler/lsc/types.lsc: ${types_read.message}')
@@ -276,9 +357,7 @@ fn bindBatchOneKey(input: BindBatchInput, map: str, at: int) -> Binder:
     now b.conforming = m
   elif map == "closures":
     mut m = b.closures
-    now m[
-      at
-    ] = ClosureFrame(
+    now m[at] = ClosureFrame(
       params: []
       result: tyInt()
       captures: []
@@ -341,11 +420,8 @@ describe "binding in batches around a kernel":
     emptied = Env(...input.typed.env, field_cache: Map<int, List<FieldInfo>>())
     changed = Typed(...input.typed, env: emptied)
     bindBatchKernelChanges(input.program, changed, emptied)!
-    // The batches after it start from that env and leave it as it is, so
-    // they join: had one started from the env before the kernel, its env
-    // would lack the cache the kernel filled, `batchApart` would find the
-    // env changed and `bindInTasks` would fall back. The result is bind's,
-    // batched.
+    // The batches after it start from that env and join with identical
+    // `Bindings` and `field_cache` to serial `bind`.
     await bindBatchSame(
       "batches after a kernel that refilled the field cache"
       BindBatchInput(program: input.program, typed: changed)
@@ -480,3 +556,426 @@ describe "binding in batches after a service":
     if tail.after < bindBatchLeast():
       BindBatchCheck(message: f'only ${tail.after} ordinary functions after the service')!
     await bindBatchSame("generic instances after a service", input, "")!
+
+// `bindInTasks` on `input`: must join batches, match `bind`'s `Bindings`
+// whole, hold non-empty `copied_closures` with identical key order and
+// entries, and (where `require_env`) hold at least one environment frame.
+fn bindBatchCopiedSame[task](
+  what: str
+  input: BindBatchInput
+  require_env: bool
+) waits -> null | BindBatchCheck:
+  outcome <= bindInTasks(input.program, input.typed)
+  serial = bind(input.program, input.typed)
+  if outcome.result != serial:
+    return BindBatchCheck(message: f'${what}: the result differs from bind\'s (${outcome.why})')
+  if not outcome.batched or outcome.why != "":
+    return BindBatchCheck(message: f'${what}: not batched: ${outcome.why}')
+  batched_res = outcome.result
+  if batched_res is not Bindings or serial is not Bindings:
+    return BindBatchCheck(message: f'${what}: expected Bindings')
+  batched_copied = batched_res.facts.copied_closures
+  serial_copied = serial.facts.copied_closures
+  if batched_copied.length() == 0:
+    return BindBatchCheck(message: f'${what}: expected non-empty copied_closures')
+  if batched_copied.keys() != serial_copied.keys():
+    return BindBatchCheck(message: f'${what}: copied_closures key order differs from bind\'s')
+  let saw_env = false
+  for ty, frame in serial_copied:
+    got = batched_copied.get(ty)
+    if got != frame:
+      return BindBatchCheck(message: f'${what}: copied_closures[${ty}] differs from bind\'s')
+    if holdsEnvironment(frame): now saw_env = true
+  if require_env and not saw_env:
+    return BindBatchCheck(message: f'${what}: expected a copied_closures frame with an environment')
+  null
+
+// Helper functions whose block callee `eachRead` has a closure literal
+// copied into both `main` (whole `fs`, `caps == 0`) and `jailed` (narrowed
+// `fs.read`, `caps == 1`), sharing one closure type across batches.
+fn bindBatchCopiedCapsHelpers() -> str:
+  (
+    "fn later[fs.read](path: str) -> str:\n"
+    + "  r <= fs.readTextStrict(path)\n"
+    + "  if r is IoError: return \"refused\"\n"
+    + "  r\n\n"
+    + "fn eachRead[fs.read](paths: List<str>, body: (str) -> unit):\n"
+    + "  read = p => later(p).await\n"
+    + "  for p in paths:\n"
+    + "    body(read(p))\n\n"
+  )
+
+fn bindBatchCopiedCapsMain() -> str:
+  (
+    "fn main[fs]():\n"
+    + "  await eachRead([\"a.txt\"]): text =>\n"
+    + "    _ = text\n"
+    + "  await jailed[fs.read.under(\"jail\")](\"jail\")\n\n"
+  )
+
+fn bindBatchCopiedCapsJailed() -> str:
+  (
+    "fn jailed[fs.read](jail: str):\n"
+    + "  await eachRead([jail + \"/a.txt\"]): text =>\n"
+    + "    _ = text\n\n"
+  )
+
+// Checks that `input`'s serial `Bindings` actually has at least one copied
+// closure type with both a non-environment copy and an environment copy in
+// `facts.closures`, so the cross-batch test exercises the upgrade/keep rule.
+fn bindBatchHasMixedCopies(what: str, input: BindBatchInput) -> null | BindBatchCheck:
+  serial = bind(input.program, input.typed)
+  if serial is not Bindings: return BindBatchCheck(message: f'${what}: bind failed')
+  mut has_plain = Map<int, bool>()
+  mut has_env = Map<int, bool>()
+  for id, frame in serial.facts.closures:
+    ty = input.typed.types.get(id) ?: tyNever()
+    if input.typed.env.info(ty).closure == id: continue
+    if holdsEnvironment(frame): now has_env[ty] = true else: now has_plain[ty] = true
+  for ty, _ in has_plain:
+    if has_env.has(ty):
+      chosen = serial.facts.copied_closures.get(ty)
+      if chosen is null or not holdsEnvironment(chosen):
+        return BindBatchCheck(
+          message: f'${what}: mixed closure type ${ty} did not keep an environment frame'
+        )
+      return null
+  BindBatchCheck(message: f'${what}: no copied closure type had both plain and env copies')
+
+// A `ClosureFrame` for `joinBatch` unit tests of `copied_closures`.
+fn bindBatchClosureFrame(
+  params: List<int>
+  result: int
+  captures: List<int>
+  slots: int
+  caps: int
+) -> ClosureFrame:
+  ClosureFrame(
+    params: params
+    result: result
+    captures: captures
+    slots: slots
+    outer: []
+    inner: []
+    caps: caps
+    mems: 0
+  )
+
+// A `Binder` on `input` with the given `copied_closures` map alone.
+fn bindBatchWithCopied(input: BindBatchInput, copied: Map<int, ClosureFrame>) -> Binder:
+  mut b = binderOf(input.program, input.typed)
+  now b.copied_closures = copied
+  b
+
+describe "binding in batches, copied_closures":
+  it "merges same copied closure type across batches, non-env then env" [args, fs.read, task]:
+    source = (
+      bindBatchCopiedCapsHelpers()
+      + bindBatchCopiedCapsMain()
+      + bindBatchPad(40)
+      + bindBatchCopiedCapsJailed()
+    )
+    built <= bindBatchInput(source)
+    input = built!
+    bindBatchHasMixedCopies("non-env then env", input)!
+    await bindBatchCopiedSame("non-env then env", input, true)!
+
+  it "merges same copied closure type across batches, env then non-env" [args, fs.read, task]:
+    source = (
+      bindBatchCopiedCapsHelpers()
+      + bindBatchCopiedCapsJailed()
+      + bindBatchPad(40)
+      + bindBatchCopiedCapsMain()
+    )
+    built <= bindBatchInput(source)
+    input = built!
+    bindBatchHasMixedCopies("env then non-env", input)!
+    await bindBatchCopiedSame("env then non-env", input, true)!
+
+  it "merges multiple copied closures across batches with identical lowering" [args, fs.read, task]:
+    source = (
+      "fn value<R>(body: () -> R) -> R:\n"
+      + "  body()\n\n"
+      + "fn apply(n: int, body: (int) -> int) -> int:\n"
+      + "  f = () => n.add(1, saturate)\n"
+      + "  body(f())\n\n"
+      + "fn first() -> int:\n"
+      + "  g = value():\n"
+      + "    => 10\n"
+      + "  a = apply(1): v => v\n"
+      + "  g().add(a, saturate)\n\n"
+      + bindBatchPad(20)
+      + "fn middle() -> int:\n"
+      + "  extra = 99\n"
+      + "  g = value():\n"
+      + "    => extra\n"
+      + "  a = apply(2): v => v\n"
+      + "  g().add(a, saturate)\n\n"
+      + bindBatchPadNamed("tail", 20)
+      + "fn last() -> int:\n"
+      + "  g = value():\n"
+      + "    => 30\n"
+      + "  a = apply(3): v => v\n"
+      + "  g().add(a, saturate)\n\n"
+      + "fn main():\n"
+      + "  _ = first()\n"
+      + "  _ = middle()\n"
+      + "  _ = last()\n"
+    )
+    built <= bindBatchInput(source)
+    input = built!
+    await bindBatchCopiedSame("multi-batch copied closures", input, true)!
+    outcome <= bindInTasks(input.program, input.typed)
+    serial = bind(input.program, input.typed)
+    batched_res = outcome.result
+    if batched_res is not Bindings or serial is not Bindings:
+      BindBatchCheck(message: "multi-batch copied closures: expected Bindings")!
+    if batched_res.facts.copied_closures.length() < 4:
+      BindBatchCheck(
+        message: f'expected at least 4 copied_closures entries, got ${batched_res.facts.copied_closures.length()}'
+      )!
+    units <= readUnits("compiler/lsc/bind_batch.test.lsc")
+    if units is CompileError: BindBatchCheck(message: f'readUnits failed: ${units.message}')!
+    places = SourcePlaces(files: ["batch.lsc"], starts: [1])
+    budgets = Budgets(...defaultBudgets(), runtime_first: false)
+    batched_code <= linkWithUnits(
+      input.program
+      batched_res
+      "x86_64-linux"
+      units
+      false
+      budgets
+      places
+      false
+    )
+    serial_code <= linkWithUnits(
+      input.program
+      serial
+      "x86_64-linux"
+      units
+      false
+      budgets
+      places
+      false
+    )
+    if batched_code is codegen.CodegenError:
+      BindBatchCheck(message: f'batched lower failed: ${batched_code.message}')!
+    if serial_code is codegen.CodegenError:
+      BindBatchCheck(message: f'serial lower failed: ${serial_code.message}')!
+    if batched_code != serial_code:
+      BindBatchCheck(message: "lowered code from bindInTasks differs from serial bind")!
+
+  it "merges copied_closures across batches split by a gpu kernel" [args, fs.read, task]:
+    source = (
+      bindBatchCopiedCapsHelpers()
+      + bindBatchCopiedCapsMain()
+      + bindBatchPad(40)
+      + "gpu fn kernel(i: uint32, mut out: GpuBuffer<int32>):\n"
+      + "  now out.set(i, 1)\n\n"
+      + bindBatchPadNamed("tail", 40)
+      + bindBatchCopiedCapsJailed()
+    )
+    built <= bindBatchInput(source)
+    input = built!
+    around = bindBatchRunsAround(input, "kernel")
+    if not around.found or around.before < bindBatchLeast() or around.after < bindBatchLeast():
+      BindBatchCheck(
+        message: f'kernel is not between two batched runs: ${around.before} before, ${around.after} after'
+      )!
+    bindBatchHasMixedCopies("across gpu kernel", input)!
+    await bindBatchCopiedSame("across gpu kernel", input, true)!
+
+  it "falls back to bind where two batches disagree on a copied closure's call frame" [
+    args
+    fs.read
+    task
+  ]:
+    source = (
+      "fn hold(body: (int) -> int) -> int:\n"
+      + "  f = () => 7\n"
+      + "  body(f())\n\n"
+      + "fn first() -> int:\n"
+      + "  hold(): v => v\n\n"
+      + bindBatchPad(40)
+      + "fn second() -> int:\n"
+      + "  hold(): v => v\n\n"
+      + "fn main():\n"
+      + "  _ = first()\n"
+      + "  _ = second()\n"
+    )
+    built <= bindBatchInput(source)
+    input = built!
+    mut copies: List<int> = []
+    for id in input.typed.closures.keys().sorted():
+      ty = input.typed.types.get(id) ?: tyNever()
+      if input.typed.env.info(ty).closure != id: now copies.push(id)
+    if copies.length() < 2:
+      BindBatchCheck(
+        message: f'expected at least 2 copied closure literals, got ${copies.length()}'
+      )!
+    second_copy = copies.get(copies.length().sub(1, saturate)) ?: -1
+    old_info = (
+      input.typed.closures.get(second_copy)
+      ?: BindBatchCheck(message: "missing ClosureInfo for second copy")!
+    )
+    mut closures = input.typed.closures
+    now closures[second_copy] = ClosureInfo(...old_info, result: input.typed.env.plain(tyString()))
+    broken = Typed(...input.typed, closures: closures)
+    serial = bind(input.program, broken)
+    if serial is not Diagnostic:
+      BindBatchCheck(message: "serial bind did not refuse differing copied closure call frames")!
+    if not serial.message.contains("copies in block calls take or give different types"):
+      BindBatchCheck(message: f'unexpected serial diagnostic: ${serial.message}')!
+    await bindBatchSame(
+      "conflicting copied closure call frames across batches"
+      BindBatchInput(program: input.program, typed: broken)
+      "two batches wrote copied_closures with different call frames"
+    )!
+
+  it "joins copied_closures in joinBatch by bindClosure's rules" [args, fs.read, task]:
+    built <= bindBatchInput(bindBatchPad(40) + "fn main():\n  pass\n")
+    input = built!
+    plain_a = bindBatchClosureFrame([tyInt()], tyInt(), [], 2, 0)
+    plain_b = bindBatchClosureFrame([tyInt()], tyInt(), [], 3, 0)
+    env_a = bindBatchClosureFrame([tyInt()], tyInt(), [tyInt()], 4, 0)
+    env_b = bindBatchClosureFrame([tyInt()], tyInt(), [], 5, 1)
+    env_c = bindBatchClosureFrame([tyInt()], tyInt(), [tyInt()], 6, 0)
+    bad_ret = bindBatchClosureFrame([tyInt()], tyString(), [], 2, 0)
+    bad_arity = bindBatchClosureFrame([tyInt(), tyInt()], tyInt(), [], 2, 0)
+    bad_param = bindBatchClosureFrame([tyBool()], tyInt(), [], 2, 0)
+
+    // Empty base takes batch's map as-is.
+    mut b_empty = bindBatchWithCopied(input, Map<int, ClosureFrame>())
+    mut c_one_map = Map<int, ClosureFrame>()
+    now c_one_map[10] = plain_a
+    now c_one_map[20] = env_a
+    one_empty = BatchBound(
+      binder: bindBatchWithCopied(input, c_one_map)
+      env: input.typed.env
+      bound: []
+    )
+    bindBatchReason("empty base batchApart", batchApart(one_empty, b_empty, input.typed.env), "")!
+    bindBatchReason("empty base joinBatch", joinBatch(mut b_empty, one_empty), "")!
+    if b_empty.copied_closures != c_one_map or b_empty.copied_closures.keys() != [10, 20]:
+      BindBatchCheck(message: "empty base did not keep batch's copied_closures in order")!
+
+    // Disjoint keys preserve insertion order: base's keys, then batch's.
+    mut base_disjoint = Map<int, ClosureFrame>()
+    now base_disjoint[30] = plain_a
+    mut add_disjoint = Map<int, ClosureFrame>()
+    now add_disjoint[10] = env_a
+    mut b_disjoint = bindBatchWithCopied(input, base_disjoint)
+    one_disjoint = BatchBound(
+      binder: bindBatchWithCopied(input, add_disjoint)
+      env: input.typed.env
+      bound: []
+    )
+    bindBatchReason("disjoint joinBatch", joinBatch(mut b_disjoint, one_disjoint), "")!
+    if b_disjoint.copied_closures.keys() != [30, 10]:
+      BindBatchCheck(message: "disjoint copied_closures did not preserve insertion order")!
+
+    // Same key: no-env + no-env keeps first (plain_a).
+    mut m1 = Map<int, ClosureFrame>()
+    now m1[10] = plain_a
+    mut m2 = Map<int, ClosureFrame>()
+    now m2[10] = plain_b
+    mut b1 = bindBatchWithCopied(input, m1)
+    bindBatchReason(
+      "plain + plain"
+      joinBatch(
+        mut b1
+        BatchBound(binder: bindBatchWithCopied(input, m2), env: input.typed.env, bound: [])
+      )
+      ""
+    )!
+    if b1.copied_closures.get(10) != plain_a:
+      BindBatchCheck(message: "plain + plain did not keep first frame")!
+
+    // Same key: no-env + env upgrades to env_a.
+    mut m3 = Map<int, ClosureFrame>()
+    now m3[10] = env_a
+    mut b2 = bindBatchWithCopied(input, m1)
+    bindBatchReason(
+      "plain + env"
+      joinBatch(
+        mut b2
+        BatchBound(binder: bindBatchWithCopied(input, m3), env: input.typed.env, bound: [])
+      )
+      ""
+    )!
+    if b2.copied_closures.get(10) != env_a:
+      BindBatchCheck(message: "plain + env did not upgrade to environment frame")!
+
+    // Same key: env + no-env keeps env_a.
+    mut b3 = bindBatchWithCopied(input, m3)
+    bindBatchReason(
+      "env + plain"
+      joinBatch(
+        mut b3
+        BatchBound(binder: bindBatchWithCopied(input, m1), env: input.typed.env, bound: [])
+      )
+      ""
+    )!
+    if b3.copied_closures.get(10) != env_a:
+      BindBatchCheck(message: "env + plain did not keep environment frame")!
+
+    // Same key: no-env + cap-only env upgrades to env_b.
+    mut m4 = Map<int, ClosureFrame>()
+    now m4[10] = env_b
+    mut b_plain_caps = bindBatchWithCopied(input, m1)
+    bindBatchReason(
+      "plain + cap-env"
+      joinBatch(
+        mut b_plain_caps
+        BatchBound(binder: bindBatchWithCopied(input, m4), env: input.typed.env, bound: [])
+      )
+      ""
+    )!
+    if b_plain_caps.copied_closures.get(10) != env_b:
+      BindBatchCheck(message: "plain + cap-env did not upgrade to cap-only environment frame")!
+
+    // Same key: env + env keeps first environment frame (both capture+cap and capture+capture).
+    mut b4 = bindBatchWithCopied(input, m3)
+    bindBatchReason(
+      "env + cap-env"
+      joinBatch(
+        mut b4
+        BatchBound(binder: bindBatchWithCopied(input, m4), env: input.typed.env, bound: [])
+      )
+      ""
+    )!
+    if b4.copied_closures.get(10) != env_a:
+      BindBatchCheck(message: "env + cap-env did not keep first environment frame")!
+
+    mut m5 = Map<int, ClosureFrame>()
+    now m5[10] = env_c
+    mut b5 = bindBatchWithCopied(input, m3)
+    bindBatchReason(
+      "capture-env + capture-env"
+      joinBatch(
+        mut b5
+        BatchBound(binder: bindBatchWithCopied(input, m5), env: input.typed.env, bound: [])
+      )
+      ""
+    )!
+    if b5.copied_closures.get(10) != env_a:
+      BindBatchCheck(message: "capture-env + capture-env did not keep first environment frame")!
+
+    // Same key with different call frames refuses with the conflict reason.
+    for pair in [
+      ("different result", bad_ret),
+      ("different arity", bad_arity),
+      ("different param", bad_param)
+    ]:
+      (label, bad) = pair
+      mut m_bad = Map<int, ClosureFrame>()
+      now m_bad[10] = bad
+      mut b_bad = bindBatchWithCopied(input, m1)
+      bindBatchReason(
+        label
+        joinBatch(
+          mut b_bad
+          BatchBound(binder: bindBatchWithCopied(input, m_bad), env: input.typed.env, bound: [])
+        )
+        "two batches wrote copied_closures with different call frames"
+      )!

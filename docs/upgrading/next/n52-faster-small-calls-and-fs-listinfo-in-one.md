@@ -44,9 +44,10 @@ part of the same costs on their own.
       that finds a task waiting after it gives the worker to it once.
       `fs.list` and `fs.listInfo` stayed on the I/O threads, since they
       cost what the directory holds; a small one of each later moved to
-      the worker (docs/upgrading/next/a-small-fs-list-runs-on-the-tasks-worker.md,
-      docs/upgrading/next/a-small-fs-listinfo-runs-on-the-tasks-worker.md). On node these single-path calls are
-      unchanged.
+      the worker
+      (docs/upgrading/next/a-small-fs-list-runs-on-the-tasks-worker.md,
+      docs/upgrading/next/a-small-fs-listinfo-runs-on-the-tasks-worker.md).
+      On node these single-path calls are unchanged.
    4. The yield before each `x <= f()` call of a program's own function
       returns at once when no task waits for the worker, where it went
       through the scheduler. A task that waits keeps its turn: the next

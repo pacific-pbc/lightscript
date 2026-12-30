@@ -129,7 +129,7 @@ fn programs_cannot_use_the_runtime_primitives() {
 /// error: a struct's type parameter or a service named `Addr`, which lsc
 /// passes, N9's typed path builds. And `rt.<op>` in a function that binds
 /// `rt` after the call, or in an inner block, is lsc's runtime-only error
-/// at the call: N7's checker types the program, doc and all (#173), and
+/// at the call: N7's checker types the program, doc and all, and
 /// the binding is not in scope there.
 #[test]
 fn the_programs_own_addr_and_rt_bindings() {
@@ -228,6 +228,33 @@ fn the_platform_unit_checks_for_arm64() {
     let output = run_lsc(&root(), &["--check-unit", "--target", "arm64-none", files]);
     succeeded(&format!("lsc --check-unit {files}"), &output);
     assert_eq!(String::from_utf8_lossy(&output.stdout), format!("{files}: passes\n"));
+}
+
+/// `--check-unit --target` takes the targets a unit's `@target` names
+/// (`unitTargets()`, runtime_check.lsc), in lsc's spelling: the accepted
+/// list derives, so a unit target is accepted here when it lands there
+/// (the help-prose follow-up's `--check-unit` item).
+#[test]
+fn check_unit_takes_each_target_a_unit_names() {
+    let source = "@op(\"a.b\")\nfn f(a: Addr) -> int:\n  1\n";
+    for target in ["x86_64-linux", "arm64-linux", "x86_64-macos", "arm64-macos", "arm64-none"] {
+        let directory = scratch("unit-targets");
+        std::fs::create_dir_all(directory.join("runtime")).unwrap();
+        std::fs::write(directory.join("runtime/test.lsc"), source).unwrap();
+        let output = run_lsc(&directory, &["--check-unit", "--target", target, "runtime/test.lsc"]);
+        succeeded(&format!("lsc --check-unit --target {target}"), &output);
+    }
+    // A target no unit names is refused with the usage, which names none.
+    let directory = scratch("unit-targets");
+    std::fs::create_dir_all(directory.join("runtime")).unwrap();
+    std::fs::write(directory.join("runtime/test.lsc"), source).unwrap();
+    let output = run_lsc(&directory, &["--check-unit", "--target", "x86_64-windows", "runtime/test.lsc"]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).starts_with("usage:"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 /// The tasks unit (runtime/tasks.lsc) for bare metal: lsc keeps its
@@ -445,8 +472,8 @@ fn a_reserve_during_a_growth_rebuilds_nothing() {
 /// It runs the churn twice, each from a new map, and the test counts the
 /// steps slow in both runs. The churn is the same each time, so a whole
 /// compaction falls on the same steps in both; a pause of the host's (a
-/// loaded our CI shard made 3, 6 and 27 slow steps in one run, Nov 25 to
-/// 26) falls on any step, and hardly ever on the same one twice. The test
+/// loaded our CI shard made 3, 6 and 27 slow steps in three single runs of the old test, Nov 25
+/// to 26) falls on any step, and hardly ever on the same one twice. The test
 /// fails at 3 or more steps slow in both.
 #[test]
 fn a_churning_map_compacts_a_step_at_a_time() {
@@ -662,4 +689,84 @@ fn a_drained_map_gives_back_its_entries_room() {
         "a map drained to 140,000 keys holds {drained} bytes: its entries buffer kept the million's room"
     );
     assert!(dropped <= 4 * MB, "{dropped} bytes stay the program's own after the map is dropped");
+}
+
+/// `now xs.truncate(n)` gives a large list buffer's tail back
+/// (compiler/lsc/lower_lists.lsc, `listTruncate`, calling heap.lsc's
+/// `shrink`). The program builds 1,000,000 ints (8 MB), truncates them to
+/// 500,000 and prints how many bytes its resident memory fell, then to
+/// 1,000 (under the 1 MiB that `shrink` cuts to, so the room stays) and
+/// pushes past the old length again, checking the elements; and does the
+/// same cut for 1,000,000 Strings, to 600,000. The test fails below 3 MiB
+/// for the ints and below 2 MiB for the Strings.
+///
+/// Only x86_64 Linux cuts a buffer in place, and only in the default
+/// build: under `--memory` or `--checked-heap`, and on the other targets,
+/// the list keeps its room, so the program is not one of tests/programs,
+/// which also run checked and must print the same lines there.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_truncated_list_gives_back_its_tail() {
+    const PROGRAM: &str = "fn resident[mem]() -> int | IoError:
+  r <= mem.resident()
+  r!.bytes
+
+fn ints[log, mem]() -> null | IoError:
+  mut xs: List<int> = []
+  for i in 0.until(1000000):
+    now xs.push(i)
+  before <= resident[mem]()
+  cut = now xs.truncate(500000)
+  after <= resident[mem]()
+  now xs.truncate(1000)
+  intact = cut and xs.length() == 1000 and xs.sum(saturate) == 499500
+  log(f'ints ${intact} ${before!.sub(after!, saturate)}')
+  for i in 1000.until(1500000):
+    now xs.push(i)
+  let again = xs.length() == 1500000
+  let i = 0
+  while i < xs.length():
+    if (xs.get(i) ?: -1) != i: now again = false
+    now i = i + 4097
+  last = xs.get(1499999) ?: -1
+  log(f'regrown ${again and last == 1499999}')
+  null
+
+fn texts[log, mem]() -> null | IoError:
+  mut xs: List<str> = []
+  for i in 0.until(1000000):
+    now xs.push(f'text ${i}')
+  before <= resident[mem]()
+  cut = now xs.truncate(600000)
+  after <= resident[mem]()
+  intact = cut and xs.length() == 600000 and (xs.get(599999) ?: \"\") == \"text 599999\"
+  log(f'texts ${intact} ${before!.sub(after!, saturate)}')
+  null
+
+fn main[log, mem]() -> null | IoError:
+  await ints[log, mem]()!
+  await texts[log, mem]()!
+  null
+";
+    let directory = scratch("truncate-room");
+    let source = directory.join("truncate_room.lsc");
+    std::fs::write(&source, PROGRAM).unwrap();
+    let out = directory.join("truncate_room");
+    let built = run_lsc(&root(), &[source.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    succeeded("lsc truncate_room.lsc", &built);
+    let ran = Command::new(&out).checked_output();
+    succeeded("truncate_room", &ran);
+    let text = String::from_utf8_lossy(&ran.stdout).into_owned();
+    let lines: Vec<Vec<&str>> = text.lines().map(|line| line.split_whitespace().collect()).collect();
+    assert_eq!(lines.len(), 3, "truncate_room printed:\n{text}");
+    const MIB: u64 = 1 << 20;
+    let fell = |line: &Vec<&str>| -> u64 {
+        assert_eq!(line.get(1), Some(&"true"), "truncate_room printed:\n{text}");
+        line.get(2).and_then(|w| w.parse().ok()).unwrap_or_else(|| panic!("truncate_room printed:\n{text}"))
+    };
+    let ints = fell(&lines[0]);
+    assert!(ints >= 3 * MIB, "1,000,000 ints cut to 500,000 gave back {ints} bytes of resident memory");
+    assert_eq!(lines[1], ["regrown", "true"], "truncate_room printed:\n{text}");
+    let texts = fell(&lines[2]);
+    assert!(texts >= 2 * MIB, "1,000,000 Strings cut to 600,000 gave back {texts} bytes of resident memory");
 }

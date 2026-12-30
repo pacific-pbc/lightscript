@@ -31,13 +31,21 @@
 //!    copies, and bad blocks built here;
 //! 6. `systemPem` under each setting of SSL_CERT_FILE and SSL_CERT_DIR,
 //!    each file one PEM, so that a root cut across two files is no root.
+
+#[path = "support/base64.rs"]
+mod base64;
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 #[path = "support/sha256.rs"]
 mod sha256;
+#[path = "support/tls_harness.rs"]
+mod tls_harness;
 
 mod cpu_limit;
 
+use ci::node_available;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -65,14 +73,6 @@ fn succeeded(output: Output) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 /// tests/golden_node.rs's poisoned prelude, read from that file so that
@@ -192,7 +192,7 @@ impl Program {
     fn run(&self, arguments: &[&str], environment: &[(&str, &str)], poison: bool) -> String {
         let native = succeeded(self.command(&self.native, false, arguments, environment).output().unwrap());
         let Some(script) = &self.node else {
-            eprintln!("skipping the node runs: `node` is not on PATH");
+            eprintln!("skipping the node runs: `node` does not run here");
             return native;
         };
         let mut scripts = vec![script.clone()];
@@ -221,47 +221,9 @@ fn roots_program(name: &str) -> Program {
 /// The roots program, built natively with `options`.
 fn roots_program_with(name: &str, options: &[&str]) -> Program {
     let directory = scratch(name);
-    let library = root().join("lib/tls");
-    for entry in std::fs::read_dir(&library).unwrap() {
-        let path = entry.unwrap().path();
-        let file = path.file_name().unwrap().to_str().unwrap().to_string();
-        if !file.ends_with(".lsc") || file == "package.lsc" || file == "signature.lsc" {
-            continue;
-        }
-        let source = std::fs::read_to_string(&path).unwrap();
-        let source = format!("\n{source}").replace("\npub ", "\n");
-        std::fs::write(directory.join(&file), &source[1..]).unwrap();
-    }
-    let x509 = library.join("harness/x509");
-    let signature = std::fs::read_to_string(library.join("signature.lsc")).unwrap();
-    let signature = format!("\n{signature}").replace("\npub ", "\n");
-    let signature = signature
-        .replace("\nfn verify(", "\nfn realVerify(")
-        .replace("\nfn checkServerKey(", "\nfn realCheckServerKey(");
-    std::fs::write(directory.join("signature.lsc"), &signature[1..]).unwrap();
-    std::fs::copy(x509.join("stub.lsc"), directory.join("stub.lsc")).unwrap();
-    std::fs::copy(x509.join("build.lsc"), directory.join("build.lsc")).unwrap();
-    std::fs::copy(library.join("harness/roots/main.lsc"), directory.join("main.lsc")).unwrap();
-    // lib/tls's manifest, as a program's, with its dependencies' paths
-    // made absolute, and lib/tls_roots.
-    let manifest = std::fs::read_to_string(library.join("package.lsc")).unwrap();
-    let mut manifest = manifest
-        .replace("name: \"lsc/tls\"", "name: \"lsc/tls_roots_test\"")
-        .replace("capabilities: []", "capabilities: [log, fs.read, env, args]");
-    while let Some(at) = manifest.find("path: \"../") {
-        let from = at + "path: \"".len();
-        let end = from + manifest[from..].find('"').unwrap();
-        let absolute = library.join(&manifest[from..end]).canonicalize().unwrap();
-        manifest.replace_range(from..end, absolute.to_str().unwrap());
-    }
-    let roots = root().join("lib/tls_roots");
-    let last = manifest.rfind(")]").expect("lib/tls's manifest ends its deps with `)]`");
-    manifest.insert_str(
-        last + 1,
-        &format!(", Dep(name: \"tls_roots\", path: \"{}\", grant: [fs.read, env])", roots.display()),
-    );
-    std::fs::write(directory.join("package.lsc"), manifest).unwrap();
-    succeeded(invoke(&directory, &["pkg", "lock", "."]));
+    tls_harness::stage_roots_program(&root(), &directory, |dir| {
+        succeeded(invoke(dir, &["pkg", "lock", "."]));
+    });
     Program::build_with(directory, options)
 }
 
@@ -353,7 +315,7 @@ fn pem_lines_in_bounded_memory_on_native_and_node() {
             .unwrap();
         assert_eq!(succeeded(output), native, "node, under --max-old-space-size=256");
     } else {
-        eprintln!("skipping the node run: `node` is not on PATH");
+        eprintln!("skipping the node run: `node` does not run here");
     }
 }
 
@@ -806,7 +768,7 @@ fn distrusted_roots_are_left_out() {
             "{name}: issued again, its subject and key are not on the list"
         );
         pem.push_str(&format!("# {name}, issued again\n-----BEGIN CERTIFICATE-----\n"));
-        for line in base64_encode(der).as_bytes().chunks(64) {
+        for line in base64::encode(der).as_bytes().chunks(64) {
             pem.push_str(std::str::from_utf8(line).unwrap());
             pem.push('\n');
         }
@@ -1082,24 +1044,6 @@ fn base64_decode(text: &[u8]) -> Vec<u8> {
     out
 }
 
-fn base64_encode(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let group = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(ALPHABET[((group >> (18 - 6 * i)) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
 /// The DER of each CERTIFICATE block of a bundle as OpenSSL writes one:
 /// each boundary alone on its line.
 fn bundle_blocks(bundle: &[u8]) -> Vec<Vec<u8>> {
@@ -1301,7 +1245,7 @@ fn binary_junk(n: usize) -> Vec<u8> {
 /// A PEM block of `der`, written in one of 6 ways by `style`, each with
 /// its own white space and line ends.
 fn styled_block(label: &str, der: &[u8], style: usize) -> Vec<u8> {
-    let text = base64_encode(der);
+    let text = base64::encode(der);
     let lines = |width: usize| -> Vec<String> {
         text.as_bytes().chunks(width).map(|c| String::from_utf8(c.to_vec()).unwrap()).collect()
     };

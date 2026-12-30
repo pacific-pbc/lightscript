@@ -379,6 +379,7 @@ function $readSeed() {
   $seeded = true;
 }
 
+// shake: with $hasherNew
 try {
   $readSeed();
 } catch (e) {

@@ -167,7 +167,7 @@ it. Outside a runtime unit:
 3. `@export` is ``"`@export` goes only in the runtime's own files
    (runtime/)"``.
 
-Inside a runtime unit, the checker refuses every managed value (`String`,
+Inside a runtime unit, the checker refuses every managed value (`str`,
 `Bytes`, lists, maps, closures, tasks), capabilities, type parameters and
 `print`: a runtime unit sits under the managed layer, so its own data is
 scalars and `Addr` (128-bit integers too, inside a function: `int128`'s
@@ -952,8 +952,9 @@ compiled into `src/runtime-tasks-none-aarch64.ll`, and the 36-line task
 switch `src/runtime-context-none-aarch64.S`. The three files are deleted,
 with the generator's `task` unit and its regeneration test.
 
-1. `none-arm64` is a fifth `@target` (section 5, item 4), in the Rust lsc
-   (`runtime_units::TARGETS`) and in lsc (`runtime_check.lsc`'s
+1. `none-arm64` is a fifth `@target` (section 5, item 4), then in the
+   Rust lsc's `runtime_units::TARGETS` (since removed) and in lsc
+   (`runtime_check.lsc`'s
    `unitTargets`, and `lsc --check-unit --target arm64-none`).
    1. A function that differs on bare metal has a `@target("none-arm64")`
       version, and its hosted version names the four hosts. The other

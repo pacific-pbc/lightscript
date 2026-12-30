@@ -11,6 +11,8 @@
 //! mapping"), so every profile named each function `0x...`.
 #![cfg(target_os = "linux")]
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc.rs"]
 mod shared_lsc;
 
@@ -103,12 +105,10 @@ fn assert_unique_names(listed: &[(String, usize, usize, usize)]) {
 /// Whether a host without Valgrind fails the Valgrind half of
 /// `a_symbols_build_has_unique_section_names_that_valgrind_reads` instead
 /// of skipping it: with `LSC_REQUIRE_VALGRIND=1`, or on CI (`CI` or
-/// `LSC_CI_HOME` set), as tests/compiler_lsc_secrets.rs's ctgrind check
+/// `LSC_CI_HOME` set and non-empty), as tests/compiler_lsc_secrets.rs's ctgrind check
 /// decides. Every CI runner and build host has Valgrind 3.22.
 fn valgrind_required() -> bool {
-    std::env::var_os("LSC_REQUIRE_VALGRIND").is_some_and(|v| v == "1")
-        || std::env::var_os("CI").is_some()
-        || std::env::var_os("LSC_CI_HOME").is_some()
+    std::env::var_os("LSC_REQUIRE_VALGRIND").is_some_and(|v| v == "1") || ci::on_ci()
 }
 
 /// Whether `tool` runs here. The test skips each tool the host lacks, and

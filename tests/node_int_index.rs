@@ -4,11 +4,14 @@
 //! over `int32` or `uint32` offsets makes no bigint for each index. Native
 //! and node print the same, out-of-range indexes and values past 2^32
 //! included.
+
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 const PROGRAM: &str = "fn sum(data: Bytes, xs: List<int32>) -> int32:
   let total: int32 = 0
@@ -57,10 +60,7 @@ fn a_conversion_of_a_32_bit_index_is_a_number_on_node() {
     assert!(sum.contains("$listGet($v_xs, $v_i)"), "{sum}");
     assert!(!sum.contains("$BigInt"), "{sum}");
     assert!(!body("far").contains("$BigInt($v_u)"), "{}", body("far"));
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    if found {
+    if ci::node_available() {
         let output = Command::new("node").arg(&script).output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         assert_eq!(String::from_utf8(output.stdout).unwrap(), native);

@@ -15,22 +15,17 @@
 //! `bytes()` is held the same way to Rust's `str::as_bytes`, and node's
 //! `$stringBytes` to `TextEncoder`, around the most it encodes by hand.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 fn lsc(args: &[&str]) -> Output {
     Command::new(lsc_test_compiler::path()).args(args).output().unwrap()
@@ -914,4 +909,69 @@ fn offsets_of_a_long_string_with_a_lone_surrogate_match_a_walk() {
     assert_eq!(out.status.code(), Some(0), "exit status");
     // 7 characters at 7 places: the empty one's 7 strings are ASCII.
     assert_eq!(text(&out.stdout), "offsets: 49 strings, 7 ascii, 0 wrong\nb23\n");
+}
+
+/// Random-access string methods are checked against Rust's UTF-8 bytes
+/// and Unicode scalar values as well as LightScript's existing lists.
+/// `same` also runs the JS under poisoned intrinsics.
+#[test]
+fn byte_at_and_char_at_match_native_utf8_and_unicode_scalars() {
+    let cases = [
+        String::new(),
+        "abc".into(),
+        "héllo".into(),
+        "€10".into(),
+        "a😀bé".into(),
+        "\0e\u{301}😀\0".into(),
+        format!("{}😀{}é", "a".repeat(65), "€".repeat(65)),
+    ];
+    let mut calls = Vec::new();
+    let mut expected = String::new();
+    for s in &cases {
+        let chars: Vec<char> = s.chars().collect();
+        let mut result = String::new();
+        for i in [-100, -1].into_iter().chain(0..=s.len() as i64 + 1) {
+            let byte = usize::try_from(i).ok().and_then(|i| s.as_bytes().get(i));
+            let ch = usize::try_from(i).ok().and_then(|i| chars.get(i));
+            writeln!(
+                result,
+                "{i}|{}|{}|true|true",
+                byte.map(|b| b.to_string()).unwrap_or("null".into()),
+                ch.map(|c| format!("<{c}>")).unwrap_or("null".into())
+            )
+            .unwrap();
+        }
+        calls.push(format!("  probe({})", literal(s)));
+        expected.push_str(&result);
+        // A nonzero native buffer offset and a JS substring both preserve
+        // exactly the same indexed values.
+        calls.push(format!("  probe({}.slice(2, {}) ?: \"\")", literal(&format!("XX{s}YY")), s.len() + 2));
+        expected.push_str(&result);
+    }
+    let source = format!(
+        "fn opt(s: str | null) -> str:
+  if s is null: return \"null\"
+  f'<${{s}}>'
+
+fn byte(s: str, i: int) -> str:
+  if b := s.byteAt(i): return f'${{b}}'
+  \"null\"
+
+fn at(s: str, i: int):
+  print(f'${{i}}|${{byte(s, i)}}|${{opt(s.charAt(i))}}|${{s.byteAt(i) == s.bytes().get(i)}}|${{s.charAt(i) == s.chars().get(i)}}')
+
+fn probe(s: str):
+  at(s, -100)
+  at(s, -1)
+  let i = 0
+  while i <= s.length().add(1, saturate):
+    at(s, i)
+    now i = i.add(1, saturate)
+
+fn main[log]():
+{}
+",
+        calls.join("\n")
+    );
+    assert_eq!(text(&same("indexed-string-access", &source)), expected);
 }

@@ -1,6 +1,6 @@
-//! bench/json-skip/skip.lsc is a manual benchmark: no
-//! CI step builds or runs it, so a change to lib/json or to the derive
-//! could leave it broken unseen.
+//! bench/json-skip/skip.lsc is a manual benchmark that, before this test,
+//! no CI step built or ran, so a change to lib/json or to the derive could
+//! leave it broken unseen (a review's follow-up, which this test closes).
 //! This test builds it and runs it with a handful of rounds: the program
 //! exits 1 before timing when its hand, plain and derived reads differ, so
 //! the run is also a check that json.decode<T> and the hand read agree on

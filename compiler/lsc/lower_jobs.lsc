@@ -178,6 +178,7 @@ fn serialPart(ops: List<codegen.Op>) -> OpsPart:
 // function came before it, so that a function reads nothing the one
 // lowered before it left: a job's first function follows no other.
 fn startFunction(mut l: Lowering, index: int):
+  now l.coverage_generated = false
   now l.func = index
   now l.result = tyNever()
   now l.area = 0
@@ -232,6 +233,7 @@ fn startFunction(mut l: Lowering, index: int):
   now l.permit_call = -1
   now l.permit_passes = Map<int, int>()
   now l.no_yield = 0
+  now l.irq_body = false
   now l.unwind = false
   now l.stopping = []
   // Each `task f(x)!` is numbered by the task block around it, in the
@@ -367,6 +369,8 @@ fn jobCalleesOf(
         now callee = op.callee
       elif op is codegen.FuncAddr:
         now callee = op.callee
+      elif op is codegen.DropIndex:
+        now callee = op.callee
       elif op is codegen.Enter:
         // The function itself, which its `Enter` names.
         now callee = op.index
@@ -464,6 +468,29 @@ fn calleeFactsInto(mut out: Bytes, l: Lowering, f: int):
 // (`JobCallees.facts`). Any other is lowered again, as a miss, and the
 // cache log says why (lower_cache.lsc, `reuseFor`).
 fn relocateRefusal(l: Lowering, done: JobDone, start: StageStart) -> str:
+  mut facts_memo = Map<int, Bytes>()
+  relocateRefusalWith(l, done, start, mut facts_memo)
+
+// Dense reverse lookup from function index to name for `functions`:
+// `names[i] == name` (with `name != ""`) guarantees `functions.get(name) == i`
+// since `functions` is a map from unique name to index.
+fn functionNameTable(functions: Map<str, int>, count: int) -> List<str>:
+  if count <= 0: return []
+  mut names = [""].repeat(count)
+  for name, index in functions:
+    if index >= 0 and index < names.length(): now names[index] = name
+  names
+
+// `relocateRefusal`, reusing `calleeFacts` digests already computed in
+// `facts_memo` across runs of the same build, and checking unchanged
+// function indices via `func_names` (`functionNameTable`) before hashing.
+fn relocateRefusalWith(
+  l: Lowering
+  done: JobDone
+  start: StageStart
+  mut facts_memo: Map<int, Bytes>
+  func_names: List<str> = []
+) -> str:
   callees = done.callees ?: return ""
   // The helpers between the first helper and the first made function.
   if callees.made_base.sub(callees.helpers, saturate) != helperCount(l.budgets):
@@ -472,10 +499,21 @@ fn relocateRefusal(l: Lowering, done: JobDone, start: StageStart) -> str:
   if then.labels != start.labels or then.data != start.data or then.tls != start.tls:
     return "its stage began elsewhere"
   if then.made != start.made or then.traces != start.traces: return "its stage began elsewhere"
+  fcount = func_names.length()
   for old, name in callees.names:
-    now_at = l.functions.get(name) ?: return f'no function ${name} now'
+    let now_at = -1
+    if old >= 0 and old < fcount and name != "" and func_names[old] == name:
+      now now_at = old
+    else:
+      now now_at = l.functions.get(name) ?: return f'no function ${name} now'
     if had := callees.facts.get(old):
-      if calleeFacts(l, now_at) != had: return f'the facts of ${name} changed'
+      let got = Bytes.withCapacity(0)
+      if known := facts_memo.get(now_at):
+        now got = known
+      else:
+        now got = calleeFacts(l, now_at)
+        now facts_memo[now_at] = got
+      if got != had: return f'the facts of ${name} changed'
   ""
 
 // Whether kept job `done` can be merged into `l` (`relocateRefusal`).
@@ -599,13 +637,21 @@ fn lowerJobs[task](
   program: Program
   facts: TypeFacts | null
   jobs: List<LowerJob>
-) -> null | codegen.CodegenError:
+  keep_static: bool = false
+) waits -> null | codegen.CodegenError:
   if jobs.length() == 1:
     job = jobs.get(0) ?: return null
     ran = lowerRun(mut l, program, facts, job)!
     for ops in ran:
       now parts.push(serialPart(ops))
     return null
+  // Every parallel job retains and releases the buffers `facts` holds, and
+  // workers contending on their count words cost seconds of CPU on a large
+  // program; mark them static before more than one job starts, as
+  // `lowerReusing` does (keep_static.lsc; `LSC_KEEP_FACTS_STATIC=off`
+  // disables it).
+  if keep_static and jobs.length() > 1 and facts is TypeFacts:
+    lscKeepStatic(facts)
   start = stageStart(l)
   // Each job starts with no data items of its own and counts the stage's
   // as `data_first`, so its first push copies no item it inherited, and
@@ -661,23 +707,28 @@ fn mergeJob(
   done: JobDone
   start: StageStart
   funcs: int
+  func_names: List<str> = []
 ):
   made_base = l.helpers.add(helperCount(l.budgets), saturate)
   // A kept job's callees where this build has them (`JobCallees`): each
   // program function by its name; any that moved makes the job's ops be
-  // placed (`relocatedFunction`).
+  // placed (`relocatedFunction`). Only entries with `at != old` are stored
+  // in `moved` since `movedFunction` defaults to `callee`.
   let relocate = false
   mut moved = Map<int, int>()
   let funcs_then = funcs
   let helpers_then = l.helpers
+  fcount = func_names.length()
   if callees := done.callees:
     now funcs_then = callees.funcs
     now helpers_then = callees.helpers
     if funcs_then != funcs or helpers_then != l.helpers: now relocate = true
     for old, name in callees.names:
+      if old >= 0 and old < fcount and name != "" and func_names[old] == name: continue
       at = l.functions.get(name) ?: old
-      now moved[old] = at
-      if at != old: now relocate = true
+      if at != old:
+        now moved[old] = at
+        now relocate = true
   let then_made_base = made_base
   if callees := done.callees: now then_made_base = callees.made_base
   // The job's labels start at the stage's; the jobs before it moved them on.
@@ -690,6 +741,7 @@ fn mergeJob(
   mut named = l.named
   now l.named = Map<str, int>()
   mut data_at: List<int> = []
+  if done.data.length() > 0: now data_at.reserve(done.data.length())
   let j = 0
   for item in done.data:
     symbol = done.symbols.get(start.data.add(j, saturate))
@@ -712,6 +764,7 @@ fn mergeJob(
   mut threads = l.threads
   now l.threads = Map<str, int>()
   mut tls_at: List<int> = []
+  if done.tls.length() > 0: now tls_at.reserve(done.tls.length())
   now j = 0
   for item in done.tls:
     symbol = done.thread_symbols.get(start.tls.add(j, saturate))
@@ -737,6 +790,7 @@ fn mergeJob(
   mut whole = l.whole
   now l.whole = Map<int, List<codegen.Operand>>()
   mut made_at: List<int> = []
+  if done.made.length() > 0: now made_at.reserve(done.made.length())
   now j = 0
   for kept in done.made:
     m = if relocate: placedMade(kept, moved, funcs_then, funcs, helpers_then, l.helpers) else: kept
@@ -788,6 +842,7 @@ fn mergeJob(
   mut ids = traces.ids
   now traces.ids = Map<str, int>()
   mut traces_at: List<int> = []
+  if done.traces.length() > 0: now traces_at.reserve(done.traces.length())
   now j = 0
   for text in done.traces:
     let found = ids.get(text) ?: -1
@@ -833,7 +888,14 @@ fn mergeJob(
 // adds none and counts each such part in `l.form_gaps`, which
 // `LSC_LOWER_FORMS=verify` fails the build on. A stage lowered as one job
 // (`lowerJobs`, `lowerRun`) merges no `JobDone`, so its functions keep no
-// facts and the check walks their own ops.
+// facts and the check walks their own ops. A job done with no callees
+// (a kept hit merged as it was lowered: `keptFor`; or a fresh job with a
+// callee whose name doesn't lead back to its index, `jobCalleesOf`)
+// names its functions by index (`FormNames` with no callees) or by
+// another build's places: facts this merge can read back (a fresh job's
+// index names) are still placed and checked, and those it cannot (a kept
+// hit's) are kept out and count no gap, the check walking those
+// functions' own ops (`formLeafDifference`).
 fn keepFormLeaves(mut l: Lowering, done: JobDone, start: StageStart, places: JobPlaces):
   if done.forms.length() != done.parts.length():
     now l.form_gaps = l.form_gaps.add(done.parts.length(), saturate)
@@ -843,13 +905,18 @@ fn keepFormLeaves(mut l: Lowering, done: JobDone, start: StageStart, places: Job
   if callees := done.callees:
     for old, name in callees.names:
       now program[name] = old
+  // A job with no callees names its functions by index, but its facts
+  // may also name them by another build's places, which this merge
+  // cannot read back; such a fact is skipped without a gap, and the
+  // check walks that function's own ops instead.
+  unplaced = done.callees == null
   mut kept = l.form_leaves
   now l.form_leaves = Map<int, FormLeaf>()
   let gaps = 0
   for facts in done.forms:
     own = formJobFunction(names, program, facts.callees.get(0) ?: "")
     if own is null:
-      now gaps = gaps.add(1, saturate)
+      if not unplaced: now gaps = gaps.add(1, saturate)
       continue
     placed_head = placedOp(
       codegen.Enter(index: own, params: 0, values: 0, kept: 0, noinline: false)
@@ -862,7 +929,7 @@ fn keepFormLeaves(mut l: Lowering, done: JobDone, start: StageStart, places: Job
     if facts.may_be_leaf:
       job_ops = formJobOps(facts, names, program)
       if job_ops is null:
-        now gaps = gaps.add(1, saturate)
+        if not unplaced: now gaps = gaps.add(1, saturate)
         continue
       for op in job_ops:
         now ops.push(placedOp(op, places))
@@ -892,6 +959,8 @@ fn placedOp(op: codegen.Op, p: JobPlaces) -> codegen.Op:
       codegen.Call(...call, callee: placedFunction(call.callee, p), args: placedLocation(call, p))
     | is codegen.FuncAddr:
       codegen.FuncAddr(...op, callee: placedFunction(relocatedFunction(op.callee, p), p))
+    | is codegen.DropIndex:
+      codegen.DropIndex(...op, callee: placedFunction(relocatedFunction(op.callee, p), p))
     | is codegen.Enter:
       codegen.Enter(...op, index: placedFunction(relocatedFunction(op.index, p), p))
     | is codegen.Return: op
@@ -988,8 +1057,18 @@ fn placedSite(op: codegen.Call, p: JobPlaces, at: int) -> List<codegen.Operand>:
 
 // The ops of each of `parts`, in order, as one list, each renumbered.
 fn joinedOps(parts: List<OpsPart>) -> List<codegen.Op>:
-  mut out: List<codegen.Op> = []
+  let total = 0
   for part in parts:
+    now total = total.add(part.ops.length(), saturate)
+  placedPartRange(parts, 0, parts.length(), total)
+
+// The ops of `parts[first..end]`, renumbered into one pre-reserved list.
+fn placedPartRange(parts: List<OpsPart>, first: int, end: int, cap: int) -> List<codegen.Op>:
+  mut out: List<codegen.Op> = []
+  if cap > 0: now out.reserve(cap)
+  let i = first
+  while i < end:
+    part = parts.get(i) ?: break
     places = part.places
     if places.same:
       for op in part.ops:
@@ -997,4 +1076,67 @@ fn joinedOps(parts: List<OpsPart>) -> List<codegen.Op>:
     else:
       for op in part.ops:
         now out.push(placedOp(op, places))
+    now i = i.add(1, saturate)
+  out
+
+// Minimum total op count before `placedChunks` splits parts into multiple
+// parallel chunks; smaller programs stay in one chunk to avoid task overhead.
+fn placedChunkMinOps() -> int:
+  4096
+
+// The ops of `parts`, renumbered in parallel into about `target` balanced
+// chunks (one, under `placedChunkMinOps()` (4,096) ops), with every chunk
+// after the first starting at a `codegen.Enter`.
+fn placedChunks[task](parts: List<OpsPart>, target: int) waits -> List<List<codegen.Op>>:
+  await placedChunksWithMin(parts, target, placedChunkMinOps())
+
+// `placedChunks` with an explicit minimum total op count `min_ops` before
+// splitting into multiple chunks (used directly by unit tests to exercise
+// multi-chunk splits on small inputs).
+fn placedChunksWithMin[task](
+  parts: List<OpsPart>
+  target: int
+  min_ops: int
+) waits -> List<List<codegen.Op>>:
+  let total = 0
+  for part in parts:
+    now total = total.add(part.ops.length(), saturate)
+  if total == 0: return []
+  let want = if target > 1: target else: 1
+  if total < min_ops: now want = 1
+  goal = if want > 1: total / want else: total
+  size = if goal < 1: 1 else: goal
+  mut ranges: List<(int, int, int)> = []
+  let first = 0
+  let count = 0
+  let i = 0
+  while i < parts.length():
+    part = parts.get(i) ?: break
+    n = part.ops.length()
+    if count >= size and n > 0 and (part.ops.get(0) is codegen.Enter):
+      now ranges.push((first, i, count))
+      now first = i
+      now count = 0
+    now count = count.add(n, saturate)
+    now i = i.add(1, saturate)
+  if count > 0: now ranges.push((first, parts.length(), count))
+  if ranges.length() <= 1: return [placedPartRange(parts, 0, parts.length(), total)]
+  mut handles: List<Task<List<codegen.Op>>> = []
+  for r in ranges:
+    (lo, hi, cap) = r
+    now handles.push(task placedPartRange(parts, lo, hi, cap))
+  await handles
+
+// Flattens `chunks` in order into one pre-reserved list of ops.
+fn flattenedChunks(chunks: List<List<codegen.Op>>) -> List<codegen.Op>:
+  if chunks.length() == 0: return []
+  if chunks.length() == 1: return chunks.get(0) ?: []
+  let total = 0
+  for chunk in chunks:
+    now total = total.add(chunk.length(), saturate)
+  mut out: List<codegen.Op> = []
+  if total > 0: now out.reserve(total)
+  for chunk in chunks:
+    for op in chunk:
+      now out.push(op)
   out

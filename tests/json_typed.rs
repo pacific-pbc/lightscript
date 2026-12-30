@@ -166,8 +166,9 @@ fn hand_built_json_is_an_error_in_any_file() {
     let cases = [
         ("hand_quote", hand_program(HAND_SITE), HAND_PROTO, 10),
         ("hand_built", hand_program("  body = \"{\" + \"\\\"id\\\":\" + \"1\" + \"}\""), HAND_DEFAULT, 10),
-        ("hand_template", hand_program("  body = f'\"id\":${name}'"), HAND_DEFAULT, 10),
-        ("hand_after_comma", hand_program("  body = \"x,\\\"a\\\":\" + name"), HAND_DEFAULT, 10),
+        ("hand_template", hand_program("  body = f'\"id\":${json.quote(name)}'"), HAND_DEFAULT, 10),
+        ("hand_after_comma", hand_program("  body = \"x,\\\"a\\\":\" + json.quote(name)"), HAND_DEFAULT, 10),
+        ("hand_array", hand_program("  body = \"[{\\\"a\\\":\" + name"), HAND_DEFAULT, 10),
         ("hand_after_bracket", hand_program("  body = \"[\\\"a\\\":\" + name"), HAND_DEFAULT, 10),
         ("hand_after_escapes", hand_program("  body = \"{ \\n\\t\\\"a\\\":\" + name"), HAND_DEFAULT, 10),
         ("hand_multiline", hand_program("  body = f'\n    \\{\n      \"a\": ${name}\n  '"), HAND_DEFAULT, 10),
@@ -227,10 +228,17 @@ fn hand_json_that_is_no_write_is_left_alone() {
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(text(&out.stderr), "");
     // Quoted words in a message are no key: a key starts a literal or follows `{`, `,` or `[`.
+    // And a key is JSON only where a literal of the expression opens an object
+    // or the expression calls json.quote: a grep needle, a member written
+    // after another text, or a template of a key alone, are none.
     for case in [
         "  body = \"no folder is \\\"shared\\\": set it \" + name",
         "  body = \"is not \\\"replace\\\" or \\\"if_absent\\\": \" + name",
         "  body = \"say \\\"a\\\": hi \" + name",
+        "  body = \"x,\\\"a\\\":\" + name",
+        "  body = \"\\\"op\\\":\\\"\" + name",
+        "  body = f'\"id\":${name}'",
+        "  body = f'see {\"id\": ${name}} in the README'",
     ] {
         let dir = hand_workspace("hand_message", &[("main.lsc", &hand_program(case))]);
         let out = hand_check(&dir, "main.lsc");
@@ -416,7 +424,15 @@ fn lsc_fix_writes_and_lowers_the_hand_json_baseline() {
         "{}",
         text(&stale.stderr)
     );
-    assert!(lsc(&dir, &["fix", "--write-baseline", "hand-json"]).status.success());
+    // sub/b.lsc gained a site: the write keeps its line, names it as the
+    // check does, and fails.
+    let lowered = lsc(&dir, &["fix", "--write-baseline", "hand-json"]);
+    assert!(
+        !lowered.status.success()
+            && text(&lowered.stderr).contains("hand-json sub/b.lsc: has 2 sites; lsc-baselines.txt allows 1"),
+        "{}",
+        text(&lowered.stderr)
+    );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "hand-json a.lsc 1\nhand-json sub/b.lsc 1\n");
     // A file gone: its line goes.
     std::fs::remove_file(dir.join("sub/b.lsc")).unwrap();
@@ -768,7 +784,13 @@ fn lsc_fix_only_lowers_an_existing_baseline() {
         "{said_given}"
     );
     std::fs::remove_file(dir.join("sub/c.lsc")).unwrap();
-    assert!(lsc(&dir, &["fix", "--write-baseline", "hand-json"]).status.success());
+    // The write lowers and drops lines only, and fails naming a.lsc and
+    // b.lsc, over their lines, as `--check` does.
+    let wrote = lsc(&dir, &["fix", "--write-baseline", "hand-json"]);
+    let said = text(&wrote.stderr);
+    assert!(!wrote.status.success(), "{said}");
+    assert!(said.contains("hand-json a.lsc: has 2 sites; lsc-baselines.txt allows 1"), "{said}");
+    assert!(said.contains("hand-json b.lsc: has 2 sites; lsc-baselines.txt allows 0"), "{said}");
     let file = dir.join("lsc-baselines.txt");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "# header\nhand-json a.lsc 1\nother-check x.lsc 5\n");
     // `--initial` refuses where the check has lines already.
@@ -792,7 +814,15 @@ fn lsc_fix_only_lowers_an_existing_baseline() {
     // A malformed line is an error naming it; a check this lsc does not know is left alone.
     std::fs::write(first.join("lsc-baselines.txt"), "mystery x.lsc 1\nhand-json a.lsc 2\n").unwrap();
     assert!(hand_check(&first, "a.lsc").status.success());
-    assert!(lsc(&first, &["fix", "--write-baseline", "hand-json"]).status.success());
+    // b.lsc's site lost its line: the write names it and fails, and keeps
+    // the rest.
+    let kept = lsc(&first, &["fix", "--write-baseline", "hand-json"]);
+    assert!(
+        !kept.status.success()
+            && text(&kept.stderr).contains("hand-json b.lsc: has 1 sites; lsc-baselines.txt allows 0"),
+        "{}",
+        text(&kept.stderr)
+    );
     assert_eq!(
         std::fs::read_to_string(first.join("lsc-baselines.txt")).unwrap(),
         "hand-json a.lsc 2\nmystery x.lsc 1\n"
@@ -879,6 +909,58 @@ fn site_counts_are_written_by_check_and_judged_by_fix() {
     assert!(off_judged.status.success(), "{}", text(&off_judged.stderr));
 }
 
+/// A key literal that does not read as JSON is no site, but a baseline line
+/// still counts it, so a line a seed release wrote is not stale (hand_json.lsc,
+/// `hjAllowAccepted`): `--sites` lists the JSON site and the literal,
+/// marked; `--initial`, `--check` and `lsc check --site-counts` count both, so
+/// a line of 1 fails `--check`; `lsc check` finds a
+/// line at that count not stale, judges "over" by the sites alone, and a line
+/// above both stale.
+#[test]
+fn a_baseline_line_counts_key_literals_that_do_not_read_as_json() {
+    let mixed = hand_program(&format!("{HAND_SITE}\n  other = \"\\\"op\\\":\\\"\" + name"));
+    let dir = hand_workspace("hand_kept", &[("main.lsc", &mixed)]);
+    // `--sites` lists the JSON site, and the counted literal marked.
+    let listed = "main.lsc:11:10\nmain.lsc:12:11 (no JSON; counted until the seed release reads the shape)\n";
+    let sites = lsc(&dir, &["fix", "--write-baseline", "hand-json", "--sites"]);
+    assert_eq!(text(&sites.stdout), listed, "{}", text(&sites.stderr));
+    let wrote = lsc(&dir, &["fix", "--write-baseline", "hand-json", "--initial"]);
+    assert!(wrote.status.success(), "{}{}", text(&wrote.stderr), text(&wrote.stdout));
+    let file = dir.join("lsc-baselines.txt");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "hand-json main.lsc 2\n");
+    // A line of 1 fails `--check`, which counts both, and its `--sites` hint
+    // names the literal.
+    std::fs::write(&file, "hand-json main.lsc 1\n").unwrap();
+    let over = lsc(&dir, &["fix", "--write-baseline", "hand-json", "--check"]);
+    assert!(!over.status.success());
+    assert!(text(&over.stderr).contains("hand-json main.lsc: has 2 sites"), "{}", text(&over.stderr));
+    let sites = lsc(&dir, &["fix", "--write-baseline", "hand-json", "--sites", "main.lsc"]);
+    assert_eq!(text(&sites.stdout), listed, "{}", text(&sites.stderr));
+    std::fs::write(&file, "hand-json main.lsc 2\n").unwrap();
+    let check = lsc(&dir, &["fix", "--write-baseline", "hand-json", "--check"]);
+    assert!(check.status.success(), "{}{}", text(&check.stderr), text(&check.stdout));
+    // At 2 the line is not stale; at 1 its one site is not over it.
+    for count in [2, 1] {
+        std::fs::write(&file, format!("hand-json main.lsc {count}\n")).unwrap();
+        let out = hand_check(&dir, "main.lsc");
+        assert!(out.status.success(), "{count}: {}", text(&out.stderr));
+    }
+    std::fs::write(&file, "hand-json main.lsc 3\n").unwrap();
+    let errors = hand_errors(&hand_check(&dir, "main.lsc"));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("hand-json: stale baseline: main.lsc now has 2 sites"), "{errors:?}");
+    let counted = Command::new(lsc_test_compiler::path())
+        .current_dir(&dir)
+        .env("LSC_HAND_JSON", "on")
+        .env("LSC_FLAG_CATCH", "off")
+        .args(["check", "--site-counts", "counts.txt", "main.lsc"])
+        .output()
+        .unwrap();
+    assert!(counted.status.success(), "{}", text(&counted.stderr));
+    let counts = std::fs::read_to_string(dir.join("counts.txt")).unwrap();
+    assert!(counts.contains("hand-json main.lsc 2\n"), "{counts}");
+}
+
 /// `--baselines <path>` gives the file for every module under its folder, with
 /// no walk (a Bazel sandbox has no `.git`); a path that cannot be read is an
 /// error; a module outside that folder is found by the walk (here, in no
@@ -935,6 +1017,64 @@ fn fmt_indents_a_hand_json_allow_and_keeps_a_per_file_one() {
         text(&out.stderr)
     );
     assert!(formatted.starts_with("// allow: naming\nfn main"), "{formatted}");
+}
+
+/// Regression test: `lsc fmt` wrapping a long single-line assignment
+/// annotated with `// allow: hand-json: <reason>` into
+/// `members = (\n  f'...' \n  + ...\n)` must keep `lsc check` passing, while
+/// an unused `// allow: hand-json: <reason>` above a wrapped non-JSON
+/// assignment still fails with `nothing to allow here`.
+#[test]
+fn fmt_wrapping_an_allowed_hand_json_assignment_keeps_check_green() {
+    let source = concat!(
+        "import lsc/json\n\n",
+        "fn audit(prefix: str, encoded: List<str>, bytes: int) -> str:\n",
+        "  // allow: hand-json: numbers and internally serialized allowlisted observations only\n",
+        "  members = prefix + f',\"request_provider_attempts\":${encoded.length()},\"request_response_body_bytes\":${bytes},\"provider_attempts\":[' + encoded.join(\",\") + \"]}\"\n",
+        "  members\n\n",
+        "fn main[log]():\n",
+        "  log(audit(\"{\", [\"1\"], 42))\n",
+    );
+    let dir = workspace("hand_fmt_wrap", &[("main.lsc", source)]);
+    // Passes `lsc check` before `lsc fmt`.
+    let before = hand_check(&dir, "main.lsc");
+    assert!(before.status.success(), "before fmt: {}", text(&before.stderr));
+    // `lsc fmt` wraps the RHS into `members = (\n  ...\n)`.
+    let fmt1 = lsc(&dir, &["fmt", "main.lsc"]);
+    assert!(fmt1.status.success(), "fmt: {}", text(&fmt1.stderr));
+    let formatted = text(&fmt1.stdout);
+    assert!(
+        formatted.contains("  // allow: hand-json: numbers and internally serialized allowlisted observations only\n  members = (\n"),
+        "expected fmt to wrap RHS into parens:\n{formatted}"
+    );
+    // `lsc fmt` is idempotent on the wrapped output.
+    std::fs::write(dir.join("main.lsc"), &formatted).unwrap();
+    let fmt2 = lsc(&dir, &["fmt", "main.lsc"]);
+    assert!(fmt2.status.success(), "fmt2: {}", text(&fmt2.stderr));
+    assert_eq!(text(&fmt2.stdout), formatted, "fmt must be idempotent");
+    // `lsc check` still passes on the formatted output.
+    let after = hand_check(&dir, "main.lsc");
+    assert!(after.status.success(), "after fmt: {}", text(&after.stderr));
+    assert_eq!(text(&after.stderr), "");
+
+    // Negative case: unused `// allow: hand-json` above a wrapped non-JSON
+    // assignment still errors with `nothing to allow here`.
+    let unused = concat!(
+        "fn render(a: str, b: str) -> str:\n",
+        "  // allow: hand-json: nothing built here\n",
+        "  members = (\n",
+        "    a\n",
+        "    + b\n",
+        "  )\n",
+        "  members\n\n",
+        "fn main[log]():\n",
+        "  log(render(\"hi \", \"there\"))\n",
+    );
+    let neg_dir = workspace("hand_fmt_wrap_unused", &[("main.lsc", unused)]);
+    let neg = hand_check(&neg_dir, "main.lsc");
+    let errors = hand_errors(&neg);
+    assert_eq!(errors.len(), 1, "{}", text(&neg.stderr));
+    assert!(errors[0].starts_with("main.lsc:2:3: error: nothing to allow here"), "{errors:?}");
 }
 
 /// A
@@ -1527,6 +1667,117 @@ fn a_case_of_the_roots_type_is_its_own() {
     assert_eq!(text(&out.stdout), "a true a\n[\"b\",\"a\"]\n");
 }
 
+/// What `case_wire.lsc` prints: a case that says `@wire("pr-merged")` is
+/// that name on the wire, beside cases that are their own names, in each
+/// place a case travels and through a `json.Codec`; its own name is
+/// `out_of_range`, with `expected` listing the JSON names; and a union of
+/// two types that share a case's own name, `.open`, but not its JSON name
+/// reads and writes each.
+const CASE_WIRE: &str = r#"{"status":"pr-merged","reason":"missing top item","history":["open","pr-merged","closed"],"by_pr":{"1":"pr-merged","2":"open"},"either":"Other"}
+true
+{"status":"pr-merged","reason":"Other","history":["closed","pr-merged"],"by_pr":{"3":"pr-merged"},"either":"missing top item"}
+"open" open true
+"pr-merged" pr_merged true
+"closed" closed true
+["pr-merged","stale","Other"]
+pr_merged
+out_of_range $: expected one of `open`, `pr-merged`, `closed`, found another string
+out_of_range /reason: $.reason: expected one of `missing top item`, `stale`, `Other`, found another string
+out_of_range /history/0: $.history[0]: expected one of `open`, `pr-merged`, `closed`, found another string
+out_of_range /either: $.either: expected one of `open`, `pr-merged`, `closed`, `missing top item`, `stale`, `Other`, found another string
+Lead,Plain,Plain
+["Open","open","b"]
+"#;
+
+#[test]
+fn a_case_wire_name_is_its_json_name() {
+    assert_eq!(run("case-wire", include_str!("json_typed/case_wire.lsc")), CASE_WIRE);
+}
+
+/// What `codec_tags.lsc` prints: each codec's tag key (`-` for none) and
+/// its members' names and tag values, then whether `encode` writes each
+/// member's reported tag value.
+const CODEC_TAGS: &str = "type [Add=add, Remove=rm, ListAll=list_all]
+kind [Circle=circle, Square=sq]
+- [open=open, pr_merged=pr-merged, closed=closed]
+- [read=read, write=write]
+- [open=open, pr_merged=pr-merged, closed=closed, read=read, write=write]
+- []
+- []
+- []
+- []
+Cmd agrees true
+Shape agrees true
+Status agrees true
+Plain agrees true
+Either agrees true
+";
+
+/// A `json.Codec<T>` reports a tagged union's tag key and its members' tag
+/// values, from the shape its encoder is written from: the default `type`
+/// key and `@wire(tag: "kind")`, members with and without `@wire`, a type
+/// of cases with and without case `@wire`, a union of them, and none for a
+/// plain struct, a nullable union, a list and an int. Each reported tag
+/// value is what `json.encode` writes for that member.
+#[test]
+fn a_codec_reports_its_tag_key_and_tag_values() {
+    assert_eq!(run("codec-tags", include_str!("json_typed/codec_tags.lsc")), CODEC_TAGS);
+}
+
+/// A tagged union whose members another module declares, one of them
+/// generic, reports each member by its struct's own name, without its
+/// module or type arguments, and its tag value, which `encode` writes: on
+/// native and node.
+#[test]
+fn a_codec_names_members_of_another_module_without_module_or_type_arguments() {
+    let dir = workspace(
+        "codec-tags-module",
+        &[
+            ("main.lsc", include_str!("json_typed/codec_tags_module/main.lsc")),
+            ("cmds/cmds.lsc", include_str!("json_typed/codec_tags_module/cmds/cmds.lsc")),
+        ],
+    );
+    for args in [&["run", "main.lsc"][..], &["run", "--target", "node", "main.lsc"][..]] {
+        if args.contains(&"node") && Command::new("node").arg("--version").output().is_err() {
+            continue;
+        }
+        let out = lsc(&dir, args);
+        assert!(out.status.success(), "{args:?}: {}\n{}", text(&out.stderr), text(&out.stdout));
+        assert_eq!(
+            text(&out.stdout),
+            "type [Deploy=deploy, RollBack=rb, Box=box, Local=local]\nOp agrees true\n",
+            "{args:?}"
+        );
+    }
+}
+
+/// A type of cases with `@wire` names, declared over several lines in a
+/// module other than the root, is its JSON names from the root and from
+/// the module itself, on native and node: the codecs read the names from
+/// the holder `declareCases` gives the module's type.
+#[test]
+fn a_case_wire_name_of_another_module_is_its_json_name() {
+    let dir = workspace(
+        "case-wire-module",
+        &[
+            ("main.lsc", include_str!("json_typed/case_wire_module/main.lsc")),
+            ("front/status.lsc", include_str!("json_typed/case_wire_module/front/status.lsc")),
+        ],
+    );
+    for args in [&["run", "main.lsc"][..], &["run", "--target", "node", "main.lsc"][..]] {
+        if args.contains(&"node") && Command::new("node").arg("--version").output().is_err() {
+            continue;
+        }
+        let out = lsc(&dir, args);
+        assert!(out.status.success(), "{args:?}: {}\n{}", text(&out.stderr), text(&out.stdout));
+        assert_eq!(
+            text(&out.stdout),
+            "{\"status\":\"pr-merged\"}\nmissing_top_item\n\"pr-merged\"\n",
+            "{args:?}"
+        );
+    }
+}
+
 /// A struct built by a `fn new` whose parameter does not take its field's
 /// type, `T | null` or `json.Raw | null` cannot be decoded: the error is
 /// at the `json.decode` call, names the field, the parameter and the
@@ -1582,11 +1833,12 @@ fn a_new_that_gives_another_type_is_refused_at_the_call() {
 
 /// The cases that have no JSON form are refused at the call, each with
 /// what to write instead: a union of two types that share a case's name,
+/// or a JSON name through `@wire`,
 /// a union that mixes cases with other types, and a Map keyed by a case
 /// (section 6, items 5.1 and 5.2).
 #[test]
 fn cases_without_a_json_form_are_refused_at_the_call() {
-    let types = "import lsc/json\n\ntype Effect = .read | .write\n\ntype Access = .read | .admin\n\nstruct Circle:\n  radius: int\n\ntype Shape = Circle | .empty\n\n";
+    let types = "import lsc/json\n\ntype Effect = .read | .write\n\ntype Access = .read | .admin\n\ntype Status = .open | .pr_merged @wire(\"pr-merged\")\n\ntype Other = .x @wire(\"pr-merged\")\n\nstruct Circle:\n  radius: int\n\ntype Shape = Circle | .empty\n\n";
     let cases: &[(&str, &str, &str)] = &[
         (
             "json.decode<Effect | Access>(\"\\\"read\\\"\")",
@@ -1597,6 +1849,11 @@ fn cases_without_a_json_form_are_refused_at_the_call() {
             "json.encode<List<Shape | null>>([])",
             "`Shape` has no JSON form yet: it mixes cases with other types",
             "write a struct in place of each case",
+        ),
+        (
+            "json.decode<Status | Other>(\"\\\"pr-merged\\\"\")",
+            "`Status | Other` has no JSON form: the JSON name `pr-merged` is given by a case of both `Other` and `Status`, so it could not say which",
+            "rename one of the two cases, or give one another `@wire` name, or put each type in a struct field of its own",
         ),
         (
             "json.encode<Map<Effect, int>>(Map(Effect.write: 1))",
@@ -1756,7 +2013,7 @@ fn misuse_is_a_compile_error_that_says_what_to_write() {
         (
             "import lsc/json\n\nstruct P:\n  x: (int, int)\n\nfn main[log]():\n  r = json.decode<P>(\"{}\")\n  log(\"x\")\n",
             "main.lsc:7:11: error: `json.decode<P>`: field `x` of `P`: `(int, int)` has no JSON form: a tuple has none yet",
-            "  help: use a struct, whose fields name the parts",
+            "  help: use a struct, whose fields name the parts, or `@wire(shape: array)` on it for a fixed-length array of mixed types",
         ),
         (
             "import lsc/json\n\nfn read<T>(text: str) -> T | json.DecodeError:\n  json.decode<T>(text)\n\nfn main[log]():\n  log(\"x\")\n",
@@ -1790,12 +2047,12 @@ fn misuse_is_a_compile_error_that_says_what_to_write() {
         ),
         (
             "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]():\n  r = json.parse<P>(\"{}\")\n  log(\"x\")\n",
-            "main.lsc:7:11: error: `json.parse` takes no type arguments: of lsc/json's functions, only `encode<T>`, `encodeRaw<T>`, `decode<T>`, `decodeDoc<T>`, `codec<T>` and `fields<T>` take one",
+            "main.lsc:7:11: error: `json.parse` takes no type arguments: of lsc/json's functions, only `encode<T>`, `encodeRaw<T>`, `decode<T>`, `decodeDoc<T>`, `codec<T>`, `fields<T>`, `schema<T>` and `assertFieldsCovered<Source, Projection>` take types",
             "",
         ),
         (
             "fn main[log]():\n  xs = [1, 2]\n  ys = xs.map<int>(x => x)\n  log(\"x\")\n",
-            "main.lsc:3:10: error: `map` takes no type arguments: only `json.encode<T>(value)`, `json.encodeRaw<T>(value)`, `json.decode<T>(text)`, `json.decodeDoc<T>(doc, i)`, `json.codec<T>()` and `json.fields<T>()` of `lsc/json` take one",
+            "main.lsc:3:10: error: `map` takes no type arguments: only `json.encode<T>(value)`, `json.encodeRaw<T>(value)`, `json.decode<T>(text)`, `json.decodeDoc<T>(doc, i)`, `json.codec<T>()`, `json.fields<T>()`, `json.schema<T>()` and `json.assertFieldsCovered<Source, Projection>()` of `lsc/json` take types",
             "  help: write `.map(...)` without `<...>`",
         ),
         (
@@ -1983,6 +2240,14 @@ fn bytes_are_the_builtin_base64() {
     assert_eq!(run("bytes", include_str!("json_typed/bytes.lsc")), BYTES);
 }
 
+/// Typed encode writes a `str` field as `json.quote` does and an `int` or
+/// a `bool` as `.text()`, under a `@wire` key too, for every code point to
+/// U+00FF and the int extremes: what `lsc fix --hand-json`'s rewrites rest on.
+#[test]
+fn typed_encode_writes_what_quote_and_text_write() {
+    assert_eq!(run("quote_same", include_str!("json_typed/quote_same.lsc")), "258 cases, 0 differ\n");
+}
+
 const BYTES: &str = r#"520 random values, 0 failures
 "a": $: expected base64 (RFC 4648, with `=` padding): the length is not a multiple of 4 at byte 1
 "abcde": $: expected base64 (RFC 4648, with `=` padding): the length is not a multiple of 4 at byte 5
@@ -2108,7 +2373,7 @@ fn comparisons_in_an_argument_list_are_not_type_arguments() {
     assert_eq!(
         lines.first().copied(),
         Some(
-            "main.lsc:9:13: error: `n` takes no type arguments: only `json.encode<T>(value)`, `json.encodeRaw<T>(value)`, `json.decode<T>(text)`, `json.decodeDoc<T>(doc, i)`, `json.codec<T>()` and `json.fields<T>()` of `lsc/json` take one"
+            "main.lsc:9:13: error: `n` takes no type arguments: only `json.encode<T>(value)`, `json.encodeRaw<T>(value)`, `json.decode<T>(text)`, `json.decodeDoc<T>(doc, i)`, `json.codec<T>()`, `json.fields<T>()`, `json.schema<T>()` and `json.assertFieldsCovered<Source, Projection>()` of `lsc/json` take types"
         ),
         "{stderr}"
     );
@@ -2316,7 +2581,7 @@ fn a_models_checks_in_another_module_run() {
 /// does.
 #[test]
 fn a_dev_build_names_each_rules_attribute() {
-    let source = "import lsc/json\n\nfn isHex(s: str) -> bool:\n  s.length() > 1\n\n@wire(absent: reject, max_bytes: 200)\nstruct Release:\n  @check(isHex, \"lowercase hex\")\n  id: str\n  @wire(omit: default)\n  attempt: int = 1\n  @wire(omit: null, group: \"span\")\n  start_ms: int | null = null\n  @wire(omit: null, group: \"span\")\n  end_ms: int | null = null\n  tags: List<str> = []\n\n@wire(max_depth: 2)\nstruct Vault:\n  key: Secret<List<List<int>>>\n\nfn show[log](text: str):\n  r = json.decode<Release>(text)\n  if r is json.DecodeError:\n    for p in r.problems:\n      log(p.message)\n\nfn main[log]():\n  await show(\"{\\\"id\\\":\\\"a\\\",\\\"attempt\\\":1,\\\"start_ms\\\":3}\")\n  await show(\"{\\\"id\\\":\\\"a\\\",\\\"tags\\\":[]}\")\n  await show(\"{\\\"id\\\":\\\"\" + \"a\".repeat(200) + \"\\\"}\")\n  v = json.decode<Vault>(\"{\\\"key\\\":[[1]]}\")\n  if v is json.DecodeError: log(v.message)\n";
+    let source = "import lsc/json\n\nfn isHex(s: str) -> bool:\n  s.length() > 1\n\n@wire(absent: reject, max_bytes: 200)\nstruct Release:\n  @check(isHex, \"lowercase hex\")\n  id: str\n  @wire(omit: default)\n  attempt: int = 1\n  @wire(omit: null, group: \"span\")\n  start_ms: int | null = null\n  @wire(omit: null, group: \"span\")\n  end_ms: int | null = null\n  tags: List<str> = []\n\n@wire(max_depth: 2)\nstruct Vault:\n  key: Secret<List<List<int>>>\n\nfn show[log](text: str):\n  r = json.decode<Release>(text)\n  if r is json.DecodeError:\n    for p in r.problems:\n      log(p.message)\n\nfn main[log]():\n  show(\"{\\\"id\\\":\\\"a\\\",\\\"attempt\\\":1,\\\"start_ms\\\":3}\")\n  show(\"{\\\"id\\\":\\\"a\\\",\\\"tags\\\":[]}\")\n  show(\"{\\\"id\\\":\\\"\" + \"a\".repeat(200) + \"\\\"}\")\n  v = json.decode<Vault>(\"{\\\"key\\\":[[1]]}\")\n  if v is json.DecodeError: log(v.message)\n";
     let dir = workspace("dev-rules", &[("main.lsc", source)]);
     // The decode input it builds with `+` is no JSON the program writes out.
     let dev = Command::new(lsc_test_compiler::path())
@@ -2423,6 +2688,20 @@ fn a_shape_array_struct_reads_and_writes_by_position() {
     );
 }
 
+/// `@wire(omit:)` on a `shape: array` struct's trailing fields: encode
+/// leaves out the longest trailing run at its omit values and writes a
+/// middle one to hold a later position; decode's `written_default` is the
+/// last item at its omit value, not under a lenient read; beeper's mixed
+/// 2- and 3-item cursor rows go back byte for byte. Node holds to this in
+/// tests/node_json_typed.rs.
+#[test]
+fn a_shape_array_struct_leaves_out_trailing_omit_positions() {
+    assert_eq!(
+        run("model-array-omit", include_str!("json_typed/model_array_omit.lsc")),
+        include_str!("json_typed/model_array_omit.out")
+    );
+}
+
 /// A list or map whose bad items are dropped: `@wire(items: lenient)` keeps the items that
 /// read, each dropped one an `item_dropped` warning in `decode`'s
 /// `warnings:` list; a failed decode's error holds errors only, and its
@@ -2471,6 +2750,151 @@ fn json_fields_lists_a_structs_members() {
         run("model-fields", include_str!("json_typed/model_fields.lsc")),
         include_str!("json_typed/model_fields.out")
     );
+}
+
+/// `json.schema<T>(...)` writes a type's schema in place: with `inline: true`, `type`,
+/// `additionalProperties`, `required`, `properties` on each object, a plain
+/// `int` with no bounds, a range's own, defaults and `///` descriptions;
+/// with `strict: anthropic` or `strict: openai`, every object closed and
+/// every member required, no default, and a bound the provider doesn't
+/// take carried into the `description`. The notedb gate's model review
+/// schema comes out byte for byte (`MODEL_REVIEW_SCHEMA`). Node holds to
+/// this in tests/node_json_typed.rs.
+#[test]
+fn json_schema_writes_a_types_schema_in_place() {
+    let out = run("schema-call", include_str!("json_typed/schema_call.lsc"));
+    assert_eq!(out, include_str!("json_typed/schema_call.out"));
+    assert!(out.lines().any(|line| line == MODEL_REVIEW_SCHEMA), "{out}");
+}
+
+/// The schema the notedb gate's model review sends with every review, as
+/// it was written before `json.schema<T>()` (its golden test's
+/// `schemaText`):
+/// `reviewKey` hashes each request, schema included, so the move onto
+/// `json.schema<WireVerdict>(strict: anthropic)` must give these bytes.
+const MODEL_REVIEW_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["verdict","summary","findings"],"properties":{"verdict":{"type":"string","enum":["approve","block"]},"summary":{"type":"string"},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["path","line","reason","problem"],"properties":{"path":{"type":"string"},"line":{"type":"integer"},"reason":{"type":"integer"},"problem":{"type":"string"}}}}}}"#;
+
+/// What `json.schema<T>(...)` refuses at the call, each with its message:
+/// a type that holds itself written in place; under `strict:`, a root that
+/// is not a struct, each shape the provider's structured outputs can't
+/// express and a schema past the provider's caps; a schema written in
+/// place past `schemaPlaceBudget` (compiler/lsc/schema.lsc), in either
+/// mode; and arguments that are not a literal after `inline:` or `strict:`.
+#[test]
+fn json_schema_refuses_at_the_call() {
+    let types = "import lsc/json\n\nstruct Inner:\n  at: int\n\nstruct Node:\n  kids: List<Node>\n\nstruct Card:\n  number: str\n\nstruct Cash:\n  amount: int\n\n@wire(tag: \"kind\")\ntype Payment = Card | Cash\n\nstruct Mapped:\n  m: Map<str, int>\n\nstruct Paid:\n  p: Payment\n\nstruct Keyed:\n  key: Secret<str>\n\nstruct Loose:\n  r: json.Raw\n\nstruct Narrow:\n  f: float32\n\nstruct Blob:\n  b: Bytes\n\n@wire(shape: array)\nstruct Pair:\n  a: int\n  b: int\n\nstruct HasPair:\n  p: Pair\n\nstruct Open:\n  name: str\n  @extra\n  rest: Map<str, int>\n\n";
+    let many: String = (0..17).map(|i| format!("  f{i}: str | null\n")).collect();
+    let deep: String = (0..11)
+        .map(|i| {
+            if i < 10 {
+                format!("struct D{i}:\n  d: D{}\n\n", i + 1)
+            } else {
+                format!("struct D{i}:\n  x: int\n\n")
+            }
+        })
+        .collect();
+    // An enum of 251 values of 61 characters each, past OpenAI's 15,000,
+    // after a small one.
+    let big: Vec<String> = (0..251).map(|i| format!(".c{i:03}_{}", "x".repeat(56))).collect();
+    let enums = format!(
+        "type Small = .a | .b\n\ntype Big = {}\n\nstruct Enums:\n  small: Small\n  big: Big\n\n",
+        big.join(" | ")
+    );
+    // OpenAI's other caps: 5100 properties (50 fields, each written 100
+    // times in place, and the 100 that hold them); 1010 enum values (an
+    // enum of 10 in 101 fields); and 121,020 characters of property names
+    // (100 names of 121 characters, written 10 times in place, and the 10
+    // of 2 that hold them).
+    let fifty: String = (0..50).map(|i| format!("  p{i}: int\n")).collect();
+    let hundred: String = (0..100).map(|i| format!("  q{i}: Fifty\n")).collect();
+    let tens: String = (0..101).map(|i| format!("  e{i}: Ten\n")).collect();
+    let long: String = (0..100).map(|i| format!("  n{i:03}_{}: int\n", "x".repeat(116))).collect();
+    let wide: String = (0..10).map(|i| format!("  w{i}: Long\n")).collect();
+    let caps = format!(
+        "struct Fifty:\n{fifty}\nstruct Hundred:\n{hundred}\ntype Ten = .a | .b | .c | .d | .e | .f | .g | .h | .i | .j\n\nstruct Tens:\n{tens}\nstruct Long:\n{long}\nstruct Wide:\n{wide}\n"
+    );
+    // Two types that `lsc schema` would give one `$defs` name, and a
+    // default it does not write.
+    let named = "struct Page<T>:\n  items: List<T>\n\nstruct PageInner:\n  n: int\n\nstruct Both:\n  a: Page<Inner>\n  b: PageInner\n\nstruct Tiny:\n  epsilon: float64 = 0.00001\n\n";
+    // Ten fields of the next struct, six structs deep: written in place,
+    // 211,111 schemas (111,111 structs and 100,000 `int`s), refused once
+    // the count passes the bound (50000), before the rest is written and
+    // before OpenAI's caps, which its 211,110 properties are past, are
+    // checked.
+    let fan: String = (0..6)
+        .map(|i| {
+            if i < 5 {
+                let fields: String = (0..10).map(|f| format!("  f{f}: Fan{}\n", i + 1)).collect();
+                format!("struct Fan{i}:\n{fields}\n")
+            } else {
+                format!("struct Fan{i}:\n  x: int\n\n")
+            }
+        })
+        .collect();
+    let extra = format!("struct Many:\n{many}\n{deep}{enums}{caps}{named}{fan}");
+    let cases: &[(&str, &str)] = &[
+        ("json.schema<Node>(inline: true)", "`Node` holds itself"),
+        ("json.schema<Node>(strict: openai)", "`Node` holds itself"),
+        ("json.schema<List<Inner>>(strict: anthropic)", "`strict: anthropic` takes a struct"),
+        ("json.schema<Inner | null>(strict: openai)", "`strict: openai` takes a struct"),
+        ("json.schema<Mapped>(strict: anthropic)", "a `Map`, an object of any keys, has no form there"),
+        ("json.schema<Paid>(strict: openai)", "a tagged union, `oneOf` its members, has no form there"),
+        (
+            "json.schema<Keyed>(strict: anthropic)",
+            "a `Secret`, which a schema marks `writeOnly`, has no form there",
+        ),
+        ("json.schema<Loose>(strict: anthropic)", "a `json.Raw`, any JSON value (`{}`), has no form there"),
+        ("json.schema<Narrow>(strict: openai)", "a `float32`'s bounds has no form there"),
+        (
+            "json.schema<Blob>(strict: anthropic)",
+            "`Bytes`, a base64 `pattern` and `contentEncoding`, has no form there",
+        ),
+        (
+            "json.schema<HasPair>(strict: anthropic)",
+            "`Pair`, a `shape: array` struct (`prefixItems`), has no form there",
+        ),
+        (
+            "json.schema<Open>(strict: openai)",
+            "the `@extra` field `rest` of `Open`, members of any name, has no form there",
+        ),
+        ("json.schema<Many>(strict: anthropic)", "the schema has 17 members whose type is a list"),
+        ("json.schema<D0>(strict: openai)", "the schema nests objects 11 deep, past the 10 levels"),
+        ("json.schema<Enums>(strict: openai)", "an enum of 251 values has 15311 characters, past the 15,000"),
+        ("json.schema<Hundred>(strict: openai)", "the schema has 5100 object properties, past the 5000"),
+        ("json.schema<Tens>(strict: openai)", "the schema has 1010 enum values, past the 1000"),
+        ("json.schema<Wide>(strict: openai)", "have 121020 characters, past the 120,000"),
+        ("json.schema<Fan0>(inline: true)", "`Fan0` written in place takes more than 50000 schemas"),
+        ("json.schema<Fan0>(strict: openai)", "`Fan0` written in place takes more than 50000 schemas"),
+        ("json.schema<Both>()", "take the one `$defs` name `PageInner`"),
+        (
+            "json.schema<Tiny>()",
+            "the default of the field `epsilon` of `Tiny` has no JSON Schema `default` lsc writes",
+        ),
+        (
+            "json.schema<Tiny>(inline: true)",
+            "the default of the field `epsilon` of `Tiny` has no JSON Schema `default` lsc writes",
+        ),
+        ("json.schema<Inner>(inline: true, inline: true)", "takes `inline:` once"),
+        ("json.schema<Inner>(strict: openai, strict: anthropic)", "takes `strict:` once"),
+        ("json.schema<Inner>(input: true)", "unexpected argument label `input`"),
+        (
+            "json.schema<Inner>(strict: gemini)",
+            "names the provider the schema goes to, `anthropic` or `openai`",
+        ),
+        ("json.schema<Inner>(inline: yes)", "takes `true` or `false` as written"),
+        ("json.schema<Inner>(true)", "takes no value but `inline:` and `strict:`"),
+        ("json.schema<Inner>(strict: openai, inline: false)", "takes no `inline: false`"),
+    ];
+    for (call, message) in cases {
+        let err = refused(&format!("{types}{extra}fn main[log]():\n  log({call}.text())\n"));
+        assert!(err.contains(message), "{call}:\n{err}");
+        assert!(err.contains("json.schema<"), "{call}:\n{err}");
+    }
+    // A type parameter has no fields to see: the help says where to call it.
+    let err = refused(
+        "import lsc/json\n\nstruct Inner:\n  at: int\n\nfn of<T>(value: T) -> json.Raw:\n  json.schema<T>()\n\nfn main[log]():\n  log(of(Inner(at: 1)).text())\n",
+    );
+    assert!(err.contains("a `json.Codec<T>` carries no schema"), "{err}");
 }
 
 /// A field holding raw JSON, kept as its bytes: decode keeps the value's bytes, any kind,
@@ -2553,6 +2977,49 @@ fn encode_spaced_writes_the_hand_written_separators() {
     );
 }
 
+/// `json.encode<T>` of a flat struct (json_codec.lsc,
+/// `codecFlatDepth`) builds its text as one interpolation. Each of the 41
+/// fixtures prints one line, `same` only where the flat entries
+/// (`json.encode<T>`, the codec's, `json.encodeRaw<T>`) equal the type's
+/// sure encoder (`spaced: false`, a `List` of one); the .out pins the bytes.
+/// `Login` and `Many` (past `codec_flat_leaves_most`) keep the sure
+/// encoder, as the derived code shows.
+#[test]
+fn encode_flat_writes_what_the_sure_encoder_writes() {
+    let out = run("encode-flat", include_str!("json_typed/encode_flat.lsc"));
+    assert_eq!(out.lines().count(), 41, "{out}");
+    assert_eq!(out.matches(" same, depth ").count(), 41, "{out}");
+    assert!(!out.contains(" differs: "), "{out}");
+    assert_eq!(out, include_str!("json_typed/encode_flat.out"));
+    let dir = workspace("encode-flat-codecs", &[("main.lsc", include_str!("json_typed/encode_flat.lsc"))]);
+    let expanded = lsc(&dir, &["expand", "main.lsc", "--target", "wire"]);
+    assert!(expanded.status.success(), "{}", text(&expanded.stderr));
+    let codecs = text(&expanded.stdout);
+    // Each entry's body, by the type it encodes (its `TypedJsonH…` alias
+    // in the header): a flat one is one interpolation, with no
+    // `typedSureOut`.
+    let entry = |ty: &str| -> String {
+        let named = format!(" = {ty}\n");
+        let line = codecs
+            .lines()
+            .find(|line| line.starts_with("// type TypedJsonH") && line.ends_with(&named[..named.len() - 1]))
+            .unwrap_or_else(|| panic!("no alias of {ty}:\n{codecs}"));
+        let alias = line["// type ".len()..line.find(" = ").unwrap()].to_string();
+        let head = format!("(value: {alias}) -> str:\n");
+        let at = codecs.find(&head).unwrap_or_else(|| panic!("no str entry of {ty}:\n{codecs}"));
+        let body = &codecs[at + head.len()..];
+        body[..body.find("\n\n").unwrap_or(body.len())].to_string()
+    };
+    for flat in ["Word", "Plain", "Outer", "Deep", "Kept", "Ints", "Wide"] {
+        let body = entry(flat);
+        assert!(!body.contains("typedSureOut") && body.contains("f'"), "{flat}:\n{body}");
+    }
+    for kept in ["Login", "Many"] {
+        let body = entry(kept);
+        assert!(body.contains("typedSureOut()"), "{kept}:\n{body}");
+    }
+}
+
 /// `json.encode<T>`'s text sits in a block of its own length, not the
 /// doubled buffer its encoder grew (lib/json/typed.lsc, `outFinish`):
 /// 4,000 kept texts take about what the same bytes written with `+` take,
@@ -2591,6 +3058,301 @@ fn encode_indent_writes_json_dumps_layout() {
         run("encode-indent", include_str!("json_typed/encode_indent.lsc")),
         include_str!("json_typed/encode_indent.out")
     );
+}
+
+/// `json.encode<T>(value, indent: n, inline_leaves: true)` lays the text out
+/// as `indent:` does, with each list or object of scalars on one line,
+/// spaced: the .out file is a reference writer's output for the same values
+/// (json.dumps(indent=n), and json.dumps(separators=(", ", ": ")) for a
+/// list or object of scalars). Strings holding brackets, commas, colons and
+/// escaped quotes are untouched, a json.Raw member compact or spaced comes
+/// out the same, empty `[]` and `{}` stay as they are and keep their parent
+/// laid out, and `inline_leaves: false` gives `indent:`'s bytes.
+#[test]
+fn encode_inline_leaves_keeps_scalar_containers_on_one_line() {
+    assert_eq!(
+        run("encode-leaves", include_str!("json_typed/encode_leaves.lsc")),
+        include_str!("json_typed/encode_leaves.out")
+    );
+}
+
+/// Open ranges and a list's length range: `str in 1..` refuses only the
+/// empty string, `List<T> in 1..3` a list of 0 or 4 items, with the problem
+/// at the list, and `List<int in 0..9> in 1..` holds an element range
+/// beside a length range. `str in 1.. | null = null` is a nullable ranged
+/// string, `int in 0..` ends at `int`'s largest value, and under `items:
+/// lenient` the range holds for the items written and the items that read.
+#[test]
+fn open_ranges_and_list_lengths_decode() {
+    assert_eq!(
+        run("open-ranges", include_str!("json_typed/open_ranges.lsc")),
+        include_str!("json_typed/open_ranges.out")
+    );
+}
+
+/// `inline_leaves:` says how an indented text is laid out, so it goes only
+/// after `indent:`: alone, after `spaced:` or before `indent:` it is a
+/// compile error that shows the call to write.
+#[test]
+fn encode_inline_leaves_goes_after_indent() {
+    for (name, call) in [
+        ("alone", "inline_leaves: true"),
+        ("spaced", "spaced: true, inline_leaves: true"),
+        ("before-indent", "inline_leaves: true, indent: 2"),
+    ] {
+        let source = format!(
+            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]() -> null | json.JsonError:\n  log(json.encode<P>(P(x: 1), {call}))\n  null\n"
+        );
+        let dir = workspace(&format!("encode-leaves-{name}"), &[("main.lsc", &source)]);
+        let out = lsc(&dir, &["check", "main.lsc"]);
+        assert!(!out.status.success(), "{call}");
+        assert!(
+            text(&out.stderr).contains(
+                "takes `inline_leaves:` only after `indent:`: it keeps each list or object of scalars on one line of an indented text, as in `json.encode<Config>(config, indent: 2, inline_leaves: true)`"
+            ),
+            "{call}: {}",
+            text(&out.stderr)
+        );
+    }
+    let source = "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]() -> null | json.JsonError:\n  log(json.encode<P>(P(x: 1), indent: 2, inline_leaves: true))\n  null\n";
+    let dir = workspace("encode-leaves-after-indent", &[("main.lsc", source)]);
+    let out = lsc(&dir, &["check", "main.lsc"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+}
+
+/// `json.encode<T>(value, indent: n, keep_verbatim: true)` writes each
+/// `json.Raw.verbatim` member's bytes as they are and lays out the rest as
+/// `indent:` does: byte pins for a member with whitespace and a repeated
+/// key, a decode of the output giving the member's bytes back, a registry
+/// of one verbatim target a line, `inline_leaves:` with it, a `Raw.of`
+/// member laid out as before, a `@wire(layout:)` type and a sure type;
+/// `keep_verbatim: false` gives `indent:`'s bytes.
+#[test]
+fn encode_keep_verbatim_keeps_raw_verbatim_bytes() {
+    assert_eq!(
+        run_with("encode-keep-verbatim", include_str!("json_typed/encode_keep_verbatim.lsc"), HAND_JSON_OFF),
+        include_str!("json_typed/encode_keep_verbatim.out")
+    );
+}
+
+/// `keep_verbatim:` goes last, after `indent:`, or after `indent:` and
+/// `inline_leaves:` or `compact_items:`: alone, after `spaced:`, before
+/// `indent:` or before `inline_leaves:` it is a compile error that shows the
+/// call to write. So is `keep_verbatim:` before `compact_items:`; that case
+/// and the call after `compact_items:` are pinned in
+/// `encode_compact_items_goes_after_indent`.
+#[test]
+fn encode_keep_verbatim_goes_last_after_indent() {
+    for (name, call) in [
+        ("alone", "keep_verbatim: true"),
+        ("spaced", "spaced: true, keep_verbatim: true"),
+        ("before-indent", "keep_verbatim: true, indent: 2"),
+        ("before-leaves", "indent: 2, keep_verbatim: true, inline_leaves: true"),
+    ] {
+        let source = format!(
+            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]() -> null | json.JsonError:\n  log(json.encode<P>(P(x: 1), {call}))\n  null\n"
+        );
+        let dir = workspace(&format!("encode-keep-verbatim-{name}"), &[("main.lsc", &source)]);
+        let out = lsc(&dir, &["check", "main.lsc"]);
+        assert!(!out.status.success(), "{call}");
+        assert!(
+            text(&out.stderr).contains(
+                "takes `keep_verbatim:` only last, after `indent:` (and `inline_leaves:` or `compact_items:`, where the call passes one)"
+            ),
+            "{call}: {}",
+            text(&out.stderr)
+        );
+        assert!(
+            !text(&out.stderr).contains("takes `inline_leaves:` only after"),
+            "{call}: {}",
+            text(&out.stderr)
+        );
+    }
+    // A typo of the label after `indent:` and `inline_leaves:` is an
+    // unexpected label, not an `inline_leaves:` error.
+    let source = "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]() -> null | json.JsonError:\n  log(json.encode<P>(P(x: 1), indent: 2, inline_leaves: true, keep_verbatm: true))\n  null\n";
+    let dir = workspace("encode-keep-verbatim-typo", &[("main.lsc", source)]);
+    let out = lsc(&dir, &["check", "main.lsc"]);
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("unexpected argument label `keep_verbatm`"), "{}", text(&out.stderr));
+    assert!(!text(&out.stderr).contains("takes `inline_leaves:` only after"), "{}", text(&out.stderr));
+    for (name, call) in [
+        ("indent", "indent: 2, keep_verbatim: true"),
+        ("leaves", "indent: 2, inline_leaves: true, keep_verbatim: true"),
+    ] {
+        let source = format!(
+            "import lsc/json\n\nstruct P:\n  x: int\n\nfn main[log]() -> null | json.JsonError:\n  log(json.encode<P>(P(x: 1), {call}))\n  null\n"
+        );
+        let dir = workspace(&format!("encode-keep-verbatim-ok-{name}"), &[("main.lsc", &source)]);
+        let out = lsc(&dir, &["check", "main.lsc"]);
+        assert!(out.status.success(), "{call}: {}", text(&out.stderr));
+    }
+}
+
+/// `json.encode<T>(value, indent: n, compact_items: true)`: each list's items
+/// one a line, each compact; an empty list stays `[]`; a field's
+/// `@wire(layout:)` kept; `json.Raw` items compact, and as they are with
+/// `keep_verbatim: true` after it; `compact_items: false` gives `indent:`'s
+/// bytes.
+#[test]
+fn encode_compact_items_puts_each_list_item_on_its_own_line() {
+    assert_eq!(
+        run_with("encode-compact-items", include_str!("json_typed/encode_compact_items.lsc"), HAND_JSON_OFF),
+        include_str!("json_typed/encode_compact_items.out")
+    );
+}
+
+/// `compact_items:` goes after `indent:`, in place of `inline_leaves:`, and
+/// before `keep_verbatim:`: anywhere else, or beside `inline_leaves:`, it is
+/// a compile error that shows the call to write; a typo after it is an
+/// unexpected argument label.
+#[test]
+fn encode_compact_items_goes_after_indent() {
+    let program = |call: &str| {
+        format!(
+            "import lsc/json\n\nstruct P:\n  x: List<int>\n\nfn main[log]() -> null | json.JsonError:\n  log(json.encode<P>(P(x: [1]), {call}))\n  null\n"
+        )
+    };
+    for (name, call) in [
+        ("alone", "compact_items: true"),
+        ("spaced", "spaced: true, compact_items: true"),
+        ("before-indent", "compact_items: true, indent: 2"),
+        ("after-leaves", "indent: 2, inline_leaves: true, compact_items: true"),
+        ("before-leaves", "indent: 2, compact_items: true, inline_leaves: true"),
+    ] {
+        let dir = workspace(&format!("encode-compact-items-{name}"), &[("main.lsc", &program(call))]);
+        let out = lsc(&dir, &["check", "main.lsc"]);
+        assert!(!out.status.success(), "{call}");
+        assert!(
+            text(&out.stderr)
+                .contains("takes `compact_items:` only after `indent:`, in place of `inline_leaves:`"),
+            "{call}: {}",
+            text(&out.stderr)
+        );
+    }
+    let dir = workspace(
+        "encode-compact-items-typo",
+        &[("main.lsc", &program("indent: 2, compact_items: true, keep_verbatm: true"))],
+    );
+    let out = lsc(&dir, &["check", "main.lsc"]);
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("unexpected argument label `keep_verbatm`"), "{}", text(&out.stderr));
+    let dir = workspace(
+        "encode-compact-items-verbatim-first",
+        &[("main.lsc", &program("indent: 2, keep_verbatim: true, compact_items: true"))],
+    );
+    let out = lsc(&dir, &["check", "main.lsc"]);
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("takes `keep_verbatim:` only last"), "{}", text(&out.stderr));
+    for (name, call) in [
+        ("indent", "indent: 2, compact_items: true"),
+        ("kept", "indent: 2, compact_items: true, keep_verbatim: true"),
+    ] {
+        let dir = workspace(&format!("encode-compact-items-ok-{name}"), &[("main.lsc", &program(call))]);
+        let out = lsc(&dir, &["check", "main.lsc"]);
+        assert!(out.status.success(), "{call}: {}", text(&out.stderr));
+    }
+}
+
+/// `json.Codec<T>`'s five layout methods (`encodeInlineLeaves`,
+/// `encodeCompactItems`, `encodeKeepVerbatim`,
+/// `encodeInlineLeavesKeepVerbatim`, `encodeCompactItemsKeepVerbatim`) give
+/// the exact same bytes as their corresponding `json.encode<T>(...)` call
+/// forms through generic code, on sure and fallible types, with and without
+/// `@wire(layout:)`, with `Raw.verbatim` (non-ASCII before it and
+/// `encodeRaw<T>` holding one included), negative and zero indents, and
+/// identical `JsonError` propagation.
+#[test]
+fn codec_layout_methods_match_encode_calls() {
+    assert_eq!(
+        run_with("codec-layout", include_str!("json_typed/codec_layout.lsc"), HAND_JSON_OFF),
+        include_str!("json_typed/codec_layout.out")
+    );
+}
+
+/// `@wire(layout: compact | spaced)` on a struct or a field writes that
+/// value on one line in that form, whatever the call's mode, and so
+/// everything inside it that says nothing itself: a compact and a spaced
+/// member in an indent call and under `inline_leaves`, a struct's own and a
+/// field's layout (the field's wins), a nested type inheriting and one
+/// setting its own, lists and maps of laid structs, a union member, a
+/// `shape: array` pair, a json.Raw inside a laid member, the compact and
+/// spaced calls, json.Codec<T>'s methods, one struct laid in one type and
+/// not another, and a plan that reaches no value writing the call's own
+/// bytes.
+#[test]
+fn layout_lays_a_member_out_on_one_line_over_the_calls_mode() {
+    assert_eq!(
+        run("encode-layout", include_str!("json_typed/encode_layout.lsc")),
+        include_str!("json_typed/encode_layout.out")
+    );
+}
+
+/// Every recorded release manifest comes back byte for byte from a copy of
+/// the release tool's manifest structs with `@wire(layout: spaced)` on the
+/// members its hand pass (`manifestText`) keeps on one line, encoded with
+/// `indent: 2`: the hand pass's format, said by the types. A staged
+/// manifest's `seed` stays on its line too.
+#[test]
+fn layout_writes_every_recorded_release_manifest_byte_for_byte() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // The recorded manifests stay out of the public copy, which the export
+    // marks with .public-copy; here missing ones still fail the test.
+    if root.join(".public-copy").exists() {
+        eprintln!("skipped: the recorded release manifests are not in the public copy");
+        return;
+    }
+    let releases = root.join("release-hashes/releases");
+    let total = std::fs::read_dir(&releases)
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".json"))
+        .count();
+    assert!(total > 3000, "{total} manifests");
+    let dir = workspace("manifests", &[("main.lsc", include_str!("json_typed/manifests.lsc"))]);
+    let out = Command::new(lsc_test_compiler::path())
+        .current_dir(&dir)
+        .args(["run", "main.lsc", "--", releases.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{}\n{stdout}", text(&out.stderr));
+    assert!(stdout.ends_with(&format!("{total} of {total} manifests came back byte for byte\n")), "{stdout}");
+    assert!(
+        stdout.contains(
+            "  \"seed\": {\"release\": \"lsc-1\", \"commit\": \"c1\", \"target\": \"x86_64-unknown-linux-gnu\", \"sha256\": \"cd\"}\n}\n"
+        ),
+        "{stdout}"
+    );
+}
+
+/// `@extra` on a struct's field, a `Map<str, T>` or a `json.Raw`: encode
+/// writes its entries as the struct's own members at the field's place (an
+/// empty one nothing), a key a named member has (a union's tag too) and a
+/// Raw that is no object failing the encode; decode reads every member no
+/// field names into it, a member that is no `T` a problem at its path,
+/// dropped with a warning under `@wire(items: lenient)`, and a second
+/// member of one name refused.
+#[test]
+fn extra_writes_and_reads_the_members_no_field_names() {
+    assert_eq!(
+        run("model-extra", include_str!("json_typed/model_extra.lsc")),
+        include_str!("json_typed/model_extra.out")
+    );
+}
+
+/// A struct with an `@extra` field can fail to encode, on a key it names,
+/// so its `json.encode` gives `str | JsonError`, as a "can't fail" type's
+/// `str` would hide the failure.
+#[test]
+fn extra_makes_encode_fallible() {
+    let source = "import lsc/json\n\nstruct P:\n  x: int\n  @extra\n  rest: Map<str, int>\n\nfn main[log]():\n  e = json.encode<P>(P(x: 1, rest: Map<str, int>()))\n  if e is str: log(e)\n";
+    let dir = workspace("extra-fallible", &[("main.lsc", source)]);
+    let out = lsc(&dir, &["check", "main.lsc"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let sure = source.replace("e = json.encode<P>", "e: str = json.encode<P>");
+    let dir = workspace("extra-fallible-str", &[("main.lsc", &sure)]);
+    let out = lsc(&dir, &["check", "main.lsc"]);
+    assert!(!out.status.success(), "a str from an @extra struct's encode");
 }
 
 /// A route with `reply:` and `paged:` reads a bare reply and a page through
@@ -2653,6 +3415,46 @@ fn encode_raw_gives_a_proven_raw() {
     assert_eq!(
         run_with("encode-raw", include_str!("json_typed/encode_raw.lsc"), HAND_JSON_OFF),
         include_str!("json_typed/encode_raw.out")
+    );
+}
+
+/// `json.jcsRaw(doc, i)`: `json.jcs`'s text as a `json.Raw` that carries a
+/// proof with the node's real depth, so a member that holds it is written
+/// with no scan: the bytes of the hand splice and of `Raw.of`, written
+/// where its depth fits near 512 and refused where it does not, with
+/// `jcs`'s refusals unchanged.
+#[test]
+fn jcs_raw_gives_a_proven_raw() {
+    assert_eq!(
+        run_with("jcs-raw", include_str!("json_typed/jcs_raw.lsc"), HAND_JSON_OFF),
+        include_str!("json_typed/jcs_raw.out")
+    );
+}
+
+/// `json.jsonRawWriter()`: a writer whose `finishRaw()` gives its text as a
+/// `json.Raw` that carries a proof (one value, no key repeated, the
+/// deepest its containers nested), so a member that holds it is written
+/// with no scan: the bytes of the hand splice and of `Raw.of`, written
+/// where its depth fits near 512 and refused where it does not; a key
+/// written twice refused; `rawValue` of a proven `Raw` in both writers.
+#[test]
+fn writer_raw_gives_a_proven_raw() {
+    assert_eq!(
+        run_with("writer-raw", include_str!("json_typed/writer_raw.lsc"), HAND_JSON_OFF),
+        include_str!("json_typed/writer_raw.out")
+    );
+}
+
+/// `json.Raw.verbatim(text)`: a member's bytes written as they came,
+/// whitespace and repeated keys included; `spaced:` and `indent:` laying
+/// them out; an `encodeRaw<T>` result holding one carrying no proof, so
+/// `jsonRawWriter` refuses its repeat; a decode of the output refusing it;
+/// and `Raw.verbatim`'s own refusals, with an offset and none of the text.
+#[test]
+fn raw_verbatim_keeps_its_bytes() {
+    assert_eq!(
+        run_with("raw-verbatim", include_str!("json_typed/raw_verbatim.lsc"), HAND_JSON_OFF),
+        include_str!("json_typed/raw_verbatim.out")
     );
 }
 
@@ -2722,6 +3524,35 @@ fn a_sure_encode_gives_str_and_the_fallible_encoders_bytes() {
     assert!(!out.contains("differs"), "{out}");
 }
 
+/// `lsc expand --target wire` of `dir`'s main.lsc, with the codecs named
+/// by type (`LSC_CODEC_NAMES` unset, the default) or by count
+/// (`LSC_CODEC_NAMES=count`).
+fn expand_codecs(dir: &Path, counted: bool) -> String {
+    let mut command = Command::new(lsc_test_compiler::path());
+    command.current_dir(dir).args(["expand", "main.lsc", "--target", "wire"]);
+    if counted {
+        command.env("LSC_CODEC_NAMES", "count");
+    } else {
+        command.env_remove("LSC_CODEC_NAMES");
+    }
+    let out = command.output().unwrap();
+    assert!(out.status.success(), "counted {counted}: {}", text(&out.stderr));
+    text(&out.stdout)
+}
+
+/// Whether `id`, the part of a codec name after `typedEncode`,
+/// `typedEncodeSure` or `TypedJson`, is a type's id by type, `H` and 16
+/// lowercase hex digits.
+fn by_type_id(id: &str) -> bool {
+    id.strip_prefix('H')
+        .is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+/// Whether `id` is a type's id by count, digits alone.
+fn by_count_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Codec size: a type that can't fail has one
 /// encode body, its sure one. A `json.codec<T>()` of it encodes with that
 /// body too (its entry keeps `str | JsonError`), so neither it nor a type
@@ -2729,7 +3560,9 @@ fn a_sure_encode_gives_str_and_the_fallible_encoders_bytes() {
 /// request body calls a thin form of the sure one. A type that can fail,
 /// and every type it holds, keeps its own body. So no type has two encode
 /// bodies, apart from a scalar's one-line one, and the codec writes the
-/// sure encoder's bytes.
+/// sure encoder's bytes. By type every body is `typedEncodeH<hex>` and
+/// none is counted; under `LSC_CODEC_NAMES=count` every one is
+/// `typedEncode<digits>` and none is by type.
 #[test]
 fn a_type_that_cant_fail_has_one_encode_body() {
     let source = "import lsc/json\n\nstruct Item:\n  name: str\n  tags: List<str>\n  count: int\n\nstruct Part:\n  label: str\n  sizes: List<int>\n\nstruct Doc:\n  parts: List<Part>\n  ratio: float64\n\nfn main[log]() -> null | json.JsonError:\n  item = Item(name: \"a\", tags: [\"x\", \"y\"], count: 2)\n  codec = json.codec<Item>()\n  log(json.encode<Item>(item))\n  log(codec.encode(item)!)\n  doc = Doc(parts: [Part(label: \"p\", sizes: [1, 2])], ratio: 0.5)\n  log(json.encode<Doc>(doc)!)\n  null\n";
@@ -2739,91 +3572,117 @@ fn a_type_that_cant_fail_has_one_encode_body() {
         format!("{item}\n{item}\n{{\"parts\":[{{\"label\":\"p\",\"sizes\":[1,2]}}],\"ratio\":0.5}}\n")
     );
     let dir = workspace("one_encode_body_codecs", &[("main.lsc", source)]);
-    let out = lsc(&dir, &["expand", "main.lsc", "--target", "wire"]);
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    let codecs = text(&out.stdout);
-    // Each function's lines, by name.
-    let mut bodies: std::collections::BTreeMap<String, Vec<String>> = Default::default();
-    let mut current: Option<String> = None;
-    for line in codecs.lines() {
-        if let Some(rest) = line.strip_prefix("fn ") {
-            let name = rest.split('(').next().unwrap().to_string();
-            bodies.insert(name.clone(), Vec::new());
-            current = Some(name);
-        } else if line.is_empty() {
-            current = None;
-        } else if let Some(name) = &current {
-            bodies.get_mut(name).unwrap().push(line.to_string());
+    for counted in [false, true] {
+        let codecs = expand_codecs(&dir, counted);
+        let own: fn(&str) -> bool = if counted { by_count_id } else { by_type_id };
+        let other: fn(&str) -> bool = if counted { by_type_id } else { by_count_id };
+        // Each function's lines, by name.
+        let mut bodies: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        let mut current: Option<String> = None;
+        for line in codecs.lines() {
+            if let Some(rest) = line.strip_prefix("fn ") {
+                let name = rest.split('(').next().unwrap().to_string();
+                bodies.insert(name.clone(), Vec::new());
+                current = Some(name);
+            } else if line.is_empty() {
+                current = None;
+            } else if let Some(name) = &current {
+                bodies.get_mut(name).unwrap().push(line.to_string());
+            }
         }
-    }
-    let thin = |n: &str| {
-        bodies[&format!("typedEncode{n}")]
-            .iter()
-            .any(|l| l.trim() == format!("typedEncodeSure{n}(mut sure, value)"))
-    };
-    let mut thin_forms = 0;
-    for name in bodies.keys() {
-        let Some(n) = name.strip_prefix("typedEncodeSure") else { continue };
-        let Some(body) = bodies.get(&format!("typedEncode{n}")) else { continue };
-        if thin(n) {
-            thin_forms += 1;
-        } else {
+        // No body or sure body named the other way.
+        for name in bodies.keys() {
+            let id = name.strip_prefix("typedEncodeSure").or_else(|| name.strip_prefix("typedEncode"));
+            assert!(!id.is_some_and(other), "counted {counted}: `{name}` is named the other way:\n{codecs}");
+        }
+        // No route here, so no thin form: by type no `typedEncodeThin`, and
+        // by count no `typedEncode{n}` that only calls `typedEncodeSure{n}`.
+        let thin_name = |n: &str| {
+            if counted { format!("typedEncode{n}") } else { format!("typedEncodeThin{n}") }
+        };
+        for name in bodies.keys() {
+            let Some(n) = name.strip_prefix("typedEncodeSure") else { continue };
+            assert!(own(n), "counted {counted}: `{name}`:\n{codecs}");
+            let thin = bodies.get(&thin_name(n)).is_some_and(|b| {
+                b.iter().any(|l| l.trim() == format!("typedEncodeSure{n}(mut sure, value)"))
+            });
+            assert!(!thin, "counted {counted}: a thin form of `{name}` with no route:\n{codecs}");
+            let Some(body) = bodies.get(&format!("typedEncode{n}")) else { continue };
             assert!(
                 body.len() <= 1,
-                "typedEncode{n} and typedEncodeSure{n} are both whole bodies:\n{codecs}"
+                "counted {counted}: typedEncode{n} and typedEncodeSure{n} are both whole bodies:\n{codecs}"
             );
         }
+        assert!(
+            counted || !codecs.contains("typedEncodeThin"),
+            "a thin form by type with no route:\n{codecs}"
+        );
+        // Item's two entries, `json.encode`'s and its codec's, both write
+        // with its sure encoder.
+        assert_eq!(codecs.matches("mut out = typedSureOut()").count(), 2, "counted {counted}:\n{codecs}");
+        // Doc can fail: it and each type it holds keep a body against a TypedOut.
+        let whole = bodies.iter().filter(|(k, v)| {
+            k.strip_prefix("typedEncode").is_some_and(own) && v.iter().any(|l| l.contains("out.depth"))
+        });
+        assert_eq!(whole.count(), 4, "counted {counted}: Doc, List<Part>, Part and List<int>:\n{codecs}");
     }
-    // No route here, so no thin form; Item's two entries, `json.encode`'s
-    // and its codec's, both write with its sure encoder.
-    assert_eq!(thin_forms, 0, "{codecs}");
-    assert_eq!(codecs.matches("mut out = typedSureOut()").count(), 2, "{codecs}");
-    // Doc can fail: it and each type it holds keep a body against a TypedOut.
-    let whole = bodies.iter().filter(|(k, v)| {
-        k.starts_with("typedEncode")
-            && k[11..].chars().all(|c| c.is_ascii_digit())
-            && v.iter().any(|l| l.contains("out.depth"))
-    });
-    assert_eq!(whole.count(), 4, "Doc, List<Part>, Part and List<int>:\n{codecs}");
 }
 
 /// Codec size: a route's request body of a type that can't fail
-/// goes through `typedEncode{n}`, the thin form of `typedEncodeSure{n}`,
+/// goes through the thin form of `typedEncodeSure{n}`,
 /// in both body forms (the whole struct, and the one whose path holds a
-/// member), and writes `json.encode<T>`'s text; a union that can fail
-/// keeps a `TypedOut` encoder for a type only its other member holds
-/// (tests/json_typed/route_body.lsc).
+/// member), and writes `json.encode<T>`'s text, less the members its
+/// path holds; a union that can fail keeps a `TypedOut` encoder for a
+/// type only its other member holds (tests/json_typed/route_body.lsc).
+/// By type the thin form is `typedEncodeThin{n}`, a name apart from the
+/// full body's `typedEncode{n}`; under `LSC_CODEC_NAMES=count` it is
+/// `typedEncode{n}`, as before.
 #[test]
 fn a_route_body_of_a_sure_type_is_the_thin_form() {
     let source = include_str!("json_typed/route_body.lsc");
     assert_eq!(run("route-body", source), include_str!("json_typed/route_body.out"));
     let dir = workspace("route_body_codecs", &[("main.lsc", source)]);
-    let out = lsc(&dir, &["expand", "main.lsc", "--target", "wire"]);
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    let codecs = text(&out.stdout);
-    let named = |ty: &str| -> String {
-        let line = codecs
-            .lines()
-            .find(|l| l.starts_with("// type TypedJson") && l.ends_with(&format!(" = {ty}")))
-            .unwrap_or_else(|| panic!("no alias for {ty}:\n{codecs}"));
-        line["// type TypedJson".len()..].split(' ').next().unwrap().to_string()
-    };
-    for ty in ["AckAsk", "PostAsk"] {
-        let n = named(ty);
-        let start = codecs
-            .find(&format!("fn typedEncode{n}(mut out: TypedOut,"))
-            .unwrap_or_else(|| panic!("{ty}: no typedEncode{n}:\n{codecs}"));
-        let block = codecs[start..].split("\n\n").next().unwrap();
+    for counted in [false, true] {
+        let codecs = expand_codecs(&dir, counted);
+        let named = |ty: &str| -> String {
+            let line = codecs
+                .lines()
+                .find(|l| l.starts_with("// type TypedJson") && l.ends_with(&format!(" = {ty}")))
+                .unwrap_or_else(|| panic!("counted {counted}: no alias for {ty}:\n{codecs}"));
+            let n = line["// type TypedJson".len()..].split(' ').next().unwrap().to_string();
+            let own = if counted { by_count_id(&n) } else { by_type_id(&n) };
+            assert!(own, "counted {counted}: {ty} is `TypedJson{n}`");
+            n
+        };
+        // The function `head` opens, to its blank line.
+        fn block_of<'a>(codecs: &'a str, head: &str) -> Option<&'a str> {
+            let start = codecs.find(head)?;
+            Some(codecs[start..].split("\n\n").next().unwrap())
+        }
+        for ty in ["AckAsk", "PostAsk"] {
+            let n = named(ty);
+            let call = format!("typedEncodeSure{n}(mut sure, value)");
+            let thin = if counted { format!("typedEncode{n}") } else { format!("typedEncodeThin{n}") };
+            let block = block_of(&codecs, &format!("fn {thin}(mut out: TypedOut,"))
+                .unwrap_or_else(|| panic!("counted {counted}: {ty}: no {thin}:\n{codecs}"));
+            assert!(block.contains(&call), "counted {counted}: {ty}: {thin} is not the thin form:\n{block}");
+            if !counted {
+                // The full body's name is never the thin form's.
+                if let Some(full) = block_of(&codecs, &format!("fn typedEncode{n}(")) {
+                    assert!(!full.contains(&call), "{ty}: typedEncode{n} is the thin form:\n{full}");
+                }
+            }
+        }
         assert!(
-            block.contains(&format!("typedEncodeSure{n}(mut sure, value)")),
-            "{ty}: not the thin form:\n{block}"
+            counted != codecs.contains("typedEncodeThin"),
+            "counted {counted}: `typedEncodeThin` named the wrong way:\n{codecs}"
+        );
+        let tags = named("List<str>");
+        assert!(
+            codecs.contains(&format!("fn typedEncode{tags}(mut out: TypedOut,")),
+            "counted {counted}: List<str>, held by the union's sure member, has no TypedOut encoder:\n{codecs}"
         );
     }
-    let tags = named("List<str>");
-    assert!(
-        codecs.contains(&format!("fn typedEncode{tags}(mut out: TypedOut,")),
-        "List<str>, held by the union's sure member, has no TypedOut encoder:\n{codecs}"
-    );
 }
 
 /// Codec size: the routes of one struct whose decoders are the same
@@ -3305,9 +4164,14 @@ fn fix_write_baseline_takes_its_root_from_the_given_baselines_file() {
     let refused_check = fix(&["hand-json", "--check", "--baselines", "ci/lsc-baselines.txt", "other"]);
     assert!(!refused_check.status.success());
     assert_eq!(std::fs::read_to_string(&given).unwrap(), "hand-json main.lsc 1\n");
-    // A path under the folder is taken, not refused; the file stays as it was (a write only lowers, and the count is already below the sites).
+    // A path under the folder is taken, not refused; the file stays as it was (a write only lowers, and the count is already below the sites), and the write names main.lsc over its line and fails, as the check does.
     let kept = fix(&["hand-json", "--baselines", "ci/lsc-baselines.txt", "ci"]);
-    assert!(kept.status.success(), "{}", text(&kept.stderr));
+    assert!(
+        !kept.status.success()
+            && text(&kept.stderr).contains("hand-json main.lsc: has 2 sites; lsc-baselines.txt allows 1"),
+        "{}",
+        text(&kept.stderr)
+    );
     assert_eq!(std::fs::read_to_string(&given).unwrap(), "hand-json main.lsc 1\n");
     let _ = std::fs::remove_dir_all(&bare);
 }
@@ -3600,4 +4464,203 @@ fn a_page_build_runs_the_hand_json_gate() {
         assert!(!after.status.success(), "{target} on after a kept build: {}", text(&after.stderr));
         assert!(text(&after.stderr).contains("error: hand-json"), "{target}: {}", text(&after.stderr));
     }
+}
+
+/// Coverage interns both roots even though its witness emits no codec body.
+/// Expand must preserve those shape IDs before grouping a later decoder.
+#[test]
+fn json_assert_fields_covered_keeps_expand_models_aligned() {
+    let source = "import lsc/json\n\nstruct Source:\n  a: str\n\nstruct Projection:\n  a: str\n  local: bool\n\nstruct Decoded:\n  c: int\n\nfn main():\n  json.assertFieldsCovered<Source, Projection>()\n  json.decode<Decoded>(\"{\\\"c\\\":3}\")\n";
+    let dir = workspace("fields-covered-expand", &[("main.lsc", source)]);
+    for names in ["type", "count"] {
+        for per_module in ["on", "off"] {
+            let out = Command::new(lsc_test_compiler::path())
+                .current_dir(&dir)
+                .args(["expand", "main.lsc", "--type", "Decoded"])
+                .env("LSC_CODEC_NAMES", names)
+                .env("LSC_CODEC_PER_MODULE", per_module)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", text(&out.stderr));
+            let shown = text(&out.stdout);
+            let suffix = shown
+                .lines()
+                .find_map(|line| {
+                    let (name, model) = line.strip_prefix("// type TypedJson")?.split_once(" = ")?;
+                    (model == "Decoded").then_some(name)
+                })
+                .expect("expand names Decoded");
+            let grouped = shown.split("// shared:").next().unwrap();
+            assert!(
+                grouped.contains(&format!("fn typedDecode{suffix}(")),
+                "names={names} per_module={per_module}: decoder lost its model grouping:\n{shown}"
+            );
+        }
+    }
+}
+
+/// Explicitly related independent declarations must not silently drop a newly
+/// added optional protocol member. Repeated failures retain the same diagnostic.
+#[test]
+fn json_assert_fields_covered_detects_protocol_drift() {
+    let source = "import lsc/json\n\nstruct SendAttribution:\n  source: str\n  call: str | null = null\n\nstruct RequestAttribution:\n  source: str\n\nfn witness():\n  json.assertFieldsCovered<SendAttribution, RequestAttribution>()\n\nfn main(): pass\n";
+    let dir = workspace("fields-covered-drift", &[("main.lsc", source)]);
+    for _ in 0..2 {
+        let out = lsc(&dir, &["check", "main.lsc"]);
+        assert!(!out.status.success(), "omitted call passed");
+        let error = text(&out.stderr);
+        assert!(
+            error.contains("assertFieldsCovered") && error.contains("call") && error.contains("missing"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn json_assert_fields_covered_accepts_wire_names_and_projection_extras() {
+    let source = "import lsc/json\n\nstruct SendAttribution<T>:\n  source: T\n  call: str | null = null\n\ntype Protocol = SendAttribution<str>\n\nstruct RequestAttribution:\n  source: int\n  @wire(\"call\")\n  operation: str | null = null\n  collector: str = \"eval\"\n\nfn witness():\n  json.assertFieldsCovered<Protocol, RequestAttribution>()\n\nfn main[log]():\n  witness()\n  log(\"covered\")\n";
+    assert_eq!(run("fields-covered", source), "covered\n");
+    assert_eq!(run_with("fields-covered-global", source, &[("LSC_CODEC_PER_MODULE", "off")]), "covered\n");
+    let dir = workspace("fields-covered-node", &[("main.lsc", source)]);
+    let out = lsc(&dir, &["run", "--target", "node", "main.lsc"]);
+    assert!(out.status.success(), "{}{}", text(&out.stderr), text(&out.stdout));
+    assert_eq!(text(&out.stdout), "covered\n");
+}
+
+#[test]
+fn json_assert_fields_covered_checks_imports_after_cached_source_edits() {
+    let main = "import lsc/json\nimport protocol\n\n@wire(case: camel)\nstruct Projection:\n  request_id: str\n\nfn witness():\n  json.assertFieldsCovered<protocol.Source, Projection>()\n\nfn main(): pass\n";
+    let dir = workspace(
+        "fields-covered-cache",
+        &[
+            ("main.lsc", main),
+            ("protocol/source.lsc", "pub struct Source:\n  @wire(\"requestId\")\n  request: str\n"),
+        ],
+    );
+    for _ in 0..2 {
+        let out = lsc(&dir, &["check", "main.lsc"]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+    }
+    std::fs::write(
+        dir.join("protocol/source.lsc"),
+        "pub struct Source:\n  @wire(\"requestId\")\n  request: str\n  evidence: str | null = null\n",
+    )
+    .unwrap();
+    let out = lsc(&dir, &["check", "main.lsc"]);
+    assert!(!out.status.success(), "cached source addition passed");
+    assert!(text(&out.stderr).contains("missing source JSON fields: evidence"), "{}", text(&out.stderr));
+}
+
+#[test]
+fn json_assert_fields_covered_checks_cached_projection_edits_and_distinct_pairs() {
+    let main = "import lsc/json\nimport protocol\n\nstruct Source:\n  x: int\n  hidden: Secret<str>\n\nstruct Other:\n  y: int\n\nfn witness():\n  json.assertFieldsCovered<Source, protocol.Projection>()\n  json.assertFieldsCovered<Source, protocol.Projection>()\n  json.assertFieldsCovered<Other, protocol.OtherProjection>()\n\nfn main[log]():\n  witness()\n  log(\"covered\")\n";
+    let projection =
+        "pub struct Projection:\n  x: int\n  hidden: Secret<str>\n\npub struct OtherProjection:\n  y: int\n";
+    let dir = workspace(
+        "fields-covered-projection-cache",
+        &[("main.lsc", main), ("protocol/source.lsc", projection)],
+    );
+    for _ in 0..2 {
+        let out = lsc(&dir, &["run", "main.lsc"]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert_eq!(text(&out.stdout), "covered\n");
+    }
+    std::fs::write(
+        dir.join("protocol/source.lsc"),
+        projection.replace("hidden: Secret<str>", "renamed: Secret<str>"),
+    )
+    .unwrap();
+    let out = lsc(&dir, &["check", "main.lsc"]);
+    assert!(!out.status.success(), "cached secret-field rename passed");
+    assert!(text(&out.stderr).contains("missing source JSON fields: hidden"), "{}", text(&out.stderr));
+    std::fs::write(dir.join("protocol/source.lsc"), projection.replace("y: int", "z: int")).unwrap();
+    let out = lsc(&dir, &["check", "main.lsc"]);
+    assert!(!out.status.success(), "distinct second pair was skipped");
+    assert!(text(&out.stderr).contains("missing source JSON fields: y"), "{}", text(&out.stderr));
+}
+
+#[test]
+fn json_assert_fields_covered_rejects_unproved_relationships() {
+    for (name, source, expected) in [
+        (
+            "renamed",
+            "struct Source:\n  evidence: str | null = null\n\nstruct Projection:\n  other: str | null = null\n",
+            "missing source JSON fields: evidence",
+        ),
+        (
+            "array",
+            "@wire(shape: array)\nstruct Source:\n  x: int\n\nstruct Projection:\n  x: int\n",
+            "two JSON object structs",
+        ),
+        (
+            "extra-source",
+            "struct Source:\n  x: int\n  @extra\n  rest: Map<str, json.Raw>\n\nstruct Projection:\n  x: int\n",
+            "@extra",
+        ),
+        (
+            "extra-projection",
+            "struct Source:\n  x: int\n\nstruct Projection:\n  x: int\n  @extra\n  rest: Map<str, json.Raw>\n",
+            "@extra",
+        ),
+        ("scalar", "type Source = int\n\nstruct Projection:\n  x: int\n", "two JSON object structs"),
+        (
+            "union",
+            "struct A:\n  x: int\n\nstruct B:\n  y: int\n\ntype Source = A | B\n\nstruct Projection:\n  x: int\n",
+            "two JSON object structs",
+        ),
+        (
+            "array-projection",
+            "struct Source:\n  x: int\n\n@wire(shape: array)\nstruct Projection:\n  x: int\n",
+            "two JSON object structs",
+        ),
+    ] {
+        let program = format!(
+            "import lsc/json\n\n{source}\nfn witness():\n  json.assertFieldsCovered<Source, Projection>()\n\nfn main(): pass\n"
+        );
+        let dir = workspace(name, &[("main.lsc", &program)]);
+        let out = lsc(&dir, &["check", "main.lsc"]);
+        assert!(!out.status.success(), "{name} passed");
+        let error = text(&out.stderr);
+        assert!(error.contains("assertFieldsCovered") && error.contains(expected), "{name}: {error}");
+    }
+}
+
+#[test]
+fn json_assert_fields_covered_requires_concrete_types_and_no_values() {
+    for (name, witness, expected) in [
+        (
+            "one-type",
+            "fn witness():\n  json.assertFieldsCovered<Source>()\n",
+            "takes two types and no arguments",
+        ),
+        (
+            "value",
+            "fn witness():\n  json.assertFieldsCovered<Source, Source>(1)\n",
+            "takes two types and no arguments",
+        ),
+        ("generic", "fn witness<T>():\n  json.assertFieldsCovered<Source, T>()\n", "needs concrete types"),
+    ] {
+        let program = format!("import lsc/json\n\nstruct Source:\n  x: int\n\n{witness}\nfn main(): pass\n");
+        let dir = workspace(name, &[("main.lsc", &program)]);
+        let out = lsc(&dir, &["check", "main.lsc"]);
+        assert!(!out.status.success(), "{name} passed");
+        assert!(text(&out.stderr).contains(expected), "{name}: {}", text(&out.stderr));
+    }
+}
+
+/// Nested schemas are deliberately not compared. A separate direct assertion
+/// on that pair still catches the omitted member, including on recursive types.
+#[test]
+fn json_assert_fields_covered_is_direct_not_recursive_schema_equality() {
+    let declarations = "import lsc/json\n\nstruct SourceNode:\n  next: List<SourceNode> = []\n  evidence: str | null = null\n\nstruct ProjectionNode:\n  next: List<ProjectionNode> = []\n\nstruct Source:\n  node: SourceNode\n\nstruct Projection:\n  node: ProjectionNode\n\n";
+    let main = format!(
+        "{declarations}fn main[log]():\n  json.assertFieldsCovered<Source, Projection>()\n  log(\"covered\")\n"
+    );
+    assert_eq!(run("fields-covered-direct", &main), "covered\n");
+    let checked =
+        format!("{declarations}fn main():\n  json.assertFieldsCovered<SourceNode, ProjectionNode>()\n");
+    let dir = workspace("fields-covered-nested", &[("main.lsc", &checked)]);
+    let out = lsc(&dir, &["check", "main.lsc"]);
+    assert!(!out.status.success(), "nested omission passed");
+    assert!(text(&out.stderr).contains("missing source JSON fields: evidence"), "{}", text(&out.stderr));
 }

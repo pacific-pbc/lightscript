@@ -1,10 +1,11 @@
-// The words lsc gives an atomic op on arm64 (target_arm64.lsc, `lseAtomics`), at every width, with the
-// register allocator and without: on macOS LSE's one instruction (`casal`, `ldaddal`, `swpal`) and no exclusive
-// pair; on Linux without the LSE flag linked, the exclusive pair `ldaxr`/`stlxr` and no LSE form; and on Linux
-// with it, a load of the flag, a `cbz` to the pair and LSE's words with a `b` past the pair, each branch's
-// target read from a linked copy. Each word is matched exactly, registers and size included, so a wrong
-// condition, size or source register fails here. Before it, only the registers these forms write and the 8-byte
-// exchange (secret_ordering.test.lsc) were checked.
+// The words lsc gives an atomic op on arm64 (target_arm64.lsc, `lseAtomics`), at every width, with
+// the register allocator and without: on macOS LSE's one instruction (`casal`, `ldaddal`, `swpal`)
+// and no exclusive pair; on Linux without the LSE flag linked, the exclusive pair `ldaxr`/`stlxr`
+// and no LSE form; and on Linux with it, a load of the flag, a `cbz` to the pair and LSE's words
+// with a `b` past the pair, each branch's target read from a linked copy. Each word is matched
+// exactly, registers and size included, so a wrong condition, size or source register fails here.
+// Before it, only the registers these forms write and the 8-byte exchange
+// (secret_ordering.test.lsc) were checked.
 //
 // `lsc test compiler/lsc` runs it (tests/compiler_lsc_unit.rs).
 
@@ -253,3 +254,103 @@ describe "arm64 atomics by target":
             if past and lands > pair: "yes" else: "no"
             "yes"
           )!
+
+// One step of the spawn drain's bucket protocol (runtime/heap.lsc,
+// `spawnCount`, `spawnUncount` and `spawnDrain`): an 8-byte
+// read-modify-write at the address in value 0, `+` or `-` for a start's
+// `.add`/`.sub(int, 1, acquireRelease)` and `swap` for the drain's
+// `exchange(int, _, acquireRelease)`, then an 8-byte acquire load from
+// it, as lower_runtime.lsc's `lowerAddrMethod` lowers them (any order but
+// relaxed gives the op's own acquire-release; `load(int, acquire)` gives
+// `LoadAcquire`).
+fn bucketOps(kind: str, kept: int) -> List<codegen.Op>:
+  [
+    codegen.Enter(index: 0, params: 0, values: 4, kept: kept, noinline: false)
+    codegen.Copy(dst: 0, src: codegen.Lit(value: 0x09000000))
+    codegen.Copy(dst: 1, src: codegen.Lit(value: 1))
+    updateOp(kind, 8)
+    codegen.LoadAcquire(dst: 2, addr: 0, width: 8)
+    codegen.Return(value: 3)
+  ]
+
+// Words that would let the protocol's read pass its own write: `ldapr`
+// (RCpc, any size), a plain `ldxr` or `stxr` (no acquire, no release), or
+// an `ldadd` or `swp` that is not the AL form.
+fn bucketWeakCount(words: List<int>) -> int:
+  ldapr = atomicsCount(words, 0x3ffffc00, 0x38bfc000)
+  ldxr = atomicsCount(words, 0x3ffffc00, 0x085f7c00)
+  stxr = atomicsCount(words, 0x3fe0fc00, 0x08007c00)
+  ldadd = atomicsCount(
+    words
+    0x3f20fc00
+    0x38200000
+  ).sub(atomicsCount(words, 0x3fe0fc00, 0x38e00000), saturate)
+  swp = atomicsCount(
+    words
+    0x3f20fc00
+    0x38208000
+  ).sub(atomicsCount(words, 0x3fe0fc00, 0x38e08000), saturate)
+  ldapr.add(ldxr, saturate).add(stxr, saturate).add(ldadd, saturate).add(swp, saturate)
+
+// The spawn drain's protocol needs each side's acquire load to wait for its
+// own read-modify-write (a start counts, then reads the area; the drain
+// moves the area, then reads the count): RCsc, so the RMW is `ldaddal` or
+// `swpal`, or the `ldaxr`/`stlxr` pair, and the load is `ldar`, after it,
+// never RCpc's `ldapr`, which an earlier `stlxr` need not wait for.
+describe "the spawn drain's bucket protocol on arm64":
+  it "lowers each bucket step's read-modify-write then acquire load to RCsc words, on every arm64 target":
+    ldar = 0xc8dffc00
+    ldaxr = 0xc85ffc00
+    stlxr = 0xc800fc00
+    for kind in ["+", "-", "swap"]:
+      for kept in [0, 3]:
+        for regalloc in [false, true]:
+          // macOS: LSE's AL words exactly, then the ldar, no pair.
+          mac = atomicsWords(bucketOps(kind, kept), true, regalloc)!
+          what = f'macOS ${kind}, kept ${kept}, regalloc ${regalloc}'
+          found = atomicsRun(mac, macRun(kind, 8))
+          atomicsSame(what + ": its AL words", if found >= 0: "yes" else: "no", "yes")!
+          load = atomicsFind(mac, 0xfffffc00, ldar)
+          after = load >= found.add(macRun(kind, 8).length(), saturate)
+          atomicsSame(
+            what + ": an ldar after them"
+            if found >= 0 and after: "yes" else: "no"
+            "yes"
+          )!
+          atomicsSame(what + ": exclusive-pair words", exclusiveCount(mac).text(), "0")!
+          atomicsSame(what + ": weaker words", bucketWeakCount(mac).text(), "0")!
+          // Linux, with the LSE flag and without: the pair, ldaxr then
+          // stlxr, then the ldar; with the flag, LSE's AL words too, before
+          // the pair, whose `b` lands past it, so the ldar follows both.
+          for flag in [false, true]:
+            words = atomicsFlagWords(bucketOps(kind, kept), false, regalloc, flag)!
+            on = f'Linux, flag ${flag}, ${kind}, kept ${kept}, regalloc ${regalloc}'
+            exclusive = atomicsFind(words, 0xfffffc00, ldaxr)
+            atomicsSame(on + ": an 8-byte ldaxr", if exclusive >= 0: "yes" else: "no", "yes")!
+            let store = -1
+            let i = exclusive
+            while store < 0 and i >= 0 and i < words.length():
+              if (words.get(i) ?: 0).bitAnd(0xffe0fc00) == stlxr: now store = i
+              now i = i.add(1, saturate)
+            atomicsSame(
+              on + ": an 8-byte stlxr after it"
+              if store > exclusive: "yes" else: "no"
+              "yes"
+            )!
+            let acquire = -1
+            let j = store.add(1, saturate)
+            while acquire < 0 and store >= 0 and j < words.length():
+              if (words.get(j) ?: 0).bitAnd(0xfffffc00) == ldar: now acquire = j
+              now j = j.add(1, saturate)
+            atomicsSame(
+              on + ": an ldar after the stlxr"
+              if acquire > store: "yes" else: "no"
+              "yes"
+            )!
+            lse = atomicsRun(words, macRun(kind, 8))
+            atomicsSame(
+              on + ": LSE's AL words, before the pair"
+              if lse >= 0 and lse < exclusive: "yes" else: (if lse >= 0: "after" else: "no")
+              if flag: "yes" else: "no"
+            )!
+            atomicsSame(on + ": weaker words", bucketWeakCount(words).text(), "0")!

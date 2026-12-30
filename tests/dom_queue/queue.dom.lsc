@@ -10,7 +10,15 @@
 // who `/api/me` says is signed in; a queue saved under another is dropped,
 // and the page says how many sends it held. While `/api/me` does not
 // answer, or the first load fails, the page loads, saves and sends
-// nothing, and says why.
+// nothing, and says why. Each save goes on with the queue `saveQueue`
+// gives back, which holds any other tab's sends. Race plays two tabs:
+// two copies of the queue, read at once, each queue a send of
+// their own ("r1", "r2") and save at the same time; then the page reads
+// the queue back. Saves plays `saveQueue`'s other rounds: a page that
+// ignores the queue a save gives back, a queue that did not come from
+// storage, and a store where another page saves before each write
+// (`Busy`). Forget removes a key, for a remove the storage deadline cuts
+// short.
 import lsc/ui
 import lsc/page
 import lsc/outbox
@@ -22,7 +30,13 @@ struct Changed:
 
 struct Tick {}
 
-type Msg = Send | Changed | Tick
+struct Race {}
+
+struct Saves {}
+
+struct Forget {}
+
+type Msg = Send | Changed | Tick | Race | Saves | Forget
 
 // `ready`: who is signed in is known and the queue loaded, so the page
 // may save and send.
@@ -36,9 +50,15 @@ fn keysOf(es: List<outbox.Entry<outbox.Post>>) -> str:
 
 fn view(m: Model, q: outbox.Queue) -> ui.Node<Msg>:
   send: Msg = Send()
+  race: Msg = Race()
+  saves: Msg = Saves()
+  forget: Msg = Forget()
   online = if q.online: "online" else: "offline"
   kids: List<ui.Node<Msg>> = [
     ui.button("send", id: "send", on_click: send)
+    ui.button("race", id: "race", on_click: race)
+    ui.button("saves", id: "saves", on_click: saves)
+    ui.button("forget", id: "forget", on_click: forget)
     ui.p(f'waiting ${keysOf(q.waiting())}'.trim(), id: "waiting")
     ui.p(f'sent ${keysOf(q.sent())}'.trim(), id: "sent")
     ui.p(f'failed ${keysOf(q.failed())}'.trim(), id: "failed")
@@ -102,7 +122,148 @@ fn drain[net, clock, storage, log](q: outbox.Queue) -> outbox.Queue:
   saved <= page.saveQueue(store(), "sends", out)
   if saved is IoError: log.error(saved.message)
   if saved is outbox.QueueError: log.error(saved.message)
+  if saved is outbox.Queue: return saved
   out
+
+// The queue a load gave, or null (and the error logged) when there is
+// none to go on with.
+fn queueOf[log](
+  got: outbox.Queue | outbox.Dropped | outbox.QueueError | IoError
+) -> outbox.Queue | null:
+  if got is outbox.Queue: return got
+  if got is outbox.Dropped: return got.queue
+  if got is IoError: log.error(got.message)
+  if got is outbox.QueueError: log.error(got.message)
+  null
+
+// One of Race's two tabs: queues a send under `key` in its own copy of
+// the queue and saves it, while the other does the same.
+fn raceOne[storage, clock, log](q: outbox.Queue, key: str):
+  let mut mine = q
+  // allow: hand-json: a fixed test body, a message whose text is a key
+  post = outbox.Post(path: "/api/send", body: f'{"text":"${key}"}')
+  got = now mine.enqueue(key, "chat", post, clock.nowMs())
+  if got is outbox.QueueError:
+    log.error(got.message)
+    return
+  saved <= page.saveQueue(store(), "sends", mine)
+  if saved is IoError: log.error(saved.message)
+  if saved is outbox.QueueError: log.error(saved.message)
+
+// A store where another page always saves first: before each `setIf` it
+// writes a text of its own under the key, as a page that saves between
+// this one's read and its write would, so the compare-and-set never
+// writes; "busy-n" holds one "x" for each `setIf`.
+struct Busy impl page.QueueStore:
+  fn get[storage](self, key: str) -> str | null | IoError:
+    got <= storage.get(key)
+    got
+
+  fn set[storage](self, key: str, value: str) -> null | IoError:
+    r <= storage.set(key, value)
+    r
+
+  fn remove[storage](self, key: str) -> null | IoError:
+    r <= storage.remove(key)
+    r
+
+  fn setIf[storage](self, key: str, expected: str | null, value: str) -> bool | IoError:
+    got <= storage.get("busy-n")
+    if got is IoError: return got
+    tally = (got ?: "") + "x"
+    counted <= storage.set("busy-n", tally)
+    if counted is IoError: return counted
+    other <= storage.set(key, f'another page, save ${tally.length()}')
+    if other is IoError: return other
+    false
+
+// A store where a page of the same owner saves between this page's read
+// and its write: before each `setIf` it moves the text under "swap-next",
+// if any, to the key, so `loadQueue`'s drop of another owner's value
+// finds this owner's queue there instead.
+struct Swap impl page.QueueStore:
+  fn get[storage](self, key: str) -> str | null | IoError:
+    got <= storage.get(key)
+    got
+
+  fn set[storage](self, key: str, value: str) -> null | IoError:
+    r <= storage.set(key, value)
+    r
+
+  fn remove[storage](self, key: str) -> null | IoError:
+    r <= storage.remove(key)
+    r
+
+  fn setIf[storage](self, key: str, expected: str | null, value: str) -> bool | IoError:
+    next <= storage.get("swap-next")
+    if next is IoError: return next
+    if (text := next):
+      moved <= storage.set(key, text)
+      if moved is IoError: return moved
+      gone <= storage.remove("swap-next")
+      if gone is IoError: return gone
+    r <= storage.setIf(key, expected, value)
+    r
+
+// The text of `owner`'s queue holding one send under `key`.
+fn textOf[clock](owner: str, key: str, policy: outbox.Policy) -> str:
+  let mut one = outbox.Queue(owner: owner, box: outbox.Outbox(), online: false, policy: policy)
+  _ = now one.enqueue(key, "chat", postOf(key), clock.nowMs())
+  text = now one.keep()
+  if text is str: text else: ""
+
+// A test send's body: a message whose text is its key.
+fn postOf(key: str) -> outbox.Post:
+  // allow: hand-json: a fixed test body, a message whose text is a key
+  outbox.Post(path: "/api/send", body: f'{"text":"${key}"}')
+
+// What a save gave, as the page's note says it: the waiting keys of the
+// queue, or the error.
+fn whatOf(saved: outbox.Queue | outbox.QueueError | IoError) -> str:
+  if saved is outbox.Queue: return keysOf(saved.waiting())
+  if saved is outbox.QueueError: return f'queue error: ${saved.message}'
+  if saved is IoError: return f'io error: ${saved.message}'
+  ""
+
+// What Saves did, and the queue the page goes on with.
+struct Played:
+  note: str
+  queue: outbox.Queue
+
+// Saves: `saveQueue`'s rounds after the first, each on its own path.
+fn playSaves[storage, clock](q: outbox.Queue) -> Played:
+  // A page that ignores what a save gives back (an app that saves after each change and keeps its
+  // own copy): its second save finds its own first save in storage, not the value `a` was read
+  // from, so it reads it, merges and writes.
+  let mut a = q
+  _ = now a.enqueue("i1", "chat", postOf("i1"), clock.nowMs())
+  first <= page.saveQueue(store(), "sends", a)
+  _ = now a.enqueue("i2", "chat", postOf("i2"), clock.nowMs())
+  second <= page.saveQueue(store(), "sends", a)
+  // A queue that did not come from storage (`stored` null) reads it
+  // before it writes, and keeps what it holds.
+  let mut b = outbox.Queue(owner: q.owner, box: outbox.Outbox(), online: q.online, policy: q.policy)
+  _ = now b.enqueue("n1", "chat", postOf("n1"), clock.nowMs())
+  third <= page.saveQueue(store(), "sends", b)
+  // Another page saves before each write: `save_tries` rounds, then a
+  // `QueueError`.
+  busy <= page.saveQueue(Busy() as page.QueueStore, "busy", a)
+  tally <= storage.get("busy-n")
+  tries = if tally is str: tally.length() else: -1
+  // Bob's queue is saved; this owner's other page saves between the
+  // load's read and its write over bob's: the load keeps that save.
+  bobs <= storage.set("swap", textOf("bob", "b1", q.policy))
+  mine <= storage.set("swap-next", textOf(q.owner, "s1", q.policy))
+  swapped <= page.loadQueue(Swap() as page.QueueStore, "swap", q.owner, false, q.policy)
+  swap = if bobs is IoError or mine is IoError:
+    "not set up"
+  elif swapped is outbox.Dropped:
+    f'${swapped.count} ${keysOf(swapped.queue.waiting())}'
+  else:
+    "not dropped"
+  note = f'saves: first ${whatOf(first)}; ignored ${whatOf(second)}; unread ${whatOf(third)}; busy ${whatOf(busy)}; tries ${tries}; swap ${swap}'
+  back = if third is outbox.Queue: third else: q
+  Played(note: note, queue: back)
 
 fn main[dom, net, task, log, storage, clock]():
   s: page.Screen<Msg> = page.screen(64)
@@ -162,7 +323,10 @@ fn main[dom, net, task, log, storage, clock]():
           got = now q.enqueue(f'k${n}', "chat", post, clock.nowMs())
           if got is outbox.QueueError: now m = Model(...m, note: got.message)
           saved <= page.saveQueue(store(), "sends", q)
-          if saved is IoError: log.error(saved.message)
+          if saved is IoError:
+            log.error(saved.message)
+            now m = Model(...m, note: f'not saved: ${saved.message}')
+          if saved is outbox.Queue: now q = saved
           // Shown as waiting before any send: the next render comes first.
           now shown = page.render(s, shown, view(m, q))
           now q <= drain(q)
@@ -172,8 +336,41 @@ fn main[dom, net, task, log, storage, clock]():
           _ = now q.keep()
           saved <= page.saveQueue(store(), "sends", q)
           if saved is IoError: log.error(saved.message)
+          if saved is outbox.Queue: now q = saved
           now q <= drain(q)
         | is Tick:
           if not m.ready: continue
           due = q.nextAt() ?: continue
           if due <= clock.nowMs(): now q <= drain(q)
+        | is Race:
+          if not m.ready: continue
+          // Both copies read the same value, so whichever saves second
+          // finds another tab's save there and merges.
+          a <= page.loadQueue(store(), "sends", q.owner, q.online, outbox.pagePolicy())
+          b <= page.loadQueue(store(), "sends", q.owner, q.online, outbox.pagePolicy())
+          first = queueOf(a) ?: continue
+          second = queueOf(b) ?: continue
+          tasks.all:
+            task raceOne(first, "r1")
+            task raceOne(second, "r2")
+          fresh <= page.loadQueue(
+            store()
+            "sends"
+            q.owner
+            q.online
+            outbox.pagePolicy()
+            known: q
+          )
+          back = queueOf(fresh) ?: continue
+          now q = back
+        | is Saves:
+          if not m.ready: continue
+          played <= playSaves(q)
+          now m = Model(...m, note: played.note)
+          now q = played.queue
+        | is Forget:
+          gone <= storage.remove("gone")
+          if gone is IoError:
+            now m = Model(...m, note: f'not removed: ${gone.message}')
+          else:
+            now m = Model(...m, note: "removed")

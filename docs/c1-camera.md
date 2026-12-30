@@ -30,14 +30,14 @@ from.
       maxFps: int in 1..240, maxOpen: int in 1..64)`: the largest format
       and the number of cameras open at once that a narrowed `camera`
       allows (item 2.3).
-   3. `CameraInfo(id: String, name: String, formats: List<CameraFormat>)`:
+   3. `CameraInfo(id: str, name: str, formats: List<CameraFormat>)`:
       one camera, from `camera.list()`.
    4. `CameraFrame(bytes: Bytes, width: int in 1..8192, height: int in 1..8192,
       timeNs: int, dropped: int in 0..9223372036854775807)`: one frame.
       1. The ruling writes `dropped: int in 0..`. The language has no open
          range, so the checker writes the upper bound as the largest `int`.
          A program reads `frame.dropped` as a non-negative `int`.
-   5. `CameraError(message: String)`: the error of every camera call.
+   5. `CameraError(message: str)`: the error of every camera call.
 2. `Camera` is a handle, like `Stream` (M8, [docs/m8-processes-sockets.md](m8-processes-sockets.md)).
    1. It is not a struct and has no fields. The checker models it as its
       own type, `Type::Camera`.
@@ -72,9 +72,9 @@ from.
    `camera` ``.
    1. Each narrowing is a capability-list value expression:
       `f[camera.only(["front"]), log]()`.
-   2. `camera.only(ids)`, with `ids: List<String>`: the camera ids that the
+   2. `camera.only(ids)`, with `ids: List<str>`: the camera ids that the
       callee may list and open. Anything else is an error: `` `camera.only`
-      takes a `List<String>` of camera ids, not `String` ``. So a glob
+      takes a `List<str>` of camera ids, not `str` ``. So a glob
       string such as `"*"` is an error.
    3. `camera.budget(CameraBudget(...))`. A field that the checker cannot
       prove in its range is the ordinary error: ``cannot prove that the
@@ -90,7 +90,7 @@ the handle, waits for nothing and gives nothing.
 
 1. `infos <= camera.list()` gives `List<CameraInfo> | CameraError`.
 2. `cam <= camera.open(id, CameraFormat(...))` gives `Camera |
-   CameraError`. `id` is a `String`. A format field outside its range is
+   CameraError`. `id` is a `str`. A format field outside its range is
    the ordinary range error.
 3. `frame <= cam.next()` gives `CameraFrame | CameraError`.
 4. `now cam.close()` closes the handle. It needs no `camera`, as `now

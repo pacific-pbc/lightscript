@@ -9,10 +9,14 @@
 //! done, and the test detaches (PTRACE_DETACH), which lets it run on with
 //! no signal. Where the host refuses ptrace (Yama's ptrace_scope 3, or a
 //! seccomp filter), `held` gives `None` and the test says it skipped,
-//! unless `CI` is set (as our CI sets it for every test part and the
-//! Bazel lane): then `held` panics instead, so a runner that refuses
-//! ptrace can't pass these tests silently (nextest hides a passing test's output).
+//! unless `CI` or `LSC_CI_HOME` is set and non-empty (as our CI sets them for
+//! every test part and the Bazel lane): then `held` panics instead, so a
+//! runner that refuses ptrace can't pass these tests silently (nextest hides
+//! a passing test's output).
 #![allow(dead_code)]
+
+// support/ci.rs, loaded once at each test binary's crate root.
+use crate::ci;
 
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Output, Stdio};
@@ -26,22 +30,25 @@ const PTRACE_TRACEME: i32 = 0;
 const PTRACE_DETACH: i32 = 17;
 const SIGTRAP: i32 = 5;
 
-/// Whether a refusal of ptrace must fail the test (`CI` is set).
+/// Whether a refusal of ptrace must fail the test (`CI` or `LSC_CI_HOME` is
+/// set and non-empty).
 fn required() -> bool {
-    std::env::var_os("CI").is_some()
+    ci::on_ci()
 }
 
 /// Says the test skipped, or, where ptrace is required, panics.
 fn refused(why: &str, required: bool) {
-    assert!(!required, "{why}, and `CI` is set");
+    assert!(!required, "{why}, and `CI` or `LSC_CI_HOME` is set");
     eprintln!("skip: {why}");
 }
 
 /// `command`, started with its output piped and held at the end of its
 /// exec; `between` runs while it is held, with its pid; then it runs to
-/// its end: its output. `None` where ptrace is refused. A start that meets
-/// "Text file busy" (another test's fork still holds a copy open for
-/// writing) is tried again.
+/// its end: its output. `None` where ptrace is refused and neither `CI` nor
+/// `LSC_CI_HOME` is set and non-empty (with either set and non-empty, a
+/// refusal panics). A start that meets "Text file
+/// busy" (another test's fork still holds a copy open for writing) is
+/// tried again.
 pub fn held(command: &mut Command, between: impl FnOnce(u32)) -> Option<Output> {
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // Safety: the hook makes one system call, which is async-signal-safe.
@@ -95,7 +102,7 @@ pub fn named_deleted(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
-    #[should_panic(expected = "and `CI` is set")]
+    #[should_panic(expected = "and `CI` or `LSC_CI_HOME` is set")]
     fn a_refusal_fails_where_ptrace_is_required() {
         super::refused("this host refuses ptrace (test)", true);
     }

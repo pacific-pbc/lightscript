@@ -23,7 +23,7 @@
 //!    nothing.
 //! 7. Cleanup: the containment's directory is there while `p` is held and
 //!    gone once it is released.
-//! 9. The checker: `contain:` takes a `bool`; node refuses `contain:`,
+//! 9. The checker: `contain:` takes `proc.Contain`; node refuses `contain:`,
 //!    `killTree` and `waitTree` by name; `waitTree` needs `timeout_ms:`;
 //!    `killTree` needs `now`, and its error cannot be dropped.
 //! 10. macOS: `contain: true` gives `UnsupportedError` and starts nothing,
@@ -115,6 +115,8 @@ unsafe extern "C" {
 /// where there is none (`cgroup_or_skip`), unless `LSC_REQUIRE_CGROUP=1`.
 const NEEDS_CGROUP: &[&str] = &[
     "contain_kills_what_a_group_kill_misses",
+    "tracked_on_linux_uses_the_strict_cgroup_backend",
+    "tracked_output_on_linux_ends_what_the_child_left_running",
     "contain_kills_setsid_and_double_fork_escapes",
     "contain_survives_a_crash_of_the_middle",
     "wait_tree_settles_on_the_event",
@@ -162,7 +164,9 @@ fn fresh(name: &str) -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, Ordering::SeqCst);
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+    let dir = std::env::var_os("LSC_TEST_TARGET_TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")))
         .join("proc_contain")
         .join(format!("{name}-{}-{stamp}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -1199,22 +1203,26 @@ fn contain_refuses_an_unwritable_cgroup_and_starts_nothing() {
         );
         return;
     }
-    let dir = fresh("refuse");
-    let exe = built(&dir, "refuse", &refusal_program());
-    let group = own.join(format!("proc-contain-refuse-{}", dir.file_name().unwrap().to_str().unwrap()));
-    std::fs::create_dir(&group).unwrap();
-    std::fs::set_permissions(&group, std::fs::Permissions::from_mode(0o555)).unwrap();
-    let marker = dir.join("marker");
-    // The program runs in that folder as its run's cgroup (`prepared`),
-    // which goes at its end (`retire`).
-    let out = run_in(command(&exe, &[&marker]), Some(group.clone()));
-    refused_in(&group, &out, &marker);
-    let procs = own.join(format!("proc-contain-procs-{}", dir.file_name().unwrap().to_str().unwrap()));
-    std::fs::create_dir(&procs).unwrap();
-    let marker = dir.join("procs-marker");
-    let limits = Limits { lock_procs: true, ..Limits::default() };
-    let out = run_with(command(&exe, &[&marker]), Some(procs.clone()), limits);
-    refused_in(&procs, &out, &marker);
+    // Both modes keep the Linux delegation requirement, for start and output.
+    for mode in ["true", ".tracked"] {
+        let dir = fresh("refuse");
+        let source = refusal_program().replace("contain: true", &format!("contain: {mode}"));
+        let exe = built(&dir, "refuse", &source);
+        let group = own.join(format!("proc-contain-refuse-{}", dir.file_name().unwrap().to_str().unwrap()));
+        std::fs::create_dir(&group).unwrap();
+        std::fs::set_permissions(&group, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let marker = dir.join("marker");
+        // The program runs in that folder as its run's cgroup (`prepared`),
+        // which goes at its end (`retire`).
+        let out = run_in(command(&exe, &[&marker]), Some(group.clone()));
+        refused_in(&group, &out, &marker);
+        let procs = own.join(format!("proc-contain-procs-{}", dir.file_name().unwrap().to_str().unwrap()));
+        std::fs::create_dir(&procs).unwrap();
+        let marker = dir.join("procs-marker");
+        let limits = Limits { lock_procs: true, ..Limits::default() };
+        let out = run_with(command(&exe, &[&marker]), Some(procs.clone()), limits);
+        refused_in(&procs, &out, &marker);
+    }
 }
 
 /// Item 7's program: `<dir>`. It holds a contained child that has ended
@@ -1318,7 +1326,7 @@ fn the_checker_holds_contain_kill_tree_and_wait_tree() {
         "contain-variable",
         "fn f[proc](c: bool) -> null | IoError:\n  p <= proc.start(\"/bin/true\", args: [], contain: c)\n  _ <= p!.wait()\n  null\nfn main(): pass\n",
     );
-    refused("contain-int", &start(", contain: 1"), "`contain:` takes a bool");
+    refused("contain-int", &start(", contain: 1"), "`proc.Contain`");
     let tree = |body: &str| format!("fn f[proc](p: Process) -> null | IoError:\n{body}\nfn main(): pass\n");
     passed("kill-force", &tree("  now p.killTree(force: true)!\n  null"));
     passed("kill-term", &tree("  now p.killTree()!\n  null"));
@@ -1364,7 +1372,7 @@ fn the_checker_holds_contain_kill_tree_and_wait_tree() {
     assert!(!built && stderr.contains("waitTree"), "node built `waitTree`: {stderr}");
 }
 
-/// Item 9: `proc.output`'s `contain:` takes a bool, a misnamed label
+/// Item 9: `proc.output`'s `contain:` takes `proc.Contain`, a misnamed label
 /// says to write it, and node refuses it at the call (but the literal
 /// `false`) and builds a call without it, whose hidden module then has no
 /// tree method. And a follow-up: a written `confine: null` beside
@@ -1382,7 +1390,7 @@ fn the_checker_holds_output_contain() {
         "output-contain-variable",
         "fn f[proc](c: bool) -> null | IoError:\n  o <= proc.output(\"/bin/true\", args: [], timeout_ms: 1000, contain: c)\n  if o is IoError: return o\n  null\nfn main(): pass\n",
     );
-    refused("output-contain-int", &output(", contain: 1"), "`contain:` takes a bool");
+    refused("output-contain-int", &output(", contain: 1"), "`proc.Contain`");
     refused("output-contained", &output(", contained: true"), "write `contain: true`");
     let (built, stderr) = node_built("node-output-contain", &output(", contain: true"));
     assert!(!built, "node built `proc.output` with `contain:`");
@@ -1437,7 +1445,7 @@ fn main[proc, log]() -> null | IoError:
 fn a_child_started_without_contain_has_no_tree() {
     let exe = built(&fresh("uncontained"), "uncontained", UNCONTAINED);
     let out = run(Command::new(&exe));
-    let refusal = "unsupported: the child was started without `contain: true`, so it has no tree";
+    let refusal = "unsupported: the child was started without `contain: true` or `contain: .tracked`, so it has no tree";
     printed(&out, &format!("killTree: {refusal}\nwaitTree: {refusal}\n"));
 }
 
@@ -1457,6 +1465,7 @@ fn macos_refuses_contain_and_starts_nothing() {
         stdout.contains("\noutput unsupported: proc.start \"/bin/sh\": contain: macOS"),
         "proc.output refuses too: {stdout:?}"
     );
+    assert!(stdout.contains("contain: .tracked"), "strict refusal names the opt-in: {stdout:?}");
     assert!(stays_absent(&marker, Duration::from_millis(500)), "the refused start ran the shell");
     assert!(!marker.with_extension("output").exists(), "the refused proc.output ran the shell");
     let wrapper = built(&dir, "wrapper", WRAPPER);
@@ -1465,6 +1474,111 @@ fn macos_refuses_contain_and_starts_nothing() {
     let out = run(command(&outer, &[os("group"), wrapper.as_os_str(), control.as_os_str()]));
     printed(&out, "up: true\ngroup killed\nescaped: true\n");
     assert!(control.exists(), "the control: a group kill should miss the nested group");
+}
+
+/// The intermediary must really be a separately compiled main[proc], not
+/// a function in a test bundle whose generated entry already has env/args.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_proc_only_main_preserves_its_tracking_token_with_env_empty() {
+    let dir = fresh("macos-proc-only");
+    let helper = built(
+        &dir,
+        "proc-only",
+        r#"// Standalone Darwin fixture: this entry MUST have only [proc], not [env],
+// [args], [fs] or [log]. A generated startup that captures the containment
+// marker only while setting up one of those other capabilities loses it.
+// Compiled directly by tests/proc_contain.rs (macos_proc_only_main_preserves_its_tracking_token_with_env_empty) and started tracked.
+fn main[proc]() -> int in 0..255:
+  got <= proc.output("/usr/bin/env", args: [], env: [], timeout_ms: 5000)
+  if got is IoError: return 2
+  if got.status != 0: return 3
+  if not got.stdout.textLossy().contains("__LSC_CONTAIN="): return 4
+  0
+"#,
+    );
+    let source = format!(
+        r#"
+fn main[proc, log]() -> null | IoError:
+  got <= proc.output({helper:?}, args: [], env: [], timeout_ms: 10000, contain: .tracked)
+  log(got!.status)
+  null
+"#,
+        helper = helper.to_str().unwrap()
+    );
+    let exe = built(&dir, "driver", &source);
+    let out = run(Command::new(&exe));
+    printed(&out, "0\n");
+}
+
+/// Process-only startup keeps canonical marker bytes, not a heap-backed
+/// environment snapshot. Exercise malformed/duplicate inputs and more than
+/// eight tokens while the separately compiled checked program has no args/env.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_proc_only_startup_retains_no_heap_blocks_with_a_tracking_token() {
+    let dir = fresh("macos-proc-only-checked-heap");
+    let tokens: Vec<String> = (1..=10).map(|n| format!("{n:016x}")).collect();
+    let inherited = format!("bad,{},0123456789ABCDEF,{}", tokens.join(","), tokens[8]);
+    let expected = format!("__LSC_CONTAIN={}\n", tokens[2..].join(","));
+    let source = format!(
+        r#"
+fn main[proc]() -> int in 0..255:
+  got <= proc.output("/usr/bin/env", args: [], env: [], timeout_ms: 5000)
+  if got is IoError: return 2
+  if got.status != 0: return 3
+  if got.stdout.textLossy() != {expected:?}: return 4
+  0
+"#
+    );
+    let src = dir.join("main.lsc");
+    std::fs::write(&src, source).unwrap();
+    let exe = dir.join("main");
+    let built =
+        lsc(&["build", "--dev", "--checked-heap", src.to_str().unwrap(), "-o", exe.to_str().unwrap()]);
+    assert!(built.status.success(), "checked proc-only build: {}", text(&built.stderr));
+    let mut cmd = Command::new(&exe);
+    cmd.env_clear()
+        .env("LSC_CPU_WORKERS", "2")
+        .env("__LSC_CONTAIN", inherited)
+        .env("CONTAIN_UNRELATED_STARTUP_ENTRY", "must-not-be-snapshotted");
+    let out = run(cmd);
+    assert!(out.status.success(), "checked proc-only run: {:?}: {}", out.status, text(&out.stderr));
+    assert!(out.stdout.is_empty(), "unexpected stdout: {}", text(&out.stdout));
+    assert_eq!(text(&out.stderr), "heap: 0 blocks live\n", "startup retained heap blocks");
+}
+
+/// Exec needs stdio, but neither capability here should initialize argv/envp.
+/// No start/output operation, env or args capability can mask a missing exec
+/// startup export in this separately compiled intermediary.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_proc_exec_preserves_its_tracking_token_with_env_empty() {
+    let dir = fresh("macos-proc-exec-only");
+    let helper = built(
+        &dir,
+        "proc-exec-only",
+        r#"
+fn main[proc, stdio]() -> null | IoError:
+  failed <= proc.exec(
+    "/bin/sh"
+    args: ["-c", "case \${__LSC_CONTAIN-} in ''|*[!0-9a-f]*) exit 7;; esac; test \${#__LSC_CONTAIN} -eq 16"]
+    env: []
+  )
+  failed
+"#,
+    );
+    let source = format!(
+        r#"
+fn main[proc, log]() -> null | IoError:
+  got <= proc.output({helper:?}, args: [], env: [], timeout_ms: 10000, contain: .tracked)
+  log(got!.status)
+  null
+"#,
+        helper = helper.to_str().unwrap()
+    );
+    let exe = built(&dir, "driver", &source);
+    printed(&run(Command::new(&exe)), "0\n");
 }
 
 /// Item 11's first program: `<dir>`. Four contained loops each start 300
@@ -2669,4 +2783,547 @@ fn an_own_kill_tree_beside_the_process_s_says_no_tool_rewrites_it() {
     assert!(!passed, "{said}");
     assert!(said.contains("`Process`'s built-in method `tryWait`, not your function `tryWait`"), "{said}");
     assert!(said.contains("`lsc migrate` wrote it so"), "{said}");
+}
+
+/// `.tracked` is only weaker on macOS: Linux keeps strict cgroup v2,
+/// including for a union value forwarded through a wrapper. The kind is
+/// immutable and remains available after the direct child has exited.
+#[cfg(target_os = "linux")]
+#[test]
+fn tracked_on_linux_uses_the_strict_cgroup_backend() {
+    const TEST: &str = "tracked_on_linux_uses_the_strict_cgroup_backend";
+    let Some(_own) = cgroup_or_skip(TEST) else { return };
+    let source = r#"
+fn once[proc, log](mode: proc.Contain) waits -> null | IoError:
+  started <= proc.start("/usr/bin/true", args: [], contain: mode)
+  p = started!
+  log(p.containKind ?: "none")
+  _ <= p.wait(timeout_ms: 5000)
+  log(p.containKind ?: "none")
+  if p.containKind is str:
+    settled <= p.waitTree(timeout_ms: 5000)
+    settled!
+  null
+
+fn main[proc, log]() -> null | IoError:
+  await once(false)!
+  await once(true)!
+  await once(.tracked)!
+  null
+"#;
+    let exe = built(&fresh("tracked-backend"), "backend", source);
+    let out = run(Command::new(&exe));
+    printed(&out, "none\nnone\ncgroup\ncgroup\ncgroup\ncgroup\n");
+}
+
+/// The existing leaked-grandchild fixture, with `.tracked` in the same
+/// argument slot, exercises proc.output's forwarding and final settlement.
+#[cfg(target_os = "linux")]
+#[test]
+fn tracked_output_on_linux_ends_what_the_child_left_running() {
+    const TEST: &str = "tracked_output_on_linux_ends_what_the_child_left_running";
+    let Some(_own) = cgroup_or_skip(TEST) else { return };
+    let source = output_program().replace("contain: mode != \"group\"", "contain: .tracked");
+    let exe = built(&fresh("tracked-output-build"), "output", &source);
+    let dir = fresh("tracked-output-left");
+    let Some(session) = Session::start(TEST, command(&exe, &[os("left"), dir.as_os_str()])) else {
+        return;
+    };
+    let Finished { status, rest, stderr, left, .. } = session.finish();
+    assert!(status.success(), "{status:?}: {stderr}");
+    assert_eq!(rest, ["out: status 0, 3 bytes", "escaped: false"], "{stderr}");
+    assert_eq!(left, Vec::<String>::new(), "tracked output did not settle before returning");
+}
+
+/// The native compiler/check fixtures of this suite run on the dedicated
+/// mac-ci host, with LSC_TEST_COMPILER naming the PR's cross-built compiler.
+/// The temporary C fixture has no production dependency: both intermediate
+/// parents call _exit immediately after fork, and only its orphan writes
+/// marker files. All escapees have a finite lifetime even on a regression.
+#[cfg(target_os = "macos")]
+fn macos_double_fork_helper(dir: &Path) -> PathBuf {
+    let source = dir.join("double-fork.c");
+    let exe = dir.join("double-fork");
+    std::fs::write(
+        &source,
+        r#"
+#include <sys/mman.h>
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <time.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+static unsigned long long ns(void) {
+    struct timespec t; if (clock_gettime(CLOCK_MONOTONIC, &t)) _exit(81);
+    return (unsigned long long)t.tv_sec * 1000000000ULL + t.tv_nsec;
+}
+struct timing { volatile unsigned long long first, middle; };
+int main(int argc, char **argv) {
+    if (argc != 4) return 80;
+    struct timing *t = mmap(0, sizeof(*t), PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANON, -1, 0);
+    if (t == MAP_FAILED) return 82;
+    unsigned long long began = ns();
+    pid_t a = fork(); if (a < 0) return 83;
+    if (a > 0) { unsigned long long at = ns(); t->first = ns() - at + 1; _exit(0); }
+    pid_t b = fork(); if (b < 0) _exit(84);
+    if (b > 0) { unsigned long long at = ns(); t->middle = ns() - at + 1; _exit(0); }
+    unsigned long long elapsed = ns() - began;
+    if (setsid() < 0) _exit(85);
+    close(0); close(1); close(2);
+    for (int i=0; i<1000 && (!t->first || !t->middle); ++i) usleep(1000);
+    FILE *f = fopen(argv[2], "w"); if (!f) _exit(86);
+    // First value includes both fork syscalls and scheduling. The next two
+    // measure user-space delay after each parent's fork returned, NOT the
+    // full lifetime of that parent or kernel _exit latency.
+    fprintf(f, "%llu %llu %llu\n", elapsed, t->first, t->middle); fclose(f);
+    if (!strcmp(argv[1], "empty")) {
+        char *args[] = {"/bin/sleep", "1.5", 0}; char *empty[] = {0};
+        execve(args[0], args, empty); _exit(87);
+    }
+    usleep(1500000);
+    int fd = open(argv[3], O_WRONLY|O_CREAT|O_TRUNC, 0600);
+    if (fd >= 0) { write(fd, "escaped", 7); close(fd); }
+    _exit(0);
+}
+"#,
+    )
+    .unwrap();
+    let out = Command::new("cc")
+        .args(["-O2", "-Wall", "-Wextra"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "C fixture build: {}", text(&out.stderr));
+    exe
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_contain_union_forwarding_preserves_each_backend() {
+    let source = r#"
+fn once[proc, log](mode: proc.Contain) waits -> null | IoError:
+  started <= proc.start("/usr/bin/true", args: [], contain: mode)
+  if mode is bool and mode:
+    if started is UnsupportedError:
+      log(started.message.contains("contain: .tracked"))
+      return null
+    return InvalidError(message: "strict macOS containment unexpectedly started")
+  p = started!
+  log(p.containKind ?: "none")
+  status <= p.wait(timeout_ms: 5000)
+  if status != 0: return InvalidError(message: "child failed")
+  if p.containKind is str:
+    settled <= p.waitTree(timeout_ms: 5000)
+    settled!
+  null
+fn main[proc, log]() -> null | IoError:
+  await once(false)!
+  await once(true)!
+  await once(.tracked)!
+  null
+"#;
+    let exe = built(&fresh("macos-union"), "union", source);
+    printed(&run(Command::new(exe)), "none\ntrue\nmacos-tracked\n");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_node_refuses_tracked_start_and_output_at_the_public_call() {
+    for (name, body) in [
+        ("start", "p <= proc.start(\"/usr/bin/true\", args: [], contain: .tracked)\n  _ <= p!.wait()"),
+        (
+            "output",
+            "p <= proc.output(\"/usr/bin/true\", args: [], timeout_ms: 1000, contain: .tracked)\n  p!",
+        ),
+    ] {
+        let source = format!("fn main[proc]() -> null | IoError:\n  {body}\n  null\n");
+        let (ok, diagnostic) = node_built(&format!("macos-node-{name}"), &source);
+        assert!(
+            !ok && diagnostic.contains(&format!("`proc.{name}` with `contain:` is native only")),
+            "{diagnostic}"
+        );
+        assert!(!diagnostic.contains("lsc-builtin"), "{diagnostic}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_tracked_kills_tight_c_double_forks() {
+    let dir = fresh("macos-tight-fork");
+    let helper = macos_double_fork_helper(&dir);
+    let source = COMMON.to_string()
+        + r#"
+fn main[args, proc, fs, clock, log]() -> null | IoError:
+  words = args.list()
+  helper = words.get(0) ?: ""
+  dir = words.get(1) ?: ""
+  let i = 0
+  while i < 50:
+    ready = dir + f'/ready-${i}'
+    marker = dir + f'/marker-${i}'
+    started <= proc.start(helper, args: ["token", ready, marker], contain: .tracked)
+    p = started!
+    observed <= appears(ready)
+    if not observed: return InvalidError(message: "C orphan did not report ready")
+    direct <= p.wait(timeout_ms: 5000)
+    if direct != 0: return InvalidError(message: "C parent failed")
+    now p.killTree(force: true)!
+    ended <= p.waitTree(timeout_ms: 5000)
+    ended!
+    now i = i.add(1, saturate)
+  await clock.sleepMs(1700)
+  log("50 tight double-fork trees settled")
+  null
+"#;
+    let exe = built(&dir, "driver", &source);
+    printed(
+        &run(command(&exe, &[helper.as_os_str(), dir.as_os_str()])),
+        "50 tight double-fork trees settled\n",
+    );
+    let mut elapsed = Vec::new();
+    let mut delays = Vec::new();
+    for i in 0..50 {
+        assert!(!dir.join(format!("marker-{i}")).exists(), "orphan {i} survived killTree");
+        let record = std::fs::read_to_string(dir.join(format!("ready-{i}"))).unwrap();
+        let fields: Vec<u64> = record.split_whitespace().map(|n| n.parse().unwrap()).collect();
+        assert_eq!(fields.len(), 3, "{record}");
+        assert!(fields[1] > 0 && fields[2] > 0, "parent timing records missing: {record}");
+        elapsed.push(fields[0]);
+        delays.extend_from_slice(&fields[1..]);
+    }
+    elapsed.sort_unstable();
+    delays.sort_unstable();
+    eprintln!(
+        "C double-fork ns: median={} p95={} max={}; post-fork user delay ns: median={} p95={} max={} (excludes kernel _exit)",
+        elapsed[25], elapsed[47], elapsed[49], delays[50], delays[94], delays[99]
+    );
+    // This is the deliberately tight user-space race, not a claim that
+    // two fork syscalls plus scheduling necessarily finish in 50 us.
+    assert!(delays.iter().all(|&ns| ns <= 50_000), "a parent delayed >50 us after fork: {delays:?}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_empty_env_external_double_fork_times_out_loudly_then_settles() {
+    let dir = fresh("macos-empty-fork");
+    let helper = macos_double_fork_helper(&dir);
+    let source = COMMON.to_string()
+        + r#"
+fn main[args, proc, fs, clock, log]() -> null | IoError:
+  words = args.list()
+  helper = words.get(0) ?: ""
+  ready = words.get(1) ?: ""
+  started <= proc.start(helper, args: ["empty", ready, ready + ".unused"], contain: .tracked)
+  p = started!
+  observed <= appears(ready)
+  if not observed: return InvalidError(message: "empty-env orphan did not report ready")
+  status <= p.wait(timeout_ms: 5000)
+  if status != 0: return InvalidError(message: "C parent failed")
+  first <= p.waitTree(timeout_ms: 30)
+  if first is not TimedOutError: return InvalidError(message: "live empty-env orphan was silently declared settled")
+  log("waitTree: TimedOutError")
+  ended <= p.waitTree(timeout_ms: 5000)
+  ended!
+  log("natural exit: settled")
+  null
+"#;
+    let exe = built(&dir, "driver", &source);
+    printed(
+        &run(command(&exe, &[helper.as_os_str(), dir.join("ready").as_os_str()])),
+        "waitTree: TimedOutError\nnatural exit: settled\n",
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_tracked_output_kills_an_orphan_before_returning() {
+    let dir = fresh("macos-output-orphan");
+    let helper = macos_double_fork_helper(&dir);
+    let source = r#"
+fn main[args, proc, log]() -> null | IoError:
+  words = args.list()
+  helper = words.get(0) ?: ""
+  ready = words.get(1) ?: ""
+  marker = words.get(2) ?: ""
+  // The shell stays until its double-forked descendant has reached the
+  // handshake, but the orphan closes both output pipes before sleeping.
+  script = "\"" + helper + "\" token \"" + ready + "\" \"" + marker + "\"; while [ ! -f \"" + ready + "\" ]; do /bin/sleep 0.01; done; echo ok"
+  result <= proc.output("/bin/sh", args: ["-c", script], timeout_ms: 10000, contain: .tracked)
+  out = result!
+  log(out.status)
+  log(out.stdout.textLossy().trim())
+  null
+"#;
+    let exe = built(&dir, "driver", source);
+    printed(
+        &run(command(
+            &exe,
+            &[helper.as_os_str(), dir.join("ready").as_os_str(), dir.join("marker").as_os_str()],
+        )),
+        "0\nok\n",
+    );
+    assert!(dir.join("ready").is_file(), "the orphan never reached its handshake");
+    assert!(
+        stays_absent(&dir.join("marker"), Duration::from_secs(2)),
+        "output returned with its orphan alive"
+    );
+}
+
+/// Native arm64 setup is intentional: Python/libc Mach setup was killed
+/// inside task_set_exception_ports on mac-ci before reaching our runtime.
+/// This fixture uses Probe9b's raw -47/MIG 3413 packing, verifies BOTH
+/// dormant slots are really dead, then execs the LightScript driver. Its
+/// first plain child verifies both dead slots again across runtime fork
+/// and exec, before tracked start/wait/backend assertions. No test hooks,
+/// helper-path environment contract, permission or signing changes.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_tracked_reclaims_dead_dormant_exception_slots() {
+    let dir = fresh("macos-dead-slots");
+    let native_source = dir.join("dead-slots.c");
+    let native = dir.join("dead-slots");
+    std::fs::write(&native_source, r#"
+#include <errno.h>
+#include <limits.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <mach/mach.h>
+#include <mach-o/dyld.h>
+
+#if !defined(__APPLE__) || !defined(__aarch64__)
+#error Darwin arm64 only
+#endif
+
+/* Exact inline raw trap helpers from darwin-contain-probe9b.sh. */
+static inline int64_t mach_trap0(int64_t num) {
+    register int64_t x16 __asm__("x16") = num;
+    register int64_t x0 __asm__("x0");
+    __asm__ volatile("svc #0x80" : "=r"(x0) : "r"(x16) : "memory", "cc");
+    return x0;
+}
+static inline int64_t mach_trap3(int64_t num, uint64_t a0, uint64_t a1, uint64_t a2) {
+    register int64_t x16 __asm__("x16") = num;
+    register uint64_t x0 __asm__("x0") = a0;
+    register uint64_t x1 __asm__("x1") = a1;
+    register uint64_t x2 __asm__("x2") = a2;
+    __asm__ volatile("svc #0x80" : "+r"(x0) : "r"(x16), "r"(x1), "r"(x2) : "memory", "cc");
+    return (int64_t)x0;
+}
+static inline int64_t mach_trap4(int64_t num, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+    register int64_t x16 __asm__("x16") = num;
+    register uint64_t x0 __asm__("x0") = a0;
+    register uint64_t x1 __asm__("x1") = a1;
+    register uint64_t x2 __asm__("x2") = a2;
+    register uint64_t x3 __asm__("x3") = a3;
+    __asm__ volatile("svc #0x80" : "+r"(x0) : "r"(x16), "r"(x1), "r"(x2), "r"(x3) : "memory", "cc");
+    return (int64_t)x0;
+}
+static inline int64_t mach_trap8(int64_t num, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+                                uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7) {
+    register int64_t x16 __asm__("x16") = num;
+    register uint64_t x0 __asm__("x0") = a0;
+    register uint64_t x1 __asm__("x1") = a1;
+    register uint64_t x2 __asm__("x2") = a2;
+    register uint64_t x3 __asm__("x3") = a3;
+    register uint64_t x4 __asm__("x4") = a4;
+    register uint64_t x5 __asm__("x5") = a5;
+    register uint64_t x6 __asm__("x6") = a6;
+    register uint64_t x7 __asm__("x7") = a7;
+    __asm__ volatile("svc #0x80" : "+r"(x0) : "r"(x16), "r"(x1), "r"(x2), "r"(x3),
+                     "r"(x4), "r"(x5), "r"(x6), "r"(x7) : "memory", "cc");
+    return (int64_t)x0;
+}
+
+static const uint32_t dormant_mask = 528;
+static uint32_t self_task;
+
+static uint32_t word(const void *data, size_t offset) {
+    uint32_t out;
+    memcpy(&out, (const char *)data + offset, sizeof(out));
+    return out;
+}
+static void put(void *data, size_t offset, uint32_t value) {
+    memcpy((char *)data + offset, &value, sizeof(value));
+}
+static void drop_send(uint32_t port) {
+    if (port && port != UINT32_MAX)
+        (void)mach_trap3(-18, self_task, port, 0);
+}
+static int64_t destroy_receive(uint32_t port) {
+    /* Same raw receive destruction as runtime containPortDestroy/Probe9b. */
+    return mach_trap4(-25, self_task, port, 0, 0);
+}
+
+static int64_t raw_call(uint64_t *storage, uint32_t size, uint32_t msgid, uint32_t descriptors) {
+    uint32_t reply = (uint32_t)mach_trap0(-26);
+    if (!reply) return -1;
+    uint32_t bits = 5395U | (descriptors ? 0x80000000U : 0U);
+    put(storage, 0, bits);
+    put(storage, 4, size);
+    put(storage, 8, self_task);
+    put(storage, 12, reply);
+    put(storage, 20, msgid);
+    uint64_t header = (uint64_t)bits | ((uint64_t)size << 32);
+    uint64_t ports = (uint64_t)self_task | ((uint64_t)reply << 32);
+    uint64_t id_vouch = (uint64_t)msgid << 32;
+    uint64_t desc_rcv = (uint64_t)descriptors | ((uint64_t)reply << 32);
+    fprintf(stderr, "stage=10 request=%u descriptors=%u\n", msgid, descriptors);
+    int64_t rc = mach_trap8(-47, (uint64_t)(uintptr_t)storage, 0x200000003ULL,
+                           header, ports, id_vouch, desc_rcv, 1024, 0);
+    while (rc == 268435463)
+        rc = mach_trap8(-47, (uint64_t)(uintptr_t)storage, 0x200000003ULL,
+                       header, ports, id_vouch, desc_rcv, 1024, 0);
+    while (rc == 268451845)
+        rc = mach_trap8(-47, (uint64_t)(uintptr_t)storage, 2, 0, 0, 0,
+                       (uint64_t)reply << 32, 1024, 0);
+    fprintf(stderr, "stage=11 request=%u transport_rc=%lld\n", msgid, (long long)rc);
+    int64_t cleanup = mach_trap4(-19, self_task, reply, 1, UINT64_MAX);
+    fprintf(stderr, "stage=12 request=%u reply_cleanup_rc=%lld\n", msgid, (long long)cleanup);
+    return rc;
+}
+
+struct tuple { uint32_t mask, port, behavior, flavor; };
+struct snapshot { struct tuple rows[32]; uint32_t count; };
+
+static int get_ports(uint32_t mask, struct snapshot *out, unsigned stage) {
+    uint64_t storage[128] = {0};
+    memset(out, 0, sizeof(*out));
+    put(storage, 28, 1); /* NDR int_rep */
+    put(storage, 32, mask);
+    int64_t rc = raw_call(storage, 36, 3414, 0);
+    uint32_t bits = word(storage, 0), size = word(storage, 4), id = word(storage, 20);
+    fprintf(stderr, "stage=%u mask=%u rc=%lld bits=%u size=%u id=%u\n", stage, mask, (long long)rc, bits, size, id);
+    if (rc || id != 3514) return 1;
+    if (!(bits & 0x80000000U)) {
+        fprintf(stderr, "stage=%u kernel_rc=%u\n", stage, word(storage, 32));
+        return 2;
+    }
+    uint32_t descriptors = word(storage, 24), count = word(storage, 420);
+    fprintf(stderr, "stage=%u descriptors=%u count=%u\n", stage, descriptors, count);
+    if (descriptors != 32 || count < 1 || count > 32 || size != 424 + count * 12) return 3;
+    int invalid = 0;
+    for (uint32_t i = 0; i < 32; ++i) {
+        uint32_t port = word(storage, 28 + i * 12);
+        if (((unsigned char *)storage)[28 + i * 12 + 11] != 0) invalid = 1;
+        if (i < count) {
+            out->rows[i] = (struct tuple){word(storage, 424 + i * 4), port,
+                word(storage, 424 + (count + i) * 4), word(storage, 424 + (2 * count + i) * 4)};
+            fprintf(stderr, "stage=%u row=%u mask=%u port=%u behavior=%u flavor=%u\n", stage, i,
+                   out->rows[i].mask, port, out->rows[i].behavior, out->rows[i].flavor);
+        }
+        /* Never keep an extra received send reference. Own receive name stays. */
+        drop_send(port);
+    }
+    out->count = count;
+    return invalid ? 4 : 0;
+}
+
+static int set_port(uint32_t mask, uint32_t port, uint32_t behavior, uint32_t flavor, unsigned stage) {
+    uint64_t storage[128] = {0};
+    put(storage, 24, 1);
+    put(storage, 28, port);
+    ((unsigned char *)storage)[38] = 19; /* COPY_SEND; descriptor type0 at39 */
+    put(storage, 44, 1); /* NDR int_rep */
+    put(storage, 48, mask);
+    put(storage, 52, behavior);
+    put(storage, 56, flavor);
+    fprintf(stderr, "stage=%u mask=%u port=%u behavior=%u flavor=%u before=1\n", stage, mask, port, behavior, flavor);
+    int64_t rc = raw_call(storage, 60, 3413, 1);
+    uint32_t id = word(storage, 20), bits = word(storage, 0), kernel_rc = word(storage, 32);
+    fprintf(stderr, "stage=%u after=1 transport_rc=%lld id=%u kernel_rc=%u\n", stage, (long long)rc, id, kernel_rc);
+    return rc || id != 3513 || bits & 0x80000000U || kernel_rc ? 1 : 0;
+}
+
+static uint32_t make_port(unsigned stage) {
+    uint32_t port = 0;
+    int64_t rc = mach_trap3(-16, self_task, 1, (uint64_t)(uintptr_t)&port);
+    fprintf(stderr, "stage=%u allocate_rc=%lld port=%u\n", stage, (long long)rc, port);
+    if (rc) return 0;
+    rc = mach_trap4(-21, self_task, port, port, 20);
+    fprintf(stderr, "stage=%u insert_rc=%lld port=%u\n", stage, (long long)rc, port);
+    if (rc) { (void)destroy_receive(port); return 0; }
+    return port;
+}
+
+static int require_dead(unsigned stage) {
+    struct snapshot got;
+    int rc = get_ports(dormant_mask, &got, stage);
+    uint32_t covered = 0;
+    if (!rc) for (uint32_t i = 0; i < got.count; ++i)
+        if (got.rows[i].port == UINT32_MAX) covered |= got.rows[i].mask & dormant_mask;
+    fprintf(stderr, "stage=%u strict_dead_covered=%u required=%u rc=%d\n", stage, covered, dormant_mask, rc);
+    return rc || covered != dormant_mask;
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stderr, NULL, _IONBF, 0);
+    alarm(15);
+    self_task = (uint32_t)mach_trap0(-28);
+    fprintf(stderr, "stage=1 pid=%d task=%u\n", (int)getpid(), self_task);
+    if (argc == 2 && !strcmp(argv[1], "--check-dead")) return require_dead(20);
+    if (argc != 4 || strcmp(argv[1], "--install-exec")) return 2;
+    struct snapshot initial;
+    if (get_ports(dormant_mask, &initial, 2)) return 2;
+    /* Never overwrite an existing live handler, even in this owned fixture. */
+    for (uint32_t i = 0; i < initial.count; ++i)
+        if (initial.rows[i].port && initial.rows[i].port != UINT32_MAX) return 3;
+    uint32_t port = make_port(4);
+    if (!port) return 4;
+    if (set_port(dormant_mask, port, 1, 5, 5)) return 5;
+    fprintf(stderr, "stage=6 before_destroy=1 port=%u\n", port);
+    int64_t destroyed = destroy_receive(port);
+    fprintf(stderr, "stage=7 after_destroy=1 rc=%lld\n", (long long)destroyed);
+    if (destroyed || require_dead(8)) return 8;
+    /* Keep both dead slots across exec; the driver's FIRST plain child
+     * rechecks them across a further runtime fork+exec before containment. */
+    fprintf(stderr, "stage=9 before_exec_driver=1\n");
+    alarm(0);
+    char *driver_args[] = {argv[2], argv[3], NULL};
+    execv(argv[2], driver_args);
+    fprintf(stderr, "stage=9 exec_errno=%d\n", errno);
+    return 9;
+}
+"#).unwrap();
+    let compile = Command::new("cc")
+        .args(["-O2", "-Wall", "-Wextra"])
+        .arg(&native_source)
+        .arg("-o")
+        .arg(&native)
+        .output()
+        .unwrap();
+    assert!(compile.status.success(), "dead-slot native fixture build: {}", text(&compile.stderr));
+    let driver = built(
+        &dir,
+        "dead-slot-driver",
+        r#"
+fn main[args, proc, log]() -> null | IoError:
+  checker = args.list().get(0) ?: return InvalidError(message: "missing native dead-slot checker")
+  checked <= proc.output(checker, args: ["--check-dead"], timeout_ms: 5000)
+  check = checked!
+  if check.status != 0:
+    return InvalidError(message: f'dead-slot checker status ${check.status}; stdout: ${check.stdout.textLossy()}; stderr: ${check.stderr.textLossy()}')
+  log("both dormant slots inherited dead")
+  started <= proc.start("/usr/bin/true", args: [], contain: .tracked)
+  p = started!
+  status <= p.wait(timeout_ms: 5000)
+  settled <= p.waitTree(timeout_ms: 5000)
+  if status != 0: return InvalidError(message: "dead-slot tracked child did not exit successfully")
+  settled!
+  if p.containKind != "macos-tracked": return InvalidError(message: "dead dormant slot did not select tracked backend")
+  log("tracked reclaimed dead slot")
+  null
+"#,
+    );
+    let out = run(command(&native, &[os("--install-exec"), driver.as_os_str(), native.as_os_str()]));
+    eprintln!("native dead-slot setup stages:\n{}", text(&out.stderr));
+    printed(&out, "both dormant slots inherited dead\ntracked reclaimed dead slot\n");
 }

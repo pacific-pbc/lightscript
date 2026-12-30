@@ -142,7 +142,7 @@ fn lsc_fix_leaves_other_indents_alone() {
         ),
         (
             "wait-statement",
-            "fn g[log]() -> null:\n  _ <= log.out(\"a\")\n    + 1\n  null\n\nfn main[log]():\n  _ <= g()\n",
+            "fn g[stdio]() -> null:\n  _ <= stdio.output.write(\"a\".bytes())\n    + 1\n  null\n\nfn main[stdio]():\n  _ <= g()\n",
         ),
     ];
     for (name, main) in cases {

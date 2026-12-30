@@ -1,0 +1,187 @@
+// Unit tests of single-walk dependency graph resolution for import-free
+// `lsc run` loads (run.lsc, `runSourcesWith`, `runKey`, `sourceStamp`;
+// modules.lsc, `commandPackagesFromGraph`, `folderDepsOf`):
+// `runSourcesWith` resolves `folderDepGraph` once, hands it to
+// `commandPackagesFromGraph`, and stores `RunSources.folder_deps` for
+// `runKey` and `sourceStamp` to reuse without walking the graph again.
+// Load errors keep returning `null` (or `CompileError` for a flat clash),
+// and a synthetic `RunSources` with `folder_deps: null` still falls back
+// to `folderDeps`. `lsc test compiler/lsc` runs these
+// (tests/compiler_lsc_unit.rs).
+
+error struct RfdCheck:
+  message: str
+
+fn rfdAssert(what: str, ok: bool) -> null | RfdCheck:
+  if ok: return null
+  RfdCheck(message: what)
+
+fn rfdSame(what: str, actual: str, expected: str) -> null | RfdCheck:
+  if actual == expected: return null
+  RfdCheck(message: f'${what}: expected ${expected}, got ${actual}')
+
+fn rfdWrite[fs.write](dir: str, rel: str, text: str) waits -> null | RfdCheck:
+  parts = rel.split("/")
+  if parts.length() > 1:
+    folder = under(dir, joinTexts(parts.slice(0, parts.length().sub(1, saturate)) ?: [], "/"))
+    made <= fs.makeDirs(folder, mode: 0o700)
+    if made is IoError: return RfdCheck(message: f'making ${folder}: ${made.message}')
+  wrote <= fs.writeText(under(dir, rel), text)
+  if wrote is IoError: return RfdCheck(message: f'writing ${rel}: ${wrote.message}')
+  null
+
+fn rfdTree[fs.write]() waits -> str | RfdCheck:
+  made <= fs.makeTempDir("lsc-rfd-")
+  if made is IoError: return RfdCheck(message: f'making temp dir: ${made.message}')
+  dir = made
+  await rfdWrite(dir, "leaf1/leaf.lsc", "pub fn tag() -> str:\n  \"v1\"\n")!
+  await rfdWrite(dir, "leaf2/leaf.lsc", "pub fn tag() -> str:\n  \"v2\"\n")!
+  await rfdWrite(dir, "mid/deps.lsc", "[\n  Dep(name: \"leaf\", path: \"../leaf1\")\n]\n")!
+  await rfdWrite(dir, "mid/mid.lsc", "pub fn m() -> int:\n  1\n")!
+  await rfdWrite(dir, "app/deps.lsc", "[\n  Dep(name: \"mid\", path: \"../mid\")\n]\n")!
+  await rfdWrite(dir, "app/main.lsc", "fn main[log]():\n  log(\"ok\")\n")!
+  dir
+
+fn rfdPackageShape(packages: List<PackageAt>) -> str:
+  mut lines: List<str> = []
+  for p in packages:
+    mut deps: List<str> = []
+    for d in p.deps:
+      (name, key) = d
+      now deps.push(name + "=" + key)
+    mut clashes: List<str> = []
+    for c in p.flat_clashes:
+      now clashes.push(f'${c.name}:${c.limit_reached}')
+    now lines.push(f'${p.key}|${p.dir}|${p.carried}|[${deps.join(",")}]|[${clashes.join(",")}]')
+  lines.join("\n")
+
+describe "import-free runSourcesWith reuses one folderDepGraph walk" [
+  args
+  env
+  fs.read
+  fs.write
+  log
+  task
+]:
+  it "reuses RunSources.folder_deps in runKey and sourceStamp without re-walking":
+    dir <= rfdTree()!
+    path = under(dir, "app/main.lsc")
+    plan <= runPlan([path])
+    rfdAssert("runPlan accepted", plan is RunPlan)!
+    ran <= runSourcesFor(path, [], false, "native", true)
+    rfdAssert("runSourcesFor loaded", ran is RunSources)!
+    if plan is RunPlan and ran is RunSources:
+      rfdAssert("linked with deps.lsc", ran.linked)!
+      rfdAssert("folder_deps populated", ran.folder_deps is List<(str, str)>)!
+      if listed := ran.folder_deps:
+        rfdSame("two transitive local deps", listed.length().text(), "2")!
+      before_key <= runKey(plan, path, ran)
+      before_stamp <= sourceStamp(path, plan, ran)
+      rfdAssert("stamp includes mid/deps.lsc", before_stamp.contains("mid/deps.lsc"))!
+      rfdAssert("stamp includes leaf1/deps.lsc", before_stamp.contains("leaf1/deps.lsc"))!
+      rfdAssert("stamp excludes leaf2/deps.lsc", not before_stamp.contains("leaf2/deps.lsc"))!
+
+      // Synthetic RunSources without pre-resolved folder_deps falls back to
+      // folderDeps and produces the exact same key and stamp.
+      fallback = RunSources(...ran, folder_deps: null)
+      fb_key <= runKey(plan, path, fallback)
+      fb_stamp <= sourceStamp(path, plan, fallback)
+      rfdSame("fallback runKey matches pre-resolved", fb_key, before_key)!
+      rfdSame("fallback sourceStamp matches pre-resolved", fb_stamp, before_stamp)!
+
+      // Redirect mid/deps.lsc to leaf2 on disk: reusing `ran` must NOT
+      // re-walk folderDepGraph in sourceStamp (it keeps leaf1 and does not
+      // pick up leaf2), while runKey still hashes the updated mid/deps.lsc
+      // text and a fresh load follows leaf2.
+      await rfdWrite(dir, "mid/deps.lsc", "[\n  Dep(name: \"leaf\", path: \"../leaf2\")\n]\n")!
+      reused_stamp <= sourceStamp(path, plan, ran)
+      rfdAssert("reused stamp keeps leaf1", reused_stamp.contains("leaf1/deps.lsc"))!
+      rfdAssert(
+        "reused stamp did not re-walk to leaf2"
+        not reused_stamp.contains("leaf2/deps.lsc")
+      )!
+      reused_key <= runKey(plan, path, ran)
+      rfdAssert("reused runKey sees edited mid/deps.lsc text", reused_key != before_key)!
+
+      fresh <= runSourcesFor(path, [], false, "native", true)
+      rfdAssert("fresh load succeeds after redirect", fresh is RunSources)!
+      if fresh is RunSources:
+        fresh_stamp <= sourceStamp(path, plan, fresh)
+        rfdAssert("fresh stamp picks up leaf2", fresh_stamp.contains("leaf2/deps.lsc"))!
+        rfdAssert("fresh stamp drops leaf1", not fresh_stamp.contains("leaf1/deps.lsc"))!
+        fresh_key <= runKey(plan, path, fresh)
+        rfdAssert("fresh key differs from before", fresh_key != before_key)!
+
+      // Break mid/deps.lsc on disk: reusing `ran` still stamps mid and
+      // leaf1 (no re-walk that would drop deps on CompileError), while a
+      // fresh load returns null so lsc run builds uncached and reports the
+      // error.
+      await rfdWrite(dir, "mid/deps.lsc", "[\n  Dep(name: \"leaf\", path: \"../missing\")\n]\n")!
+      broken_reused_stamp <= sourceStamp(path, plan, ran)
+      rfdAssert(
+        "reused stamp survives broken disk deps.lsc"
+        broken_reused_stamp.contains("leaf1/deps.lsc")
+      )!
+      broken_fresh <= runSourcesFor(path, [], false, "native", true)
+      rfdAssert("broken transitive deps.lsc returns null on load", broken_fresh is null)!
+    _ <= fs.removeTree(dir)
+
+  it "keeps empty folder_deps non-null and reports flat clashes on load":
+    dir <= rfdTree()!
+    path = under(dir, "app/main.lsc")
+    plan <= runPlan([path])
+    rfdAssert("runPlan accepted", plan is RunPlan)!
+
+    // Flat clash: app/mid/x.lsc clashes with dep `mid`, reported directly as
+    // CompileError via commandPackagesFromGraph + flatDepsOnce.
+    await rfdWrite(dir, "app/mid/x.lsc", "pub fn x() -> int:\n  1\n")!
+    clashed <= runSourcesFor(path, [], false, "native", true)
+    rfdAssert("flat clash returns CompileError", clashed is CompileError)!
+    if clashed is CompileError:
+      rfdAssert("flat clash message names mid", clashed.message.contains("`mid/`"))!
+    _ <= fs.removeTree(under(dir, "app/mid"))
+
+    // Empty deps.lsc: folder_deps is [] (non-null), linked is false, and
+    // runKey/sourceStamp do not re-walk folderDeps.
+    await rfdWrite(dir, "app/deps.lsc", "[]\n")!
+    empty_ran <= runSourcesFor(path, [], false, "native", true)
+    rfdAssert("empty deps.lsc loads", empty_ran is RunSources)!
+    if plan is RunPlan and empty_ran is RunSources:
+      rfdAssert("empty deps.lsc is not linked", not empty_ran.linked)!
+      rfdAssert("empty folder_deps is non-null", empty_ran.folder_deps is List<(str, str)>)!
+      if listed := empty_ran.folder_deps:
+        rfdSame("empty folder_deps length", listed.length().text(), "0")!
+      await rfdWrite(dir, "app/deps.lsc", "[\n  Dep(name: \"mid\", path: \"../mid\")\n]\n")!
+      stamp_empty <= sourceStamp(path, plan, empty_ran)
+      rfdAssert(
+        "empty folder_deps did not re-walk to mid"
+        not stamp_empty.contains("mid/deps.lsc")
+      )!
+    _ <= fs.removeTree(dir)
+
+  it "matches commandPackages and folderDeps through commandPackagesFromGraph and folderDepsOf":
+    dir <= rfdTree()!
+    app_dir = under(dir, "app")
+    graph <= folderDepGraph(app_dir, [])
+    rfdAssert("folderDepGraph succeeds", graph is FolderDepGraph)!
+    if graph is FolderDepGraph:
+      from_graph <= commandPackagesFromGraph(app_dir, [], false, graph)
+      direct <= commandPackages(app_dir, [])
+      rfdAssert("commandPackagesFromGraph succeeds", from_graph is List<PackageAt>)!
+      rfdAssert("commandPackages succeeds", direct is List<PackageAt>)!
+      if from_graph is List<PackageAt> and direct is List<PackageAt>:
+        rfdSame(
+          "commandPackagesFromGraph matches commandPackages"
+          rfdPackageShape(from_graph)
+          rfdPackageShape(direct)
+        )!
+      deps_from_graph = folderDepsOf(graph)
+      deps_direct <= folderDeps(app_dir, [])
+      rfdAssert("folderDeps succeeds", deps_direct is List<(str, str)>)!
+      if deps_direct is List<(str, str)>:
+        rfdSame(
+          "folderDepsOf length matches folderDeps"
+          deps_from_graph.length().text()
+          deps_direct.length().text()
+        )!
+    _ <= fs.removeTree(dir)

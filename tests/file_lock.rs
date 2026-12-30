@@ -567,7 +567,8 @@ fn main[args, fs]():
 /// reached the lock file's own open, `permission`; with no narrowing it is
 /// `permission` either way. Linux's `O_PATH` walk opens the folder with no
 /// right on it, so the lock file's own open is refused, `permission`,
-/// narrowed or not (docs/upgrading/next/fs-lock-walks-search-only-folders-on-macos.md). A user who may search any folder (root) takes the lock.
+/// narrowed or not (docs/upgrading/next/fs-lock-walks-search-only-folders-on-macos.md). A user who may search
+/// any folder (root) takes the lock.
 #[test]
 fn a_folder_that_may_be_listed_and_not_searched_refuses_with_its_kind() {
     use std::os::unix::fs::PermissionsExt;
@@ -619,8 +620,8 @@ fn metadata_only_above(own: &Path, exe: &Path) -> String {
 }
 
 /// macOS: under a sandbox that lets a program stat the folders above its own
-/// and not list them but `/`, as our macOS CI host's run.sb did before that change,
-/// `fs.lock` and `fs.tryLock` take a lock in the program's own folder.
+/// and not list them but `/`, as our macOS CI host's run.sb did before it let a run list the folders above
+/// its HOME, `fs.lock` and `fs.tryLock` take a lock in the program's own folder.
 /// The walk opens each folder from `/` with `O_SEARCH`, which the sandbox
 /// allows with `file-read-metadata`; opened to read, as before, the walk passed
 /// `/`, which the profile lets it read, and the first folder below it refused
@@ -1215,4 +1216,278 @@ fn lock_held_tells_without_taking_the_lock() {
         String::from_utf8_lossy(&out.stderr)
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Multiple in-process `FileLock`s held at once (closing head, middle and
+/// tail, dropping without explicit `close`, and replacing an unlinked lock
+/// path with a new inode) all report accurately through `fs.lockHeld`.
+#[test]
+fn lock_held_tracks_multiple_in_process_locks_and_releases() {
+    let dir = fresh();
+    let exe = build(
+        &dir,
+        "multi",
+        r#"fn holdAndDrop[fs.read, fs.write](path: str) -> str | IoError:
+  lock <= fs.tryLock(path)
+  if lock is IoError: return lock
+  if lock is null: return "busy"
+  during <= fs.lockHeld(path)
+  if during!: "held" else: "free"
+
+fn main[args, fs.read, fs.write]() -> null | IoError:
+  a = args.list()
+  if a.length() == 0: return null
+  root = a[0]
+  p1 = root + "/l1.lock"
+  p2 = root + "/l2.lock"
+  p3 = root + "/l3.lock"
+  p4 = root + "/l4.lock"
+  p5 = root + "/l5.lock"
+  l1 <= fs.tryLock(p1)
+  l2 <= fs.tryLock(p2)
+  l3 <= fs.tryLock(p3)
+  if l1 is FileLock and l2 is FileLock and l3 is FileLock:
+    h1 <= fs.lockHeld(p1)
+    h2 <= fs.lockHeld(p2)
+    h3 <= fs.lockHeld(p3)
+    print("all: " + [h1!, h2!, h3!].map(b => if b: "1" else: "0").join(" "))
+    // Close middle (l2), then head (l3), then tail (l1).
+    now l2.close()
+    m1 <= fs.lockHeld(p1)
+    m2 <= fs.lockHeld(p2)
+    m3 <= fs.lockHeld(p3)
+    print("mid: " + [m1!, m2!, m3!].map(b => if b: "1" else: "0").join(" "))
+    now l3.close()
+    t1 <= fs.lockHeld(p1)
+    t2 <= fs.lockHeld(p2)
+    t3 <= fs.lockHeld(p3)
+    print("head: " + [t1!, t2!, t3!].map(b => if b: "1" else: "0").join(" "))
+    now l1.close()
+    e1 <= fs.lockHeld(p1)
+    e2 <= fs.lockHeld(p2)
+    e3 <= fs.lockHeld(p3)
+    print("tail: " + [e1!, e2!, e3!].map(b => if b: "1" else: "0").join(" "))
+  // Drop without explicit close releases tracking too.
+  dropped <= holdAndDrop(p4)
+  after_drop <= fs.lockHeld(p4)
+  print("drop: " + (dropped!) + " " + (if after_drop!: "held" else: "free"))
+  // Unlinking the lock path and creating a new file at the same path gives a
+  // new inode that is not locked even while the old `FileLock` stays open.
+  old <= fs.tryLock(p5)
+  if old is FileLock:
+    before_rm <= fs.lockHeld(p5)
+    await fs.remove(p5)!
+    await fs.writeText(p5, "new")!
+    after_replace <= fs.lockHeld(p5)
+    print("replace: " + (if before_rm!: "1" else: "0") + " " + (if after_replace!: "1" else: "0"))
+    now old.close()
+  null
+"#,
+    );
+    assert_eq!(
+        probe(&exe, &dir),
+        "all: 1 1 1\nmid: 1 0 1\nhead: 1 0 0\ntail: 0 0 0\ndrop: held free\nreplace: 1 0\n"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Linux: under multi-page `/proc/locks` churn (800 other flocks rapidly
+/// unlocked and relocked across 4 threads), `fs.lockHeld` does not return a
+/// false negative on a held lock — neither for cross-process holders past the
+/// first `/proc/locks` `seq_file` page (the two closest to a page start and
+/// the two deepest, which exercises bounded multi-pass `/proc/locks` re-reads)
+/// nor for a lock held by the same process.
+#[cfg(target_os = "linux")]
+#[test]
+fn lock_held_survives_multi_page_proc_locks_churn() {
+    use std::fs::OpenOptions;
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ChurnGuard {
+        stop: Arc<AtomicBool>,
+        handles: Vec<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for ChurnGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            for h in self.handles.drain(..) {
+                let _ = h.join();
+            }
+        }
+    }
+
+    let dir = fresh();
+    let same = dir.join("same.lock");
+
+    // Build the test binary before starting the busy-spinning churn threads
+    // so compilation runs cleanly and does not contend with 800 churning locks.
+    let exe = build(
+        &dir,
+        "churn_check",
+        r#"fn main[args, fs.read, fs.write]() -> null | IoError:
+  a = args.list()
+  if a.length() < 4: return null
+  same = a[0]
+  cross_n = int.parse(a[1])
+  same_n = int.parse(a[2])
+  cn = if cross_n is int: cross_n else: 2500
+  sn = if same_n is int: same_n else: 2000
+  let cross_misses = 0
+  let k = 3
+  while k < a.length():
+    path = a[k]
+    let i = 0
+    while i < cn:
+      held <= fs.lockHeld(path)
+      if not (held!): now cross_misses = cross_misses.add(1, saturate)
+      now i = i.add(1, saturate)
+    now k = k.add(1, saturate)
+  lock <= fs.tryLock(same)
+  if lock is IoError: return lock
+  if lock is null:
+    print("busy")
+    return null
+  let same_misses = 0
+  let j = 0
+  while j < sn:
+    held <= fs.lockHeld(same)
+    if not (held!): now same_misses = same_misses.add(1, saturate)
+    now j = j.add(1, saturate)
+  now lock.close()
+  after <= fs.lockHeld(same)
+  print("cross misses=" + cross_misses.text())
+  print("same misses=" + same_misses.text() + " after=" + (if after!: "held" else: "free"))
+  null
+"#,
+    );
+
+    const THREADS: usize = 4;
+    const PER_THREAD: usize = 200;
+    let mut slices = Vec::with_capacity(THREADS);
+    for t in 0..THREADS {
+        let mut group = Vec::with_capacity(PER_THREAD);
+        for k in 0..PER_THREAD {
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(dir.join(format!("c-{t}-{k}")))
+                .unwrap();
+            f.lock().unwrap();
+            group.push(f);
+        }
+        slices.push(group);
+    }
+
+    // Start the 4 churn threads first so their 800 locks migrate onto the
+    // churn threads' own CPUs before we sample target positions in `/proc/locks`.
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut churn_guard = ChurnGuard { stop: Arc::clone(&stop), handles: Vec::with_capacity(THREADS) };
+    for group in slices {
+        let stop = Arc::clone(&stop);
+        churn_guard.handles.push(std::thread::spawn(move || {
+            let mut idx = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                let f = &group[idx];
+                f.unlock().unwrap();
+                f.lock().unwrap();
+                idx = (idx + 1) % group.len();
+            }
+        }));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    // Hold 64 candidate target locks across 8 threads so they land across
+    // multiple CPUs and `/proc/locks` pages.
+    let mut target_threads = Vec::with_capacity(8);
+    for t in 0..8usize {
+        let d = dir.clone();
+        target_threads.push(std::thread::spawn(move || {
+            let mut out = Vec::with_capacity(8);
+            for j in 0..8usize {
+                let p = d.join(format!("t-{t}-{j}.lock"));
+                let f =
+                    OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&p).unwrap();
+                f.lock().unwrap();
+                let ino = f.metadata().unwrap().ino();
+                out.push((p, f, ino));
+            }
+            out
+        }));
+    }
+    let mut targets = Vec::new();
+    for h in target_threads {
+        targets.extend(h.join().unwrap());
+    }
+
+    // Read `/proc/locks` in actual kernel seq_file chunks while churn runs,
+    // then pick 4 distinct targets past page 0: the 2 closest to a page start
+    // and the 2 deepest in `/proc/locks` (highest CPU buckets, strictly after
+    // the churn threads' locks).
+    let mut proc_file = std::fs::File::open("/proc/locks").unwrap();
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut buf = vec![0u8; 65536];
+    loop {
+        let n = proc_file.read(&mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        chunks.push(buf[..n].to_vec());
+    }
+    assert!(chunks.len() > 1, "expected multi-page /proc/locks, got {} chunk(s)", chunks.len());
+
+    let mut positioned: Vec<(usize, usize, usize)> = Vec::new(); // (global_off, line_in_chunk, target_idx)
+    for (ti, (_, _, ino)) in targets.iter().enumerate() {
+        let needle = format!(":{ino} ");
+        let mut global = 0usize;
+        for (ci, chunk) in chunks.iter().enumerate() {
+            if ci > 0 {
+                let text = String::from_utf8_lossy(chunk);
+                if let Some(pos) = text.find(&needle) {
+                    let line_start = text[..pos].rfind('\n').map_or(0, |n| n + 1);
+                    positioned.push((global + line_start, line_start, ti));
+                    break;
+                }
+            }
+            global += chunk.len();
+        }
+    }
+    let mut chosen: Vec<usize> = Vec::new();
+    // 2 closest to a page start (smallest line_in_chunk, deepest tie-break).
+    positioned.sort_by_key(|&(g, l, _)| (l, usize::MAX - g));
+    for &(_, _, ti) in positioned.iter().take(2) {
+        chosen.push(ti);
+    }
+    // 2 deepest in /proc/locks (largest global_off).
+    positioned.sort_by_key(|&(g, _, _)| usize::MAX - g);
+    for &(_, _, ti) in &positioned {
+        if chosen.len() >= 4 {
+            break;
+        }
+        if !chosen.contains(&ti) {
+            chosen.push(ti);
+        }
+    }
+    if chosen.is_empty() {
+        chosen.push(targets.len() - 1);
+    }
+
+    let mut cmd = Command::new(&exe);
+    cmd.arg(&same).arg("2500").arg("2000");
+    for &ti in &chosen {
+        cmd.arg(&targets[ti].0);
+    }
+    let out = cmd.output().unwrap();
+
+    drop(churn_guard);
+    drop(targets);
+    std::fs::remove_dir_all(dir).unwrap();
+
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "cross misses=0\nsame misses=0 after=free\n");
 }

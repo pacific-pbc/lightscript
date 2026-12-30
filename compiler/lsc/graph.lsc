@@ -1,0 +1,857 @@
+// `lsc graph --interfaces --json [--dep <name>=<dir>]... <file.lsc or dir>`:
+// a program's module graph with each module's interface digests, as one
+// JSON document on standard output, for tools that narrow a build or a
+// test run to what an edit can reach.
+//
+// It reads only what a load reads (`readSourceListing`, driver.lsc: the
+// files, their imports and the packages) and each file's body-free header
+// (file_header.lsc, `extractFileHeader`); it type-checks and lowers
+// nothing. The digests are the ones the module interfaces key on
+// (lsci_digest.lsc): `lsci_sig_digest` is `computeLsciSigDigest` of the
+// module's `ModuleHeaderIndex`, `module_header_sha` is that index's own
+// digest, and `inline_template_digest` is `computeTemplateClosureDigest`
+// over the bodies the exported `@inline`, block-taking, `Seq` and generic
+// items carry. A module's test files (`x.test.lsc`) are listed with their
+// own header digests and `is_test`; none of them enters a module digest,
+// `deps` or `topo_order`. What they import is the module's `test_deps`, so a
+// tool that picks the tests to run sees what each module's tests reach.
+//
+// A rerun parses the files whose text changed, and, in a module that
+// changed, the kept files whose functions its inline closure may read: each
+// file's header, imports and function names, and each module's digests, are
+// kept in `lsc/graph/` in the cache home by the file's (or the module's
+// non-test files') text and lsc's identity (graph_cache.lsc), and the JSON
+// is the same, byte for byte, as with `LSC_BUILD_CACHE=off`, which reads and
+// keeps nothing.
+//
+// Any error (a flag it does not take, a path that names nothing, a file
+// that does not parse, an import that names no module, a cycle) prints its
+// error (with the usage line for a command-line error) on standard error,
+// prints nothing on standard output, and exits 2 for a command-line error,
+// else 1.
+
+import json
+
+fn graphSchema() -> str:
+  "lsc-graph-interfaces-v1"
+
+fn graphUsage() -> str:
+  "usage: lsc graph --interfaces --json [--dep <name>=<dir>]... <file.lsc or dir>"
+
+// Why `lsc graph` gives no graph: `usage` for a command-line error
+// (exit 2), else an error in the program (exit 1).
+error struct GraphRefusal:
+  message: str
+  usage: bool = false
+
+// The words of `lsc graph` after its `--dep`s are taken: the one source.
+struct GraphWords:
+  path: str
+
+// One file of a module as `lsc graph` lists it.
+struct GraphFile:
+  path: str
+  file_header_sha: str
+  is_test: bool
+
+// One module as `lsc graph` lists it. `deps` are the ids of the modules
+// its non-test files import, sorted, each once. `test_deps` are those its
+// test files import, the same way, its own module left out; and
+// `test_imports_unresolved` each import of its test files, as written
+// (`a/b`), that names no module the program's load holds (a module only
+// tests import is not loaded), sorted, each once.
+struct GraphModule:
+  id: str
+  dir: str
+  files: List<GraphFile>
+  deps: List<str>
+  test_deps: List<str>
+  test_imports_unresolved: List<str>
+  module_header_sha: str
+  lsci_sig_digest: str
+  inline_template_digest: str
+  exports_count: int
+
+// A file's text to read the header of (`graphModuleOf`).
+struct GraphSource:
+  path: str
+  text: str
+  is_test: bool
+
+// One import of a module's file, where it is written.
+struct GraphImport:
+  file: str
+  path: List<str>
+  line: int
+  col: int
+
+// A module's digests and files (`deps` and `test_deps` still empty), its
+// non-test files' imports and its test files' imports, which the caller
+// resolves.
+struct GraphParsed:
+  module: GraphModule
+  imports: List<GraphImport>
+  test_imports: List<GraphImport>
+
+// `lsc graph`'s words once `--dep` is taken: `--interfaces` and `--json`,
+// each once, and one source. Any other flag is refused.
+fn graphWords(words: List<str>) -> GraphWords | GraphRefusal:
+  let interfaces = 0
+  let as_json = 0
+  mut paths: List<str> = []
+  let after_dashes = false
+  for word in words:
+    if after_dashes:
+      now paths.push(word)
+      continue
+    if word == "--":
+      now after_dashes = true
+    elif word == "--interfaces":
+      now interfaces = interfaces.add(1, saturate)
+    elif word == "--json":
+      now as_json = as_json.add(1, saturate)
+    elif word.startsWith("-"):
+      return GraphRefusal(
+        message: f'lsc graph: `${word}` is not a flag of `lsc graph`\n${graphUsage()}'
+        usage: true
+      )
+    else:
+      now paths.push(word)
+  if interfaces > 1 or as_json > 1:
+    return GraphRefusal(
+      message: f'lsc graph: give `--interfaces` and `--json` once each\n${graphUsage()}'
+      usage: true
+    )
+  if interfaces == 0:
+    return GraphRefusal(
+      message: f'lsc graph: `--interfaces` is required: the module interface graph is the one graph `lsc graph` prints\n${graphUsage()}'
+      usage: true
+    )
+  if as_json == 0:
+    return GraphRefusal(
+      message: f'lsc graph: `--json` is required: JSON is the one output `lsc graph` prints\n${graphUsage()}'
+      usage: true
+    )
+  if paths.length() == 0:
+    return GraphRefusal(message: f'lsc graph: name a source\n${graphUsage()}', usage: true)
+  if paths.length() > 1:
+    return GraphRefusal(
+      message: f'lsc graph: name one source, a `.lsc` file or a folder, not ${paths.length()}\n${graphUsage()}'
+      usage: true
+    )
+  GraphWords(path: paths.get(0) ?: "")
+
+// A module's id: `.` for the program's root module, else its package's
+// key (none for the program's own package) and its path, joined by `/`.
+fn graphModuleId(package: str, path: List<str>) -> str:
+  mut parts: List<str> = []
+  if package != "": now parts.push(package)
+  for part in path:
+    now parts.push(part)
+  if parts.length() == 0: return "."
+  joinTexts(parts, "/")
+
+// The number of exported (`pub` and `pub(package)`) declarations in `index`.
+fn graphExportsCount(index: ModuleHeaderIndex) -> int:
+  let count = 0
+  for d in index.decls:
+    if fhIsExportedVisibility(d.visibility): now count = count.add(1, saturate)
+  count
+
+// The digest of the bodies a module's exported `@inline`, block-taking,
+// `Seq` and generic items carry, with every module-private one they reach
+// (`computeTemplateClosureDigest`): a dependent compiles these bodies into
+// its own code, so an edit to one reaches it even where no signature moved.
+fn graphInlineTemplateDigest(digests: ModuleLsciDigests) -> str:
+  entries = lsciAllBodyEntries(digests)
+  mut roots: List<str> = []
+  for name, entry in entries:
+    if fhIsExportedVisibility(entry.visibility): now roots.push(name)
+  (closure, _, _) = computeTemplateClosureDigest(roots, entries)
+  closure
+
+// One file's tree and its header (`extractFileHeader`).
+struct GraphTree:
+  tree: Program
+  header: FileHeader
+
+// `source` parsed on its own, with its header, or its first lexer or parser
+// error.
+fn graphTreeOf(source: GraphSource) -> GraphTree | Diagnostic:
+  tree = syntax(source.text)
+  if tree is Diagnostic: return tree
+  GraphTree(tree: tree, header: extractFileHeader(source.path, tree))
+
+// The imports `tree`, the tree of `file`, writes, where it writes them.
+fn graphImportsOf(file: str, tree: Program) -> List<GraphImport>:
+  mut imports: List<GraphImport> = []
+  for imp_id in tree.imports:
+    n = tree.nodes.get(imp_id) ?: continue
+    now imports.push(
+      GraphImport(file: file, path: tree.names.get(imp_id) ?: [], line: n.line, col: n.col)
+    )
+  imports
+
+// What one file gives the graph (`graphFileFacts`): its text's sha256
+// where a cache keys it, else ""; its header's digest; its imports; the
+// names its tree defines functions under (`graphFnNamesOf`); its header
+// where it was read now, else null, with its entry's header line, which
+// only a module whose digests are built decodes (`graphHeaderOf`); its tree
+// where it was parsed now, else null; and the entry to store where it was
+// parsed with a cache on, else "".
+struct GraphFileFacts:
+  text_digest: str
+  header_digest: str
+  imports: List<GraphImport>
+  fn_names: List<str>
+  header: FileHeader | null
+  header_line: str
+  tree: Program | null
+  entry: str
+
+// The names `tree` defines functions under, free and in services: the
+// names `computeModuleLsciDigestsFromHeaders` finds each function's tree
+// by.
+fn graphFnNamesOf(tree: Program) -> List<str>:
+  mut names: List<str> = []
+  for fid in tree.functions:
+    fnode = tree.nodes.get(fid) ?: continue
+    now names.push(fnode.text)
+  for svid in tree.services:
+    svnode = tree.nodes.get(svid) ?: continue
+    for kid_id in svnode.kids:
+      kid = tree.nodes.get(kid_id) ?: continue
+      if kid.kind == "fn": now names.push(kid.text)
+  names
+
+// One file, with its entry's text ("" for none), for `graphFileFacts`.
+struct GraphFileJob:
+  source: GraphSource
+  cached: str
+
+// The facts of `path`'s file whose text's sha256 is `digest`, from its
+// entry `text` for `key`, or null where that holds no whole entry for them
+// (graph_cache.lsc, `graphUnsealed`).
+fn graphFileHit(path: str, text: str, key: str, digest: str) -> GraphFileFacts | null:
+  lines = graphUnsealed(text, key, 2) ?: return null
+  meta = json.decode<GraphFileMeta>(lines.get(0) ?: "")
+  if meta is json.DecodeError: return null
+  GraphFileFacts(
+    text_digest: digest
+    header_digest: meta.header_digest
+    imports: [
+      for imp in meta.imports: GraphImport(file: path, path: imp.path, line: imp.line, col: imp.col)
+    ]
+    fn_names: meta.fn_names
+    header: null
+    header_line: lines.get(1) ?: ""
+    tree: null
+    entry: ""
+  )
+
+// `job`'s file's facts: its entry's, where that is a whole one for the
+// file's path, kind and text under the lsc `own`, else its parse's, or the
+// file's first lexer or parser error. With `own` "" (no cache) no entry is
+// read or made.
+fn graphFileFacts(job: GraphFileJob, own: str) -> GraphFileFacts | Diagnostic:
+  source = job.source
+  let digest = ""
+  let key = ""
+  if own != "":
+    now digest = graphTextDigest(source.text)
+    now key = graphFileKey(own, source.path, source.is_test, digest)
+    if job.cached != "":
+      if hit := graphFileHit(source.path, job.cached, key, digest): return hit
+  got = graphTreeOf(source)
+  if got is Diagnostic: return got
+  imports = graphImportsOf(source.path, got.tree)
+  fn_names = graphFnNamesOf(got.tree)
+  let entry = ""
+  if own != "": now entry = graphFileEntry(key, got.header, imports, fn_names)
+  GraphFileFacts(
+    text_digest: digest
+    header_digest: got.header.header_digest
+    imports: imports
+    fn_names: fn_names
+    header: got.header
+    header_line: ""
+    tree: got.tree
+    entry: entry
+  )
+
+// The header of `facts`' file: the one read now, else its entry's, where
+// that decodes whole and is the header its digest names
+// (`graphHeaderIntact`); else null, and the file is read again.
+fn graphHeaderOf(facts: GraphFileFacts) -> FileHeader | null:
+  if have := facts.header: return have
+  back = json.decode<FileHeader>(facts.header_line)
+  if back is json.DecodeError: return null
+  if not graphHeaderIntact(back, facts.header_digest): return null
+  back
+
+// The refusal of `path`'s file, which does not parse: its first error.
+fn graphParseRefusal(path: str, got: Diagnostic) -> GraphRefusal:
+  if got.line < 0: return GraphRefusal(message: f'${path}: error: ${got.message}')
+  GraphRefusal(message: f'${path}:${got.line}:${got.col}: error: ${got.message}')
+
+// A non-test file of a module, with its facts, for `graphModuleDigestsOf`.
+struct GraphProdFile:
+  source: GraphSource
+  facts: GraphFileFacts
+
+// A module's digests as `graphModuleDigestsOf` built them, how many files
+// with an entry it parsed again, and the places (in its files) of those
+// whose kept header it refused (`graphHeaderOf`), whose entries are written
+// again.
+struct GraphDigestsBuilt:
+  digests: GraphModuleDigests
+  parsed_again: int
+  refused: List<int> = []
+
+// The names of the module's functions whose bodies its digests may read:
+// those `computeModuleLsciDigestsFromHeaders` indexes (`index`'s functions,
+// then its services' methods, a later one of a name replacing an earlier)
+// that carry a body entry (`lsciHasBodyEntry`: generic, `@inline`,
+// block-taking or `Seq`). Its inline closure starts from the exported ones
+// and follows only such names, so only a file that defines one of these
+// names needs its tree.
+fn graphBodyEntryNames(index: ModuleHeaderIndex) -> Map<str, bool>:
+  mut sigs = Map<str, FileHeaderFnSig>()
+  for f in index.functions:
+    now sigs[f.name] = f
+  for svc in index.services:
+    for m in svc.methods:
+      now sigs[m.name] = m
+  mut names = Map<str, bool>()
+  for name, sig in sigs:
+    if lsciHasBodyEntry(sig): now names[name] = true
+  names
+
+// `trees`, with each file `want` names that has no tree yet parsed, side
+// by side; the count of those parsed; or the first that does not parse.
+fn graphTreesFor[task](
+  files: List<GraphProdFile>
+  trees: List<Program | null>
+  want: List<bool>
+) -> (List<Program | null>, int) | GraphRefusal:
+  mut picked: List<GraphSource> = []
+  let at = 0
+  for f in files:
+    if (want.get(at) ?: false) and (trees.get(at) ?: null) is null: now picked.push(f.source)
+    now at = at.add(1, saturate)
+  if picked.length() == 0: return (trees, 0)
+  parsed = picked.parallelMap(s => syntax(s.text))
+  mut out: List<Program | null> = []
+  let next = 0
+  now at = 0
+  for f in files:
+    have = trees.get(at) ?: null
+    if (want.get(at) ?: false) and have is null:
+      got = (
+        parsed.get(next)
+        ?: return GraphRefusal(message: f'lsc graph: ${f.source.path} was not read')
+      )
+      now next = next.add(1, saturate)
+      if got is Diagnostic: return graphParseRefusal(f.source.path, got)
+      now out.push(got)
+    else:
+      now out.push(have)
+    now at = at.add(1, saturate)
+  (out, next)
+
+// The digests of a module from its non-test files `files`, in path order:
+// `computeModuleLsciDigestsFromHeaders` over each file's header (read now,
+// or its entry's) and the trees of the files that define a function whose
+// body the digests may read (`graphBodyEntryNames`); every other file goes
+// in with an empty tree, since the digests read no tree of its. A file
+// parsed now keeps its tree; a file with an entry that defines such a
+// function, or whose entry's header does not decode whole, is parsed again.
+// The digests are the ones that every file's own tree gives.
+fn graphModuleDigestsOf[task](files: List<GraphProdFile>) -> GraphDigestsBuilt | GraphRefusal:
+  decoded = files.parallelMap(f => graphHeaderOf(f.facts))
+  fresh: List<Program | null> = [for f in files: f.facts.tree]
+  // A kept header that does not decode whole: the file is read again.
+  (trees, lost) = graphTreesFor(files, fresh, [for h in decoded: h is null])!
+  mut refused: List<int> = []
+  mut headers: List<FileHeader> = []
+  let at = 0
+  for f in files:
+    if (decoded.get(at) ?: null) is null and f.facts.tree is null: now refused.push(at)
+    if have := decoded.get(at) ?: null:
+      now headers.push(have)
+    elif tree := trees.get(at) ?: null:
+      now headers.push(extractFileHeader(f.source.path, tree))
+    else:
+      return GraphRefusal(message: f'lsc graph: ${f.source.path} was not read')
+    now at = at.add(1, saturate)
+  bodies = graphBodyEntryNames(buildModuleHeaderIndex(headers))
+  empty = syntax("")
+  mut want: List<bool> = []
+  for f in files:
+    let needed = empty is Diagnostic
+    for name in f.facts.fn_names:
+      if bodies.has(name): now needed = true
+    now want.push(needed)
+  (body_trees, again) = graphTreesFor(files, trees, want)!
+  mut given: List<ParsedModuleFileHeader> = []
+  now at = 0
+  for f in files:
+    header = (
+      headers.get(at)
+      ?: return GraphRefusal(message: f'lsc graph: ${f.source.path} was not read')
+    )
+    let tree = empty
+    if have := body_trees.get(at) ?: null: now tree = have
+    if tree is Diagnostic: return GraphRefusal(message: f'lsc graph: ${f.source.path} was not read')
+    now given.push(
+      ParsedModuleFileHeader(
+        file: ParsedModuleFile(file_path: f.source.path, ast: tree)
+        header: header
+      )
+    )
+    now at = at.add(1, saturate)
+  digests = computeModuleLsciDigestsFromHeaders(given)
+  GraphDigestsBuilt(
+    digests: GraphModuleDigests(
+      module_header_sha: digests.header_index.digest
+      lsci_sig_digest: digests.lsci_sig_digest
+      inline_template_digest: graphInlineTemplateDigest(digests)
+      exports_count: graphExportsCount(digests.header_index)
+    )
+    parsed_again: lost.add(again, saturate)
+    refused: refused
+  )
+
+// A module as `graphModuleWith` built it: the module and its imports, each
+// file's entry to store in path order ("" for none), the module's entry to
+// store ("" for none), and how the cache served it.
+struct GraphBuilt:
+  parsed: GraphParsed
+  file_entries: List<str>
+  module_entry: str
+  stats: GraphCacheStats
+
+// Module `id` in folder `dir` from its files' texts `ordered`, in path
+// order: each file's header digest, the module's digests over its non-test
+// files (`graphModuleDigestsOf`), and the imports of its non-test and its
+// test files. Under the lsc `own` (a cache on), a file whose entry in
+// `file_cached` (by its place) holds its text is not parsed, and a module
+// whose entry `module_cached` holds its non-test files' texts keeps its
+// digests; with `own` "" every file parses and nothing is kept. The first
+// file that does not parse refuses the module.
+fn graphModuleWith[task](
+  id: str
+  dir: str
+  ordered: List<GraphSource>
+  own: str
+  file_cached: List<str>
+  module_cached: str
+) -> GraphBuilt | GraphRefusal:
+  mut jobs: List<GraphFileJob> = []
+  let at = 0
+  for source in ordered:
+    now jobs.push(GraphFileJob(source: source, cached: file_cached.get(at) ?: ""))
+    now at = at.add(1, saturate)
+  // Each file is read on its own, so the files go side by side
+  // (`parallelMap`, in their order), as `lsc fmt` formats them.
+  read = jobs.parallelMap(j => graphFileFacts(j, own))
+  mut files: List<GraphFile> = []
+  mut prod: List<GraphProdFile> = []
+  mut imports: List<GraphImport> = []
+  mut test_imports: List<GraphImport> = []
+  let mut entries: List<str> = []
+  // Each non-test file's place in `ordered`.
+  mut prod_at: List<int> = []
+  let files_read = 0
+  let files_parsed = 0
+  now at = 0
+  for source in ordered:
+    got = read.get(at) ?: return GraphRefusal(message: f'lsc graph: ${source.path} was not read')
+    now at = at.add(1, saturate)
+    if got is Diagnostic: return graphParseRefusal(source.path, got)
+    if got.tree is null:
+      now files_read = files_read.add(1, saturate)
+    else:
+      now files_parsed = files_parsed.add(1, saturate)
+    now entries.push(got.entry)
+    now files.push(
+      GraphFile(path: source.path, file_header_sha: got.header_digest, is_test: source.is_test)
+    )
+    if source.is_test:
+      for imp in got.imports:
+        now test_imports.push(imp)
+      continue
+    now prod.push(GraphProdFile(source: source, facts: got))
+    now prod_at.push(at.sub(1, saturate))
+    for imp in got.imports:
+      now imports.push(imp)
+  let module_key = ""
+  if own != "":
+    now module_key = graphModuleKey(own, [for p in prod: (p.source.path, p.facts.text_digest)])
+  let module_entry = ""
+  let closure_parsed = 0
+  let modules_read = 0
+  let digests = GraphModuleDigests(
+    module_header_sha: ""
+    lsci_sig_digest: ""
+    inline_template_digest: ""
+    exports_count: 0
+  )
+  let kept: GraphModuleDigests | null = null
+  if own != "": now kept = graphModuleHit(module_cached, module_key)
+  if have := kept:
+    now digests = have
+    now modules_read = 1
+  else:
+    made = graphModuleDigestsOf(prod)
+    if made is GraphRefusal: return made
+    now digests = made.digests
+    now closure_parsed = made.parsed_again
+    if own != "":
+      now module_entry = graphModuleEntry(module_key, digests)
+      // A file whose kept header was refused gets its entry made again.
+      now entries = graphEntriesRemade(
+        ordered
+        entries,
+        [for i in made.refused: prod_at.get(i) ?: -1]
+        own
+      )
+  module = GraphModule(
+    id: id
+    dir: dir
+    files: files
+    deps: []
+    test_deps: []
+    test_imports_unresolved: []
+    module_header_sha: digests.module_header_sha
+    lsci_sig_digest: digests.lsci_sig_digest
+    inline_template_digest: digests.inline_template_digest
+    exports_count: digests.exports_count
+  )
+  GraphBuilt(
+    parsed: GraphParsed(module: module, imports: imports, test_imports: test_imports)
+    file_entries: entries
+    module_entry: module_entry
+    stats: GraphCacheStats(
+      files_read: files_read
+      files_parsed: files_parsed
+      modules_read: modules_read
+      modules_built: 1.sub(modules_read, saturate)
+      closure_parsed: closure_parsed
+    )
+  )
+
+// `entries` (by place in `ordered`), with the entry of each file at a place
+// in `remade` made again from its parse under the lsc `own`.
+fn graphEntriesRemade(
+  ordered: List<GraphSource>
+  entries: List<str>
+  remade: List<int>
+  own: str
+) -> List<str>:
+  if remade.length() == 0: return entries
+  mut wanted = Map<int, bool>()
+  for i in remade:
+    now wanted[i] = true
+  mut out: List<str> = []
+  let at = 0
+  for source in ordered:
+    let entry = entries.get(at) ?: ""
+    if wanted.has(at):
+      got = graphFileFacts(GraphFileJob(source: source, cached: ""), own)
+      if got is GraphFileFacts: now entry = got.entry
+    now out.push(entry)
+    now at = at.add(1, saturate)
+  out
+
+// Module `id` in folder `dir` from its files' texts, with no cache: every
+// file parses (`graphModuleWith`).
+fn graphModuleOf[task](id: str, dir: str, sources: List<GraphSource>) -> GraphParsed | GraphRefusal:
+  built = graphModuleWith(id, dir, sources.sortedBy(s => s.path), "", [], "")
+  if built is GraphRefusal: return built
+  built.parsed
+
+// `graphModuleWith` of module `id` in folder `dir` under `cache`: each
+// file's and the module's entry read from its slot first, and each entry
+// made written to its slot after (graph_cache.lsc). With the cache off it
+// is `graphModuleOf`'s.
+fn graphModuleCached[clock, fs.read, fs.write, task](
+  cache: GraphCache
+  id: str
+  dir: str
+  sources: List<GraphSource>
+) waits -> GraphBuilt | GraphRefusal:
+  ordered = sources.sortedBy(s => s.path)
+  if not graphCacheOn(cache): return graphModuleWith(id, dir, ordered, "", [], "")
+  mut cached: List<str> = []
+  for source in ordered:
+    text <= graphCacheRead(graphFileSlot(cache, source.path, source.is_test))
+    now cached.push(text)
+  module_slot = graphModuleSlot(cache, id, dir)
+  module_cached <= graphCacheRead(module_slot)
+  built = graphModuleWith(id, dir, ordered, cache.own, cached, module_cached)
+  if built is GraphRefusal: return built
+  let at = 0
+  for source in ordered:
+    entry = built.file_entries.get(at) ?: ""
+    now at = at.add(1, saturate)
+    if entry != "": await graphCacheWrite(graphFileSlot(cache, source.path, source.is_test), entry)
+  if built.module_entry != "": await graphCacheWrite(module_slot, built.module_entry)
+  built
+
+// The modules' ids in an order where each module comes after every module
+// it imports, the smallest id first among those that are ready (Kahn's
+// algorithm). A dependency that is not among `modules` is refused; so is a
+// cycle, named from its smallest id.
+fn graphTopoOrder(modules: List<GraphModule>) -> List<str> | GraphRefusal:
+  mut waiting = Map<str, int>()
+  mut dependents = Map<str, List<str>>()
+  for m in modules:
+    if waiting.has(m.id):
+      return GraphRefusal(message: f'lsc graph: two modules have the id `${m.id}`')
+    now waiting[m.id] = 0
+  for m in modules:
+    for dep in m.deps:
+      if not waiting.has(dep):
+        return GraphRefusal(
+          message: f'lsc graph: module `${m.id}` imports `${dep}`, which is not listed'
+        )
+      now waiting[m.id] = (waiting.get(m.id) ?: 0).add(1, saturate)
+      mut those = dependents.get(dep) ?: []
+      now those.push(m.id)
+      now dependents[dep] = those
+  let mut ready: List<str> = []
+  for id in waiting.keys().sorted():
+    if (waiting.get(id) ?: 0) == 0: now ready.push(id)
+  mut taken = Map<str, bool>()
+  mut order: List<str> = []
+  while ready.length() > 0:
+    // The ready ids stay sorted, so the first is the smallest.
+    best = ready.get(0) ?: break
+    now ready = ready.slice(1, ready.length()) ?: []
+    now taken[best] = true
+    now order.push(best)
+    let added = false
+    for next in dependents.get(best) ?: []:
+      count = (waiting.get(next) ?: 0).sub(1, saturate)
+      now waiting[next] = count
+      if count == 0:
+        now ready.push(next)
+        now added = true
+    if added: now ready = ready.sorted()
+  if order.length() < modules.length():
+    return GraphRefusal(message: graphCycleMessage(modules, taken))
+  order
+
+// The refusal of a cycle among the modules `taken` leaves out: from the
+// smallest such id, each step to its smallest dependency left out, until
+// an id comes again.
+fn graphCycleMessage(modules: List<GraphModule>, taken: Map<str, bool>) -> str:
+  mut deps_of = Map<str, List<str>>()
+  mut left: List<str> = []
+  for m in modules:
+    now deps_of[m.id] = m.deps.sorted()
+    if not taken.has(m.id): now left.push(m.id)
+  let at = left.sorted().get(0) ?: ""
+  mut seen = Map<str, int>()
+  mut walk: List<str> = []
+  while not seen.has(at):
+    now seen[at] = walk.length()
+    now walk.push(at)
+    let next = ""
+    for dep in deps_of.get(at) ?: []:
+      if not taken.has(dep):
+        now next = dep
+        break
+    if next == "": break
+    now at = next
+  start = seen.get(at) ?: 0
+  mut cycle = walk.slice(start, walk.length()) ?: []
+  now cycle.push(at)
+  // `deps` point from a module to what it imports, so the walk is the import
+  // chain itself.
+  shown = joinTexts([for id in cycle: f'`${id}`'], " -> ")
+  f'lsc graph: modules import each other in a cycle, ${shown}: move the shared items into a module that both import'
+
+// The document `lsc graph --interfaces --json` prints (`graphJson`), its
+// keys in this order and each module's as `GraphModule` and `GraphFile`
+// give them.
+struct GraphDoc:
+  schema: str
+  root: str
+  modules: List<GraphModule>
+  topo_order: List<str>
+
+// `doc` as `lsc graph --interfaces --json` prints it: `json.encode<T>`'s
+// two-space layout, lists in the order `doc` holds them.
+fn graphJson(doc: GraphDoc) -> str:
+  json.encode<GraphDoc>(doc, indent: 2)
+
+// The modules of a loaded program, each with its digests and its
+// dependencies among the program's own modules (`deps`, and its tests'
+// `test_deps`), sorted by id. A module lsc holds in memory (the packages it
+// carries, a registry release: `ModuleUnit.logical`) is pinned by lsc's
+// version or the lock, so it is neither listed nor a dependency of either
+// kind. The root module of a folder (`folder`)
+// lists that folder's test files too, as every other module does. Each
+// module is read through `cache` (`graphModuleCached`), with what it served
+// summed in `GraphModulesBuilt.stats`.
+fn graphModules[clock, fs.read, fs.write, task](
+  loaded: Loaded
+  root: str
+  folder: bool
+  cache: GraphCache
+) waits -> GraphModulesBuilt | GraphRefusal:
+  units = loaded.units
+  let stats = GraphCacheStats()
+  mut parsed_by_index = Map<int, GraphParsed>()
+  let index = 0
+  for unit in units:
+    at = index
+    now index = index.add(1, saturate)
+    if unit.logical: continue
+    is_root = unit.package == "" and unit.path.length() == 0
+    let dir = ""
+    if is_root and folder:
+      now dir = root
+    elif first := unit.files.get(0):
+      now dir = normalizePath(parentDir(first))
+    else:
+      continue
+    mut sources: List<GraphSource> = []
+    mut own = Map<str, bool>()
+    for file in unit.files:
+      text <= readSource(file)
+      if text is CompileError: return GraphRefusal(message: text.message)
+      if text is IoError:
+        return GraphRefusal(message: f'lsc graph: cannot read ${shownPath(file)}: ${text.message}')
+      shown = normalizePath(file)
+      now own[shown] = true
+      now sources.push(GraphSource(path: shown, text: text, is_test: false))
+    if not is_root or folder:
+      tests <= testFilesIn(if dir == "": "." else: dir)
+      for file in tests:
+        shown = normalizePath(file)
+        if own.has(shown): continue
+        text <= readSource(file)
+        if text is CompileError: return GraphRefusal(message: text.message)
+        if text is IoError:
+          return GraphRefusal(
+            message: f'lsc graph: cannot read ${shownPath(file)}: ${text.message}'
+          )
+        now sources.push(GraphSource(path: shown, text: text, is_test: true))
+    built <= graphModuleCached(cache, graphModuleId(unit.package, unit.path), dir, sources)
+    if built is GraphRefusal: return built
+    now stats = graphStatsAdd(stats, built.stats)
+    now parsed_by_index[at] = built.parsed
+  mut modules: List<GraphModule> = []
+  for at, parsed in parsed_by_index:
+    unit = units.get(at) ?: continue
+    mut deps = Map<str, bool>()
+    for imp in parsed.imports:
+      target = importTarget(units, unit, imp.path)
+      shown = joinTexts(imp.path, "/")
+      if target < 0:
+        return GraphRefusal(
+          message: f'${imp.file}:${imp.line}:${imp.col}: error: `import ${shown}` names no module'
+        )
+      if target == at:
+        return GraphRefusal(
+          message: f'${imp.file}:${imp.line}:${imp.col}: error: `import ${shown}` names its own module'
+        )
+      there = units.get(target) ?: continue
+      if there.logical: continue
+      now deps[graphModuleId(there.package, there.path)] = true
+    // A test file may import its own module, a module the program's load
+    // holds, or one only tests import, which the load (without tests) never
+    // read: that one is kept as written, so a tool can tell the module's
+    // tests reach past the graph.
+    mut test_deps = Map<str, bool>()
+    mut unresolved = Map<str, bool>()
+    for imp in parsed.test_imports:
+      target = importTarget(units, unit, imp.path)
+      if target == at: continue
+      if target < 0:
+        now unresolved[joinTexts(imp.path, "/")] = true
+        continue
+      there = units.get(target) ?: continue
+      if there.logical: continue
+      now test_deps[graphModuleId(there.package, there.path)] = true
+    now modules.push(
+      GraphModule(
+        ...parsed.module
+        deps: deps.keys().sorted()
+        test_deps: test_deps.keys().sorted()
+        test_imports_unresolved: unresolved.keys().sorted()
+      )
+    )
+  // A run that wrote an entry removes the temporary files a killed run left.
+  if stats.files_parsed > 0 or stats.modules_built > 0:
+    await graphCacheSwept(cache)
+  GraphModulesBuilt(modules: modules.sortedBy(m => m.id), stats: stats)
+
+// The modules `graphModules` lists, and how the cache served them.
+struct GraphModulesBuilt:
+  modules: List<GraphModule>
+  stats: GraphCacheStats
+
+// What `lsc graph` gives for its words (`graphOutput`): its exit code; for
+// 0 the JSON it prints on standard output, else the error it prints on
+// standard error; and how its cache served it.
+struct GraphOutput:
+  code: int
+  text: str
+  stats: GraphCacheStats = GraphCacheStats()
+
+// The module interface graph of the program at the one source `given`
+// names, read through `cache`, as `GraphOutput`: exit 2 for a command-line
+// error, 1 for an error in the program, else 0 with the JSON (`graphJson`).
+// The JSON is the same, byte for byte, with the cache on or off, and
+// whatever the cache holds.
+fn graphOutput[args, clock, env, fs.read, fs.write, log, task](
+  given: List<str>
+  cache: GraphCache
+) waits -> GraphOutput:
+  taken <= takeDeps(given)
+  if taken is CompileError:
+    return GraphOutput(code: 2, text: f'lsc graph: ${taken.message}\n${graphUsage()}')
+  words = graphWords(taken.rest)
+  if words is GraphRefusal: return GraphOutput(code: 2, text: words.message)
+  path = words.path
+  folder <= linkedDirectory(path)
+  file <= linkedFile(path)
+  if not folder and not file:
+    return GraphOutput(code: 2, text: f'lsc graph: `${path}` is no file or folder\n${graphUsage()}')
+  if file and not path.endsWith(".lsc"):
+    return GraphOutput(code: 2, text: f'lsc graph: `${path}` is no `.lsc` file\n${graphUsage()}')
+  read <= readSourceListing([path], taken.deps, false, false, "native", true)
+  if read is Diagnostic: return GraphOutput(code: 1, text: f'lsc graph: ${path}: ${read.message}')
+  if read is CompileError: return GraphOutput(code: 1, text: read.message)
+  if read is IoError:
+    return GraphOutput(code: 1, text: f'lsc graph: ${path}: cannot be read: ${read.message}')
+  root = normalizePath(path)
+  built <= graphModules(read.loaded, root, folder, cache)
+  if built is GraphRefusal: return GraphOutput(code: 1, text: built.message)
+  order = graphTopoOrder(built.modules)
+  if order is GraphRefusal: return GraphOutput(code: 1, text: order.message, stats: built.stats)
+  doc = GraphDoc(schema: graphSchema(), root: root, modules: built.modules, topo_order: order)
+  GraphOutput(code: 0, text: graphJson(doc), stats: built.stats)
+
+// `lsc graph`: the module interface graph of the program at one source,
+// on standard output as JSON (`graphJson`), or one error on standard error,
+// read through `lsc/graph/` in the cache home (graph_cache.lsc) unless
+// `LSC_BUILD_CACHE=off`. `LSC_BUILD_CACHE_LOG=1` prints how the cache served
+// it on standard error (`graphStatsLine`).
+fn graphTool[args, clock, env, fs.read, fs.write, log, task](
+  given: List<str>
+) waits -> int in 0..255:
+  cache <= graphCacheOpen()
+  output <= graphOutput(given, cache)
+  if (env.getRaw("LSC_BUILD_CACHE_LOG")?.textLossy() ?: "") == "1":
+    log.error(graphStatsLine(cache, output.stats))
+  if output.code == 0:
+    log(output.text)
+    return 0
+  log.error(output.text)
+  if output.code == 2: return 2
+  1

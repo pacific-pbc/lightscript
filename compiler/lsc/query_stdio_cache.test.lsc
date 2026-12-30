@@ -1,0 +1,199 @@
+import json
+
+// Cache counters are internal test observations, never fields in a reply.
+// They make reuse deterministic to verify without timing-sensitive assertions.
+describe "query stdio warm snapshot cache":
+  it "reuses checked contexts, preserves snapshot semantics and bounds LRU entries" [
+    args
+    clock
+    env
+    fs.read
+    fs.write
+    log
+    task
+  ]:
+    root <= fs.makeTempDir("query-stdio-cache-")!
+    for name in ["one", "two", "three", "four", "five"]:
+      await fs.writeText(under(root, name + ".lsc"), "pub fn answer() -> int: 42\n")!
+    canonical <= queryRoot(root)
+    if canonical is QueryError: QueryStdioCheck(message: canonical.message)!
+    trusted <= readCarriedHome()
+    if trusted is CompileError: QueryStdioCheck(message: trusted.message)!
+    let session = QuerySession(root: canonical, entry: "one.lsc", trusted: trusted)
+    request = "{\"op\":\"def\",\"symbol\":\"answer\"}"
+    cold_start = clock.monoNs()
+    (first, cold) <= querySessionRequest(session, request)
+    cold_ns = clock.monoNs().sub(cold_start, saturate)
+    queryStdioReply(cold, true)!
+    queryStdioAssert(
+      first.loads == 1 and first.hits == 0 and first.cache.length() == 1
+      "one cold checked load"
+    )!
+    now session = first
+    warm_start = clock.monoNs()
+    let warm_count = 0
+    for _ in [1, 2, 3, 4]:
+      (next, warm) <= querySessionRequest(session, request)
+      queryStdioAssert(warm == cold, "identical repeated payload")!
+      now session = next
+      now warm_count = warm_count.add(1, saturate)
+    warm_ns = clock.monoNs().sub(warm_start, saturate)
+    queryStdioAssert(
+      session.loads == 1 and session.hits == 4
+      "requests 2..5 never reload or recheck"
+    )!
+    log(
+      (
+        "query stdio fixture cold_ns="
+        + cold_ns.text()
+        + " warm_total_ns="
+        + warm_ns.text()
+        + " warm_count="
+        + warm_count.text()
+      )
+    )
+    // Review roots are immutable. Deliberately change this test's own root
+    // to establish that a session is a snapshot rather than claiming freshness.
+    await fs.writeText(under(root, "one.lsc"), "fn broken(\n")!
+    (snapshot, unchanged) <= querySessionRequest(session, request)
+    queryStdioAssert(
+      unchanged == cold and snapshot.loads == 1
+      "restart required after source edits"
+    )!
+    now session = snapshot
+    // Fill the four-slot cache, then touch one before inserting the fifth.
+    for name in ["two", "three", "four"]:
+      line = "{\"op\":\"def\",\"symbol\":\"answer\",\"entry\":\"" + name + ".lsc\"}"
+      (next, reply) <= querySessionRequest(session, line)
+      queryStdioReply(reply, true)!
+      now session = next
+    queryStdioAssert(session.loads == 4 and session.cache.length() == 4, "four cached entries")!
+    (touched, touched_reply) <= querySessionRequest(session, request)
+    queryStdioAssert(
+      touched_reply == cold and touched.loads == 4
+      "touch first entry without reparsing modified file"
+    )!
+    (
+      fifth,
+      fifth_reply,
+    ) <= querySessionRequest(
+      touched
+      "{\"op\":\"def\",\"symbol\":\"answer\",\"entry\":\"five.lsc\"}"
+    )
+    queryStdioReply(fifth_reply, true)!
+    queryStdioAssert(
+      fifth.loads == 5 and fifth.cache.length() == 4
+      "fifth package evicts one context"
+    )!
+    (retained, retained_reply) <= querySessionRequest(fifth, request)
+    queryStdioAssert(
+      retained_reply == cold and retained.loads == 5
+      "recent first context survives LRU eviction"
+    )!
+    (
+      reloaded,
+      reloaded_reply,
+    ) <= querySessionRequest(
+      retained
+      "{\"op\":\"def\",\"symbol\":\"answer\",\"entry\":\"two.lsc\"}"
+    )
+    queryStdioReply(reloaded_reply, true)!
+    queryStdioAssert(
+      reloaded.loads == 6 and reloaded.cache.length() == 4
+      "least recent second entry reloads"
+    )!
+
+  it "does not change the warm context on malformed or invalid requests" [
+    args
+    env
+    fs.read
+    fs.write
+    log
+    task
+  ]:
+    root <= fs.makeTempDir("query-stdio-recovery-")!
+    await fs.writeText(under(root, "one.lsc"), "pub fn answer() -> int: 42\n")!
+    canonical <= queryRoot(root)
+    if canonical is QueryError: QueryStdioCheck(message: canonical.message)!
+    trusted <= readCarriedHome()
+    if trusted is CompileError: QueryStdioCheck(message: trusted.message)!
+    start = QuerySession(root: canonical, entry: "one.lsc", trusted: trusted)
+    request = "{\"id\":\"good\",\"op\":\"def\",\"symbol\":\"answer\"}"
+    (first, good) <= querySessionRequest(start, request)
+    queryStdioReply(good, true, "\"good\"")!
+    let session = first
+    for invalid in [
+      "{"
+      "{\"id\":1,\"op\":\"wat\"}"
+      "{\"id\":2,\"op\":\"def\"}"
+      "{\"id\":3,\"op\":\"outline\",\"file\":\"../out.lsc\"}"
+    ]:
+      (failed, output) <= querySessionRequest(session, invalid)
+      reply = json.decode<QueryTestReply>(output)
+      if reply is json.DecodeError:
+        QueryStdioCheck(message: "invalid recovery response: " + output)!
+      queryStdioAssert(not reply.ok and failed.loads == 1, "invalid request does not load")!
+      (recovered, again) <= querySessionRequest(failed, request)
+      queryStdioAssert(
+        again == good and recovered.loads == 1
+        "valid request still uses checked snapshot"
+      )!
+      now session = recovered
+
+  it "keeps file fallbacks separate from authoritative and package-wide requests" [
+    args
+    env
+    fs.read
+    fs.write
+    log
+    task
+  ]:
+    work <= fs.makeTempDir("query-stdio-fallback-")!
+    root = under(work, "pkg")
+    await fs.makeDir(root, mode: 0o755)!
+    await fs.makeDir(under(root, "orphan"), mode: 0o755)!
+    await fs.writeText(
+      under(root, "package.lsc")
+      "Package(name: \"query/fallback\", version: \"0.1.0\")\n"
+    )!
+    await fs.writeText(under(root, "main.lsc"), "pub fn rootValue() -> int: 1\n")!
+    await fs.writeText(under(root, "orphan/orphan.lsc"), "pub fn orphanValue() -> int: 2\n")!
+    canonical <= queryRoot(root)
+    if canonical is QueryError: QueryStdioCheck(message: canonical.message)!
+    trusted <= readCarriedHome()
+    if trusted is CompileError: QueryStdioCheck(message: trusted.message)!
+    start = QuerySession(root: canonical, trusted: trusted)
+    // A manifest-scoped unimported file is an implicit file fallback.
+    implicit = "{\"op\":\"def\",\"at\":\"orphan/orphan.lsc:1:8\"}"
+    // `.` is the package root, authoritative just as `pkg` is when the
+    // session root is its parent. It must not inherit the implicit fallback.
+    explicit = "{\"op\":\"def\",\"at\":\"orphan/orphan.lsc:1:8\",\"entry\":\".\"}"
+    symbols = "{\"op\":\"symbols\",\"query\":\"\"}"
+    cold_options <= queryCanonicalOptions(
+      QueryOptions(op: "def", root: canonical, entry: ".", at: "orphan/orphan.lsc:1:8")
+    )
+    if cold_options is QueryError: QueryStdioCheck(message: cold_options.message)!
+    cold_context <= queryPrepare(cold_options, trusted)
+    if cold_context is QueryError: QueryStdioCheck(message: cold_context.message)!
+    cold_reply = queryOutput(cold_context)
+    queryStdioReply(cold_reply, false, "absent", "not_found")!
+    (fallback, fallback_reply) <= querySessionRequest(start, implicit)
+    queryStdioReply(fallback_reply, true)!
+    queryStdioAssert(fallback.loads == 1, "implicit file index loaded once")!
+    (authoritative, refused) <= querySessionRequest(fallback, explicit)
+    queryStdioReply(refused, false, "absent", "not_found")!
+    queryStdioAssert(refused == cold_reply, "warm authoritative reply matches one-shot frontend")!
+    queryStdioAssert(authoritative.loads == 2, "explicit entry never reuses implicit fallback")!
+    (reversed, first_refusal) <= querySessionRequest(start, explicit)
+    queryStdioReply(first_refusal, false, "absent", "not_found")!
+    (restored, second_fallback) <= querySessionRequest(reversed, implicit)
+    queryStdioReply(second_fallback, true)!
+    queryStdioAssert(restored.loads == 2, "reverse transition loads a distinct file index")!
+    (package, package_reply) <= querySessionRequest(fallback, symbols)
+    queryStdioReply(package_reply, true)!
+    queryStdioAssert(package.loads == 2, "package-wide symbols do not reuse fallback")!
+    decoded = json.decode<QueryTestReply>(package_reply)
+    if decoded is json.DecodeError: QueryStdioCheck(message: package_reply)!
+    queryStdioAssert(decoded.total == 1, "only the package root function is indexed")!
+    item = decoded.items.get(0) ?: QueryStdioCheck(message: "package symbol missing")!
+    queryStdioAssert(item.symbol == "rootValue", "unimported fallback symbol does not leak")!

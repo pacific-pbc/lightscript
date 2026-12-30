@@ -1,0 +1,899 @@
+// Edit generators, synthetic target discovery, disposable checkout management,
+// and git commit replay loading for `edit-replay`.
+//
+// All mutations happen strictly inside a disposable copy/clone under `--work`,
+// never in the caller's `--tree` checkout.
+
+import editcommon
+
+struct FileWrite:
+  path: str
+  content: str
+
+struct EditStep:
+  step: int
+  kind: str
+  file: str
+  expect_outcome: str = "ok"
+  writes: List<FileWrite> = []
+  removes: List<str> = []
+  commit: str = ""
+
+struct DiscoveredTargets:
+  root: str
+  leaf: str
+  mid: str
+  root_dir: str
+
+fn parentDir(path: str) -> str:
+  cut = path.lastIndexOf("/") ?: return ""
+  if cut == 0: return "/"
+  path.slice(0, cut) ?: ""
+
+fn baseName(path: str) -> str:
+  cut = path.lastIndexOf("/") ?: return path
+  path.slice(cut.add(1, saturate), path.length()) ?: path
+
+fn joinPath(base: str, rel: str) -> str:
+  if base == "" or base == ".": return rel
+  if rel == "": return base
+  if base.endsWith("/"): base + rel else: base + "/" + rel
+
+fn ensureTrailingNewline(text: str) -> str:
+  if text == "" or text.endsWith("\n"): text else: text + "\n"
+
+// Module directory name for a closure source path (`leaf/leaf.lsc` -> `"leaf"`,
+// `lib/json/parse.lsc` -> `"json"`, root-level `main.lsc` -> `""`).
+fn moduleNameOf(rel_path: str) -> str:
+  dir = parentDir(rel_path)
+  if dir == "" or dir == "." or dir == "/": return ""
+  baseName(dir)
+
+// Top-level imports in `source` whose target module resolves to another module
+// in the program's local source closure (`closure_modules`), excluding stdlib
+// `lsc/*` imports, bare external/stdlib package names not in `closure_modules`,
+// and `self_module`.
+fn closureImportsOf(source: str, closure_modules: List<str>, self_module: str) -> List<str>:
+  mut found: List<str> = []
+  for raw in source.split("\n"):
+    line = raw.trim()
+    rest = line.stripPrefix("import ") ?: continue
+    first = rest.fields().get(0) ?: continue
+    if first.startsWith("lsc/"): continue
+    mod_path = first.split(".").get(0) ?: first
+    mod_name = baseName(mod_path)
+    if mod_name == "" or mod_name == self_module: continue
+    if not closure_modules.contains(mod_name): continue
+    if not found.contains(mod_name): now found.push(mod_name)
+  found
+
+// Whether `source` has a block-indented function body (`fn ...:` followed by an
+// indented line), so body-only transforms can target it cleanly.
+fn hasFunctionBody(source: str) -> bool:
+  lines = source.split("\n")
+  let i = 0
+  while i < lines.length():
+    line = lines.get(i) ?: ""
+    if isFnHeaderLine(line):
+      next = lines.get(i.add(1, saturate)) ?: ""
+      if next.startsWith("  ") and next.trim() != "": return true
+    now i = i.add(1, saturate)
+  false
+
+// Whether a top-level line opens a function declaration (`fn ` or `pub fn `)
+// ending with `:`.
+fn isFnHeaderLine(line: str) -> bool:
+  if line.startsWith(" ") or line.startsWith("\t"): return false
+  trimmed = line.trim()
+  if not (trimmed.startsWith("fn ") or trimmed.startsWith("pub fn ")): return false
+  trimmed.endsWith(":")
+
+// Whether a line inside a function body holds a plain quoted string literal
+// that can be edited in place without shifting line counts.
+fn isEditableStringLine(line: str) -> bool:
+  trimmed = line.trim()
+  (
+    line.startsWith("  ")
+    and line.contains("\"")
+    and not line.contains("\"\"\"")
+    and not line.contains("f'")
+    and not trimmed.startsWith("//")
+    and not trimmed.startsWith("@")
+  )
+
+// Resolves the root `.lsc` file and root directory for `program` (which may be
+// either a `.lsc` file path like `main.lsc` or a package folder like
+// `tools/edit-replay`) from the program's source closure `files`.
+fn resolveRootTarget(program: str, files: List<(str, str)>) -> (str, str):
+  clean_prog = program.stripSuffix("/") ?: program
+  for pair in files:
+    (rel, _) = pair
+    if rel == clean_prog: return (rel, parentDir(rel))
+  root_dir = if clean_prog == ".": "" else: clean_prog
+  main_candidate = joinPath(root_dir, "main.lsc")
+  for pair in files:
+    (rel, _) = pair
+    if rel == main_candidate: return (rel, root_dir)
+  // Prefer a file directly in `root_dir` that declares `fn main`.
+  for pair in files:
+    (rel, src) = pair
+    if parentDir(rel) == root_dir and (src.contains("\nfn main") or src.startsWith("fn main")):
+      return (rel, root_dir)
+  // Fall back to the first file directly in `root_dir`, then the first closure file.
+  for pair in files:
+    (rel, _) = pair
+    if parentDir(rel) == root_dir: return (rel, root_dir)
+  first = files.get(0)
+  if pair := first:
+    (rel, _) = pair
+    return (rel, parentDir(rel))
+  (clean_prog, parentDir(clean_prog))
+
+// Selects deterministic leaf and mid-DAG `.lsc` targets strictly from `files`,
+// the program's own module closure returned by `lsc sources <program>`.
+fn pickTargets(program: str, files: List<(str, str)>) -> DiscoveredTargets:
+  (root, root_dir) = resolveRootTarget(program, files)
+  mut closure_modules: List<str> = []
+  for pair in files:
+    (rel, _) = pair
+    m = moduleNameOf(rel)
+    if m != "" and not closure_modules.contains(m): now closure_modules.push(m)
+  mut candidates: List<(str, str, int, bool)> = []
+  for pair in files:
+    (rel, src) = pair
+    if rel == root: continue
+    imports = closureImportsOf(src, closure_modules, moduleNameOf(rel)).length()
+    has_body = hasFunctionBody(src)
+    now candidates.push((rel, src, imports, has_body))
+  // Leaf: fewest closure imports, preferring files with a function body.
+  let leaf = root
+  let leaf_imports = 999999
+  let leaf_has_body = false
+  for item in candidates:
+    (rel, _, imp_count, has_body) = item
+    better_body = has_body and not leaf_has_body
+    same_body = has_body == leaf_has_body
+    if leaf == root or better_body or (same_body and imp_count < leaf_imports):
+      now leaf = rel
+      now leaf_imports = imp_count
+      now leaf_has_body = has_body
+  // Mid-DAG: a distinct non-root file with the most closure imports (preferring
+  // one with >= 1 closure import and a function body).
+  let mid = leaf
+  let mid_imports = -1
+  let mid_has_body = false
+  for item in candidates:
+    (rel, _, imp_count, has_body) = item
+    if rel == leaf: continue
+    better_imp = imp_count > mid_imports
+    same_imp_better_body = imp_count == mid_imports and has_body and not mid_has_body
+    if mid == leaf or better_imp or same_imp_better_body:
+      now mid = rel
+      now mid_imports = imp_count
+      now mid_has_body = has_body
+  DiscoveredTargets(root: root, leaf: leaf, mid: mid, root_dir: root_dir)
+
+// Inserts `stmt_lines` at the top of the first block-indented top-level `fn`
+// body in `text`. Falls back to appending a private helper function when no
+// top-level block function exists.
+fn insertInFirstFnBody(text: str, stmt_lines: List<str>, fallback_fn: str) -> str:
+  lines = text.split("\n")
+  mut out: List<str> = []
+  let inserted = false
+  let i = 0
+  while i < lines.length():
+    line = lines.get(i) ?: ""
+    now out.push(line)
+    if not inserted and isFnHeaderLine(line):
+      next = lines.get(i.add(1, saturate)) ?: ""
+      if next.startsWith("  ") and next.trim() != "":
+        for s in stmt_lines:
+          now out.push(s)
+        now inserted = true
+    now i = i.add(1, saturate)
+  if inserted: return out.join("\n")
+  ensureTrailingNewline(text) + "\n" + fallback_fn
+
+// Body-only string literal edit (T2C class): mutates the first safe string
+// literal inside a function body in place (preserving line numbers) with a
+// distinct `tag` per step so executable build-cache hits cannot mask
+// incremental codepaths. Falls back to inserting a body statement if no safe
+// string literal is present.
+fn editStringInBody(text: str, tag: str) -> str:
+  lines = text.split("\n")
+  mut out: List<str> = []
+  let in_fn = false
+  let done = false
+  for line in lines:
+    if not line.startsWith(" ") and not line.startsWith("\t") and line.trim() != "":
+      now in_fn = isFnHeaderLine(line)
+    if not done and in_fn and isEditableStringLine(line):
+      cut = line.indexOf("\"") ?: -1
+      if cut >= 0:
+        head = line.slice(0, cut.add(1, saturate)) ?: line
+        rest = line.slice(cut.add(1, saturate), line.length()) ?: ""
+        now out.push(head + tag + " " + rest)
+        now done = true
+        continue
+    now out.push(line)
+  if done: return out.join("\n")
+  insertInFirstFnBody(
+    text,
+    [f'  _ = "${tag}"']
+    f'fn editReplayStrFallback_${tag.replace("-", "_")}() -> str:\n  "${tag}"\n'
+  )
+
+// Body-only arithmetic edit (T2C class): inserts a distinct integer arithmetic
+// statement inside the first function body.
+fn editArithInBody(text: str, step_num: int) -> str:
+  a = step_num.add(101, saturate)
+  b = step_num.mul(7, saturate).add(3, saturate)
+  insertInFirstFnBody(
+    text,
+    [f'  _ = ${a}.add(${b}, saturate).mul(2, saturate)']
+    f'fn editReplayArith_${step_num}(x: int) -> int:\n  x.add(${a}, saturate).add(${b}, saturate)\n'
+  )
+
+// ID-growth / node-shift edit (T2MC class): adds local bindings in a function
+// body, shifting local and AST node IDs.
+fn editAddLocalBindings(text: str, step_num: int) -> str:
+  a = step_num.add(11, saturate)
+  b = step_num.add(29, saturate)
+  insertInFirstFnBody(
+    text,
+    [
+      f'  er_local_a_${step_num} = ${a}.add(1, saturate)'
+      f'  er_local_b_${step_num} = er_local_a_${step_num}.add(${b}, saturate)'
+      f'  er_local_c_${step_num} = er_local_b_${step_num}.mul(3, saturate)'
+      f'  _ = er_local_c_${step_num}'
+    ]
+    f'fn editReplayLocals_${step_num}() -> int:\n  a = ${a}\n  b = a.add(${b}, saturate)\n  b.mul(3, saturate)\n'
+  )
+
+// ID-growth edit (T2MC class): appends a private function, shifting function
+// indices for subsequent items.
+fn editAddPrivateFn(text: str, step_num: int) -> str:
+  (
+    ensureTrailingNewline(text)
+    + f'\nfn editReplayPrivate_${step_num}(x: int) -> int:\n  x.add(${step_num.add(13, saturate)}, saturate)\n'
+  )
+
+// ID-growth / module-growth edit (T2MC class): appends `count` private
+// functions to grow the module's AST and shift downstream module IDs.
+fn editGrowModule(text: str, count: int) -> str:
+  mut parts: List<str> = [ensureTrailingNewline(text)]
+  let i = 0
+  while i < count:
+    now parts.push(
+      f'\nfn editReplayGrown_${i}(x: int) -> int:\n  x.add(${i.add(1, saturate)}, saturate).sub(1, saturate)\n'
+    )
+    now i = i.add(1, saturate)
+  parts.join("")
+
+// Prepends `imports` at the top of `text`, preserving a leading `#!` shebang.
+fn prependImports(text: str, imports: List<str>) -> str:
+  block = imports.join("\n") + "\n"
+  if text.startsWith("#!"):
+    cut = text.indexOf("\n") ?: return text + "\n" + block
+    first = text.slice(0, cut.add(1, saturate)) ?: ""
+    rest = text.slice(cut.add(1, saturate), text.length()) ?: ""
+    return first + block + rest
+  block + text
+
+fn isMainHeaderStart(trimmed: str) -> bool:
+  rest = if r1 := trimmed.stripPrefix("pub fn main"):
+    r1
+  elif r2 := trimmed.stripPrefix("fn main"):
+    r2
+  else:
+    return false
+  if rest == "": return true
+  first = rest.slice(0, 1) ?: ""
+  first == "(" or first == "[" or first == " " or first == ":" or first == "<"
+
+fn isTopLevelDeclStart(trimmed: str) -> bool:
+  (
+    trimmed.startsWith("fn ")
+    or trimmed.startsWith("pub fn ")
+    or trimmed.startsWith("struct ")
+    or trimmed.startsWith("pub struct ")
+    or trimmed.startsWith("enum ")
+    or trimmed.startsWith("pub enum ")
+    or trimmed.startsWith("interface ")
+    or trimmed.startsWith("pub interface ")
+    or trimmed.startsWith("type ")
+    or trimmed.startsWith("pub type ")
+  )
+
+// Inserts `stmt_line` as the first statement of `fn main` in `text` (supporting
+// both single-line and formatted multi-line `fn main` headers whose closing
+// `)...:` line starts at column 0). Returns `null` if no `fn main` body is
+// found so callers fail loudly rather than wiring an unreachable fallback.
+fn insertInMainBody(text: str, stmt_line: str) -> str | null:
+  lines = text.split("\n")
+  mut out: List<str> = []
+  let inserted = false
+  let in_main_header = false
+  let i = 0
+  while i < lines.length():
+    line = lines.get(i) ?: ""
+    now out.push(line)
+    if not inserted:
+      trimmed = line.trim()
+      if not line.startsWith(" ") and not line.startsWith("\t"):
+        if isMainHeaderStart(trimmed):
+          now in_main_header = true
+        elif in_main_header and isTopLevelDeclStart(trimmed):
+          now in_main_header = false
+      if in_main_header and trimmed.endsWith(":"):
+        let j = i.add(1, saturate)
+        let body_indented = false
+        while j < lines.length():
+          next = lines.get(j) ?: ""
+          if next.trim() != "":
+            now body_indented = next.startsWith("  ")
+            break
+          now j = j.add(1, saturate)
+        if body_indented:
+          now out.push(stmt_line)
+          now inserted = true
+        now in_main_header = false
+    now i = i.add(1, saturate)
+  if inserted: out.join("\n") else: null
+
+// Adds an import of `mod_name` at the top of `root_text` (preserving any
+// leading `#!` shebang), appends a private caller function invoking
+// `call_expr`, and calls it from `fn main` so dead-code elimination cannot hide
+// the added-module edit.
+fn editAddModuleImport(
+  root_text: str
+  mod_name: str
+  call_expr: str
+  root_path: str = "root"
+) -> str | ReplayError:
+  with_imports = prependImports(root_text, [f'import ${mod_name}'])
+  with_main = insertInMainBody(with_imports, f'  _ = editReplayUse_${mod_name}()')
+  if with_main is null:
+    return ReplayError(message: f'synthetic mode requires a reachable fn main body in ${root_path}')
+  ensureTrailingNewline(with_main) + f'\nfn editReplayUse_${mod_name}() -> int:\n  ${call_expr}\n'
+
+fn addedModuleText() -> str:
+  editcommon.addedModuleSource("editReplayAddedVal", 42)
+
+// Generates the helper module `editreplaycontract/editreplaycontract.lsc` used
+// for cross-boundary contract edits:
+// - `smallHelper`: small `<=24`-op public helper (inline/leaf candidate)
+// - `pick<T>`: generic public function
+// - `probe`: callee flipped between non-waiting and waiting (`<=`), using a
+//   capability-free `Channel<int>` wait so it compiles under any `package.lsc`.
+fn contractModuleText(variant: str) -> str:
+  helper_body = if variant == "inline":
+    "  x.add(37, saturate).mul(2, saturate)\n"
+  else:
+    "  x.add(11, saturate)\n"
+  generic_body = if variant == "generic": "  chosen = b\n  chosen\n" else: "  a\n"
+  probe_decl = if variant == "wait":
+    "pub fn probe() -> int:\n  ch = Channel<int>(capacity: 1)\n  _ <= ch.send(200)\n  v <= ch.receive()\n  v ?: 200\n"
+  elif variant == "sync":
+    "pub fn probe() -> int:\n  300\n"
+  else:
+    "pub fn probe() -> int:\n  100\n"
+  (
+    "pub fn smallHelper(x: int) -> int:\n"
+    + helper_body
+    + "\npub fn pick<T>(a: T, b: T) -> T:\n"
+    + generic_body
+    + "\n"
+    + probe_decl
+  )
+
+// Wires `root_text` to import and call `editreplaycontract` from `fn main`
+// (either sync, waiting with `<=`, or intentionally missing `<=` to trigger a
+// waits error), preserving any leading `#!` shebang so dead-code elimination
+// cannot hide contract edits.
+fn contractCallerText(
+  root_text: str
+  waiting: bool
+  call_without_wait: bool
+  root_path: str = "root"
+) -> str | ReplayError:
+  caller_sig = if waiting and not call_without_wait:
+    "fn editReplayContractCaller() waits -> int:\n"
+  else:
+    "fn editReplayContractCaller() -> int:\n"
+  main_call = if waiting and not call_without_wait:
+    "  _ <= editReplayContractCaller()"
+  else:
+    "  _ = editReplayContractCaller()"
+  probe_call = if waiting and not call_without_wait:
+    "  c <= editreplaycontract.probe()\n"
+  else:
+    "  c = editreplaycontract.probe()\n"
+  with_imports = prependImports(root_text, ["import editreplaycontract"])
+  with_main = insertInMainBody(with_imports, main_call)
+  if with_main is null:
+    return ReplayError(message: f'synthetic mode requires a reachable fn main body in ${root_path}')
+  (
+    ensureTrailingNewline(with_main)
+    + "\n"
+    + caller_sig
+    + "  a = editreplaycontract.smallHelper(7)\n"
+    + "  b = editreplaycontract.pick(a, 9)\n"
+    + probe_call
+    + "  b.add(c, saturate)\n"
+  )
+
+fn editInjectTypeError(text: str) -> str:
+  ensureTrailingNewline(text) + "\nfn editReplayTypeError() -> int:\n  \"not-an-int\"\n"
+
+fn editInjectSyntaxError(text: str) -> str:
+  ensureTrailingNewline(text) + "\nfn editReplaySyntaxError(:\n  1\n"
+
+// Builds the deterministic synthetic edit plan covering all Gate 0 edit
+// classes: baseline, body-only (leaf/mid string + arithmetic), ID-growth
+// (local bindings, private fn, module grow, added module), cross-boundary
+// contracts (<=24-op inline helper, generic fn, waits flip both ways), and
+// compile-error injection + clean recovery (type, waits, syntax).
+fn buildSyntheticPlan(
+  targets: DiscoveredTargets
+  originals: Map<str, str>
+) -> List<EditStep> | ReplayError:
+  root_orig = originals.get(targets.root) ?: ""
+  leaf_orig = originals.get(targets.leaf) ?: ""
+  mid_orig = originals.get(targets.mid) ?: ""
+  added_root = editAddModuleImport(
+    root_orig
+    "editreplayadded"
+    "editreplayadded.editReplayAddedVal()"
+    targets.root
+  )
+  if added_root is ReplayError: return added_root
+  contract_root_sync = contractCallerText(root_orig, false, false, targets.root)
+  if contract_root_sync is ReplayError: return contract_root_sync
+  contract_root_wait = contractCallerText(root_orig, true, false, targets.root)
+  if contract_root_wait is ReplayError: return contract_root_wait
+  contract_root_wait_err = contractCallerText(root_orig, true, true, targets.root)
+  if contract_root_wait_err is ReplayError: return contract_root_wait_err
+  added_dir = joinPath(targets.root_dir, "editreplayadded")
+  added_file = joinPath(added_dir, "editreplayadded.lsc")
+  contract_dir = joinPath(targets.root_dir, "editreplaycontract")
+  contract_file = joinPath(contract_dir, "editreplaycontract.lsc")
+  mut steps: List<EditStep> = []
+  let idx = 0
+  // Step 0: unedited baseline (warms caches & starts resident server).
+  now steps.push(EditStep(step: idx, kind: "baseline", file: targets.root))
+  now idx = idx.add(1, saturate)
+  // Step 1: T2C body-only string edit in leaf module.
+  now steps.push(
+    EditStep(
+      step: idx
+      kind: "body-string-leaf"
+      file: targets.leaf
+      writes: [FileWrite(path: targets.leaf, content: editStringInBody(leaf_orig, "er-s1"))]
+    )
+  )
+  now idx = idx.add(1, saturate)
+  // Step 2: T2C body-only arithmetic edit in leaf module.
+  now steps.push(
+    EditStep(
+      step: idx
+      kind: "body-arith-leaf"
+      file: targets.leaf
+      writes: [FileWrite(path: targets.leaf, content: editArithInBody(leaf_orig, idx))]
+    )
+  )
+  now idx = idx.add(1, saturate)
+  // Step 3: T2C body-only string edit in mid-DAG module (restore leaf first).
+  mut s3_writes: List<FileWrite> = []
+  if targets.leaf != targets.mid:
+    now s3_writes.push(FileWrite(path: targets.leaf, content: leaf_orig))
+  now s3_writes.push(FileWrite(path: targets.mid, content: editStringInBody(mid_orig, "er-s3")))
+  now steps.push(EditStep(step: idx, kind: "body-string-mid", file: targets.mid, writes: s3_writes))
+  now idx = idx.add(1, saturate)
+  // Step 4: T2MC local bindings growth in leaf module.
+  mut s4_writes: List<FileWrite> = []
+  if targets.mid != targets.leaf:
+    now s4_writes.push(FileWrite(path: targets.mid, content: mid_orig))
+  now s4_writes.push(FileWrite(path: targets.leaf, content: editAddLocalBindings(leaf_orig, idx)))
+  now steps.push(
+    EditStep(step: idx, kind: "id-local-bindings", file: targets.leaf, writes: s4_writes)
+  )
+  now idx = idx.add(1, saturate)
+  // Step 5: T2MC add private function in mid module.
+  mut s5_writes: List<FileWrite> = []
+  if targets.leaf != targets.mid:
+    now s5_writes.push(FileWrite(path: targets.leaf, content: leaf_orig))
+  now s5_writes.push(FileWrite(path: targets.mid, content: editAddPrivateFn(mid_orig, idx)))
+  now steps.push(EditStep(step: idx, kind: "id-private-fn", file: targets.mid, writes: s5_writes))
+  now idx = idx.add(1, saturate)
+  // Step 6: T2MC grow module with 64 functions in leaf module.
+  mut s6_writes: List<FileWrite> = []
+  if targets.mid != targets.leaf:
+    now s6_writes.push(FileWrite(path: targets.mid, content: mid_orig))
+  now s6_writes.push(FileWrite(path: targets.leaf, content: editGrowModule(leaf_orig, 64)))
+  now steps.push(EditStep(step: idx, kind: "id-grow-module", file: targets.leaf, writes: s6_writes))
+  now idx = idx.add(1, saturate)
+  // Step 7: T2MC add a new imported module.
+  mut s7_writes: List<FileWrite> = []
+  if targets.leaf != targets.root:
+    now s7_writes.push(FileWrite(path: targets.leaf, content: leaf_orig))
+  now s7_writes.push(FileWrite(path: added_file, content: addedModuleText()))
+  now s7_writes.push(FileWrite(path: targets.root, content: added_root))
+  now steps.push(EditStep(step: idx, kind: "id-add-module", file: added_file, writes: s7_writes))
+  now idx = idx.add(1, saturate)
+  // Step 8: contract setup (remove added module; introduce editreplaycontract).
+  now steps.push(
+    EditStep(
+      step: idx
+      kind: "contract-setup"
+      file: contract_file
+      writes: [
+        FileWrite(path: contract_file, content: contractModuleText("base"))
+        FileWrite(path: targets.root, content: contract_root_sync)
+      ]
+      removes: [added_dir]
+    )
+  )
+  now idx = idx.add(1, saturate)
+  // Step 9: edit `<=24`-op public helper body (cross-boundary inline/leaf).
+  now steps.push(
+    EditStep(
+      step: idx
+      kind: "contract-inline-body"
+      file: contract_file
+      writes: [FileWrite(path: contract_file, content: contractModuleText("inline"))]
+    )
+  )
+  now idx = idx.add(1, saturate)
+  // Step 10: edit generic function body.
+  now steps.push(
+    EditStep(
+      step: idx
+      kind: "contract-generic-body"
+      file: contract_file
+      writes: [FileWrite(path: contract_file, content: contractModuleText("generic"))]
+    )
+  )
+  now idx = idx.add(1, saturate)
+  // Step 11: flip callee from non-waiting to waiting (`<=`).
+  now steps.push(
+    EditStep(
+      step: idx
+      kind: "contract-waits-to-wait"
+      file: contract_file
+      writes: [
+        FileWrite(path: contract_file, content: contractModuleText("wait"))
+        FileWrite(path: targets.root, content: contract_root_wait)
+      ]
+    )
+  )
+  now idx = idx.add(1, saturate)
+  // Step 12: flip callee back from waiting to non-waiting.
+  now steps.push(
+    EditStep(
+      step: idx
+      kind: "contract-waits-to-sync"
+      file: contract_file
+      writes: [
+        FileWrite(path: contract_file, content: contractModuleText("sync"))
+        FileWrite(path: targets.root, content: contract_root_sync)
+      ]
+    )
+  )
+  now idx = idx.add(1, saturate)
+  // Step 13: inject a type error (invalid build; expect non-zero + diag parity).
+  now steps.push(
+    EditStep(
+      step: idx
+      kind: "error-type"
+      file: targets.leaf
+      expect_outcome: "error"
+      writes: [
+        FileWrite(path: targets.root, content: root_orig)
+        FileWrite(path: targets.leaf, content: editInjectTypeError(leaf_orig))
+      ]
+      removes: [contract_dir]
+    )
+  )
+  now idx = idx.add(1, saturate)
+  // Step 14: recover from type error with a fresh valid body edit.
+  now steps.push(
+    EditStep(
+      step: idx
+      kind: "error-type-recover"
+      file: targets.leaf
+      writes: [FileWrite(path: targets.leaf, content: editStringInBody(leaf_orig, "er-rec-type"))]
+    )
+  )
+  now idx = idx.add(1, saturate)
+  // Step 15: inject a missing `waits`/`<=` error (callee waits, caller omits `<=`).
+  mut s15_writes: List<FileWrite> = []
+  if targets.leaf != targets.root:
+    now s15_writes.push(FileWrite(path: targets.leaf, content: leaf_orig))
+  now s15_writes.push(FileWrite(path: contract_file, content: contractModuleText("wait")))
+  now s15_writes.push(FileWrite(path: targets.root, content: contract_root_wait_err))
+  now steps.push(
+    EditStep(
+      step: idx
+      kind: "error-waits"
+      file: targets.root
+      expect_outcome: "error"
+      writes: s15_writes
+    )
+  )
+  now idx = idx.add(1, saturate)
+  // Step 16: recover from waits error with a fresh valid body edit.
+  let mut s16_writes: List<FileWrite> = [FileWrite(path: targets.root, content: root_orig)]
+  if targets.leaf != targets.root:
+    now s16_writes.push(
+      FileWrite(path: targets.leaf, content: editStringInBody(leaf_orig, "er-rec-waits"))
+    )
+  else:
+    now s16_writes = [
+      FileWrite(path: targets.root, content: editStringInBody(root_orig, "er-rec-waits"))
+    ]
+  now steps.push(
+    EditStep(
+      step: idx
+      kind: "error-waits-recover"
+      file: targets.leaf
+      writes: s16_writes
+      removes: [contract_dir]
+    )
+  )
+  now idx = idx.add(1, saturate)
+  // Step 17: inject a syntax error.
+  now steps.push(
+    EditStep(
+      step: idx
+      kind: "error-syntax"
+      file: targets.leaf
+      expect_outcome: "error"
+      writes: [FileWrite(path: targets.leaf, content: editInjectSyntaxError(leaf_orig))]
+    )
+  )
+  now idx = idx.add(1, saturate)
+  // Step 18: recover from syntax error with a fresh valid body edit.
+  now steps.push(
+    EditStep(
+      step: idx
+      kind: "error-syntax-recover"
+      file: targets.leaf
+      writes: [FileWrite(path: targets.leaf, content: editStringInBody(leaf_orig, "er-rec-syntax"))]
+    )
+  )
+  steps
+
+// Parses a commit-list file: one commit SHA per line, ignoring blank lines and
+// `#` comments.
+fn parseCommitListText(text: str) -> List<str>:
+  mut commits: List<str> = []
+  for raw in text.split("\n"):
+    line = raw.trim()
+    if line == "" or line.startsWith("#"): continue
+    sha = line.fields().get(0) ?: continue
+    if sha != "": now commits.push(sha)
+  commits
+
+// Atomic write: ensures parent directories exist, then delegates to
+// `editcommon.writeWhole` (temp sibling + atomic rename).
+fn writeAtomicText[fs](path: str, text: str) waits -> null | IoError:
+  dir = parentDir(path)
+  if dir != "":
+    made <= fs.makeDirs(dir)
+    if made is IoError: return made
+  await editcommon.writeWhole(path, text, ".edit-replay-new")
+
+fn skippedCopyName(name: str) -> bool:
+  (
+    name == ".git"
+    or name == "target"
+    or name == ".lightscript"
+    or name == ".cache"
+    or name == "node_modules"
+    or name.startsWith("bazel-")
+    or name.startsWith(".clip-worktrees")
+  )
+
+// Recursively copies `src` to `dst`, skipping `.git` and build output folders.
+fn copyTreeFiltered[fs](src: str, dst: str) waits -> null | IoError:
+  made <= fs.makeDirs(dst)
+  if made is IoError: return made
+  entries <= fs.list(src)
+  if entries is IoError: return entries
+  for name in entries.sorted():
+    if skippedCopyName(name): continue
+    src_child = joinPath(src, name)
+    dst_child = joinPath(dst, name)
+    info <= fs.info(src_child)
+    if info is IoError: return info
+    if info.kind == "dir":
+      sub <= copyTreeFiltered(src_child, dst_child)
+      if sub is IoError: return sub
+    elif info.kind == "file":
+      data <= fs.readBytes(src_child)
+      if data is IoError: return data
+      wrote <= fs.writeBytes(dst_child, data)
+      if wrote is IoError: return wrote
+  null
+
+// Creates a disposable checkout at `dst_tree` copied from `src_tree`, marked
+// with an empty `.git` directory so the resident build server will serve it.
+fn prepareSyntheticCheckout[fs](src_tree: str, dst_tree: str) waits -> null | IoError:
+  _ <= fs.removeTree(dst_tree)
+  copied <= copyTreeFiltered(src_tree, dst_tree)
+  if copied is IoError: return copied
+  git_dir <= fs.makeDirs(joinPath(dst_tree, ".git"))
+  if git_dir is IoError: return git_dir
+  null
+
+// Parses `lsc sources <program>` output (`<sha256>  <path>` lines) into
+// relative `.lsc` source paths inside `tree_dir`, excluding manifests and test
+// files (`package.lsc`, `deps.lsc`, `*.test.lsc`, `test_*.lsc`).
+fn parseSourcesOutput(stdout_text: str, tree_dir: str) -> List<str>:
+  prefix = if tree_dir.endsWith("/"): tree_dir else: tree_dir + "/"
+  mut out: List<str> = []
+  for raw in stdout_text.split("\n"):
+    line = raw.stripSuffix("\r") ?: raw
+    cut = line.indexOf("  ") ?: continue
+    path_raw = (line.slice(cut.add(2, saturate), line.length()) ?: "").trim()
+    if path_raw == "": continue
+    rel = if path_raw.startsWith("/"):
+      path_raw.stripPrefix(prefix) ?: continue
+    else:
+      path_raw.stripPrefix("./") ?: path_raw
+    if rel.startsWith("../"): continue
+    name = baseName(rel)
+    if (
+      not name.endsWith(".lsc")
+      or name.endsWith(".test.lsc")
+      or name.startsWith("test_")
+      or name == "package.lsc"
+      or name == "deps.lsc"
+    ):
+      continue
+    if not out.contains(rel): now out.push(rel)
+  out
+
+// Queries `lsc sources <program>` inside `tree_dir` and reads ONLY the `.lsc`
+// files belonging to the program's actual module closure (ignoring unrelated
+// files or unreadable fixtures elsewhere in `--tree`).
+fn discoverProgramSources[fs, proc, env](
+  lsc: str
+  tree_dir: str
+  program: str
+) waits -> List<(str, str)> | str:
+  r <= proc.output(
+    lsc
+    args: ["sources", program]
+    inherit: true
+    unset: armUnsetVars()
+    env: ["LSC_SERVER=off", "LSC_DIAGNOSTICS_LOG=off", "LSC_FIX=off"]
+    cwd: tree_dir
+    timeout_ms: 120000
+    max_bytes: 16777216
+  )
+  if r is IoError: return f'running lsc sources ${program}: ${r.message}'
+  if r.status != 0: return f'lsc sources ${program} exited ${r.status}: ${r.stderr.textLossy()}'
+  rels = parseSourcesOutput(r.stdout.textLossy(), tree_dir)
+  if rels.length() == 0: return f'lsc sources ${program} returned no .lsc files under ${tree_dir}'
+  mut out: List<(str, str)> = []
+  for rel in rels:
+    text <= fs.readTextStrict(joinPath(tree_dir, rel))
+    if text is IoError: return f'reading closure source ${rel}: ${text.message}'
+    now out.push((rel, text))
+  out
+
+// Applies an `EditStep`'s file removals and atomic writes inside `tree_dir`.
+fn applyEditStep[fs](tree_dir: str, step: EditStep) waits -> null | IoError:
+  for rem in step.removes:
+    full = joinPath(tree_dir, rem)
+    _ <= fs.removeTree(full)
+  for w in step.writes:
+    full = joinPath(tree_dir, w.path)
+    wrote <= writeAtomicText(full, w.content)
+    if wrote is IoError: return wrote
+  null
+
+// Clones `src_tree` into a disposable local repository at `dst_tree` without
+// mutating `src_tree`.
+fn prepareCommitCheckout[fs, proc, env](src_tree: str, dst_tree: str) waits -> null | str:
+  _ <= fs.removeTree(dst_tree)
+  r <= proc.output(
+    "git"
+    args: ["clone", "--no-checkout", "--quiet", src_tree, dst_tree]
+    inherit: true
+    timeout_ms: 300000
+    max_bytes: 16777216
+  )
+  if r is IoError: return "git clone failed: " + r.message
+  if r.status != 0: return f'git clone exited ${r.status}: ${r.stderr.textLossy()}'
+  null
+
+// Resolves `--commits <file_or_count>` into an ordered list of commit SHAs
+// (oldest to newest).
+fn discoverCommits[fs, proc, env](src_tree: str, commits_arg: str) waits -> List<str> | str:
+  wanted = if commits_arg == "": "50" else: commits_arg
+  parsed = int.parse(wanted)
+  if parsed is int:
+    if parsed < 1: return "--commits count must be at least 1"
+    r <= proc.output(
+      "git"
+      args: [
+        "-C"
+        src_tree
+        "log"
+        "--first-parent"
+        "-n"
+        parsed.text()
+        "--reverse"
+        "--format=%H"
+        "--"
+        "*.lsc"
+      ]
+      inherit: true
+      timeout_ms: 60000
+      max_bytes: 16777216
+    )
+    if r is IoError: return "git log failed: " + r.message
+    if r.status != 0: return f'git log exited ${r.status}: ${r.stderr.textLossy()}'
+    list = parseCommitListText(r.stdout.textLossy())
+    if list.length() == 0: return "no first-parent commits touching .lsc files found in " + src_tree
+    return list
+  text <= fs.readTextStrict(wanted)
+  if text is IoError: return f'reading commits file ${wanted}: ${text.message}'
+  list = parseCommitListText(text)
+  if list.length() == 0: return f'commits file ${wanted} contains no commit SHAs'
+  list
+
+error struct ReplayError:
+  message: str
+
+// Checks out `sha` in the disposable clone `repo_dir` and returns the primary
+// `.lsc` file touched by `sha` (or `fallback_file`).
+fn checkoutCommit[proc, env](
+  repo_dir: str
+  sha: str
+  fallback_file: str
+) waits -> str | ReplayError:
+  co <= proc.output(
+    "git"
+    args: ["-C", repo_dir, "checkout", "--force", "--quiet", sha]
+    inherit: true
+    timeout_ms: 60000
+    max_bytes: 16777216
+  )
+  if co is IoError: return ReplayError(message: f'git checkout ${sha}: ${co.message}')
+  if co.status != 0:
+    return ReplayError(
+      message: f'git checkout ${sha} exited ${co.status}: ${co.stderr.textLossy()}'
+    )
+  _ <= proc.output(
+    "git"
+    args: ["-C", repo_dir, "clean", "-fdq"]
+    inherit: true
+    timeout_ms: 60000
+    max_bytes: 16777216
+  )
+  diff <= proc.output(
+    "git"
+    args: [
+      "-C"
+      repo_dir
+      "diff-tree"
+      "--no-commit-id"
+      "--name-only"
+      "-r"
+      "-m"
+      "--first-parent"
+      sha
+    ]
+    inherit: true
+    timeout_ms: 60000
+    max_bytes: 16777216
+  )
+  if diff is IoError or diff.status != 0: return fallback_file
+  for line in diff.stdout.textLossy().split("\n"):
+    trimmed = line.trim()
+    if trimmed.endsWith(".lsc"): return trimmed
+  fallback_file

@@ -674,8 +674,8 @@ fn lsc_fmt_accepts_every_rewrite() {
     assert!(checked.len() > 20, "only these were checked: {checked:?}");
 }
 
-/// Every `///` block counts as published, wherever it sits, as one right above an item under an older `///` doc across a
-/// blank line does. The file is left as it is.
+/// Every `///` block counts as published, wherever it sits, as one right above an item under an older `///`
+/// doc across a blank line does. The file is left as it is.
 #[test]
 fn a_published_block_under_an_older_doc_counts_as_published() {
     let path = copy("twopublished");

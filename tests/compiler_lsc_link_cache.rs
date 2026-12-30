@@ -28,6 +28,13 @@
 //!    stores an executable; a value other than `off`, `verify` and `on` is
 //!    refused.
 
+#[path = "support/base64.rs"]
+mod base64;
+#[path = "support/sha256.rs"]
+mod sha256;
+
+#[path = "support/cache_seal.rs"]
+mod cache_seal;
 #[path = "support/code_mask.rs"]
 mod code_mask;
 #[path = "support/comments.rs"]
@@ -513,6 +520,7 @@ fn build_with(directory: &Path, args: &[&str], vars: &[(&str, &str)]) -> Output 
         .env_remove("LSC_CHECK_CACHE")
         .env_remove("LSC_LINK_CACHE")
         .env_remove("LSC_LINK_CODECS")
+        .env_remove("LSC_LINK_ROUTES_KEPT")
         .env_remove("LSC_LINK_JOIN_REUSE");
     for (name, value) in vars {
         command.env(name, value);
@@ -529,7 +537,8 @@ fn outcome(directory: &Path, vars: &[(&str, &str)]) -> (Vec<u8>, Output) {
 
 /// What the link cache said of each module, in the modules' order: its
 /// name and whether it hit. A miss line may end with the reason the module
-/// is not kept (` (not kept: route-touched)`); it is not part of the name.
+/// is not kept (` (not kept: route-touched)`, under `LSC_LINK_ROUTES_KEPT=off`);
+/// it is not part of the name.
 fn modules_said(output: &Output) -> Vec<(String, bool)> {
     text(&output.stderr)
         .lines()
@@ -816,8 +825,8 @@ fn a_line_moved_to_the_next_file_misses_its_module() {
 
 /// A folder dependency given by an absolute path (`--dep spot=/abs/spot`)
 /// whose `there` passes its own place to `callerLocation()`: a build names
-/// it `spot/a.lsc:4`, never the host path (modules.lsc, `callerFiles`), and `--absolute-source-paths` names it by that path. The
-/// link cache keys the flag apart for the dependency's module
+/// it `spot/a.lsc:4`, never the host path (modules.lsc, `callerFiles`), and `--absolute-source-paths` names
+/// it by that path. The link cache keys the flag apart for the dependency's module
 /// (link_cache.lsc, `linkReadingFor`): a flagged build never takes the
 /// plain build's link, nor the other way round. Each build's program
 /// prints its own kind of place.
@@ -860,8 +869,8 @@ fn an_absolute_dep_s_caller_location_is_its_name_and_the_flag_is_keyed_apart() {
     assert_eq!(plain_after, "spot/a.lsc:4", "the plain build took the flagged build's link: {links:?}");
 }
 
-/// A local named `uuid` loads the library's hidden `uuid` module, which no
-/// name reaches, so the program links again without it
+/// A local named `hash` that a method is read from (`hash.lower()`) loads
+/// the library's hidden `hash` module, which no name reaches, so the program links again without it
 /// (modules.lsc, `unreachedLibrary`). That second link keys every module
 /// by its nodes and keeps its own entries: an edit to `late` misses `late`
 /// alone, the bytes are a fresh build's, and verify passes.
@@ -869,7 +878,7 @@ fn an_absolute_dep_s_caller_location_is_its_name_and_the_flag_is_keyed_apart() {
 fn the_link_again_without_an_unreached_library_module_keeps_its_own_entries() {
     let directory = scratch_dir("relink");
     program(&directory);
-    edit(&directory, "early/early.lsc", "  \"failed\"\n", "  uuid = \"u\"\n  uuid + \"failed\"\n");
+    edit(&directory, "early/early.lsc", "  \"failed\"\n", "  hash = \"u\"\n  hash.lower() + \"failed\"\n");
     let (_, cold) = outcome(&directory, &[]);
     let err = text(&cold.stderr);
     assert!(err.contains("linked again without an unreached library module"), "{err}");
@@ -896,17 +905,73 @@ fn the_link_again_without_an_unreached_library_module_keeps_its_own_entries() {
     );
 }
 
+/// A one-file program whose only `uuid` is a local read bare loads no
+/// library module, so it builds without a link at all (build.lsc's
+/// `buildLoaded`), lowering its one module (`(instances)` in the cache's
+/// log). Under `LSC_LIBRARY_SCAN=bare`, the kill switch, the local loads
+/// the `uuid` module as before, so the program takes the linked route
+/// (`(root)`). Both run alike.
+#[test]
+fn a_one_file_program_with_a_bare_library_name_needs_no_link() {
+    let directory = scratch_dir("bare-library-name-one-file");
+    std::fs::write(directory.join("main.lsc"), "fn main[log]():\n  uuid = \"u\"\n  log(uuid + \"x\")\n")
+        .unwrap();
+    for (vars, linked) in [(&[][..], false), (&[("LSC_LIBRARY_SCAN", "bare")][..], true)] {
+        std::fs::remove_dir_all(directory.join("cache")).ok();
+        let built = build_with(&directory, &["build", "main.lsc", "-o", "out"], vars);
+        let err = text(&built.stderr);
+        assert!(built.status.success(), "{vars:?}: {err}");
+        // The linked route lowers the root module, `(root)`; the path with
+        // no link lowers the program's one, `(instances)`.
+        assert_eq!(err.contains("lowering cache miss (root)"), linked, "{vars:?}: {err}");
+        assert_eq!(err.contains("lowering cache miss (instances)"), !linked, "{vars:?}: {err}");
+        let ran = output_of(&mut Command::new(directory.join("out")));
+        assert_eq!(text(&ran.stdout), "ux\n", "{vars:?}");
+    }
+}
+
+/// A local named `uuid` that no member is read from (`uuid + "failed"`)
+/// names no library namespace (modules.lsc, `namespaceReceiver`), so the
+/// build loads no `uuid` module and links once: no second link without an
+/// unreached library module, and the bytes are a fresh build's and those
+/// of `LSC_LIBRARY_SCAN=bare`, which links twice as before.
+#[test]
+fn a_local_of_a_library_name_read_bare_links_once() {
+    let directory = scratch_dir("bare-library-name");
+    program(&directory);
+    edit(&directory, "early/early.lsc", "  \"failed\"\n", "  uuid = \"u\"\n  uuid + \"failed\"\n");
+    let (kept, cold) = outcome(&directory, &[]);
+    let err = text(&cold.stderr);
+    assert!(cold.status.success(), "{err}");
+    assert!(!err.contains("linked again"), "{err}");
+    assert!(err.contains("link cache"), "the build wrote no link cache line, so this tests nothing: {err}");
+    let (fresh, _) = outcome(&directory, &[("LSC_BUILD_CACHE", "off")]);
+    assert!(kept == fresh, "the build gave other bytes than a fresh one");
+    // `LSC_LIBRARY_SCAN=bare`, the kill switch, after an edit (so the build
+    // is not the cache's whole hit): the bare name loads the module again,
+    // the link leaves it out in a second link, and the bytes are a fresh
+    // build's.
+    edit(&directory, "late/late.lsc", "\"late\"", "\"later\"");
+    let (bare, again) = outcome(&directory, &[("LSC_LIBRARY_SCAN", "bare")]);
+    let err = text(&again.stderr);
+    assert!(err.contains("linked again without an unreached library module"), "{err}");
+    let (fresh_after, _) = outcome(&directory, &[("LSC_BUILD_CACHE", "off")]);
+    assert!(bare == fresh_after, "LSC_LIBRARY_SCAN=bare gave other bytes");
+}
+
 /// `bytes` as the entry at `path`, with its meta file naming the new file
-/// (cache.lsc, `programIdentity`), so only decoding or verify can tell.
+/// (cache.lsc, `programIdentity`) and sealed again (`cacheSealedWrite`), so
+/// only decoding or verify can tell.
 fn rewrite_entry(path: &Path, bytes: &[u8]) {
     use std::os::unix::fs::MetadataExt;
     std::fs::write(path, bytes).unwrap();
     let info = std::fs::metadata(path).unwrap();
     let identity = format!(
-        "{} {} {}",
+        "{} {} {} {}",
         info.len(),
         info.ino(),
-        info.mtime() as i128 * 1_000_000_000 + info.mtime_nsec() as i128
+        info.mtime() as i128 * 1_000_000_000 + info.mtime_nsec() as i128,
+        info.ctime() as i128 * 1_000_000_000 + info.ctime_nsec() as i128
     );
     let meta = path.with_extension("meta");
     let was = std::fs::read_to_string(&meta).unwrap();
@@ -914,6 +979,7 @@ fn rewrite_entry(path: &Path, bytes: &[u8]) {
     assert!(lines.len() == 3, "a meta file of three parts: {was:?}");
     lines[1] = &identity;
     std::fs::write(&meta, lines.join("\n")).unwrap();
+    cache_seal::reseal_meta(&meta);
 }
 
 #[test]
@@ -1015,6 +1081,103 @@ fn a_kept_warnings_and_fields_request_replays() {
     assert!(kept == fresh, "the link cache gave other bytes");
     let (verified, _) = outcome(&directory, &[("LSC_LINK_CACHE", "verify")]);
     assert!(verified == fresh, "verify gave other bytes");
+}
+
+/// A `json.schema<T>(...)` call is stored with its request's `schema`
+/// mode and the call's labels cleared: `early` makes one, an edit to
+/// `late` alone misses `late`, `early` replays its kept entry, and the
+/// build is a fresh build's bytes, under verify too. A `///` comment added
+/// to the struct, which the schema writes as a `description`, gives a
+/// fresh build's bytes too.
+#[test]
+fn a_kept_schema_request_replays() {
+    let directory = scratch_dir("codec-schema");
+    program(&directory);
+    edit(
+        &directory,
+        "early/early.lsc",
+        "  r = json.encode<shapes.Point>(shapes.Point(x: 1))\n",
+        "  r = json.encode<shapes.Point>(shapes.Point(x: 1))\n  s = json.schema<shapes.Point>(strict: openai)\n  if s.text() == \"\": return \"none\"\n",
+    );
+    let (_, cold) = outcome(&directory, &[]);
+    assert!(modules_said(&cold).iter().all(|(_, hit)| !hit), "a cold build hit");
+    edit(&directory, "late/late.lsc", "\"late\"", "\"late!\"");
+    let (kept, warm) = outcome(&directory, &[]);
+    let said = modules_said(&warm);
+    let late = place(&said, "late");
+    for (at, (module, hit)) in said.iter().enumerate() {
+        assert_eq!(!hit, at == late, "{module} ({said:?}): {}", text(&warm.stderr));
+    }
+    let (fresh, _) = outcome(&directory, &[("LSC_BUILD_CACHE", "off")]);
+    assert!(kept == fresh, "the link cache gave other bytes");
+    let (verified, _) = outcome(&directory, &[("LSC_LINK_CACHE", "verify")]);
+    assert!(verified == fresh, "verify gave other bytes");
+    edit(&directory, "shapes/shapes.lsc", "  x: int\n", "  /// Across.\n  x: int\n");
+    let (described, _) = outcome(&directory, &[]);
+    let (fresh, _) = outcome(&directory, &[("LSC_BUILD_CACHE", "off")]);
+    assert!(described == fresh, "the link cache gave other bytes after a doc comment");
+    assert!(described != kept, "the doc comment changed nothing");
+}
+
+/// Two modules each call `json.schema<T>(...)`, and the link names each
+/// call's constant by its module's tag and that module's own count
+/// (`codecSchemaRequest`: `typedSchemaM<early's tag>n0` for `early`'s,
+/// `typedSchemaM<late's tag>n0` for `late`'s, in another mode; under
+/// `LSC_CODEC_PER_MODULE=off`, `typedSchema0` and `typedSchema1`, counted
+/// across the program). An edit to `late` alone replays `early`, whose
+/// kept requests must be back before `late`'s link counts them; an edit to
+/// `early` alone replays `late`, whose kept code calls its entry by name.
+/// Each build is a fresh build's bytes, and the program prints each
+/// module's own schema, as the cold build did.
+#[test]
+fn two_modules_schema_calls_keep_their_numbers_across_a_replay() {
+    let directory = scratch_dir("codec-schema-two");
+    program(&directory);
+    edit(
+        &directory,
+        "early/early.lsc",
+        "  r = json.encode<shapes.Point>(shapes.Point(x: 1))\n",
+        "  s = json.schema<shapes.Point>(strict: openai).text()\n  if s != \"\": return s\n  r = json.encode<shapes.Point>(shapes.Point(x: 1))\n",
+    );
+    edit(
+        &directory,
+        "late/late.lsc",
+        "  p = shapes.Point(x: 5)\n",
+        "  s = json.schema<shapes.Point>(inline: true).text()\n  if s != \"\": return s\n  p = shapes.Point(x: 5)\n",
+    );
+    let printed = |step: &str| {
+        let run = Command::new(directory.join("out")).checked_output();
+        assert!(run.status.success(), "{step}: the program failed: {}", text(&run.stderr));
+        text(&run.stdout)
+    };
+    let (_, cold) = outcome(&directory, &[]);
+    assert!(modules_said(&cold).iter().all(|(_, hit)| !hit), "a cold build hit");
+    let first = printed("cold");
+    let lines: Vec<&str> = first.lines().collect();
+    assert_eq!(lines.len(), 2, "{first}");
+    assert!(lines[0].contains(r#""additionalProperties":false"#), "early's is not openai's: {first}");
+    assert!(!lines[1].contains("additionalProperties"), "late's is not inline's: {first}");
+    for (file, old, new, replayed) in [
+        ("late/late.lsc", "\"late\"", "\"late!\"", "early"),
+        ("early/early.lsc", "\"failed\"", "\"failed!\"", "late"),
+    ] {
+        edit(&directory, file, old, new);
+        let (kept, warm) = outcome(&directory, &[]);
+        let said = modules_said(&warm);
+        assert!(said[place(&said, replayed)].1, "{replayed} did not replay ({said:?})");
+        // What the program prints first, then the bytes, then which other
+        // modules hit: a replay that numbered the constants otherwise
+        // fails here on the schema a module prints.
+        assert_eq!(printed(file), first, "{file}: a module printed another's schema after the replay");
+        let (fresh, _) = outcome(&directory, &[("LSC_BUILD_CACHE", "off")]);
+        assert!(kept == fresh, "{file}: the link cache gave other bytes");
+        let (verified, _) = outcome(&directory, &[("LSC_LINK_CACHE", "verify")]);
+        assert!(verified == fresh, "{file}: verify gave other bytes");
+        let edited = place(&said, file.split('/').next().unwrap());
+        for (at, (module, hit)) in said.iter().enumerate() {
+            assert_eq!(!hit, at == edited, "{file}: {module} ({said:?}): {}", text(&warm.stderr));
+        }
+    }
 }
 
 /// What the link said of the json codecs' kept link (codec_kept.lsc):
@@ -1122,8 +1285,10 @@ fn the_json_codecs_link_is_kept_until_what_it_reads_changes() {
     assert_eq!(codecs_said(&built).as_deref(), Some("linked"), "{}", text(&built.stderr));
     codecs_equal_fresh(&directory, &bytes, "a field's type");
 
-    // An annotation the codecs read.
-    edit(&directory, "shapes/shapes.lsc", "pub struct Point:", "@wire(unknown: reject)\npub struct Point:");
+    // An annotation the encode codecs read (`layout: spaced` changes the encoder's
+    // generated plan; decode-only `@wire(unknown: reject)` does not change
+    // encode-only generated source).
+    edit(&directory, "shapes/shapes.lsc", "pub struct Point:", "@wire(layout: spaced)\npub struct Point:");
     let (bytes, built) = outcome(&directory, &[]);
     assert_eq!(codecs_said(&built).as_deref(), Some("linked"), "{}", text(&built.stderr));
     codecs_equal_fresh(&directory, &bytes, "an annotation");
@@ -1243,18 +1408,12 @@ fn a_program_with_a_typed_route_keeps_its_codecs() {
     let (bytes, built) = outcome(&directory, &[]);
     assert_eq!(codecs_said(&built).as_deref(), Some("kept"), "{}", text(&built.stderr));
     codecs_equal_fresh(&directory, &bytes, "an unrelated body");
-    // The module that makes the typed call is never kept, and its miss line
-    // says why; the others carry no reason.
+    // The module that makes the typed call keeps its link too (see
+    // a_typed_route_module_keeps_its_link); no line carries the old reason.
     let log = text(&built.stderr);
-    let why: Vec<&str> = log.lines().filter(|l| l.contains("(not kept: route-touched)")).collect();
-    assert_eq!(why.len(), 1, "one module's miss names the route: {log}");
-    assert!(
-        why[0].ends_with("main.lsc (not kept: route-touched)"),
-        "the reason is on main.lsc's line: {log}"
-    );
-    // The helper that reads the lines still finds the routed module by name.
+    assert!(!log.contains("(not kept: route-touched)"), "{log}");
     let said = modules_said(&built);
-    assert!(!said[place(&said, "main.lsc")].1, "main.lsc is a miss: {log}");
+    assert!(said[place(&said, "main.lsc")].1, "main.lsc hits: {log}");
 
     // A route's reply type.
     edit(
@@ -1346,12 +1505,12 @@ fn a_function_added_anywhere_keeps_the_codecs() {
         codecs_equal_fresh(&directory, &bytes, step);
     }
 
-    // Above a codec request it moves the request's line, which the codecs'
-    // arena holds (as an edit above a `json.encode` always did), so they link
-    // again.
+    // Above a codec request: request and declaration lines are placed after
+    // replay (`codecsAliases` / `placeType`), so moving the request's line
+    // still keeps the codecs' walk and gives the fresh build's bytes.
     edit(&directory, "late/late.lsc", "pub fn show", "pub fn addedFour() -> int:\n  4\n\npub fn show");
     let (bytes, built) = outcome(&directory, &[]);
-    assert_eq!(codecs_said(&built).as_deref(), Some("linked"), "{}", text(&built.stderr));
+    assert_eq!(codecs_said(&built).as_deref(), Some("kept"), "{}", text(&built.stderr));
     codecs_equal_fresh(&directory, &bytes, "above a request");
 
     // A method added to a codec'd struct is read (the codecs build it by
@@ -1734,16 +1893,17 @@ const ROOT_LEAK_PACKAGE: &str = "Package(
 )
 ";
 
-/// That app's root: a `json.encode<Point>` of a struct of one int, which
-/// can't fail, so its entry calls `typedSureOut()` bare (json_codec.lsc,
-/// `writeCodecs`), and a root function of that name.
+/// That app's root: a `json.encode<Point>` of a struct of a list of ints,
+/// which can't fail and is not flat (json_codec.lsc, `codecFlatDepth`:
+/// a flat struct's entry is one interpolation), so its entry calls
+/// `typedSureOut()` bare (`writeCodecs`), and a root function of that name.
 const ROOT_LEAK_MAIN: &str = "import json
 
 struct Point:
-  x: int
+  xs: List<int>
 
 fn main[log]():
-  text = json.encode<Point>(Point(x: 1))
+  text = json.encode<Point>(Point(xs: [1]))
   if text is str: log(text)
 
 fn typedSureOut() -> int:
@@ -1809,4 +1969,409 @@ fn a_codec_name_lsc_json_lacks_but_the_root_defines_is_refused() {
         "{said}"
     );
     assert!(!top.join("out").exists(), "the refused build wrote an output:\n{said}");
+}
+
+/// A module with one `@route` and its call, as `ra` and `rb` are.
+fn routed_module(suffix: &str, port: u32) -> String {
+    format!(
+        "import lsc/web
+
+pub struct Acked{suffix}:
+  acked: int
+
+@route(post: \"/v1/{suffix}\", reply: Acked{suffix})
+pub struct Ask{suffix}:
+  lane: str
+
+pub fn call{suffix}[clock, net]() -> int:
+  c = web.Client(host: \"127.0.0.1\", port: {port}, token: \"\")
+  got <= web.call<Ask{suffix}>(c, Ask{suffix}(lane: \"x\"), timeout_ms: 1000)
+  if got is Acked{suffix}: return got.acked
+  0
+"
+    )
+}
+
+const ROUTED_MAIN: &str = "import ra
+import rb
+
+fn main[log, clock, net]():
+  log(\"main\")
+  a <= ra.callA()
+  log(a.text())
+  b <= rb.callB()
+  log(b.text())
+";
+
+/// Two modules before the root, each with a typed route and its call.
+fn routed_program(directory: &Path) {
+    std::fs::write(directory.join("main.lsc"), ROUTED_MAIN).unwrap();
+    for (name, suffix, port) in [("ra", "A", 8490), ("rb", "B", 8491)] {
+        std::fs::create_dir_all(directory.join(name)).unwrap();
+        std::fs::write(directory.join(format!("{name}/{name}.lsc")), routed_module(suffix, port)).unwrap();
+    }
+}
+
+/// The bytes of a build without any cache, and `LSC_LINK_CACHE=verify` clean.
+fn routed_equal_fresh(directory: &Path, bytes: &[u8], step: &str) {
+    let (fresh, _) = outcome(directory, &[("LSC_BUILD_CACHE", "off")]);
+    assert!(bytes == fresh.as_slice(), "{step}: the build with kept routes differs from a fresh one");
+    let verify =
+        build_with(directory, &["build", "main.lsc", "-o", "verified"], &[("LSC_LINK_CACHE", "verify")]);
+    assert!(verify.status.success(), "{step}: verify failed: {}", text(&verify.stderr));
+}
+
+/// A module that touched a typed route keeps its link (`LinkEntry.routes`):
+/// an edit to the root hits both routed modules, with a fresh build's bytes
+/// and `LSC_LINK_CACHE=verify` clean; a duplicate call added to the earlier
+/// one in a new function moves the later one's offset, so it misses too
+/// (`a_changed_route_entry_count_before_a_routed_module_misses_it` covers a
+/// change of route state alone); and `LSC_LINK_ROUTES_KEPT=off` hits
+/// neither, with the reason on the line.
+#[test]
+fn a_typed_route_module_keeps_its_link() {
+    let directory = scratch_dir("routes-kept");
+    routed_program(&directory);
+    let (cold_bytes, cold) = outcome(&directory, &[]);
+    routed_equal_fresh(&directory, &cold_bytes, "cold");
+    let said = modules_said(&cold);
+    assert!(said.iter().all(|(_, hit)| !hit), "a cold build misses every module: {said:?}");
+
+    // The root alone changes: both routed modules hit.
+    edit(&directory, "main.lsc", "log(\"main\")", "log(\"main!\")");
+    let (bytes, built) = outcome(&directory, &[]);
+    let said = modules_said(&built);
+    assert!(said[place(&said, "ra")].1, "ra hits: {said:?}");
+    assert!(said[place(&said, "rb")].1, "rb hits: {said:?}");
+    assert!(!said[place(&said, "main.lsc")].1, "main misses: {said:?}");
+    assert!(!text(&built.stderr).contains("route-touched"), "{}", text(&built.stderr));
+    routed_equal_fresh(&directory, &bytes, "the root edited");
+
+    // A second call of ra's own route: it adds a function, so rb's offset
+    // moves and with it rb's key.
+    let was = std::fs::read_to_string(directory.join("ra/ra.lsc")).unwrap();
+    let again = was.replace("callA", "callA2")
+        + &was.split_once("pub fn callA").map(|(_, rest)| format!("\npub fn callA{}", rest)).unwrap();
+    std::fs::write(directory.join("ra/ra.lsc"), again).unwrap();
+    edit(&directory, "main.lsc", "log(a.text())", "log(a.text())\n  a2 <= ra.callA2()\n  log(a2.text())");
+    let (bytes, built) = outcome(&directory, &[]);
+    let said = modules_said(&built);
+    assert!(!said[place(&said, "ra")].1, "ra misses: {said:?}");
+    assert!(!said[place(&said, "rb")].1, "rb's offset moves and it misses: {said:?}");
+    routed_equal_fresh(&directory, &bytes, "a call added before");
+
+    // And hits again with the routes as they are.
+    edit(&directory, "main.lsc", "log(\"main!\")", "log(\"main!!\")");
+    let (bytes, built) = outcome(&directory, &[]);
+    let said = modules_said(&built);
+    assert!(said[place(&said, "ra")].1 && said[place(&said, "rb")].1, "{said:?}");
+    routed_equal_fresh(&directory, &bytes, "hits again");
+
+    // The kill switch: neither hits, and the line says why.
+    edit(&directory, "main.lsc", "log(\"main!!\")", "log(\"main!!!\")");
+    let (bytes, built) = outcome(&directory, &[("LSC_LINK_ROUTES_KEPT", "off")]);
+    let said = modules_said(&built);
+    assert!(!said[place(&said, "ra")].1 && !said[place(&said, "rb")].1, "{said:?}");
+    assert!(text(&built.stderr).contains("route-touched"), "{}", text(&built.stderr));
+    routed_equal_fresh(&directory, &bytes, "switch off");
+}
+
+/// `LSC_LINK_ROUTES_KEPT=off` right after a default build, with no verify
+/// build between them: the cold build stored the routed modules' entries
+/// under keys without the route digest, and the key under `off` holds none
+/// either, so only `linkDecide`'s own refusal of a routed entry under `off`
+/// makes both modules miss.
+#[test]
+fn the_kill_switch_refuses_an_entry_stored_without_the_digest() {
+    let directory = scratch_dir("routes-off-first");
+    routed_program(&directory);
+    outcome(&directory, &[]);
+    // The root changes, so the build runs its link (an unchanged program is
+    // no rebuild at all).
+    edit(&directory, "main.lsc", "log(\"main\")", "log(\"main!\")");
+    let (bytes, built) = outcome(&directory, &[("LSC_LINK_ROUTES_KEPT", "off")]);
+    let said = modules_said(&built);
+    assert!(!said[place(&said, "ra")].1 && !said[place(&said, "rb")].1, "{said:?}");
+    assert!(text(&built.stderr).contains("route-touched"), "{}", text(&built.stderr));
+    routed_equal_fresh(&directory, &bytes, "switch off right after the cold build");
+}
+
+/// ra declares two routes and calls the first twice (one route entry); the
+/// edit makes the second call the second route (two entries). The edit adds
+/// no node and leaves rb's offset and text as they were, so only the route
+/// state rb starts from moves: a fresh link of rb names its entry
+/// `typedRoute2`, where a kept rb would replay `typedRoute1`. rb must miss,
+/// with a fresh build's bytes.
+#[test]
+fn a_changed_route_entry_count_before_a_routed_module_misses_it() {
+    let directory = scratch_dir("routes-entry-count");
+    std::fs::write(directory.join("main.lsc"), ROUTED_MAIN).unwrap();
+    for name in ["ra", "rb"] {
+        std::fs::create_dir_all(directory.join(name)).unwrap();
+    }
+    std::fs::write(directory.join("rb/rb.lsc"), routed_module("B", 8491)).unwrap();
+    let ra = "import lsc/web
+
+pub struct AckedA:
+  acked: int
+
+pub struct AckedA2:
+  acked: int
+
+@route(post: \"/v1/A\", reply: AckedA)
+pub struct AskA:
+  lane: str
+
+@route(post: \"/v1/A2\", reply: AckedA2)
+pub struct AskA2:
+  lane: str
+
+pub fn callA[clock, net]() -> int:
+  c = web.Client(host: \"127.0.0.1\", port: 8490, token: \"\")
+  got <= web.call<AskA>(c, AskA(lane: \"x\"), timeout_ms: 1000)
+  _ <= web.call<AskA>(c, AskA(lane: \"y\"), timeout_ms: 1000)
+  if got is AckedA: return got.acked
+  0
+";
+    std::fs::write(directory.join("ra/ra.lsc"), ra).unwrap();
+    let (cold_bytes, _) = outcome(&directory, &[]);
+    routed_equal_fresh(&directory, &cold_bytes, "cold");
+    // The root alone changes: both hit, so the digest-keyed entries are kept.
+    edit(&directory, "main.lsc", "log(\"main\")", "log(\"main!\")");
+    let (_, built) = outcome(&directory, &[]);
+    let said = modules_said(&built);
+    assert!(said[place(&said, "ra")].1 && said[place(&said, "rb")].1, "{said:?}");
+    // The second call becomes the second route.
+    edit(
+        &directory,
+        "ra/ra.lsc",
+        "web.call<AskA>(c, AskA(lane: \"y\")",
+        "web.call<AskA2>(c, AskA2(lane: \"y\")",
+    );
+    let (bytes, built) = outcome(&directory, &[]);
+    let said = modules_said(&built);
+    routed_equal_fresh(&directory, &bytes, "a second route entry before rb");
+    assert!(!said[place(&said, "ra")].1, "ra misses: {said:?}");
+    assert!(!said[place(&said, "rb")].1, "rb starts from other route entries and misses: {said:?}");
+}
+
+/// A kept entry of a routed module with rb's request name altered wherever
+/// the entry holds it (its routes, names and codec requests alike) replays
+/// another link: verify fails and names a module. A routed
+/// module's key holds the route state only once a kept entry of it says it
+/// is routed, so the first build's entry (made without it) misses once and
+/// the second build stores the entry that the third reads: the forge is made
+/// on that one.
+#[test]
+fn verify_names_a_routed_module_whose_kept_routes_differ() {
+    let directory = scratch_dir("routes-verify");
+    routed_program(&directory);
+    outcome(&directory, &[]);
+    outcome(&directory, &[]);
+    let held = |path: &PathBuf| std::fs::read(path).unwrap().windows(4).any(|w| w == b"AskB");
+    let holding: Vec<PathBuf> = link_entries(&directory).into_iter().filter(held).collect();
+    assert!(!holding.is_empty(), "an entry holds rb's route");
+    // The control: verify on the unaltered entries passes.
+    let clean =
+        build_with(&directory, &["build", "main.lsc", "-o", "clean"], &[("LSC_LINK_CACHE", "verify")]);
+    assert!(clean.status.success(), "verify on whole entries: {}", text(&clean.stderr));
+    for path in &holding {
+        let mut bytes = std::fs::read(path).unwrap();
+        for at in 0..bytes.len() - 3 {
+            if &bytes[at..at + 4] == b"AskB" {
+                bytes[at + 3] = b'C';
+            }
+        }
+        rewrite_entry(path, &bytes);
+    }
+    let verify = build_with(&directory, &["build", "main.lsc", "-o", "out"], &[("LSC_LINK_CACHE", "verify")]);
+    let err = text(&verify.stderr);
+    assert!(!verify.status.success(), "verify passed kept routes that differ: {err}");
+    assert!(err.contains("link cache kept another link for the module `"), "{err}");
+}
+
+/// Adding, editing, or deleting a private free function in a non-root module
+/// leaves `G.all` unchanged so every other module keeps its link-cache entry,
+/// while `pub(package)`, `pub`, private computed constants, private block
+/// receivers, and private `callerLocation()` functions stay in `G.all` and
+/// invalidate cleanly; `LSC_LINK_CACHE=verify` and cold parity pass at every
+/// step.
+#[test]
+fn private_free_function_edit_keeps_other_modules_link_cache() {
+    let directory = scratch_dir("private-free-fn-keeps-others");
+    program(&directory);
+    let (cold_bytes, _) = outcome(&directory, &[]);
+    codecs_equal_fresh(&directory, &cold_bytes, "cold");
+
+    // Add a private free function to `late`: `early` and `shapes` stay kept.
+    let late_path = directory.join("late/late.lsc");
+    let late_orig = std::fs::read_to_string(&late_path).unwrap();
+    let late_priv = format!("{late_orig}\nfn privateHelper(x: int) -> int:\n  x.add(1, saturate)\n");
+    std::fs::write(&late_path, &late_priv).unwrap();
+    let (bytes, built) = outcome(&directory, &[]);
+    let said = modules_said(&built);
+    assert!(said[place(&said, "early")].1, "early should stay kept: {said:?}");
+    assert!(said[place(&said, "shapes")].1, "shapes should stay kept: {said:?}");
+    assert!(!said[place(&said, "late")].1, "late itself misses: {said:?}");
+    codecs_equal_fresh(&directory, &bytes, "add private free fn");
+
+    // Edit the private free function signature: `early` and `shapes` stay kept,
+    // and `late` itself misses.
+    let late_priv2 = format!("{late_orig}\nfn privateHelper(x: int, y: int) -> int:\n  x.add(y, saturate)\n");
+    std::fs::write(&late_path, &late_priv2).unwrap();
+    let (bytes, built) = outcome(&directory, &[]);
+    let said = modules_said(&built);
+    assert!(said[place(&said, "early")].1, "early stays kept on sig edit: {said:?}");
+    assert!(said[place(&said, "shapes")].1, "shapes stays kept on sig edit: {said:?}");
+    assert!(!said[place(&said, "late")].1, "late itself misses on sig edit: {said:?}");
+    codecs_equal_fresh(&directory, &bytes, "edit private free fn");
+
+    // Remove the private free function (varying the string so the whole-build
+    // cache misses and exercises `link_cache`): `early` and `shapes` stay kept.
+    let late_removed = late_orig.replace("\"late\"", "\"late-removed\"");
+    std::fs::write(&late_path, &late_removed).unwrap();
+    let (bytes, built) = outcome(&directory, &[]);
+    let said = modules_said(&built);
+    assert!(said[place(&said, "early")].1, "early stays kept on delete: {said:?}");
+    assert!(said[place(&said, "shapes")].1, "shapes stays kept on delete: {said:?}");
+    assert!(!said[place(&said, "late")].1, "late itself misses on delete: {said:?}");
+    codecs_equal_fresh(&directory, &bytes, "delete private free fn");
+
+    // Each case below appends onto the previous `late` source and, for every
+    // function-kind guard in `skip_priv`, then renames a parameter in place
+    // (changing `l.params`, which `skip_priv` filters, while keeping
+    // `info.public`, `l.block_receivers`, and `l.located` identical), so each
+    // case shows that adding, and then editing, that one declaration moves
+    // `G.all` and invalidates `early` and `shapes`.
+    let mut late_acc = late_removed;
+
+    // 1. `pub(package)` function: add, then re-sign (pins `not packageOnlyIn`).
+    let pkg_v1 = "\npub(package) fn pkgHelper(x: int) -> int:\n  x.add(2, saturate)\n";
+    let pkg_v2 = "\npub(package) fn pkgHelper(y: int) -> str:\n  f'${y}'\n";
+    late_acc.push_str(pkg_v1);
+    std::fs::write(&late_path, &late_acc).unwrap();
+    let (bytes, built) = outcome(&directory, &[]);
+    let said = modules_said(&built);
+    assert!(!said[place(&said, "early")].1, "pub(package) add must invalidate early: {said:?}");
+    assert!(!said[place(&said, "shapes")].1, "pub(package) add must invalidate shapes: {said:?}");
+    codecs_equal_fresh(&directory, &bytes, "add pub(package) free fn");
+
+    late_acc = late_acc.replace(pkg_v1, pkg_v2);
+    std::fs::write(&late_path, &late_acc).unwrap();
+    let (bytes, built) = outcome(&directory, &[]);
+    let said = modules_said(&built);
+    assert!(!said[place(&said, "early")].1, "pub(package) re-sign must invalidate early: {said:?}");
+    assert!(!said[place(&said, "shapes")].1, "pub(package) re-sign must invalidate shapes: {said:?}");
+    codecs_equal_fresh(&directory, &bytes, "re-sign pub(package) free fn");
+
+    // 2. `pub fn`: add, then re-sign (pins `not info.public.has`).
+    let pub_v1 = "\npub fn pubHelper(x: int) -> int:\n  x.add(3, saturate)\n";
+    let pub_v2 = "\npub fn pubHelper(y: int) -> str:\n  f'${y}'\n";
+    late_acc.push_str(pub_v1);
+    std::fs::write(&late_path, &late_acc).unwrap();
+    let (bytes, built) = outcome(&directory, &[]);
+    let said = modules_said(&built);
+    assert!(!said[place(&said, "early")].1, "pub fn add must invalidate early: {said:?}");
+    assert!(!said[place(&said, "shapes")].1, "pub fn add must invalidate shapes: {said:?}");
+    codecs_equal_fresh(&directory, &bytes, "add pub free fn");
+
+    late_acc = late_acc.replace(pub_v1, pub_v2);
+    std::fs::write(&late_path, &late_acc).unwrap();
+    let (bytes, built) = outcome(&directory, &[]);
+    let said = modules_said(&built);
+    assert!(!said[place(&said, "early")].1, "pub fn re-sign must invalidate early: {said:?}");
+    assert!(!said[place(&said, "shapes")].1, "pub fn re-sign must invalidate shapes: {said:?}");
+    codecs_equal_fresh(&directory, &bytes, "re-sign pub free fn");
+
+    // 3. Private computed constant stays in `G.all` (via `info.consts` / `l.computed`).
+    late_acc.push_str("\nconst computed_priv: int = 1.add(2, saturate)\n");
+    std::fs::write(&late_path, &late_acc).unwrap();
+    let (bytes, built) = outcome(&directory, &[]);
+    let said = modules_said(&built);
+    assert!(!said[place(&said, "early")].1, "private computed const must invalidate early: {said:?}");
+    assert!(!said[place(&said, "shapes")].1, "private computed const must invalidate shapes: {said:?}");
+    codecs_equal_fresh(&directory, &bytes, "add private computed const");
+
+    // 4. Private block receiver function: add, then rename its parameter while
+    //    keeping the same receiver `shapes.Point` (pins `not l.block_receivers.has`).
+    let block_v1 =
+        "\nfn privBlock(body: (.shapes.Point) -> List<int>) -> List<int>:\n  body(shapes.Point(x: 1))\n";
+    let block_v2 =
+        "\nfn privBlock(render: (.shapes.Point) -> List<int>) -> List<int>:\n  render(shapes.Point(x: 1))\n";
+    late_acc.push_str(block_v1);
+    std::fs::write(&late_path, &late_acc).unwrap();
+    let (bytes, built) = outcome(&directory, &[]);
+    let said = modules_said(&built);
+    assert!(!said[place(&said, "early")].1, "private block receiver add must invalidate early: {said:?}");
+    assert!(!said[place(&said, "shapes")].1, "private block receiver add must invalidate shapes: {said:?}");
+    codecs_equal_fresh(&directory, &bytes, "add private block receiver");
+
+    late_acc = late_acc.replace(block_v1, block_v2);
+    std::fs::write(&late_path, &late_acc).unwrap();
+    let (bytes, built) = outcome(&directory, &[]);
+    let said = modules_said(&built);
+    assert!(!said[place(&said, "early")].1, "private block receiver re-sign must invalidate early: {said:?}");
+    assert!(
+        !said[place(&said, "shapes")].1,
+        "private block receiver re-sign must invalidate shapes: {said:?}"
+    );
+    codecs_equal_fresh(&directory, &bytes, "re-sign private block receiver");
+
+    // 5. Private `callerLocation()` function: add, then re-sign keeping arity 1
+    //    so `l.located` stays identical (pins `not l.located.has`).
+    let loc_v1 = "\nfn privLocated(a: int) -> str:\n  f'${a}:${callerLocation()}'\n";
+    let loc_v2 = "\nfn privLocated(b: int) -> int:\n  b.add(callerLocation().length(), saturate)\n";
+    late_acc.push_str(loc_v1);
+    std::fs::write(&late_path, &late_acc).unwrap();
+    let (bytes, built) = outcome(&directory, &[]);
+    let said = modules_said(&built);
+    assert!(!said[place(&said, "early")].1, "private callerLocation fn add must invalidate early: {said:?}");
+    assert!(
+        !said[place(&said, "shapes")].1,
+        "private callerLocation fn add must invalidate shapes: {said:?}"
+    );
+    codecs_equal_fresh(&directory, &bytes, "add private callerLocation fn");
+
+    late_acc = late_acc.replace(loc_v1, loc_v2);
+    std::fs::write(&late_path, &late_acc).unwrap();
+    let (bytes, built) = outcome(&directory, &[]);
+    let said = modules_said(&built);
+    assert!(
+        !said[place(&said, "early")].1,
+        "private callerLocation fn re-sign must invalidate early: {said:?}"
+    );
+    assert!(
+        !said[place(&said, "shapes")].1,
+        "private callerLocation fn re-sign must invalidate shapes: {said:?}"
+    );
+    codecs_equal_fresh(&directory, &bytes, "re-sign private callerLocation fn");
+}
+
+/// Inserting lines above an unannotated struct keeps the json codecs' link
+/// (`link cache codecs: kept`) because `codecsAliases` and `codec_types` are
+/// placed after replay and `adoptType` for struct fields / aliases is unplaced.
+#[test]
+fn moving_unannotated_struct_keeps_json_codecs_link() {
+    let directory = scratch_dir("moved-struct-keeps-codecs");
+    program(&directory);
+    edit(
+        &directory,
+        "shapes/shapes.lsc",
+        "pub fn describe",
+        "pub fn pad(n: int) -> int:\n  n.add(1, saturate)\n\npub struct PlainMoved:\n  code: int\n  msg: str\n\npub fn describe",
+    );
+    let (cold_bytes, cold) = outcome(&directory, &[]);
+    assert_eq!(codecs_said(&cold).as_deref(), Some("linked"), "{}", text(&cold.stderr));
+    codecs_equal_fresh(&directory, &cold_bytes, "cold");
+
+    // Insert lines in `pad` above `PlainMoved`: codecs stay kept and verify passes.
+    edit(
+        &directory,
+        "shapes/shapes.lsc",
+        "pub fn pad(n: int) -> int:\n  n.add(1, saturate)\n",
+        "pub fn pad(n: int) -> int:\n  _ = 10.add(20, saturate)\n  _ = 30.add(40, saturate)\n  n.add(1, saturate)\n",
+    );
+    let (bytes, built) = outcome(&directory, &[]);
+    assert_eq!(codecs_said(&built).as_deref(), Some("kept"), "{}", text(&built.stderr));
+    codecs_equal_fresh(&directory, &bytes, "moved unannotated struct");
 }

@@ -1,0 +1,1343 @@
+// Flat per-module symbol arenas (`ModuleSymArena`), compact `SymRef`s, the
+// workspace `SymTable`, and `indexModuleHeaders`, which fills an arena from
+// a directory's body-free `ModuleHeaderIndex` (file_header.lsc)
+// (the planned per-file checker's symbol store).
+//
+// - A `SymRef` is `(ModuleId, LocalSymId)`: a dense module id (22 bits, as
+//   a nominal `TypeRef` holds it) and a dense local id within that module
+//   (from 1; local 0 is `symNone()`). `symRefPack` packs it into one word.
+// - A `ModuleSymArena` holds one module's symbols in flat vectors, one per
+//   kind (functions and methods, structs, errors, enums, interfaces, type
+//   aliases, constants, services, scopes, units, fields), with one
+//   `SymEntry` per local id naming its
+//   kind and its slot in that kind's vector, and an open-addressed
+//   `NameRef -> LocalSymId` index of `(nameId << 32) | localId` words.
+// - A `SymTable` holds every module's arena in a vector indexed by module
+//   id. An edited module is never patched slot by slot (Sorbet's
+//   `deleteMethodSymbol`, whose reused slots can be read through a stale id):
+//   `indexModuleHeaders` builds a whole new arena and `replaceModule` swaps
+//   it in at once and bumps the module's generation. A `SymHandle` carries
+//   the generation it was made at, so `SymTable.verify` tells a stale handle
+//   from a live one, and each arena records the generations of the modules
+//   its files import (`deps`, whether or not a name resolved there), so
+//   `SymTable.isStale` finds an arena built against an older version of a
+//   module it imports, including one indexed before that module was.
+//
+// Local ids are deterministic: the arena declares a module's symbols in
+// `ModuleHeaderIndex` order (sorted by name within each kind), so the same
+// headers give the same ids whatever the files' order on disk.
+
+struct SymRef:
+  module: int
+  local: int
+
+// No symbol: local id 0.
+fn symNone() -> SymRef:
+  SymRef(module: 0, local: 0)
+
+fn symIsNone(s: SymRef) -> bool:
+  s.local == 0
+
+// `(module << 32) | local` in one word.
+fn symRefPack(s: SymRef) -> int:
+  s.module.bitAnd(trMaxModuleId()).shiftLeft(32, wrap).bitOr(s.local.bitAnd(trLow32()))
+
+fn symRefUnpack(word: int) -> SymRef:
+  SymRef(module: word.shiftRight(32).bitAnd(trMaxModuleId()), local: word.bitAnd(trLow32()))
+
+// A symbol together with the generation of its module when it was taken.
+struct SymHandle:
+  sym: SymRef
+  generation: int
+
+error struct SymTableError:
+  message: str
+
+// ---- Symbol kinds and visibility ----
+
+fn skFn() -> int:
+  1
+
+fn skStruct() -> int:
+  2
+
+fn skError() -> int:
+  3
+
+fn skEnum() -> int:
+  4
+
+fn skInterface() -> int:
+  5
+
+fn skErrorInterface() -> int:
+  6
+
+fn skAlias() -> int:
+  7
+
+fn skConst() -> int:
+  8
+
+fn skService() -> int:
+  9
+
+// A capability scope of a `scopes:` block, `Scope("orders:read", class:
+// read)`, by its text.
+fn skScope() -> int:
+  10
+
+// A unit of measure, `unit egg` or `unit MibPerSecond = mib / s`.
+fn skUnit() -> int:
+  11
+
+// The nominal `TypeRef` tag of a symbol of kind `kind`, or 0 for a kind
+// that names no type (a function or a constant).
+fn skNominalTag(kind: int) -> int:
+  if kind == skStruct(): return trTagStruct()
+  if kind == skError(): return trTagError()
+  if kind == skEnum(): return trTagEnum()
+  if kind == skInterface(): return trTagInterface()
+  if kind == skErrorInterface(): return trTagErrorInterface()
+  if kind == skAlias(): return trTagAlias()
+  if kind == skService(): return trTagService()
+  0
+
+// `private` 0, `pub(package)` 1, `pub` 2.
+fn saVisibility(visibility: str) -> int:
+  if visibility == "pub": return 2
+  if visibility == "pub(package)": return 1
+  0
+
+// ---- Records ----
+
+// One local id's symbol: its kind, name, visibility and its slot in its
+// kind's vector.
+struct SymEntry:
+  kind: int
+  name: NameRef
+  visibility: int
+  slot: int
+
+// A function, a struct's method (`S.m`) or an interface's method (`I.m`).
+struct FnSym:
+  name: NameRef
+  // The local id of the owning struct or interface; 0 for a free function.
+  owner: int
+  // `fn` 0, `method` 1, interface method 2, service method 3.
+  method_kind: int
+  type_params: List<NameRef>
+  param_names: List<NameRef>
+  params: List<TypeRef>
+  ret: TypeRef
+  // The error members of `ret`: a program's `error` structs and `error
+  // interface`s and the built-in errors (`TypeArena.isError`, as `IoError`
+  // or `ParseError`): one, their union, or none.
+  errors: TypeRef
+  // The function type: params, ret, waits and errors.
+  sig: TypeRef
+  waits: bool
+  is_inline: bool
+  is_generic: bool
+  capabilities: List<NameRef>
+  // By parameter, as the header writes it (`saParamFlags`): bit 0 a `mut`
+  // parameter, bit 1 a rest parameter (`...xs`), bit 2 one with a default.
+  // The per-file checker (check_file.lsc) reads it for a call's arity and
+  // its `mut` arguments.
+  param_flags: List<int> = []
+
+// The `FnSym.param_flags` word of header parameter `p`.
+fn saParamFlags(p: FileHeaderParam) -> int:
+  let flags = 0
+  if p.modifier == "mut": now flags = flags.bitOr(1)
+  if p.modifier == "rest": now flags = flags.bitOr(2)
+  if p.has_default: now flags = flags.bitOr(4)
+  flags
+
+// A struct, an error struct, an interface or an error interface. Its fields
+// are `fields[field_start..field_start + field_count]`.
+struct TypeSym:
+  name: NameRef
+  is_error: bool
+  type_params: List<NameRef>
+  implements: List<TypeRef>
+  field_start: int
+  field_count: int
+
+// A closed `.case` union alias.
+struct EnumSym:
+  name: NameRef
+  cases: List<NameRef>
+  target: TypeRef
+
+struct AliasSym:
+  name: NameRef
+  target: TypeRef
+
+struct ConstSym:
+  name: NameRef
+  // The declared type, or `typeRefNone()` for an untyped constant.
+  ty: TypeRef
+  is_literal: bool
+  literal_kind: str = ""
+  literal_int: int = 0
+
+// A `service`: a nominal type, with its state fields
+// (`fields[field_start..field_start + field_count]`) and its methods
+// (functions whose owner is the service, `Tally.add`).
+struct ServiceSym:
+  name: NameRef
+  field_start: int
+  field_count: int
+
+struct ScopeSym:
+  // The scope's text, `orders:read`.
+  name: NameRef
+  // Its class, `read`.
+  scope_class: NameRef
+
+struct UnitSym:
+  name: NameRef
+  // Whether it is derived from others (`= mib / s`), not a base unit.
+  derived: bool
+
+struct FieldSym:
+  // The local id of the owning struct, interface or service.
+  owner: int
+  name: NameRef
+  ty: TypeRef
+  is_mut: bool
+  has_default: bool
+
+// ---- The NameRef -> LocalSymId index ----
+
+fn saKeyHash(key: int) -> int:
+  trMix(2166136261, key)
+
+// The value stored for `key` (a positive 32-bit id) in `slots`, or 0.
+fn saIndexGet(slots: List<int>, key: int) -> int:
+  mask = slots.length().sub(1, saturate)
+  let at = saKeyHash(key).bitAnd(mask)
+  let step = 0
+  while step <= mask:
+    bucket = slots.get(at) ?: 0
+    if bucket == 0: return 0
+    if ntBucketHash(bucket) == key: return ntBucketId(bucket)
+    now step = step.add(1, saturate)
+    now at = at.add(step, saturate).bitAnd(mask)
+  0
+
+// `slots` (holding `used` keys) doubled, every key placed again, when one
+// more key would pass half full; else `slots` itself.
+fn saIndexRoomy(slots: List<int>, used: int) -> List<int>:
+  if used.add(1, saturate).mul(2, saturate) <= slots.length(): return slots
+  mut fresh = ntEmptySlots(slots.length().mul(2, saturate))
+  for bucket in slots:
+    if bucket != 0: ntPlace(mut fresh, saKeyHash(ntBucketHash(bucket)), bucket)
+  fresh
+
+// Adds `key -> value` to `slots`, which `saIndexRoomy` gave room. `key`
+// must be absent. Take the list out of its struct first (`ntPlace`).
+fn saIndexPut(mut slots: List<int>, key: int, value: int):
+  ntPlace(mut slots, saKeyHash(key), ntBucket(key, value))
+
+// ---- One module's arena ----
+
+struct ModuleSymArena:
+  module: int
+  path: NameRef
+  // Set by `SymTable.replaceModule` when the arena goes in.
+  generation: int
+  // The `ModuleHeaderIndex.digest` the arena was built from.
+  header_digest: str
+  // By local id; entry 0 is `symNone()`'s and unused.
+  syms: List<SymEntry>
+  fns: List<FnSym>
+  structs: List<TypeSym>
+  errors: List<TypeSym>
+  interfaces: List<TypeSym>
+  enums: List<EnumSym>
+  aliases: List<AliasSym>
+  consts: List<ConstSym>
+  services: List<ServiceSym>
+  scopes: List<ScopeSym>
+  units: List<UnitSym>
+  fields: List<FieldSym>
+  // `NameRef` id -> local id.
+  by_name: List<int>
+  // Names declared twice (the checker refuses those; the index keeps the
+  // first).
+  duplicates: int
+  // `(module << 32) | generation` of each other module of the table that a
+  // file of this module imports, as that module was when this arena was
+  // built (`saImportDeps`).
+  deps: List<int>
+
+  fn new(module: int, path: NameRef, header_digest: str) -> ModuleSymArena:
+    Self(
+      module: module
+      path: path
+      generation: 0
+      header_digest: header_digest
+      syms: [SymEntry(kind: 0, name: nameNone(), visibility: 0, slot: 0)]
+      fns: []
+      structs: []
+      errors: []
+      interfaces: []
+      enums: []
+      aliases: []
+      consts: []
+      services: []
+      scopes: []
+      units: []
+      fields: []
+      by_name: ntEmptySlots(ntInitialSlots())
+      duplicates: 0
+      deps: []
+    )
+
+  // How many symbols the arena holds.
+  fn count(self) -> int:
+    self.syms.length().sub(1, saturate)
+
+  // This arena as installed at `generation`.
+  fn atGeneration(self, generation: int) -> ModuleSymArena:
+    Self(...self, generation: generation)
+
+  // The symbol named `name`, or null.
+  fn lookup(self, name: NameRef) -> SymRef | null:
+    if name.id < 1: return null
+    local = saIndexGet(self.by_name, name.id)
+    if local < 1: return null
+    SymRef(module: self.module, local: local)
+
+  // Local id `local`'s entry, or null when the arena has no such id.
+  fn entry(self, local: int) -> SymEntry | null:
+    if local < 1: return null
+    self.syms.get(local)
+
+  fn fnOf(self, local: int) -> FnSym | null:
+    e = self.entry(local) ?: return null
+    if e.kind != skFn(): return null
+    self.fns.get(e.slot)
+
+  // The struct, error, interface or error interface at `local`, or null.
+  fn typeOf(self, local: int) -> TypeSym | null:
+    e = self.entry(local) ?: return null
+    if e.kind == skStruct(): return self.structs.get(e.slot)
+    if e.kind == skError(): return self.errors.get(e.slot)
+    if e.kind == skInterface() or e.kind == skErrorInterface(): return self.interfaces.get(e.slot)
+    null
+
+  fn serviceOf(self, local: int) -> ServiceSym | null:
+    e = self.entry(local) ?: return null
+    if e.kind != skService(): return null
+    self.services.get(e.slot)
+
+  fn scopeOf(self, local: int) -> ScopeSym | null:
+    e = self.entry(local) ?: return null
+    if e.kind != skScope(): return null
+    self.scopes.get(e.slot)
+
+  fn unitOf(self, local: int) -> UnitSym | null:
+    e = self.entry(local) ?: return null
+    if e.kind != skUnit(): return null
+    self.units.get(e.slot)
+
+  fn enumOf(self, local: int) -> EnumSym | null:
+    e = self.entry(local) ?: return null
+    if e.kind != skEnum(): return null
+    self.enums.get(e.slot)
+
+  fn aliasOf(self, local: int) -> AliasSym | null:
+    e = self.entry(local) ?: return null
+    if e.kind != skAlias(): return null
+    self.aliases.get(e.slot)
+
+  fn constOf(self, local: int) -> ConstSym | null:
+    e = self.entry(local) ?: return null
+    if e.kind != skConst(): return null
+    self.consts.get(e.slot)
+
+  // The fields of the struct, interface or service at `local`.
+  fn fieldsOf(self, local: int) -> List<FieldSym>:
+    if svc := self.serviceOf(local):
+      return (
+        self.fields.slice(svc.field_start, svc.field_start.add(svc.field_count, saturate))
+        ?: []
+      )
+    t = self.typeOf(local) ?: return []
+    self.fields.slice(t.field_start, t.field_start.add(t.field_count, saturate)) ?: []
+
+  // The local ids of the methods of the struct, interface or service at
+  // `local`.
+  fn methodsOf(self, local: int) -> List<int>:
+    mut out: List<int> = []
+    if local < 1: return out
+    for i, e in self.syms.enumerate():
+      if e.kind == skFn():
+        f = self.fns.get(e.slot) ?: continue
+        if f.owner == local: now out.push(i)
+    out
+
+  // Declares a symbol and gives its local id. A name declared twice keeps
+  // its first id in the name index and counts in `duplicates`.
+  fn declare(mut self, kind: int, name: NameRef, visibility: int, slot: int) -> int:
+    local = self.syms.length()
+    now self.syms.push(SymEntry(kind: kind, name: name, visibility: visibility, slot: slot))
+    if saIndexGet(self.by_name, name.id) != 0:
+      now self.duplicates = self.duplicates.add(1, saturate)
+      return local
+    mut slots = saIndexRoomy(self.by_name, local.sub(1, saturate))
+    now self.by_name = []
+    saIndexPut(mut slots, name.id, local)
+    now self.by_name = slots
+    local
+
+// ---- The workspace table ----
+
+struct SymTable:
+  // By module id.
+  modules: List<ModuleSymArena>
+  generations: List<int>
+  paths: List<NameRef>
+  // Path `NameRef` id -> module id + 1.
+  by_path: List<int>
+
+  fn new() -> SymTable:
+    Self(modules: [], generations: [], paths: [], by_path: ntEmptySlots(ntInitialSlots()))
+
+  fn moduleCount(self) -> int:
+    self.modules.length()
+
+  // The id of the module at `path`, adding an empty one (generation 0)
+  // when the table lacks it.
+  fn addModule(mut self, mut names: NameTable, path: str) -> int:
+    path_ref = now names.intern(path)
+    if found := self.moduleOf(path_ref): return found
+    id = self.modules.length()
+    now self.modules.push(ModuleSymArena.new(id, path_ref, ""))
+    now self.generations.push(0)
+    now self.paths.push(path_ref)
+    mut slots = saIndexRoomy(self.by_path, id)
+    now self.by_path = []
+    saIndexPut(mut slots, path_ref.id, id.add(1, saturate))
+    now self.by_path = slots
+    id
+
+  // The module at `path`, or null.
+  fn moduleOf(self, path: NameRef) -> int | null:
+    if path.id < 1: return null
+    found = saIndexGet(self.by_path, path.id)
+    if found < 1: return null
+    found.sub(1, saturate)
+
+  fn pathOf(self, module: int) -> NameRef | null:
+    self.paths.get(module)
+
+  // The arena of `module`, or null.
+  fn arena(self, module: int) -> ModuleSymArena | null:
+    self.modules.get(module)
+
+  // The generation of `module`: 0 before its first arena, then one more for
+  // each `replaceModule`; -1 for no such module.
+  fn generation(self, module: int) -> int:
+    self.generations.get(module) ?: -1
+
+  // Swaps in `arena`, built whole beforehand, as `module`'s arena in one
+  // step, and gives the module's new generation. The old arena is dropped
+  // whole and nothing patches the new one, but local ids restart from 1, so
+  // a bare `SymRef` taken before may now name another symbol: a `SymHandle`
+  // checked with `verify` catches that, and `isStale` names the arenas
+  // built against the old one.
+  fn replaceModule(mut self, module: int, arena: ModuleSymArena) -> int | SymTableError:
+    if module < 0 or module >= self.modules.length():
+      return SymTableError(message: f'no module ${module} (the table has ${self.modules.length()})')
+    if arena.module != module:
+      return SymTableError(
+        message: f'an arena built for module ${arena.module} cannot replace module ${module}'
+      )
+    previous = self.generations.get(module) ?: 0
+    next = previous.add(1, saturate)
+    if module < self.generations.length(): now self.generations[module] = next
+    if module < self.modules.length(): now self.modules[module] = arena.atGeneration(next)
+    next
+
+  // The entry of `sym`, or null when its module or local id is out of range.
+  fn entryOf(self, sym: SymRef) -> SymEntry | null:
+    a = self.arena(sym.module) ?: return null
+    a.entry(sym.local)
+
+  // A handle on `sym` at its module's current generation, or null when the
+  // table has no such symbol.
+  fn handle(self, sym: SymRef) -> SymHandle | null:
+    if self.entryOf(sym) is null: return null
+    SymHandle(sym: sym, generation: self.generation(sym.module))
+
+  // Whether `h` was taken at its module's current generation, so its local
+  // id still names the symbol it named then.
+  fn verify(self, h: SymHandle) -> bool:
+    self.generation(h.sym.module) == h.generation and self.entryOf(h.sym) is SymEntry
+
+  // Whether `module`'s arena names a module that has been replaced since
+  // the arena was built.
+  fn isStale(self, module: int) -> bool:
+    a = self.arena(module) ?: return false
+    for dep in a.deps:
+      if self.generation(dep.shiftRight(32).bitAnd(trMaxModuleId())) != dep.bitAnd(trLow32()):
+        return true
+    false
+
+  // Swaps in `arena`, rebuilt from the same headers as `module`'s arena, at
+  // the module's current generation: for an importer whose own symbols did
+  // not change but whose words name an import's symbols, after that import
+  // was replaced. Its local ids keep naming the same symbols, so handles
+  // taken on it stay good and its own importers stay fresh, and its `deps`
+  // record the imports as they are now. Refused when the arena's symbols
+  // (each local id's kind and name) differ from the installed arena's: that
+  // is a `replaceModule`.
+  fn refreshModule(mut self, module: int, arena: ModuleSymArena) -> int | SymTableError:
+    current = (
+      self.arena(module)
+      ?: return SymTableError(
+        message: f'no module ${module} (the table has ${self.modules.length()})'
+      )
+    )
+    if arena.module != module:
+      return SymTableError(
+        message: f'an arena built for module ${arena.module} cannot refresh module ${module}'
+      )
+    if arena.syms.length() != current.syms.length():
+      return SymTableError(
+        message: f'module ${module} has ${current.count()} symbols and the rebuilt arena ${arena.count()}: replace it'
+      )
+    for i, e in arena.syms.enumerate():
+      was = (
+        current.syms.get(i)
+        ?: return SymTableError(message: f'module ${module}: no symbol ${i}')
+      )
+      if was.kind != e.kind or was.name != e.name:
+        return SymTableError(message: f'module ${module}: symbol ${i} changed: replace it')
+    generation = self.generation(module)
+    if module >= 0 and module < self.modules.length():
+      now self.modules[module] = arena.atGeneration(generation)
+    generation
+
+  // The modules whose files import `module` (their arenas' `deps` name it,
+  // at any generation), in id order.
+  fn importersOf(self, module: int) -> List<int>:
+    mut out: List<int> = []
+    for i, a in self.modules.enumerate():
+      if i == module: continue
+      for dep in a.deps:
+        if dep.shiftRight(32).bitAnd(trMaxModuleId()) == module:
+          now out.push(i)
+          break
+    out
+
+  // The modules whose arenas are stale (`isStale`), in id order.
+  fn staleModules(self) -> List<int>:
+    mut out: List<int> = []
+    for i in self.modules.indices():
+      if self.isStale(i): now out.push(i)
+    out
+
+  // `Name` for a symbol of module `from`, else `<module>.Name`, `<module>`
+  // the last part of its module's path.
+  fn nominalText(self, names: NameTable, from: int, sym: SymRef) -> str:
+    e = self.entryOf(sym) ?: return f'<bad symbol ${sym.module}:${sym.local}>'
+    name = names.resolve(e.name) ?: f'<bad name ${e.name.id}>'
+    if sym.module == from: return name
+    path = names.resolve(self.pathOf(sym.module) ?: nameNone()) ?: ""
+    parts = path.split("/")
+    (parts.get(parts.length().sub(1, saturate)) ?: path) + "." + name
+
+// ---- Indexing a module's headers ----
+
+// What indexing a module did.
+struct IndexReport:
+  module: int
+  // The module's generation once the arena went in (0 for a built arena
+  // not yet installed).
+  generation: int
+  syms: int
+  fns: int
+  fields: int
+  // Type names no declaration, built-in or import resolved: kept as
+  // unresolved refs. `unresolved` counts each use; `unresolved_names`
+  // names each once, sorted.
+  unresolved: int
+  unresolved_names: List<str>
+  // Type texts that did not parse whole.
+  malformed: int
+  duplicates: int
+  // Arena nodes this indexing added to the shared `TypeArena`.
+  new_type_nodes: int
+
+// The type texts' read-only surroundings: the table, the module being built
+// (its entries and name index), the file's imports and the type parameters
+// in scope.
+struct SaContext:
+  table: SymTable
+  module: int
+  local_syms: List<SymEntry>
+  local_index: List<int>
+  imports: List<FileHeaderImport>
+  params: List<(str, TypeRef)>
+
+// Counts gathered while resolving.
+struct SaAccum:
+  unresolved: int
+  unresolved_names: List<str>
+  malformed: int
+
+// A cursor over one type text, as `fhTypeText` spells it.
+struct SaCursor:
+  src: Bytes
+  text: str
+  at: int
+
+fn saPeekAt(c: SaCursor, ahead: int) -> int:
+  if b := c.src.get(c.at.add(ahead, saturate)): int(b) else: 0
+
+fn saPeek(c: SaCursor) -> int:
+  saPeekAt(c, 0)
+
+fn saAdvance(mut c: SaCursor, n: int):
+  now c.at = c.at.add(n, saturate)
+
+fn saSkipSpaces(mut c: SaCursor):
+  while c.at < c.src.length() and saPeek(c) == 32:
+    saAdvance(mut c, 1)
+
+// Whether byte `b` ends a name: `(`, `)`, `<`, `>`, `,`, `|`, a space or the
+// end.
+fn saDelim(b: int) -> bool:
+  b == 0 or b == 40 or b == 41 or b == 60 or b == 62 or b == 44 or b == 124 or b == 32
+
+// The type `text` spells, in `cx`.
+fn saTypeOf(
+  text: str
+  cx: SaContext
+  mut names: NameTable
+  mut types: TypeArena
+  mut acc: SaAccum
+) -> TypeRef:
+  mut c = SaCursor(src: text.bytes(), text: text, at: 0)
+  r = saParseType(mut c, cx, mut names, mut types, mut acc)
+  saSkipSpaces(mut c)
+  if c.at < c.src.length(): now acc.malformed = acc.malformed.add(1, saturate)
+  r
+
+// `a | b | ...`, or one member.
+fn saParseType(
+  mut c: SaCursor
+  cx: SaContext
+  mut names: NameTable
+  mut types: TypeArena
+  mut acc: SaAccum
+) -> TypeRef:
+  first = saParsePostfix(mut c, cx, mut names, mut types, mut acc)
+  saSkipSpaces(mut c)
+  if saPeek(c) != 124: return first
+  mut members = [first]
+  while saPeek(c) == 124:
+    saAdvance(mut c, 1)
+    now members.push(saParsePostfix(mut c, cx, mut names, mut types, mut acc))
+    saSkipSpaces(mut c)
+  now types.union(members)
+
+// An atom, then any ` in <range>`.
+fn saParsePostfix(
+  mut c: SaCursor
+  cx: SaContext
+  mut names: NameTable
+  mut types: TypeArena
+  mut acc: SaAccum
+) -> TypeRef:
+  let r = saParseAtom(mut c, cx, mut names, mut types, mut acc)
+  saSkipSpaces(mut c)
+  // ` in 0..9`: `i`, `n`, then a space.
+  while saPeek(c) == 105 and saPeekAt(c, 1) == 110 and saPeekAt(c, 2) == 32:
+    saAdvance(mut c, 3)
+    saSkipSpaces(mut c)
+    start = c.at
+    while c.at < c.src.length() and not saDelim(saPeek(c)):
+      saAdvance(mut c, 1)
+    range = c.text.slice(start, c.at) ?: ""
+    if range == "": now acc.malformed = acc.malformed.add(1, saturate)
+    range_ref = now names.intern(range)
+    now r = now types.ranged(r, range_ref)
+    saSkipSpaces(mut c)
+  r
+
+// Whether the group whose `(` is at the cursor is a function type's
+// parameters: its `)` is followed by ` ->` or ` waits ->`.
+fn saGroupIsFn(c: SaCursor) -> bool:
+  let depth = 0
+  let i = c.at
+  while i < c.src.length():
+    b = saByteAt(c.src, i)
+    if b == 40:
+      now depth = depth.add(1, saturate)
+    elif b == 41:
+      now depth = depth.sub(1, saturate)
+      if depth == 0:
+        let j = i.add(1, saturate)
+        while saByteAt(c.src, j) == 32:
+          now j = j.add(1, saturate)
+        now j = saAfterWaits(c.src, j)
+        return saByteAt(c.src, j) == 45 and saByteAt(c.src, j.add(1, saturate)) == 62
+    now i = i.add(1, saturate)
+  false
+
+fn saByteAt(src: Bytes, i: int) -> int:
+  if b := src.get(i): int(b) else: 0
+
+// Where the text goes on after a ` waits` that starts at `at` and the
+// spaces after it, or `at` when no `waits ->` starts there.
+fn saAfterWaits(src: Bytes, at: int) -> int:
+  word = "waits".bytes()
+  let i = 0
+  while i < word.length():
+    if saByteAt(src, at.add(i, saturate)) != int(word[i]): return at
+    now i = i + 1
+  let j = at.add(word.length(), saturate)
+  if saByteAt(src, j) != 32: return at
+  while saByteAt(src, j) == 32:
+    now j = j.add(1, saturate)
+  if saByteAt(src, j) == 45 and saByteAt(src, j.add(1, saturate)) == 62: j else: at
+
+// `(...)` (a group, tuple, union or function type) or a name with any
+// `<args>`. A function type's first parameter spelled with a `.` in front
+// (`(.Kids<M>) -> List<Node<M>>`, `fhTypeText`'s `$receiver`) is a
+// receiver: its type is read without the dot and the function node
+// records it (`TypeArena.function`'s `receiver`). Elsewhere a leading dot
+// is a `.case` member.
+fn saParseAtom(
+  mut c: SaCursor
+  cx: SaContext
+  mut names: NameTable
+  mut types: TypeArena
+  mut acc: SaAccum
+) -> TypeRef:
+  saSkipSpaces(mut c)
+  if saPeek(c) == 40:
+    is_fn = saGroupIsFn(c)
+    saAdvance(mut c, 1)
+    mut items: List<TypeRef> = []
+    let is_union = false
+    let receiver = false
+    saSkipSpaces(mut c)
+    if is_fn and saPeek(c) == 46:
+      saAdvance(mut c, 1)
+      now receiver = true
+    if saPeek(c) != 41:
+      while c.at < c.src.length():
+        now items.push(saParsePostfix(mut c, cx, mut names, mut types, mut acc))
+        saSkipSpaces(mut c)
+        sep = saPeek(c)
+        if sep == 44:
+          saAdvance(mut c, 1)
+        elif sep == 124:
+          now is_union = true
+          saAdvance(mut c, 1)
+        else:
+          break
+    if saPeek(c) == 41: saAdvance(mut c, 1) else: now acc.malformed = acc.malformed.add(1, saturate)
+    saSkipSpaces(mut c)
+    // `(params) waits -> ret`: a function type that waits.
+    after_waits = saAfterWaits(c.src, c.at)
+    waits = after_waits != c.at
+    now c.at = after_waits
+    // `(params) -> ret`.
+    if saPeek(c) == 45 and saPeekAt(c, 1) == 62:
+      saAdvance(mut c, 2)
+      // `fhTypeText` puts parentheses around every union, so a return is
+      // one member: `((int) -> str | null)` is an optional function.
+      ret = saParsePostfix(mut c, cx, mut names, mut types, mut acc)
+      errors = saErrorsOf(mut types, ret)
+      return now types.function(items, ret, waits, errors, receiver: receiver)
+    if is_union: return now types.union(items)
+    if items.length() == 1: return items.get(0) ?: typeRefNone()
+    if items.length() == 0: return trInline(trTagUnit(), 0)
+    return now types.tuple(items)
+  start = c.at
+  while c.at < c.src.length() and not saDelim(saPeek(c)):
+    saAdvance(mut c, 1)
+  name = c.text.slice(start, c.at) ?: ""
+  if name == "":
+    now acc.malformed = acc.malformed.add(1, saturate)
+    if c.at < c.src.length(): saAdvance(mut c, 1)
+  if saPeek(c) != 60: return saNamed(name, cx, mut names, mut types, mut acc)
+  saAdvance(mut c, 1)
+  mut args: List<TypeRef> = []
+  while c.at < c.src.length():
+    now args.push(saParseType(mut c, cx, mut names, mut types, mut acc))
+    saSkipSpaces(mut c)
+    if saPeek(c) != 44: break
+    saAdvance(mut c, 1)
+  if saPeek(c) == 62: saAdvance(mut c, 1) else: now acc.malformed = acc.malformed.add(1, saturate)
+  if name == "List" and args.length() == 1: return now types.list(args.get(0) ?: typeRefNone())
+  if name == "Map" and args.length() == 2:
+    return now types.map(args.get(0) ?: typeRefNone(), args.get(1) ?: typeRefNone())
+  base = saNamed(name, cx, mut names, mut types, mut acc)
+  now types.apply(base, args)
+
+// The error members of `ret`: a program's `error` structs and `error
+// interface`s, and the built-in errors (`TypeArena.isError`, as `IoError`
+// and `ParseError`): none, the one, or their union.
+fn saErrorsOf(mut types: TypeArena, ret: TypeRef) -> TypeRef:
+  kind = types.kindOf(ret)
+  members = if kind == trKindUnion() or kind == trKindOptional(): types.kidsOf(ret) else: [ret]
+  mut errors: List<TypeRef> = []
+  for m in members:
+    if types.isError(m): now errors.push(m)
+  if errors.length() == 0: return typeRefNone()
+  if errors.length() == 1: return errors.get(0) ?: typeRefNone()
+  now types.union(errors)
+
+// A name with no `<args>`, in this order: a type parameter, a `.case`, a
+// declaration of this module, an imported one (`mod.Name`, or `Name` from
+// `import mod.{Name}`), a built-in (`TypeArena.builtin`), or else an
+// unresolved ref that keeps its text. A program's own declarations come
+// before the built-ins on purpose: the checker refuses a program's type
+// named as most built-ins are (types.lsc's "defined twice"), so the order
+// matters only where it allows one, as compiler/lsc/carried's
+// `pub struct Secret<T>`, and there the program's type is meant.
+fn saNamed(
+  name: str
+  cx: SaContext
+  mut names: NameTable
+  mut types: TypeArena
+  mut acc: SaAccum
+) -> TypeRef:
+  for param in cx.params:
+    (param_name, param_ref) = param
+    if param_name == name: return param_ref
+  if name.startsWith(".") and name.length() > 1:
+    case_ref = now names.intern(name.slice(1, name.length()) ?: "")
+    return saChecked(trCase(case_ref), mut acc)
+  if name_ref := names.lookup(name):
+    local = saIndexGet(cx.local_index, name_ref.id)
+    if local > 0:
+      if e := cx.local_syms.get(local):
+        tag = skNominalTag(e.kind)
+        if tag > 0:
+          return saChecked(trNominal(tag, SymRef(module: cx.module, local: local)), mut acc)
+  if dot := name.indexOf("."):
+    alias = name.slice(0, dot) ?: ""
+    rest = name.slice(dot.add(1, saturate), name.length()) ?: ""
+    for imp in cx.imports:
+      if imp.names.length() == 0 and imp.alias == alias:
+        if found := saForeign(imp.path, rest, cx, names): return saFound(found, mut acc)
+  for imp in cx.imports:
+    if imp.names.contains(name):
+      if found := saForeign(imp.path, name, cx, names): return saFound(found, mut acc)
+  if builtin := types.builtin(name): return builtin
+  now acc.unresolved = acc.unresolved.add(1, saturate)
+  if not acc.unresolved_names.contains(name): now acc.unresolved_names.push(name)
+  unresolved_ref = now names.intern(name)
+  saChecked(trUnresolved(unresolved_ref), mut acc)
+
+// The exported (`pub` or `pub(package)`) type `name` of the module at
+// `path`, or null. (`saImportDeps` records the module's generation whether
+// or not the name is found.)
+fn saForeign(
+  path: str
+  name: str
+  cx: SaContext
+  names: NameTable
+) -> TypeRef | TypeRefError | null:
+  path_ref = names.lookup(path) ?: return null
+  module = cx.table.moduleOf(path_ref) ?: return null
+  if module == cx.module: return null
+  arena = cx.table.arena(module) ?: return null
+  name_ref = names.lookup(name) ?: return null
+  sym = arena.lookup(name_ref) ?: return null
+  e = arena.entry(sym.local) ?: return null
+  tag = skNominalTag(e.kind)
+  if tag == 0 or e.visibility < 1: return null
+  trNominal(tag, sym)
+
+fn saFound(found: TypeRef | TypeRefError, mut acc: SaAccum) -> TypeRef:
+  saChecked(found, mut acc)
+
+// The dependency words `(module << 32) | generation` of every module of
+// `table` that a file of `index` imports, sorted, whether or not any name
+// of the import resolved: an import read before its module was indexed (at
+// generation 0) or before it declared a name is what `SymTable.isStale`
+// must catch. An import of a path the table has no module for yet is not
+// recorded; add every module of a workspace (`SymTable.addModule`) before
+// indexing any.
+fn saImportDeps(
+  table: SymTable
+  names: NameTable
+  module: int
+  index: ModuleHeaderIndex
+) -> List<int>:
+  mut out: List<int> = []
+  for h in index.headers:
+    for imp in h.imports:
+      path_ref = names.lookup(imp.path) ?: continue
+      dep_module = table.moduleOf(path_ref) ?: continue
+      if dep_module == module: continue
+      dep = dep_module.shiftLeft(32, wrap).bitOr(table.generation(dep_module).bitAnd(trLow32()))
+      if not out.contains(dep): now out.push(dep)
+  out.sorted()
+
+// `r`, or an absent type counted as malformed when it was refused.
+fn saChecked(r: TypeRef | TypeRefError, mut acc: SaAccum) -> TypeRef:
+  if r is TypeRef: return r
+  now acc.malformed = acc.malformed.add(1, saturate)
+  typeRefNone()
+
+// The type parameter refs of `owner` for `params`, numbered from 0.
+fn saParams(
+  mut names: NameTable
+  mut types: TypeArena
+  owner: SymRef
+  params: List<str>
+) -> List<(str, TypeRef)>:
+  mut out: List<(str, TypeRef)> = []
+  for i, p in params.enumerate():
+    name_ref = now names.intern(p)
+    now out.push((p, now types.param(owner, i, name_ref)))
+  out
+
+fn saInternAll(mut names: NameTable, texts: List<str>) -> List<NameRef>:
+  mut out: List<NameRef> = []
+  for t in texts:
+    now out.push(now names.intern(t))
+  out
+
+// `I.m` for interface `iface`'s method `method`, unless it is qualified.
+fn saMethodName(iface: str, method: str) -> str:
+  if method.contains("."): method else: iface + "." + method
+
+// The owner part of `S.m`, or "".
+fn saOwnerOf(name: str) -> str:
+  dot = name.indexOf(".") ?: return ""
+  name.slice(0, dot) ?: ""
+
+// Builds module `module`'s arena from `index` (its directory's
+// `ModuleHeaderIndex`) without installing it: every declaration gets a
+// local id, and every signature, field, alias target and constant type its
+// `TypeRef`, resolved against this module, the table's other modules (for
+// imports) and the built-ins. `names` and `types` gain what it interns.
+fn buildModuleSymArena(
+  table: SymTable
+  mut names: NameTable
+  mut types: TypeArena
+  module: int
+  index: ModuleHeaderIndex
+) -> (ModuleSymArena, IndexReport) | SymTableError:
+  path = table.pathOf(module) ?: return SymTableError(message: f'no module ${module} in the table')
+  nodes_before = types.count()
+  mut arena = ModuleSymArena.new(module, path, index.digest)
+  // Pass 1: declare every symbol, so pass 2 resolves names declared later
+  // in the module. Pass 2 fills each kind's vector in this same order.
+  let n_structs = 0
+  let n_errors = 0
+  let n_interfaces = 0
+  let n_enums = 0
+  let n_aliases = 0
+  let n_consts = 0
+  let n_fns = 0
+  for s in index.structs:
+    name_ref = now names.intern(s.name)
+    vis = saVisibility(s.visibility)
+    if s.is_error:
+      now arena.declare(skError(), name_ref, vis, n_errors)
+      now n_errors = n_errors.add(1, saturate)
+    else:
+      now arena.declare(skStruct(), name_ref, vis, n_structs)
+      now n_structs = n_structs.add(1, saturate)
+  for i in index.interfaces:
+    name_ref = now names.intern(i.name)
+    kind = if i.is_error: skErrorInterface() else: skInterface()
+    now arena.declare(kind, name_ref, saVisibility(i.visibility), n_interfaces)
+    now n_interfaces = n_interfaces.add(1, saturate)
+  for a in index.aliases:
+    name_ref = now names.intern(a.name)
+    vis = saVisibility(a.visibility)
+    if a.kind == "enum":
+      now arena.declare(skEnum(), name_ref, vis, n_enums)
+      now n_enums = n_enums.add(1, saturate)
+    else:
+      now arena.declare(skAlias(), name_ref, vis, n_aliases)
+      now n_aliases = n_aliases.add(1, saturate)
+  for k in index.consts:
+    name_ref = now names.intern(k.name)
+    now arena.declare(skConst(), name_ref, saVisibility(k.visibility), n_consts)
+    now n_consts = n_consts.add(1, saturate)
+  let n_services = 0
+  for svc in index.services:
+    name_ref = now names.intern(svc.name)
+    now arena.declare(skService(), name_ref, saVisibility(svc.visibility), n_services)
+    now n_services = n_services.add(1, saturate)
+  for f in index.functions:
+    name_ref = now names.intern(f.name)
+    now arena.declare(skFn(), name_ref, saVisibility(f.visibility), n_fns)
+    now n_fns = n_fns.add(1, saturate)
+  for i in index.interfaces:
+    for m in i.methods:
+      name_ref = now names.intern(saMethodName(i.name, m.name))
+      now arena.declare(skFn(), name_ref, saVisibility(i.visibility), n_fns)
+      now n_fns = n_fns.add(1, saturate)
+  // After every kind the first indexing declared, so those keep their ids:
+  // service methods (`Tally.add`, a method of its service's visibility),
+  // scopes and units (private to their module).
+  for svc in index.services:
+    for m in svc.methods:
+      name_ref = now names.intern(saMethodName(svc.name, m.name))
+      now arena.declare(skFn(), name_ref, saVisibility(svc.visibility), n_fns)
+      now n_fns = n_fns.add(1, saturate)
+  for sc in index.scopes:
+    name_ref = now names.intern(sc.name)
+    now arena.declare(skScope(), name_ref, 0, arena.scopes.length())
+    class_ref = now names.intern(sc.scope_class)
+    now arena.scopes.push(ScopeSym(name: name_ref, scope_class: class_ref))
+  for u in index.units:
+    name_ref = now names.intern(u.name)
+    now arena.declare(skUnit(), name_ref, 0, arena.units.length())
+    now arena.units.push(UnitSym(name: name_ref, derived: u.expr_digest != ""))
+  // Each declaration's file, for its imports.
+  mut file_of = Map<str, int>()
+  mut struct_params = Map<str, List<str>>()
+  for hi, h in index.headers.enumerate():
+    for d in h.decls:
+      if not file_of.has(d.name): now file_of[d.name] = hi
+  for s in index.structs:
+    now struct_params[s.name] = s.type_params
+  for i in index.interfaces:
+    now struct_params[i.name] = i.type_params
+  mut acc = SaAccum(unresolved: 0, unresolved_names: [], malformed: 0)
+  local_syms = arena.syms
+  local_index = arena.by_name
+  // Pass 2: structs and errors, with their fields.
+  for s in index.structs:
+    sym = arena.lookup(names.lookup(s.name) ?: nameNone()) ?: symNone()
+    cx = saContextFor(table, module, local_syms, local_index, index, file_of, s.name, [])
+    params = saParams(mut names, mut types, sym, s.type_params)
+    scx = SaContext(...cx, params: params)
+    mut implements: List<TypeRef> = []
+    for t in s.implements:
+      now implements.push(saTypeOf(t, scx, mut names, mut types, mut acc))
+    field_start = arena.fields.length()
+    for fd in s.fields:
+      ty = saTypeOf(fd.ty, scx, mut names, mut types, mut acc)
+      fname = now names.intern(fd.name)
+      now arena.fields.push(
+        FieldSym(
+          owner: sym.local
+          name: fname
+          ty: ty
+          is_mut: fd.is_mut
+          has_default: fd.has_default
+        )
+      )
+    record = TypeSym(
+      name: names.lookup(s.name) ?: nameNone()
+      is_error: s.is_error
+      type_params: saInternAll(mut names, s.type_params)
+      implements: implements
+      field_start: field_start
+      field_count: s.fields.length()
+    )
+    if s.is_error: now arena.errors.push(record) else: now arena.structs.push(record)
+  // Interfaces, with their fields (their methods are functions below).
+  for i in index.interfaces:
+    sym = arena.lookup(names.lookup(i.name) ?: nameNone()) ?: symNone()
+    cx = saContextFor(table, module, local_syms, local_index, index, file_of, i.name, [])
+    params = saParams(mut names, mut types, sym, i.type_params)
+    icx = SaContext(...cx, params: params)
+    field_start = arena.fields.length()
+    for fd in i.fields:
+      ty = saTypeOf(fd.ty, icx, mut names, mut types, mut acc)
+      fname = now names.intern(fd.name)
+      now arena.fields.push(
+        FieldSym(
+          owner: sym.local
+          name: fname
+          ty: ty
+          is_mut: fd.is_mut
+          has_default: fd.has_default
+        )
+      )
+    now arena.interfaces.push(
+      TypeSym(
+        name: names.lookup(i.name) ?: nameNone()
+        is_error: i.is_error
+        type_params: saInternAll(mut names, i.type_params)
+        implements: []
+        field_start: field_start
+        field_count: i.fields.length()
+      )
+    )
+  // Services, with their state fields (their methods are functions below).
+  // A field written without a type (`let count = 0`) takes its value's,
+  // which only the body check knows: `typeRefNone()` here.
+  for svc in index.services:
+    sym = arena.lookup(names.lookup(svc.name) ?: nameNone()) ?: symNone()
+    cx = saContextFor(table, module, local_syms, local_index, index, file_of, svc.name, [])
+    field_start = arena.fields.length()
+    for fd in svc.fields:
+      ty = if fd.ty != "": saTypeOf(fd.ty, cx, mut names, mut types, mut acc) else: typeRefNone()
+      fname = now names.intern(fd.name)
+      now arena.fields.push(
+        FieldSym(
+          owner: sym.local
+          name: fname
+          ty: ty
+          is_mut: fd.flags.bitAnd(2) == 2
+          has_default: true
+        )
+      )
+    now arena.services.push(
+      ServiceSym(
+        name: names.lookup(svc.name) ?: nameNone()
+        field_start: field_start
+        field_count: svc.fields.length()
+      )
+    )
+  // Enums and type aliases.
+  for a in index.aliases:
+    cx = saContextFor(table, module, local_syms, local_index, index, file_of, a.name, [])
+    target = saTypeOf(a.target_type, cx, mut names, mut types, mut acc)
+    name_ref = names.lookup(a.name) ?: nameNone()
+    if a.kind == "enum":
+      now arena.enums.push(
+        EnumSym(name: name_ref, cases: saInternAll(mut names, a.cases), target: target)
+      )
+    else:
+      now arena.aliases.push(AliasSym(name: name_ref, target: target))
+  // Constants.
+  for k in index.consts:
+    cx = saContextFor(table, module, local_syms, local_index, index, file_of, k.name, [])
+    ty = if k.has_type:
+      saTypeOf(k.declared_type, cx, mut names, mut types, mut acc)
+    else:
+      typeRefNone()
+    now arena.consts.push(
+      ConstSym(
+        name: names.lookup(k.name) ?: nameNone()
+        ty: ty
+        is_literal: k.is_literal
+        literal_kind: k.literal_kind
+        literal_int: k.literal_int
+      )
+    )
+  // Functions and struct methods, then interface methods.
+  for f in index.functions:
+    owner_name = saOwnerOf(f.name)
+    owner = if owner_name != "":
+      arena.lookup(names.lookup(owner_name) ?: nameNone()) ?: symNone()
+    else:
+      symNone()
+    method_kind = if f.kind == "method": 1 else: 0
+    fn_record = saFnSym(
+      table
+      module
+      local_syms
+      local_index
+      index
+      file_of
+      struct_params
+      f
+      f.name
+      owner_name
+      owner
+      method_kind
+      arena
+      mut names
+      mut types
+      mut acc
+    )
+    now arena.fns.push(fn_record)
+  for i in index.interfaces:
+    owner = arena.lookup(names.lookup(i.name) ?: nameNone()) ?: symNone()
+    for m in i.methods:
+      fn_record = saFnSym(
+        table
+        module
+        local_syms
+        local_index
+        index
+        file_of
+        struct_params
+        m
+        saMethodName(i.name, m.name)
+        i.name
+        owner
+        2
+        arena
+        mut names
+        mut types
+        mut acc
+      )
+      now arena.fns.push(fn_record)
+  for svc in index.services:
+    owner = arena.lookup(names.lookup(svc.name) ?: nameNone()) ?: symNone()
+    for m in svc.methods:
+      fn_record = saFnSym(
+        table
+        module
+        local_syms
+        local_index
+        index
+        file_of
+        struct_params
+        m
+        saMethodName(svc.name, m.name)
+        svc.name
+        owner
+        3
+        arena
+        mut names
+        mut types
+        mut acc
+      )
+      now arena.fns.push(fn_record)
+  now arena.deps = saImportDeps(table, names, module, index)
+  report = IndexReport(
+    module: module
+    generation: 0
+    syms: arena.count()
+    fns: arena.fns.length()
+    fields: arena.fields.length()
+    unresolved: acc.unresolved
+    unresolved_names: acc.unresolved_names.sorted()
+    malformed: acc.malformed
+    duplicates: arena.duplicates
+    new_type_nodes: types.count().sub(nodes_before, saturate)
+  )
+  (arena, report)
+
+// The context for declaration `name`: its file's imports, and `params`.
+fn saContextFor(
+  table: SymTable
+  module: int
+  local_syms: List<SymEntry>
+  local_index: List<int>
+  index: ModuleHeaderIndex
+  file_of: Map<str, int>
+  name: str
+  params: List<(str, TypeRef)>
+) -> SaContext:
+  file = file_of.get(name) ?: -1
+  imports = (index.headers.get(file)?.imports) ?: []
+  SaContext(
+    table: table
+    module: module
+    local_syms: local_syms
+    local_index: local_index
+    imports: imports
+    params: params
+  )
+
+// The record of function `f`, named `name` in the arena: its owner's type
+// parameters and then its own are in scope.
+fn saFnSym(
+  table: SymTable
+  module: int
+  local_syms: List<SymEntry>
+  local_index: List<int>
+  index: ModuleHeaderIndex
+  file_of: Map<str, int>
+  struct_params: Map<str, List<str>>
+  f: FileHeaderFnSig
+  name: str
+  owner_name: str
+  owner: SymRef
+  method_kind: int
+  arena: ModuleSymArena
+  mut names: NameTable
+  mut types: TypeArena
+  mut acc: SaAccum
+) -> FnSym:
+  name_ref = now names.intern(name)
+  sym = arena.lookup(name_ref) ?: symNone()
+  mut params: List<(str, TypeRef)> = []
+  if owner_name != "" and not symIsNone(owner):
+    for p in saParams(mut names, mut types, owner, struct_params.get(owner_name) ?: []):
+      now params.push(p)
+  // An interface method's receiver is `Self` (parser.lsc, `self` in a
+  // signature): the implementing type, a parameter of the interface after
+  // its declared ones.
+  if method_kind == 2 and not symIsNone(owner):
+    self_ref = now names.intern("Self")
+    owner_count = (struct_params.get(owner_name) ?: []).length()
+    now params.push(("Self", now types.param(owner, owner_count, self_ref)))
+  for p in saParams(mut names, mut types, sym, f.type_params):
+    now params.push(p)
+  // A file holds the struct's method `S.m`; an interface's methods share
+  // the interface's file.
+  decl = if file_of.has(name): name else: owner_name
+  cx = saContextFor(table, module, local_syms, local_index, index, file_of, decl, params)
+  mut param_types: List<TypeRef> = []
+  mut param_names: List<NameRef> = []
+  mut param_flags: List<int> = []
+  for p in f.params:
+    now param_types.push(saTypeOf(p.ty, cx, mut names, mut types, mut acc))
+    now param_names.push(now names.intern(p.name))
+    now param_flags.push(saParamFlags(p))
+  ret = saTypeOf(f.return_type, cx, mut names, mut types, mut acc)
+  errors = saErrorsOf(mut types, ret)
+  sig = now types.function(param_types, ret, f.waits, errors)
+  FnSym(
+    name: name_ref
+    owner: owner.local
+    method_kind: method_kind
+    type_params: saInternAll(mut names, f.type_params)
+    param_names: param_names
+    params: param_types
+    ret: ret
+    errors: errors
+    sig: sig
+    waits: f.waits
+    is_inline: f.is_inline
+    is_generic: f.is_generic
+    capabilities: saInternAll(mut names, f.capabilities)
+    param_flags: param_flags
+  )
+
+// Indexes `index`, module `module`'s `ModuleHeaderIndex`, into a new arena
+// (`buildModuleSymArena`) and swaps it in whole (`SymTable.replaceModule`).
+// The report's generation is the module's new generation.
+fn indexModuleHeaders(
+  mut table: SymTable
+  mut names: NameTable
+  mut types: TypeArena
+  module: int
+  index: ModuleHeaderIndex
+) -> IndexReport | SymTableError:
+  (arena, report) = buildModuleSymArena(table, mut names, mut types, module, index)!
+  generation = (now table.replaceModule(module, arena))!
+  IndexReport(...report, generation: generation)
+
+// How many signature positions (parameters, returns, fields, alias and enum
+// targets, typed constants) of `arena` hold an inlined `TypeRef`, and how
+// many an arena one.
+fn symArenaSigStats(arena: ModuleSymArena) -> (int, int):
+  mut refs: List<TypeRef> = []
+  for f in arena.fns:
+    for p in f.params:
+      now refs.push(p)
+    now refs.push(f.ret)
+  for fd in arena.fields:
+    now refs.push(fd.ty)
+  for a in arena.aliases:
+    now refs.push(a.target)
+  for e in arena.enums:
+    now refs.push(e.target)
+  for k in arena.consts:
+    if not trIsNone(k.ty): now refs.push(k.ty)
+  let inlined = 0
+  let boxed = 0
+  for r in refs:
+    if trIsInlined(r):
+      now inlined = inlined.add(1, saturate)
+    else:
+      now boxed = boxed.add(1, saturate)
+  (inlined, boxed)

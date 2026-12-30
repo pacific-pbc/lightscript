@@ -1,7 +1,7 @@
-// The link patch: a link that one edited module's text alone sets apart
-// from the last link in the same process takes the last link and links
-// that module again, in place, rather than linking every module
-// (`linkUnitsReusing`, which calls it where `LinkReuse.prior` holds the
+// The link patch: a link that the text alone of up to 16 edited modules sets
+// apart from the last link in the same process takes the last link and links
+// those modules again, one after another, in place, rather than linking every
+// module (`linkUnitsReusing`, which calls it where `LinkReuse.prior` holds the
 // last link's `LinkPrior`). On a large program in one process, a body edit's
 // first rebuild was 0.2 to 0.7 s shorter with only the link's state kept
 // (Nov 25, a bench host); the prototype, which kept every phase's state,
@@ -11,18 +11,31 @@
 // before and says why (`Linked.patch_why`):
 // - every unit's place (package, path, deps, files, first line, logical
 //   layout and its files' first lines; `patchPlaceChanged`) is as it
-//   was, one unit's text alone changed, it is not the root module, and
-//   its nodes fit its old slot (`moduleSlot`), so no other module's ids
-//   or lines move;
+//   was, only units' texts changed (at most 16 of them, each patched in turn),
+//   and each edited unit's nodes fit its old slot
+//   (`moduleSlot`); where that unit is the root module, its line count
+//   (`unitEnd`) and its program's flags (`patchRootFlagsDiffer`) are as
+//   they were, so no other module's ids, lines or spelling bounds move;
 // - neither the edited module nor its last link calls `callerLocation()`
 //   (a comment or string naming it does not count), whose hidden
 //   parameter every module's calls pass (`callerLocations`);
-// - its items, tests, imports, and everything the passes before the walk
-//   read of it (constants, aliases, structs, defaults and each function's
-//   head; `patchDeclsChanged`) are as they were, the constants, aliases,
-//   structs and defaults at the same lines and columns: those passes'
-//   outputs, the link's name tables and the imports' targets are kept
-//   from the last link, so a new or removed function links in full;
+// - its items, tests, imports, public list, and everything the passes
+//   before the walk read of it (constants, aliases, structs, interfaces,
+//   defaults and each function's head apart from its body, return type
+//   and capabilities; `patchDeclsChanged`) are as they were, with the
+//   defaults, and structs and aliases that carry an annotation the codecs or
+//   routes read (or every struct and alias where the program has `json.schema`
+//   docs), at the same lines and columns (plain constants, interfaces, structs
+//   and aliases may move): those passes' outputs, the link's name tables and
+//   the imports' targets are kept from the last link, so a new or removed
+//   function links in full; a changed `info.returns` links in full when
+//   link keys are kept or another module imports the edited module;
+// - in a `relaxed_bare` link (such as `lsc fix`'s `fxReread`), the prior
+//   link skipped no bare built-in name (`relaxed_bare_skipped`) and held
+//   no missing import, taken name or private use; where it was a renaming
+//   link, it renamed no built-in-named item, imported no built-in name and
+//   held a default, so `relaxed_bare_skipped` and all link tables stay
+//   exact;
 // - each kept parameter's default that is a node of the module's slot is
 //   the same node in the edited text, since a call that leaves the
 //   parameter out copies it;
@@ -30,11 +43,19 @@
 //   its slot in the last link;
 // - each rename the passes before the walk made in its slot is at a node
 //   the edit left the same;
-// - the walk asks for no codec, route or missing import, appends nodes
+// - neither the module's own prior link (`routed`) nor the walk touches
+//   routes or asks for a missing import, and the walk produces the module's
+//   exact prior codec requests and codec type arena nodes (same entries,
+//   types, flags, order and source places, without mutating an earlier
+//   module's codec request); where the program has codecs, any `*.new`
+//   struct constructor's head (including return type and places) is
+//   unchanged;
+// - the walk appends nodes
 //   that take a section the size of its old one (`appendedSection`) and
-//   no fewer than before, reaches the same
+//   at least one node where the last link appended any (fewer than before is
+//   fine within the same section), reaches the same
 //   library modules (`unreachedLibrary`), and, where its appended nodes
-//   come back in another order, no node outside the module names them.
+//   come back in another order or count, no node outside the module names them.
 // The patched program is the last link's but for the module's slot and
 // walk section, its spelling, arrows, joined lists and defaults, and the
 // tables the walk writes there; the parser's call labels come in as the
@@ -61,39 +82,211 @@ struct LinkPrior:
   linker: Linker
   // The renames the passes before the walk made, by node.
   pre_walk: Map<int, Node>
+  // Per-module `route_touched` from pass 4 of the base full link (filled
+  // unconditionally whether or not `LSC_LINK_CACHE` is on), preserved across
+  // chained patches so routed modules stay unkept and refuse to patch.
+  routed: List<bool> = []
+  // Whether the base full link recorded any cross-slot writes (`LinkCaching.cross`):
+  // when true, patched links fail closed and keep no link keys.
+  had_cross: bool = false
+  // Per-module `[start, end)` slices of `linker.codecs` and `linker.codec_nodes`,
+  // and whether the module marked an earlier module's codec request `root: true`
+  // during pass 4 (`linkCodecMarkedSince`).
+  codec_ranges: List<(int, int)> = []
+  codec_node_ranges: List<(int, int)> = []
+  codec_marked: List<bool> = []
   linked: Linked
 
-// The link of `units` (parsed as `parsed`) made from `prior` with the one
-// changed module linked again, its own `LinkPrior` for the next patch; or,
+// Preserved link-key state for a patched link (`patchKeptLinkKeys`).
+struct PatchKeptKeys:
+  link_keys: List<str> = []
+  link_after: str = ""
+  patch_kept: List<bool> = []
+
+// Whether the walk wrote any node outside this module's slot `[offset, own_end)`
+// and appended range `[new_start, ...)` (`linkCrossWrites`): a cross-slot write
+// would mutate another module's nodes or link key.
+fn patchWalkWroteOutside(
+  wrote: List<(int, int)>
+  offset: int
+  own_end: int
+  new_start: int
+) -> bool:
+  for pair in wrote:
+    (_, wid) = pair
+    if not linkOwnId(wid, offset, own_end, new_start): return true
+  false
+
+// Whether any `param_defaults` pointee inside `[offset, slot_end)` differs
+// post-walk (after relocating appended kids via `reloc`) from the prior
+// linked program's `base_nodes`: those nodes feed later modules'
+// `linkPointeeDigest`. For remapped root defaults, `def_orig` maps each
+// new slot node id back to its prior slot node id in `base_nodes`.
+fn patchParamDefaultsChanged(
+  param_defaults: Map<str, List<int>>
+  linker: Linker
+  base_nodes: List<Node>
+  offset: int
+  slot_end: int
+  reloc: PatchReloc
+  def_orig: Map<int, int> = Map<int, int>()
+) -> bool:
+  for given in param_defaults.values():
+    for d in given:
+      if d >= offset and d < slot_end:
+        orig = def_orig.get(d) ?: d
+        if patchRelocNode(linker.nodeAt(d), reloc) != (base_nodes.get(orig) ?: noNode()):
+          return true
+  false
+
+// Preserves the last link's `link_keys` and `link_after` for untouched
+// modules across `linkPatch`: every untouched module's slot and appended
+// sections come bit-for-bit from `prior.linked.program`, and
+// `patchDeclsChanged` + `info` guarantee no declaration, interface, item,
+// or rest-list global moved. Clears the edited module and route-touched
+// modules to "" / false. A routed module's cold key omits the route digest
+// until a kept entry records that it touched routes (linkDecide); that key
+// cannot be carried into a later full-link comparison or rest/spread reuse.
+// Both readers treat "" as unavailable and gather afresh. Fails closed to
+// empty keys whenever `keep_keys` is false, `prior_after` is empty, lengths
+// mismatch, or no untouched module that the routes left alone remains keyed.
+fn patchKeptLinkKeys(
+  prior_keys: List<str>
+  prior_after: str
+  prior_routed: List<bool>
+  count: int
+  edited: int
+  keep_keys: bool
+) -> PatchKeptKeys:
+  if (
+    not keep_keys
+    or prior_after == ""
+    or prior_keys.length() != count
+    or edited < 0
+    or edited >= count
+  ):
+    return PatchKeptKeys()
+  routed_link = linkAfterRoutedMarked(prior_after)
+  if routed_link and prior_routed.length() != count: return PatchKeptKeys()
+  mut keys: List<str> = []
+  mut kept: List<bool> = []
+  let any_key = false
+  let any_kept = false
+  let idx = 0
+  while idx < count:
+    is_routed = if routed_link: prior_routed.get(idx) ?: true else: prior_routed.get(idx) ?: false
+    k = if idx == edited or is_routed: "" else: prior_keys.get(idx) ?: ""
+    module_kept = k != "" and not is_routed
+    now keys.push(k)
+    now kept.push(module_kept)
+    if k != "": now any_key = true
+    if module_kept: now any_kept = true
+    now idx = idx.add(1, saturate)
+  if not any_key or not any_kept: return PatchKeptKeys()
+  PatchKeptKeys(link_keys: keys, link_after: prior_after, patch_kept: kept)
+
+// The link of `units` (parsed as `parsed`) made from `prior` with the
+// changed module(s) linked again, its own `LinkPrior` for the next patch; or,
 // where it may not patch (the header), why not.
-fn linkPatch(units: List<ModuleUnit>, parsed: List<Program>, prior: LinkPrior) -> Linked | str:
+fn linkPatch(
+  units: List<ModuleUnit>
+  parsed: List<Program>
+  prior: LinkPrior
+  keep_keys: bool = true
+  relaxed_bare: bool = false
+  keep_prior: bool = true
+  inert_reloc: bool = true
+) -> Linked | str:
+  if prior.linked.relaxed_bare_skipped: return "the last link skipped a bare built-in name"
+  if (
+    prior.linked.missing.length() > 0
+    or prior.linked.taken_uses.length() > 0
+    or prior.linked.taken_aliases.length() > 0
+    or prior.linked.taken_stale.length() > 0
+    or prior.linked.taken_bare.length() > 0
+    or prior.linked.private_uses.length() > 0
+  ):
+    return "the last link was a renaming or missing-imports link"
+  if prior.linker.renaming:
+    for mod_taken in prior.linker.taken:
+      if mod_taken.length() > 0: return "the last link had a built-in-named item"
+    // A renaming link runs the struct/parameter defaults passes even when
+    // no module has a default (`modules.lsc`, `any_defaults`), filling
+    // `block_receivers` (and thus trailing-block receiver types and call
+    // labels), whereas a non-renaming link skips those passes when
+    // `program.defaults` is empty everywhere (`fix_imports.lsc`,
+    // `fxStandsForPass`).
+    let any_default = false
+    for p in prior.programs:
+      if p.defaults.length() > 0: now any_default = true
+    if not any_default: return "the last link was a renaming link with no defaults"
+    if patchHasBuiltinImport(prior.units, prior.programs):
+      return "the last link imported a built-in name"
   if units.length() != prior.units.length() or parsed.length() != prior.units.length():
     return f'unit counts ${units.length()}, ${parsed.length()} against ${prior.units.length()}'
-  // One unit's text alone changed: every unit's place
-  // (`patchPlaceChanged`) is as it was, so no other module's lines or ids
-  // move, and the changed one's files start where they did.
-  let m = -1
+  // Every unit's place (`patchPlaceChanged`) is as it was, so no other
+  // module's lines or ids move, and each changed unit's files start where
+  // they did. Up to 16 changed units patch sequentially in place.
+  mut changed: List<int> = []
   let i = 0
   for unit in units:
     was = prior.units.get(i) ?: return "no last unit"
     if patchPlaceChanged(unit, was): return f'unit ${i}\'s place changed'
-    if unit.text != was.text:
-      if m >= 0: return f'two units changed: ${m} and ${i}'
-      now m = i
+    if unit.text != was.text: now changed.push(i)
     now i = i.add(1, saturate)
-  if m < 0: return "no unit changed"
-  // The root module's help lines join whole, and its slot starts the
-  // program: it links in full.
-  if m == 0:
-    return "the root module changed"
+  if changed.length() == 0: return "no unit changed"
+  if changed.length() > 16: return f'too many units changed: ${changed.length()}'
+  if changed.length() == 1:
+    m = changed.get(0) ?: return "no changed unit"
+    return linkPatchOne(units, parsed, prior, m, keep_keys, relaxed_bare, keep_prior, inert_reloc)
+  let mut cur_prior = prior
+  mut cur_units = prior.units
+  let ci = 0
+  while ci < changed.length():
+    m = changed.get(ci) ?: return "no changed unit"
+    next_unit = units.get(m) ?: return "no changed unit"
+    if m >= 0 and m < cur_units.length(): now cur_units[m] = next_unit
+    is_last = ci.add(1, saturate) == changed.length()
+    step = linkPatchOne(
+      cur_units
+      parsed
+      cur_prior
+      m
+      keep_keys
+      relaxed_bare
+      if is_last: keep_prior else: true
+      inert_reloc
+    )
+    if step is str: return step
+    if is_last: return step
+    now cur_prior = step.prior.get(0) ?: return "no prior for chained patch"
+    now ci = ci.add(1, saturate)
+  "no unit changed"
+
+fn linkPatchOne(
+  units: List<ModuleUnit>
+  parsed: List<Program>
+  prior: LinkPrior
+  m: int
+  keep_keys: bool = true
+  relaxed_bare: bool = false
+  keep_prior: bool = true
+  inert_reloc: bool = true
+) -> Linked | str:
+  if m < 0: return "no changed unit"
   unit = units.get(m) ?: return "no changed unit"
   // A function that calls `callerLocation()` takes a hidden parameter that
   // every module's calls of it pass (`callerLocations`), which the patch
   // does not work out again. A call in the module, now or in the last
   // link, refuses; the name in a comment or a string does not.
   was_unit = prior.units.get(m) ?: return "no last unit"
+  // The root module's end line (`root_end`) bounds every later module's
+  // `spellingPartOf`: if the root's line count changed, link in full.
+  if m == 0 and unitEnd(unit) != unitEnd(was_unit):
+    return "the root module's lines changed"
   fresh = parsed.get(m) ?: return "no parsed program for the changed unit"
   was_program = prior.programs.get(m) ?: return "no last program"
+  if m == 0 and patchRootFlagsDiffer(was_program, fresh): return "the root program's flags changed"
   if patchCallsCallerLocation(fresh) or patchCallsCallerLocation(was_program):
     return "it calls callerLocation"
   old_count = prior.counts.get(m) ?: return "no count for the changed unit"
@@ -114,26 +307,63 @@ fn linkPatch(units: List<ModuleUnit>, parsed: List<Program>, prior: LinkPrior) -
   mut with_m = prior.programs
   if m >= with_m.length(): return "no prepared program for the changed unit"
   now with_m[m] = consted.get(0) ?: return "no prepared program for the changed unit"
-  defaulted = runtimeDefaults(with_m)
-  program = defaulted.get(m) ?: return "no prepared program for the changed unit"
+  program = (
+    runtimeDefaultsFor(
+      units
+      with_m
+      prior.unit_files
+      m
+      prior.hidden.get(4) ?: -1
+      prior.hidden.get(2) ?: -1
+      prior.hidden.get(6) ?: -1
+      prior.hidden.get(7) ?: -1
+    )
+    ?: return "no prepared program for the changed unit"
+  )
   mut programs = prior.programs
   if m < programs.length(): now programs[m] = program
-  info = moduleInfo(program, unit.package, unit.path)
+  // `runtimeDefaults` and `linkPassInputs` (`builtByNew`) read each module's
+  // `fn new` constructors (methods named `new` without `self`): adding or
+  // removing one in `m` changes `m`'s constructors (`Linker.constructors`),
+  // `linkPassInputs`, and the defaults of `m` and any module importing `m`.
+  if moduleBuiltByNew(program) != moduleBuiltByNew(was_program):
+    return "the structs built by new changed"
+  info = propagateCaseAliasInfo(
+    program
+    moduleInfo(program, unit.package, unit.path)
+    allCaseTypesExcept(prior.infos, m)
+    prior.linker.alias_targets
+    prior.linker.struct_fields
+  )
   old_info = prior.infos.get(m) ?: return "no last link's items for the changed unit"
   if (
     info.values != old_info.values
+    or info.cases != old_info.cases
     or info.types != old_info.types
     or info.services != old_info.services
     or info.public != old_info.public
+    or info.consts != old_info.consts
   ):
     return "its items changed"
+  if info.returns != old_info.returns and (keep_keys or patchImportedByOther(prior.edges, m)):
+    return "its returns changed"
+  if keep_keys and info.lines.keys() != old_info.lines.keys(): return "its item order changed"
+  if linkItemNames([unit], [program], false) is Diagnostic: return "its item names failed"
+  mut infos = prior.infos
+  if m < infos.length(): now infos[m] = info
   // The link's passes before the walk (constants, aliases, defaults and
   // parameters' defaults, block receivers) and its name tables are kept
   // from the last link: what they read of this module must be the same.
   // Its imports too, which bind by their place to the last link's targets.
   old_program = prior.programs.get(m) ?: return "no last link's program for the changed unit"
-  changed = patchDeclsChanged(old_program, program)
+  place_schema = prior.linked.codec_input.schema_docs.length() > 0
+  changed = patchDeclsChanged(old_program, program, place_schema)
   if changed != "": return f'declarations changed: ${changed}'
+  if (
+    (prior.linker.codecs.length() > 0 or prior.linked.codecs != "")
+    and patchNewHeads(old_program) != patchNewHeads(program)
+  ):
+    return "a struct's new constructor changed"
   if old_program.tests != program.tests: return "the module's tests changed"
   // The imports in the order they are written (their nodes' order), and
   // in the order they bind.
@@ -148,25 +378,65 @@ fn linkPatch(units: List<ModuleUnit>, parsed: List<Program>, prior: LinkPrior) -
   // The last link's parameters' defaults that are nodes of this module's
   // slot (`fieldDefault` keeps a `.case`, `null`, `[]` or `Map()` where
   // it is): a call that leaves such a parameter out copies the node there,
-  // so each must be the same node in the edited text.
-  for given in prior.linker.param_defaults.values():
+  // so each must be the same node in the edited text. For the root module
+  // (`m == 0`, which no other module imports) when link keys are not kept,
+  // a leaf default whose node id shifted with an edit above it can be
+  // remapped in `linker.param_defaults` through `old_program.defaults` ->
+  // `program.defaults` (verified identical by `patchDefaults`).
+  let moved_param_defs = false
+  mut updated_param_defaults = prior.linker.param_defaults
+  mut def_orig = Map<int, int>()
+  can_remap_defs = m == 0 and not keep_keys and not patchImportedByOther(prior.edges, m)
+  mut old_def_vals: List<int> = []
+  for _, v in old_program.defaults:
+    now old_def_vals.push(v)
+  mut def_remap = Map<int, int>()
+  if can_remap_defs and old_def_vals.length() == program.defaults.length():
+    let di = 0
+    for _, nv in program.defaults:
+      ov = old_def_vals.get(di) ?: -1
+      if ov >= 0: now def_remap[ov.add(offset, saturate)] = nv.add(offset, saturate)
+      now di = di.add(1, saturate)
+  for linked_fn, given in prior.linker.param_defaults:
+    let fn_moved = false
+    mut next_given: List<int> = []
     for d in given:
       if d >= offset and d < slot_end:
         local = d.sub(offset, saturate)
-        if not patchSameNode(old_program, program, local): return "a parameter's default moved"
+        if patchSameNode(old_program, program, local):
+          now next_given.push(d)
+        elif can_remap_defs:
+          new_d = def_remap.get(d) ?: return "a parameter's default moved"
+          new_local = new_d.sub(offset, saturate)
+          old_n = old_program.nodes.get(local) ?: return "a parameter's default moved"
+          new_n = program.nodes.get(new_local) ?: return "a parameter's default moved"
+          base_n = prior.linked.program.nodes.get(d) ?: return "a parameter's default moved"
+          if old_n.kids.length() > 0 or old_n != new_n or base_n != old_n:
+            return "a parameter's default moved"
+          now next_given.push(new_d)
+          now def_orig[new_d] = d
+          now fn_moved = true
+          now moved_param_defs = true
+        else:
+          return "a parameter's default moved"
+      else:
+        now next_given.push(d)
+    if fn_moved: now updated_param_defaults[linked_fn] = next_given
   // This module's walk's section in the last link (pass 4), which its new
   // appended nodes take where they fit.
   let sec_start = -1
   let sec_end = -1
   let old_made = -1
+  let sec_idx = -1
   let si = 0
   for s in prior.linker.sections:
     mark = prior.linker.section_marks.get(si) ?: SectionMark(pass: -1, made: -1)
-    now si = si.add(1, saturate)
-    if s.module == m and mark.pass == 4:
+    if s.module == m and s.pass == 4:
       now sec_start = s.start
       now sec_end = s.end
       now old_made = mark.made
+      now sec_idx = si
+    now si = si.add(1, saturate)
   // The kept linker is the walk's, before the routes and the codecs: a
   // node of the module's slot that a later pass rewrote (a codec's type
   // name, say) would come back as the walk left it, so the module links in
@@ -179,6 +449,17 @@ fn linkPatch(units: List<ModuleUnit>, parsed: List<Program>, prior: LinkPrior) -
   // The joined program with the module's slot as this text gives it, its
   // names and parser labels, and its defaults moved to its fresh ids.
   mut linker = prior.linker
+  now linker.infos = infos
+  if moved_param_defs: now linker.param_defaults = updated_param_defaults
+  now linker.bare_items = Map<str, Map<str, List<str>>>()
+  now linker.relaxed_bare = relaxed_bare
+  now linker.relaxed_bare_skipped = false
+  if linker.renaming:
+    now linker.renaming = false
+    now linker.taken = []
+    now linker.pub_uses = []
+    now linker.pub_seen = Map<str, bool>()
+    now linker.private_uses = []
   let mut joined = linker.program
   now linker.program = Program(...joined, nodes: [])
   mut nodes = joined.nodes
@@ -195,6 +476,7 @@ fn linkPatch(units: List<ModuleUnit>, parsed: List<Program>, prior: LinkPrior) -
   moved_defaults = moved
   now joined = Program(
     ...joined
+    funcs: if m == 0: program.funcs else: joined.funcs
     nodes: nodes
     names: patchReplaced(joined.names, program.names, offset, slot_end)
     more: patchReplaced(joined.more, program.more, offset, slot_end)
@@ -227,10 +509,50 @@ fn linkPatch(units: List<ModuleUnit>, parsed: List<Program>, prior: LinkPrior) -
     if not patchSameNode(old_program, program, id.sub(offset, saturate)):
       return "a rename before the walk moved"
     now linker.putRenamed(id, n)
-  codecs_before = linker.codecs.length()
-  routes_before = linker.route_calls.length()
-  route_requests_before = linker.route_requests.length()
-  route_tables_before = linker.route_tables.length()
+  has_ranges = (
+    prior.codec_ranges.length() == prior.units.length()
+    and prior.codec_node_ranges.length() == prior.units.length()
+    and prior.codec_marked.length() == prior.units.length()
+    and prior.routed.length() == prior.units.length()
+  )
+  if not has_ranges:
+    if (
+      prior.linker.codecs.length() > 0
+      or prior.linker.codec_nodes.length() > 0
+      or not linkRoutesEmpty(routesSince(prior.linker, noRoutesStart()))
+    ):
+      return "the last link has no per-module codec or route ranges"
+  if has_ranges and (prior.routed.get(m) ?: false): return "the module touched routes"
+  if has_ranges and (prior.codec_marked.get(m) ?: false):
+    return "the module's codec requests changed"
+  (old_c_start, old_c_end) = if has_ranges: prior.codec_ranges.get(m) ?: (-1, -1) else: (0, 0)
+  (
+    old_cn_start,
+    old_cn_end,
+  ) = if has_ranges: prior.codec_node_ranges.get(m) ?: (-1, -1) else: (0, 0)
+  if (
+    old_c_start < 0
+    or old_c_end < old_c_start
+    or old_c_end > linker.codecs.length()
+    or old_cn_start < 0
+    or old_cn_end < old_cn_start
+    or old_cn_end > linker.codec_nodes.length()
+  ):
+    return "the last link's codec ranges are invalid"
+  old_m_codecs = prior.linker.codecs.slice(old_c_start, old_c_end) ?: []
+  old_m_codec_nodes = prior.linker.codec_nodes.slice(old_cn_start, old_cn_end) ?: []
+  codecs_prefix = prior.linker.codecs.slice(0, old_c_start) ?: []
+  codec_nodes_prefix = prior.linker.codec_nodes.slice(0, old_cn_start) ?: []
+  // Walk module `m` against the codec requests and arena nodes that preceded
+  // it in pass 4 (with the root marks the full link ended with), so deduping
+  // never matches stale requests from `m` itself and `adoptType` never leaks
+  // duplicate nodes into `linker.codec_nodes`.
+  now linker.codecs = codecs_prefix
+  now linker.codec_nodes = codec_nodes_prefix
+  now linker.codec_req_indexed = 0
+  now linker.codec_req_index = Map<str, int>()
+  now linker.codec_req_counts = Map<str, int>()
+  routes_before = routesStartOf(linker)
   added_before = linker.added.length()
   placed = prior.unit_files.get(m) ?: UnitFiles(names: [], starts: [])
   // The last link's final section is closed, and its padding is in
@@ -239,15 +561,16 @@ fn linkPatch(units: List<ModuleUnit>, parsed: List<Program>, prior: LinkPrior) -
   now linker.pass = 4
   now linker.startModule(m, placed.names, placed.starts)
   hidden = prior.hidden
-  now linker.ed25519 = if (hidden.get(0) ?: -1) != m: hidden.get(0) ?: -1 else: -1
-  now linker.proc_output = if (hidden.get(1) ?: -1) != m: hidden.get(1) ?: -1 else: -1
-  now linker.stream = if (hidden.get(2) ?: -1) != m: hidden.get(2) ?: -1 else: -1
-  now linker.fs_listing = if (hidden.get(3) ?: -1) != m: hidden.get(3) ?: -1 else: -1
-  now linker.proc_grants = if (hidden.get(4) ?: -1) != m: hidden.get(4) ?: -1 else: -1
-  now linker.env_host = if (hidden.get(5) ?: -1) != m: hidden.get(5) ?: -1 else: -1
-  now linker.rng = if (hidden.get(6) ?: -1) != m: hidden.get(6) ?: -1 else: -1
-  now linker.secret = if (hidden.get(7) ?: -1) != m: hidden.get(7) ?: -1 else: -1
+  now linker.ed25519 = visibleHiddenUnit(hidden.get(0) ?: -1, m)
+  now linker.proc_output = visibleHiddenUnit(hidden.get(1) ?: -1, m)
+  now linker.stream = visibleHiddenUnit(hidden.get(2) ?: -1, m)
+  now linker.fs_listing = visibleHiddenUnit(hidden.get(3) ?: -1, m)
+  now linker.proc_grants = visibleHiddenUnit(hidden.get(4) ?: -1, m)
+  now linker.env_host = visibleHiddenUnit(hidden.get(5) ?: -1, m)
+  now linker.rng = visibleHiddenUnit(hidden.get(6) ?: -1, m)
+  now linker.secret = visibleHiddenUnit(hidden.get(7) ?: -1, m)
   now linker.library = libraryFor(units, m)
+  now linker.logging = true
   now linker.wrote = []
   now linker.route_touched = false
   targets = prior.edges.get(m) ?: []
@@ -258,40 +581,81 @@ fn linkPatch(units: List<ModuleUnit>, parsed: List<Program>, prior: LinkPrior) -
     bound = now linker.bind(id.add(offset, saturate), target)
     if bound is Diagnostic: return "an import does not bind"
   walked = now linker.linkModule(offset, program)
+  wrote_log = linker.wrote
+  now linker.logging = false
+  now linker.wrote = []
+  now linker.global_reads = Map<str, str>()
   if walked is Diagnostic: return "the walk refused it"
-  if (
-    linker.codecs.length() != codecs_before
-    or linker.route_calls.length() != routes_before
-    or linker.route_requests.length() != route_requests_before
-    or linker.route_tables.length() != route_tables_before
-    or linker.missing.length() > 0
-  ):
-    return "the walk asked for a codec, a route or a missing import"
+  if linker.route_touched or not linkRoutesEmpty(routesSince(linker, routes_before)):
+    return "the module touched routes"
+  if linker.missing.length() > 0: return "the walk found a missing import"
+  if (linker.codecs.slice(0, old_c_start) ?: []) != codecs_prefix:
+    return "the module's codec requests changed"
+  new_m_codecs = linker.codecs.slice(old_c_start, linker.codecs.length()) ?: []
+  new_m_codec_nodes = linker.codec_nodes.slice(old_cn_start, linker.codec_nodes.length()) ?: []
+  if new_m_codecs != old_m_codecs or new_m_codec_nodes != old_m_codec_nodes:
+    return "the module's codec requests changed"
+  // Module `m` produced the exact same codec requests and arena nodes
+  // (including source lines and columns) as the prior link: restore the full
+  // post-pass-4 codec tables for chained patches.
+  now linker.codecs = prior.linker.codecs
+  now linker.codec_nodes = prior.linker.codec_nodes
+  now linker.codec_req_indexed = 0
+  now linker.codec_req_index = Map<str, int>()
+  now linker.codec_req_counts = Map<str, int>()
   // The walk's appended nodes went past every section; they move into
   // this module's old section, where they fit, as the full link places
   // them, and every id that names one moves with them.
   joined_len = linker.program.nodes.length()
   new_start = joined_len.add(added_before, saturate)
   new_count = linker.added.length().sub(added_before, saturate)
+  // A cross-slot write reaches past this module's slot and appended nodes
+  // (`linkCrossWrites`), which would change `LinkCaching.cross` and other
+  // modules' nodes or link keys. No plain body edit writes past its own
+  // slot today, so `patchWalkWroteOutside` is a defensive guard tested at
+  // the function level.
+  own_end = offset.add(program.nodes.length(), saturate)
+  if patchWalkWroteOutside(wrote_log, offset, own_end, new_start):
+    return "the walk wrote past its own slot"
   if (
     new_count > 0
     and (sec_start < 0 or appendedSection(new_count) != sec_end.sub(sec_start, saturate))
   ):
     return f'the walk appended ${new_count} nodes, past the last link\'s section of ${sec_end.sub(sec_start, saturate)}'
-  if new_count < old_made:
-    return f'the walk appended ${new_count} nodes, fewer than the last link\'s ${old_made}'
+  if new_count == 0 and old_made > 0:
+    return f'the walk appended 0 nodes, fewer than the last link\'s ${old_made}'
   reloc = PatchReloc(
     from: new_start
     to: new_start.add(new_count, saturate)
     delta: sec_start.sub(new_start, saturate)
   )
   base = prior.linked.program
+  // Each parameter default in this module's slot (`param_defaults`) is also
+  // hashed into later modules' `linkPointeeDigest`: refuse if the walk
+  // rewrote it differently from the last link. Pre-walk `patchSameNode`
+  // above catches source edits to the default itself, so a plain body edit
+  // does not reach this unless a walk rewrite changes the node;
+  // `patchParamDefaultsChanged` is tested at the function level.
+  checked_param_defaults = if moved_param_defs:
+    updated_param_defaults
+  else:
+    prior.linker.param_defaults
+  if patchParamDefaultsChanged(
+    checked_param_defaults
+    linker
+    base.nodes
+    offset
+    slot_end
+    reloc
+    def_orig
+  ):
+    return "a parameter's default changed"
   // Other modules' nodes may name nodes this module's walk appended (a
   // call's filled argument, say): where the last walk's appended nodes do
   // not all come back the same, in their places, none may be named from
   // outside the module's slot and section.
   let q = 0
-  let same = true
+  let same = new_count == old_made
   while same and q < old_made:
     was = base.nodes.get(sec_start.add(q, saturate)) ?: noNode()
     now_node = patchRelocNode(linker.added.get(added_before.add(q, saturate)) ?: noNode(), reloc)
@@ -303,12 +667,15 @@ fn linkPatch(units: List<ModuleUnit>, parsed: List<Program>, prior: LinkPrior) -
   new_renamed = patchRelocRenamed(
     patchOnly(linker.renamed, offset, slot_end, new_start, new_start.add(new_count, saturate))
     reloc
+    inert_reloc
   )
   // A library namespace's module that no name reaches stays out of the
   // link (`unreachedLibrary`): this module's names must reach the same
   // ones as before.
   if not patchReachesSame(units, prior.offsets, old_renamed, new_renamed):
     return "the library modules it reaches changed"
+  if caseHelpersCalledIn(old_renamed) != caseHelpersCalledIn(new_renamed):
+    return "the case helpers it calls changed"
   // The module's slot and section in the program, with the walk's renames
   // in place, as the full link writes them.
   mut out_nodes = base.nodes
@@ -340,8 +707,13 @@ fn linkPatch(units: List<ModuleUnit>, parsed: List<Program>, prior: LinkPrior) -
     if at_added >= 0 and at_added < kept_added.length(): now kept_added[at_added] = node
     now ka = ka.add(1, saturate)
   now linker.added = kept_added
+  if sec_idx >= 0:
+    mut marks = linker.section_marks
+    now linker.section_marks = []
+    if sec_idx < marks.length(): now marks[sec_idx] = SectionMark(pass: 4, made: new_count)
+    now linker.section_marks = marks
   now linker.section_open = false
-  now linker.renamed = patchRelocRenamed(patchRelocKeys(linker.renamed, reloc), reloc)
+  now linker.renamed = patchRelocRenamed(patchRelocKeys(linker.renamed, reloc), reloc, inert_reloc)
   now linker.takers = patchRelocKeys(linker.takers, reloc)
   now linker.call_labels = patchRelocKeys(linker.call_labels, reloc)
   now linker.reordered = patchRelocLists(patchRelocKeys(linker.reordered, reloc), reloc)
@@ -356,11 +728,6 @@ fn linkPatch(units: List<ModuleUnit>, parsed: List<Program>, prior: LinkPrior) -
   // The module's spelling part, where the join put it: the last link's
   // part for this module replaced whole, as the join makes it (modules.lsc,
   // `spellingPartOf`), so the old text's lines go with it.
-  // The arrows' splice takes the larger of the old text's end and the new
-  // one's, as an edit that removes lines leaves the old ones past the new.
-  m_end = unitEnd(unit)
-  was_end = unitEnd(was_unit)
-  spliced_end = if was_end > m_end: was_end else: m_end
   root_end = unitEnd(units.get(0) ?: noModuleUnit())
   spelling = spellingReplaced(
     base.spelling
@@ -371,9 +738,10 @@ fn linkPatch(units: List<ModuleUnit>, parsed: List<Program>, prior: LinkPrior) -
   // this module's slot and section, which come from the walk.
   patched = Program(
     ...base
+    funcs: if m == 0: program.funcs else: base.funcs
     nodes: out_nodes
     spelling: spelling
-    arrows: patchArrows(base.arrows, program.arrows, unit.first_line, spliced_end)
+    arrows: patchArrowsAll(programs)
     functions: patchSplicedList(
       base.functions
       shifted(program.functions, offset)
@@ -429,18 +797,39 @@ fn linkPatch(units: List<ModuleUnit>, parsed: List<Program>, prior: LinkPrior) -
     )
     const_uses: patchTaken(base.const_uses, linker.const_uses, offset, slot_end, sec_start, sec_end)
   )
+  // Preserve valid link keys and `link_after` for untouched, route-untouched
+  // modules while clearing the edited and route-touched modules' keys to ""
+  // (and `false` in `patch_kept`), leaving cross-program closure fields empty.
+  // Fails closed when the base full link had cross-slot writes (`prior.had_cross`).
+  kept_keys = patchKeptLinkKeys(
+    base.link_keys
+    base.link_after
+    prior.routed
+    units.length()
+    m
+    keep_keys and not prior.had_cross
+  )
   // A fresh report: the link cache stores nothing from a patch, and logs
   // no hit or miss for it.
   result = Linked(
     ...prior.linked
-    // A patch keys no module, so the check cache reuses no content digest.
-    program: Program(...patched, link_keys: [], link_after: "")
+    program: Program(
+      ...patched
+      link_keys: kept_keys.link_keys
+      link_after: kept_keys.link_after
+      link_across: []
+      link_cross_ids: []
+    )
+    relaxed_bare_skipped: linker.relaxed_bare_skipped
+    private_uses: []
+    pub_uses: []
     prior: []
     patch_why: ""
     patched: true
+    patch_kept: kept_keys.patch_kept
     reused: noLinkReport()
     spent: []
-    // The build's own probe is not the last build's (`LSC_LINK_TIMES`).
+    // The build's own probe is not the last build's (`--timings`).
     probe: null
     // The codecs' source is the last link's, so their tree is the one under
     // its key, which the last build stored or logged as not stored: the
@@ -448,6 +837,7 @@ fn linkPatch(units: List<ModuleUnit>, parsed: List<Program>, prior: LinkPrior) -
     // reports neither a parse nor a comparison.
     codec_tree: CodecTreeUsed(kept: patchCodecTreeKey(prior.linked.codec_tree))
   )
+  if not keep_prior: return result
   Linked(
     ...result
     prior: [
@@ -456,6 +846,7 @@ fn linkPatch(units: List<ModuleUnit>, parsed: List<Program>, prior: LinkPrior) -
         units: units
         counts: patchCountsWith(prior.counts, m, fresh.nodes.length())
         programs: programs
+        infos: infos
         linker: linker
         linked: result
       )
@@ -510,7 +901,11 @@ fn patchTaken<V>(
   out
 
 // Renamed nodes, each at its moved id, with its kids moved.
-fn patchRelocRenamed(m: Map<int, Node>, r: PatchReloc) -> Map<int, Node>:
+fn patchRelocRenamed(m: Map<int, Node>, r: PatchReloc, inert: bool = true) -> Map<int, Node>:
+  // Id and every kid remain unchanged, in identical map order. Returning the
+  // value shares it only until a later write (the language's COW semantics).
+  if inert and (r.from >= r.to or r.delta == 0):
+    return m
   mut out = Map<int, Node>()
   for id, n in m:
     now out[patchRelocId(id, r)] = patchRelocNode(n, r)
@@ -522,28 +917,95 @@ fn patchSameNode(a: Program, b: Program, local: int) -> bool:
   y = b.nodes.get(local) ?: return false
   x == y
 
-// `whole`'s arrows with the module's, the notes at its lines `from` to
-// `to`, replaced by `fresh`, where its lines stand in module order (each
-// module's arrows join in module order, at their joined lines).
-fn patchArrows(
-  whole: List<ArrowNote>
-  fresh: List<ArrowNote>
-  from: int
-  to: int
-) -> List<ArrowNote>:
+// Every module's arrows in module order, matching the join loop in
+// `linkUnitsReusing` without depending on non-overlapping line ranges
+// (hidden modules start at line 1).
+fn patchArrowsAll(programs: List<Program>) -> List<ArrowNote>:
   mut out: List<ArrowNote> = []
-  let placed = false
-  for a in whole:
-    if a.line >= from and a.line < to: continue
-    if not placed and a.line >= from:
-      for f in fresh:
-        now out.push(f)
-      now placed = true
-    now out.push(a)
-  if not placed:
-    for f in fresh:
-      now out.push(f)
+  for p in programs:
+    for a in p.arrows:
+      now out.push(a)
   out
+
+// Whether any module other than `m` imports `m`.
+fn patchImportedByOther(edges: List<List<int>>, m: int) -> bool:
+  let i = 0
+  for targets in edges:
+    if i != m and targets.contains(m): return true
+    now i = i.add(1, saturate)
+  false
+
+// Whether any non-builtin module of `programs` imports a built-in name
+// (either as its module binding or as an unqualified item).
+fn patchHasBuiltinImport(units: List<ModuleUnit>, programs: List<Program>) -> bool:
+  let idx = 0
+  for p in programs:
+    unit = units.get(idx) ?: noModuleUnit()
+    now idx = idx.add(1, saturate)
+    if unit.package == "lsc-builtin": continue
+    for id in p.imports:
+      n = p.nodes.get(id) ?: continue
+      if n.kids.length() == 0:
+        path = p.names.get(id) ?: []
+        name = if n.value == 1: n.text else: path.get(path.length().sub(1, saturate)) ?: ""
+        if isBuiltinName(name): return true
+      else:
+        for k in n.kids:
+          if isBuiltinName((p.nodes.get(k) ?: noNode()).text): return true
+  false
+
+// Whether two parsed root `Program`s differ on any field that
+// `joined_program` inherits via `...root_program` (CLI flags, target,
+// files, grants, etc.) rather than rebuilding from all modules.
+fn patchRootFlagsDiffer(a: Program, b: Program) -> bool:
+  empty_spelling = Spelling(parts: [])
+  na = Program(
+    ...a
+    funcs: []
+    nodes: []
+    names: Map<int, List<str>>()
+    more: Map<int, List<str>>()
+    call_labels: Map<int, List<CallLabel>>()
+    imports: []
+    scopes: []
+    aliases: []
+    units: []
+    structs: []
+    interfaces: []
+    services: []
+    functions: []
+    consts: []
+    defaults: Map<int, int>()
+    items: []
+    public: []
+    tests: []
+    spelling: empty_spelling
+    arrows: []
+  )
+  nb = Program(
+    ...b
+    funcs: []
+    nodes: []
+    names: Map<int, List<str>>()
+    more: Map<int, List<str>>()
+    call_labels: Map<int, List<CallLabel>>()
+    imports: []
+    scopes: []
+    aliases: []
+    units: []
+    structs: []
+    interfaces: []
+    services: []
+    functions: []
+    consts: []
+    defaults: Map<int, int>()
+    items: []
+    public: []
+    tests: []
+    spelling: empty_spelling
+    arrows: []
+  )
+  na != nb
 
 // Whether `unit`'s place differs from `was`'s: its package, path, deps,
 // files, first line, logical layout, or its files' first lines
@@ -610,22 +1072,57 @@ fn patchRelocLists(m: Map<int, List<int>>, r: PatchReloc) -> Map<int, List<int>>
     now out[id] = moved
   out
 
+// Whether declaration `id` (a struct or alias, or any direct field of a
+// struct) carries an `@...` annotation whose source line/col `linkRoutes` or
+// `linkCodecs` (`routesOf`, `codecRulesOf`, `wireLimitAt`) reads.
+fn patchHasAnnotation(p: Program, id: int) -> bool:
+  n = p.nodes.get(id) ?: return false
+  for k in n.kids:
+    kid = p.nodes.get(k) ?: continue
+    if kid.kind == "annotation": return true
+    if kid.kind == "field-decl":
+      for fk in kid.kids:
+        if (p.nodes.get(fk) ?: noNode()).kind == "annotation": return true
+  false
+
+fn patchDeclSubtrees(p: Program, ids: List<int>, place_all: bool) -> List<str>:
+  mut out: List<str> = []
+  for id in ids:
+    now out.push(patchSer(p, id, false, place_all or patchHasAnnotation(p, id)))
+  out
+
 // What of `fresh` the link's passes
 // before the walk read, against `old`, or "" where it is the same: each
-// constant, alias and struct, each default by its key's and value's
+// constant, alias, struct and interface, each default by its key's and value's
 // subtrees, and each function's head (all but its body) by name, with no
-// function more or fewer. The constants, aliases, structs and defaults
-// are compared with their places too: the passes before the walk copy
-// their literals at those lines and columns, so an edit above them that
-// moves them links in full.
-fn patchDeclsChanged(old: Program, fresh: Program) -> str:
-  if patchSubtrees(old, old.consts, true) != patchSubtrees(fresh, fresh.consts, true):
+// function more or fewer. Defaults are always compared with their places (passes
+// 2–3 copy their literals at those lines and columns), as are annotated structs
+// and aliases (`@route`, `@wire`, `@check`, `@extra`) and all structs/aliases
+// when `json.schema<T>()` doc comments (`place_schema`) are active; plain
+// unannotated structs, aliases, constants and interfaces are compared without
+// places so an edit above them still patches in place with updated node lines.
+fn patchDeclsChanged(old: Program, fresh: Program, place_schema: bool = false) -> str:
+  if patchSubtrees(old, old.consts, false) != patchSubtrees(fresh, fresh.consts, false):
     return "constants"
-  if patchSubtrees(old, old.aliases, true) != patchSubtrees(fresh, fresh.aliases, true):
+  if (
+    patchDeclSubtrees(old, old.aliases, place_schema)
+    != patchDeclSubtrees(fresh, fresh.aliases, place_schema)
+  ):
     return "aliases"
-  if patchSubtrees(old, old.structs, true) != patchSubtrees(fresh, fresh.structs, true):
+  if (
+    patchDeclSubtrees(old, old.structs, place_schema)
+    != patchDeclSubtrees(fresh, fresh.structs, place_schema)
+  ):
     return "structs"
+  if patchSubtrees(old, old.interfaces, false) != patchSubtrees(fresh, fresh.interfaces, false):
+    return "interfaces"
   if patchDefaults(old) != patchDefaults(fresh): return "defaults"
+  if old.public != fresh.public: return "public items"
+  if (
+    old.functions.length() != fresh.functions.length()
+    or old.services.length() != fresh.services.length()
+  ):
+    return "the functions"
   old_heads = patchHeads(old)
   fresh_heads = patchHeads(fresh)
   for name, head in old_heads:
@@ -633,10 +1130,21 @@ fn patchDeclsChanged(old: Program, fresh: Program) -> str:
   if fresh_heads.length() != old_heads.length(): return "the functions"
   ""
 
-fn patchSer(p: Program, id: int, skip_body: bool, placed: bool = false) -> str:
+fn patchSer(
+  p: Program
+  id: int
+  skip_body: bool
+  placed: bool = false
+  keep_return: bool = false
+) -> str:
   n = p.nodes.get(id) ?: return "?"
   names = joinTexts(p.names.get(id) ?: [], ",")
-  more = joinTexts(p.more.get(id) ?: [], ",")
+  // On a function declaration (`skip_body`), capabilities (`more`) and the
+  // return `"type"` kid are read only by `linkModule` (and `info.returns`,
+  // checked separately), not by passes 0-3. When `keep_return` is true
+  // (struct `*.new` constructors in a program with codecs), the return type
+  // is kept because `linkCodecs` reads `newFails` and `newReads`.
+  more = if skip_body: "" else: joinTexts(p.more.get(id) ?: [], ",")
   place = if placed: f'@${n.line}:${n.col}' else: ""
   mut out: List<str> = [
     f'${n.kind}:${n.text}:${n.value}:${n.data.hex()}[${names}|${more}]${place}('
@@ -645,6 +1153,8 @@ fn patchSer(p: Program, id: int, skip_body: bool, placed: bool = false) -> str:
     kid = p.nodes.get(k) ?: noNode()
     if skip_body and kid.kind == "block":
       now out.push("{body}")
+    elif skip_body and not keep_return and kid.kind == "type":
+      continue
     else:
       now out.push(patchSer(p, k, false, placed))
   now out.push(")")
@@ -674,6 +1184,16 @@ fn patchHeads(p: Program) -> Map<str, str>:
   for fid in all:
     f = p.nodes.get(fid) ?: continue
     now out[f.text] = patchSer(p, fid, true)
+  out
+
+// Each `*.new` struct constructor's head with its return type and places:
+// `linkCodecs` reads `newFails` (return type) and `newReads` (adopting
+// parameter type nodes with their lines and columns into `codec_nodes`).
+fn patchNewHeads(p: Program) -> Map<str, str>:
+  mut out = Map<str, str>()
+  for fid in p.functions:
+    f = p.nodes.get(fid) ?: continue
+    if f.text.endsWith(".new"): now out[f.text] = patchSer(p, fid, true, true, true)
   out
 
 fn patchTexts(units: List<ModuleUnit>) -> List<str>:
@@ -785,6 +1305,7 @@ fn linkedDiffer(a: Linked, b: Linked) -> str:
   if patchCodecTreeKey(a.codec_tree) != patchCodecTreeKey(b.codec_tree):
     return "the codecs' tree"
   if a.missing != b.missing: return "the missing imports"
+  if a.relaxed_bare_skipped != b.relaxed_bare_skipped: return "relaxed_bare_skipped"
   ""
 
 // The key of the codecs' tree a link used, kept or parsed, or "".
@@ -836,6 +1357,7 @@ fn linkProgramsDiffer(a: Program, b: Program) -> str:
   if a.file_starts != b.file_starts: return "field file_starts"
   if a.trap_files != b.trap_files: return "field trap_files"
   if a.prod_test_files != b.prod_test_files: return "field prod_test_files"
+  if a.plant_proofs != b.plant_proofs: return "field plant_proofs"
   if a.fix != b.fix: return "field fix"
   if a.set_aside != b.set_aside: return "field set_aside"
   if a.bodiless_waits != b.bodiless_waits: return "field bodiless_waits"
@@ -864,11 +1386,19 @@ fn linkProgramsDiffer(a: Program, b: Program) -> str:
   if a.bare != b.bare: return "field bare"
   if a.chain_sites != b.chain_sites: return "field chain_sites"
   if a.env_values != b.env_values: return "field env_values"
-  // The link's keys for the check cache's content reuse are left out: a
-  // patch keys no module and carries none, where a full link with the link
-  // cache on keys each (parser.lsc, `Program.link_keys`).
-  a_unkeyed = Program(...a, link_keys: [], link_after: "")
-  b_unkeyed = Program(...b, link_keys: [], link_after: "")
+  // The cross-program closure fields are left out: a patch carries none.
+  // Its `link_keys` (the edited and route-touched modules' entries "") and `link_after` are
+  // compared with the full link's where the patch kept them (`patchKeptLinkKeys`).
+  if a.link_after != "" or a.link_keys.length() > 0:
+    if a.link_after != b.link_after: return "field link_after"
+    if a.link_keys.length() != b.link_keys.length(): return "field link_keys length"
+    let ki = 0
+    for ak in a.link_keys:
+      bk = b.link_keys.get(ki) ?: ""
+      if ak != "" and ak != bk: return f'field link_keys[${ki}]'
+      now ki = ki.add(1, saturate)
+  a_unkeyed = Program(...a, link_keys: [], link_after: "", link_across: [], link_cross_ids: [])
+  b_unkeyed = Program(...b, link_keys: [], link_after: "", link_across: [], link_cross_ids: [])
   if a_unkeyed != b_unkeyed: return "another field"
   ""
 

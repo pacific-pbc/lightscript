@@ -27,6 +27,9 @@
 //! waits count other things, so there the programs only run and print.
 //! node's `fs` and `json` are its own (tests/fs_list_info.rs holds node's
 //! `listInfo` to the same entries).
+
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 #[path = "support/traced.rs"]
@@ -551,10 +554,7 @@ fn large_setup(name: &str) -> (PathBuf, Vec<String>) {
 
 /// Whether node runs here, and its script of LARGE_PROGRAM if so.
 fn large_node(directory: &Path) -> Option<PathBuf> {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    if !found {
+    if !ci::node_available() {
         return None;
     }
     let script = directory.join("program.mjs");

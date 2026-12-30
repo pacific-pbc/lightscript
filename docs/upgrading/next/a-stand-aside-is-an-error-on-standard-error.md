@@ -39,15 +39,15 @@ pr: 4416
    same error in its report and on standard error.
 3. Who it hits. A script that ran lsc2 as `lsc` with no `lsc-rust`
    beside it and read the `stands aside` line on standard output, or took
-   status 2 for one. `LSC_COMPILER=lsc2`, a binary started under another
+   status 2 for one. `LSC_FRONT_DOOR=off`, a binary started under another
    name (`lsc2`, a build stage) and the test suites'
-   `LSC_TEST_COMPILER` keep the old line and status 2 until the cut-over,
-   for the compare and probe tests that read it.
+   `LSC_TEST_COMPILER` keep the old line and status 2, for the compare
+   and probe tests that read it.
    (`lsc sources` writes its line on standard error in this release too:
    docs/upgrading/next/lsc-sources-lists-sources-in-several-folders.md;
    `lsc2 schema` does too, with status 2 as before.)
 4. What to do. Read the error on standard error and status 1, as for any
-   other refusal. To get lsc2's own line, set `LSC_COMPILER=lsc2`.
+   other refusal. To get lsc2's own line, set `LSC_FRONT_DOOR=off`.
 
 ## Behaviour change
 

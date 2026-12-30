@@ -38,17 +38,26 @@ fn cameraRefusalIn(
 ) -> null | Diagnostic:
   message = cameraRefusalText(target, macos_camera)
   functions = checkedFunctions(program)
+  nodes = program.nodes
+  node_count = nodes.length()
   for f in functions:
     if plainCapabilities(program.more.get(f) ?: []).contains("camera"):
-      n = program.nodes.get(f) ?: noNode()
+      n = nodes.get(f) ?: noNode()
       return diagnostic(n.line, n.col, message)
   mut env = typed.env
+  mut adts = noAdts()
+  if fast:
+    scan = scanHandleTypesDense(program, typed, functions, "Camera", message)
+    if diag := scan.refusal: return diag
+    mut unused = Map<int, bool>()
+    has_camera = handleTypeUses(scan, typed, "Camera", true, mut unused)
+    if has_camera: return aside("a `Camera` handle outside a signature or a struct")
+    return null
   // Each type a walk found no handle in, so no later walk takes it again,
   // as lsc keeps each type's answer (`holds_camera`).
   mut clean = Map<int, bool>()
-  mut adts = noAdts()
   for f in functions:
-    n = program.nodes.get(f) ?: continue
+    n = nodes.get(f) ?: continue
     sig = typed.sigs.get(n.text) ?: continue
     let held = holdsCamera(mut env, mut clean, sig.ret.ty)
     for p in sig.params:
@@ -56,22 +65,16 @@ fn cameraRefusalIn(
       if param_held: now held = true
     if held: return diagnostic(n.line, n.col, message)
   for s in program.structs:
-    n = program.nodes.get(s) ?: continue
+    n = nodes.get(s) ?: continue
     // A struct with no type parameters is its own one instance.
     if env.typeParams(n.text).length() == 0:
       now env.instantiate(n.text, [])
-    if fast:
-      adtsIndexed(mut adts, env)
-      for ty in adts.by_name.get(n.text) ?: []:
+    let ty = 0
+    for t in env.types:
+      if t.kind == "adt" and t.name == n.text:
         struct_held = holdsCamera(mut env, mut clean, ty)
         if struct_held: return diagnostic(n.line, n.col, message)
-    else:
-      let ty = 0
-      for t in env.types:
-        if t.kind == "adt" and t.name == n.text:
-          struct_held = holdsCamera(mut env, mut clean, ty)
-          if struct_held: return diagnostic(n.line, n.col, message)
-        now ty = ty.add(1, saturate)
+      now ty = ty.add(1, saturate)
   for _, ty in typed.types:
     value_held = holdsCamera(mut env, mut clean, ty)
     if value_held: return aside("a `Camera` handle outside a signature or a struct")
@@ -138,22 +141,10 @@ fn osSandboxElsewhere(command: str, words: List<str>) -> str | null:
   null
 
 // lsc's refusal of `--os-sandbox` on host `host` before any build: a host
-// that is neither Linux nor macOS has no OS sandbox, and on macOS the
-// kill switch `LSC_CONFINE_MACOS=refuse` turns Seatbelt off, so the
-// program would run with the language's checks alone.
+// that is neither Linux nor macOS has no OS sandbox, so the program would
+// run with the language's checks alone.
 fn osSandboxNotHere(host: str) -> str:
   flag = osSandboxFlag()
-  // On macOS only the kill switch gets here (run.lsc, `seatbeltOnHere`).
-  if host.endsWith("-macos"):
-    return (
-      "`"
-      + flag
-      + "` is turned off on this host ("
-      + host
-      + ") by `LSC_CONFINE_MACOS=refuse`: unset it to confine the program under Seatbelt, or run without `"
-      + flag
-      + "` to rely on the language's checks alone"
-    )
   (
     "`"
     + flag
@@ -294,16 +285,155 @@ fn gpuHostRefusal(program: Program, typed: Typed, scans: str = "") -> null | Dia
     return scansVerified("GPU", fast, old)
   gpuHostRefusalIn(program, typed, scans != "old")
 
+// `gpuHostRefusal` with the full-program node scan (`gpuHostNodeUsesTasked`)
+// split across parallel tasks for `buildLinked`.
+fn gpuHostRefusalTasked[task](
+  program: Program
+  typed: Typed
+  scans: str = ""
+) waits -> null | Diagnostic:
+  if scans == "verify":
+    fast <= gpuHostRefusalFastTasked(program, typed)
+    old = gpuHostRefusalIn(program, typed, false)
+    return scansVerified("GPU", fast, old)
+  if scans == "old": return gpuHostRefusalIn(program, typed, false)
+  await gpuHostRefusalFastTasked(program, typed)
+
+// Whether `env.types` holds any interned type of kind `kind`.
+// `GpuBuffer` is only created by `Env.intern("GpuBuffer", ...)` (not a
+// pre-populated primitive), and `Env.instantiate` / `Env.fields` only
+// substitute existing type ids, so when this is false no type in `env`
+// can hold a `GpuBuffer`.
+fn envHasKind(env: Env, kind: str) -> bool:
+  types = env.types
+  count = types.length()
+  let i = 0
+  while i < count:
+    if types[i].kind == kind: return true
+    now i = i.add(1, saturate)
+  false
+
+// Node ids in `program.nodes[from..to)` that use a `GpuBuffer` method
+// (`download`/`upload`, checked only when `has_gpu_buffer`) or narrow
+// `gpu` with `gpu.budget(...)`, using borrowed node indexing.
+fn gpuHostNodeUsesChunk(
+  program: Program
+  typed: Typed
+  has_gpu_buffer: bool
+  from: int
+  to: int
+) -> List<int>:
+  mut found: List<int> = []
+  nodes = program.nodes
+  count = nodes.length()
+  end = if to < count: to else: count
+  let id = if from < 0: 0 else: from
+  while id < end and id < count:
+    k = nodes[id].kind
+    if has_gpu_buffer and k == "method":
+      text = nodes[id].text
+      if text == "download" or text == "upload":
+        receiver = typed.types.get(nodes[id].kids.get(0) ?: -1) ?: tyNever()
+        if typed.env.kind(receiver) == "GpuBuffer": now found.push(id)
+    elif k == "capabilities":
+      kids = nodes[id].kids
+      let ki = 1
+      let matched = false
+      while ki < kids.length() and not matched:
+        cap = kids[ki]
+        if cap >= 0 and cap < count:
+          if nodes[cap].text == "gpu":
+            v = nodes[cap].value
+            if v == 1 or v == 3:
+              now found.push(id)
+              now matched = true
+        now ki = ki.add(1, saturate)
+    now id = id.add(1, saturate)
+  found
+
+fn gpuHostNodeUsesTasked[task](
+  program: Program
+  typed: Typed
+  has_gpu_buffer: bool
+) waits -> List<int>:
+  ranges = nodeChunkRanges(program.nodes.length())
+  if ranges.length() <= 1:
+    return gpuHostNodeUsesChunk(program, typed, has_gpu_buffer, 0, program.nodes.length())
+  mut handles: List<Task<List<int>>> = []
+  for r in ranges:
+    (lo, hi) = r
+    now handles.push(task gpuHostNodeUsesChunk(program, typed, has_gpu_buffer, lo, hi))
+  chunks <= handles
+  mut out: List<int> = []
+  for chunk in chunks:
+    for id in chunk:
+      now out.push(id)
+  out
+
+// Non-kernel functions of `program` in `checkedFunctions` order.
+fn gpuHostFunctions(program: Program) -> List<int>:
+  mut functions: List<int> = []
+  nodes = program.nodes
+  count = nodes.length()
+  for f in checkedFunctions(program):
+    if f >= 0 and f < count and fnIsGpu(nodes[f].value): continue
+    now functions.push(f)
+  functions
+
+// Shared fast-path body for `gpuHostRefusalIn(..., true)` and
+// `gpuHostRefusalFastTasked`: checks signatures/structs/typed values only
+// when `env` holds a `GpuBuffer`, then combines with `node_uses` found by
+// either serial or parallel chunk scan of `program.nodes`.
+fn gpuHostRefusalFastWith(
+  program: Program
+  typed: Typed
+  has_gpu_buffer: bool
+  node_uses: List<int>
+) -> null | Diagnostic:
+  message = "`gpu.run` and GPU buffers run on Metal, which only macOS has; call the `gpu fn` directly for the CPU build"
+  mut uses = Map<int, bool>()
+  let functions: List<int> | null = null
+  if has_gpu_buffer:
+    fns = gpuHostFunctions(program)
+    now functions = fns
+    scan = scanHandleTypesDense(program, typed, fns, "GpuBuffer", message)
+    if diag := scan.refusal: return diag
+    _ = handleTypeUses(scan, typed, "GpuBuffer", false, mut uses)
+  for called, resolved in typed.methods:
+    if resolved == "Capability|GpuUpload" or resolved == "Capability|GpuZeros":
+      now uses[called] = true
+    if resolved == "Capability|GpuRun": now uses[called] = true
+  for id in node_uses:
+    now uses[id] = true
+  if uses.length() == 0: return null
+  fns = functions ?: gpuHostFunctions(program)
+  mut walked = Map<int, bool>()
+  for f in fns:
+    first = firstUseUnder(program, uses, f, mut walked)
+    if first is Node: return diagnostic(first.line, first.col, message)
+  // Then each service field's initializer, service by service, as lsc's
+  // visitor takes them after every function and method.
+  for value in serviceInitializers(program):
+    first = firstUseUnder(program, uses, value, mut walked)
+    if first is Node: return diagnostic(first.line, first.col, message)
+  null
+
+fn gpuHostRefusalFastTasked[task](program: Program, typed: Typed) waits -> null | Diagnostic:
+  has_gpu_buffer = envHasKind(typed.env, "GpuBuffer")
+  node_uses <= gpuHostNodeUsesTasked(program, typed, has_gpu_buffer)
+  gpuHostRefusalFastWith(program, typed, has_gpu_buffer, node_uses)
+
 // `gpuHostRefusal`'s scan, with each struct's instances from the name
 // index where `fast`, else from a pass over every type, as before the index.
 fn gpuHostRefusalIn(program: Program, typed: Typed, fast: bool) -> null | Diagnostic:
+  if fast:
+    has_gpu_buffer = envHasKind(typed.env, "GpuBuffer")
+    node_uses = gpuHostNodeUsesChunk(program, typed, has_gpu_buffer, 0, program.nodes.length())
+    return gpuHostRefusalFastWith(program, typed, has_gpu_buffer, node_uses)
   message = "`gpu.run` and GPU buffers run on Metal, which only macOS has; call the `gpu fn` directly for the CPU build"
-  mut functions: List<int> = []
-  for f in checkedFunctions(program):
-    if (program.nodes.get(f) ?: noNode()).value != 1: now functions.push(f)
+  functions = gpuHostFunctions(program)
   mut env = typed.env
   mut clean = Map<int, bool>()
-  mut adts = noAdts()
   for f in functions:
     n = program.nodes.get(f) ?: continue
     sig = typed.sigs.get(n.text) ?: continue
@@ -317,18 +447,12 @@ fn gpuHostRefusalIn(program: Program, typed: Typed, fast: bool) -> null | Diagno
     // A struct with no type parameters is its own one instance.
     if env.typeParams(n.text).length() == 0:
       now env.instantiate(n.text, [])
-    if fast:
-      adtsIndexed(mut adts, env)
-      for ty in adts.by_name.get(n.text) ?: []:
+    let ty = 0
+    for t in env.types:
+      if t.kind == "adt" and t.name == n.text:
         struct_held = holdsHandle(mut env, mut clean, ty, "GpuBuffer")
         if struct_held: return diagnostic(n.line, n.col, message)
-    else:
-      let ty = 0
-      for t in env.types:
-        if t.kind == "adt" and t.name == n.text:
-          struct_held = holdsHandle(mut env, mut clean, ty, "GpuBuffer")
-          if struct_held: return diagnostic(n.line, n.col, message)
-        now ty = ty.add(1, saturate)
+      now ty = ty.add(1, saturate)
   mut uses = Map<int, bool>()
   for called, resolved in typed.methods:
     if resolved == "Capability|GpuUpload" or resolved == "Capability|GpuZeros":
@@ -469,6 +593,183 @@ fn holdsHandle(mut env: Env, mut clean: Map<int, bool>, ty: int, kind: str) -> b
       now clean[taken] = true
   held
 
+// Single-source result of `scanHandleTypesDense`, shared by the fast paths of
+// `cameraRefusalIn` and `gpuHostRefusalFastWith`.
+struct HandleTypeScan:
+  refusal: Diagnostic | null
+  env: Env
+  state: List<int>
+  holders: List<int>
+  initial_types: int
+
+// Shared dense fast-path check over function signatures, struct instances, and
+// every type id in `typed.env` for handle kind `kind` (`"Camera"` or
+// `"GpuBuffer"`). Returns immediately in `refusal` if any signature or struct
+// holds `kind`; otherwise returns the classified dense `state` and `holders`.
+fn scanHandleTypesDense(
+  program: Program
+  typed: Typed
+  functions: List<int>
+  kind: str
+  message: str
+) -> HandleTypeScan:
+  nodes = program.nodes
+  node_count = nodes.length()
+  mut env = typed.env
+  mut state = [0].repeat(env.types.length())
+  mut adts = noAdts()
+  for f in functions:
+    if f < 0 or f >= node_count: continue
+    sig = typed.sigs.get(nodes[f].text) ?: continue
+    let held = holdsHandleDense(mut env, mut state, sig.ret.ty, kind)
+    for p in sig.params:
+      param_held = holdsHandleDense(mut env, mut state, p.ty, kind)
+      if param_held: now held = true
+    if held:
+      return HandleTypeScan(
+        refusal: diagnostic(nodes[f].line, nodes[f].col, message)
+        env: env
+        state: state
+        holders: []
+        initial_types: 0
+      )
+  for s in program.structs:
+    if s < 0 or s >= node_count: continue
+    name = nodes[s].text
+    // A struct with no type parameters is its own one instance.
+    if env.typeParams(name).length() == 0:
+      now env.instantiate(name, [])
+    adtsIndexed(mut adts, env)
+    for ty in adts.by_name.get(name) ?: []:
+      struct_held = holdsHandleDense(mut env, mut state, ty, kind)
+      if struct_held:
+        return HandleTypeScan(
+          refusal: diagnostic(nodes[s].line, nodes[s].col, message)
+          env: env
+          state: state
+          holders: []
+          initial_types: 0
+        )
+  initial_types = typed.env.types.length()
+  mut holders: List<int> = []
+  let t = 0
+  while t < initial_types:
+    t_held = holdsHandleDense(mut env, mut state, t, kind)
+    if t_held: now holders.push(t)
+    now t = t.add(1, saturate)
+  HandleTypeScan(
+    refusal: null
+    env: env
+    state: state
+    holders: holders
+    initial_types: initial_types
+  )
+
+// Shared `typed.types` scan over `scan` (`scanHandleTypesDense`): with
+// `stop_first`, returns `true` on the first node whose type holds `kind`;
+// otherwise inserts every such node id into `out` and returns whether any
+// matched.
+fn handleTypeUses(
+  scan: HandleTypeScan
+  typed: Typed
+  kind: str
+  stop_first: bool
+  mut out: Map<int, bool>
+) -> bool:
+  holders = scan.holders
+  if holders.length() == 0: return false
+  mut env = scan.env
+  mut state = scan.state
+  initial_types = scan.initial_types
+  let found = false
+  if holders.length() == 1:
+    only = holders[0]
+    for valued, ty in typed.types:
+      let matched = ty == only
+      if not matched and ty >= initial_types:
+        now matched = holdsHandleDense(mut env, mut state, ty, kind)
+      if matched:
+        if stop_first: return true
+        now out[valued] = true
+        now found = true
+    return found
+  for valued, ty in typed.types:
+    let matched = false
+    if ty >= 0 and ty < state.length():
+      now matched = state[ty] == 2
+    else:
+      now matched = holdsHandleDense(mut env, mut state, ty, kind)
+    if matched:
+      if stop_first: return true
+      now out[valued] = true
+      now found = true
+  found
+
+// Single-source container kinds whose type arguments `holdsHandle*` recurses
+// into (shared by both the dense fast path and the map reference path).
+fn isHandleContainerKind(k: str) -> bool:
+  (
+    k == "List"
+    or k == "Set"
+    or k == "Task"
+    or k == "Channel"
+    or k == "Seq"
+    or k == "Iterator"
+    or k == "Map"
+    or k == "tuple"
+    or k == "union"
+    or k == "closure"
+  )
+
+// Dense memoized `holdsHandle`: `state[ty]` is `0` (unknown), `1` (clean),
+// or `2` (holds `kind`). Cycle-safe via per-walk `seen`: on `false`, every
+// type in `seen` was fully explored without finding `kind` and is marked `1`;
+// on `true`, `ty` itself is marked `2`.
+fn holdsHandleDense(mut env: Env, mut state: List<int>, ty: int, kind: str) -> bool:
+  if ty >= 0 and ty < state.length():
+    s = state[ty]
+    if s == 1: return false
+    if s == 2: return true
+  mut seen = Map<int, bool>()
+  held = holdsHandleInDense(mut env, state, ty, kind, mut seen)
+  if not held:
+    for taken, _ in seen:
+      if taken >= 0:
+        while state.length() <= taken:
+          now state.push(0)
+        if taken < state.length(): now state[taken] = 1
+  elif ty >= 0:
+    while state.length() <= ty:
+      now state.push(0)
+    if ty < state.length(): now state[ty] = 2
+  held
+
+fn holdsHandleInDense(
+  mut env: Env
+  state: List<int>
+  ty: int
+  kind: str
+  mut seen: Map<int, bool>
+) -> bool:
+  if ty >= 0 and ty < state.length():
+    s = state[ty]
+    if s == 1: return false
+    if s == 2: return true
+  if seen.has(ty): return false
+  now seen[ty] = true
+  t = env.info(ty)
+  if t.kind == kind: return true
+  if t.kind == "adt":
+    for f in now env.fields(ty):
+      inner = holdsHandleInDense(mut env, state, f.declared.ty, kind, mut seen)
+      if inner: return true
+    return false
+  if not isHandleContainerKind(t.kind): return false
+  for p in t.parts:
+    inner = holdsHandleInDense(mut env, state, p.ty, kind, mut seen)
+    if inner: return true
+  false
+
 fn holdsHandleIn(
   mut env: Env
   clean: Map<int, bool>
@@ -485,8 +786,7 @@ fn holdsHandleIn(
       inner = holdsHandleIn(mut env, clean, f.declared.ty, kind, mut seen)
       if inner: return true
     return false
-  walked = ["List", "Set", "Task", "Channel", "Seq", "Iterator", "Map", "tuple", "union", "closure"]
-  if not walked.contains(t.kind): return false
+  if not isHandleContainerKind(t.kind): return false
   for p in t.parts:
     inner = holdsHandleIn(mut env, clean, p.ty, kind, mut seen)
     if inner: return true

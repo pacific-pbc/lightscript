@@ -1,0 +1,891 @@
+// pager_lru_test: O(1) LRU page-cache eviction in sqlite/pager.
+//
+// Verifies:
+// 1. Hot pages (page 1 / B-tree interior pages) stay resident while scanning
+//    far more than cachePages() cold pages, avoiding whole-cache wipe thrashing.
+// 2. Exact LRU eviction order on hits and misses, including cache_size = 0 and 1.
+// 3. Runtime PRAGMA cache_size / setCacheSize shrink (evicts oldest down to new
+//    capacity) and grow (preserves resident pages).
+// 4. Dirty/overwrite interaction (putDirty removes from clean), committing more
+//    pages than cachePages() (including cache_size = 0) while preserving page 1
+//    header / change-counter tracking, rollback, external-writer checkCache
+//    invalidation, and WAL closeLog invalidation.
+// 5. B-tree hit promotion through btree.openPaged: both Btree.fetch (table/index
+//    nodes) and Btree.raw (overflow pages) promote hits to MRU so hot pages stay
+//    resident across cold scans.
+// 6. End-to-end SQL multi-table indexed joins exceeding cache_size: hot index
+//    and table B-tree interior pages stay resident, keeping I/O bounded and
+//    results exact across cache_size = 0, 1, 16, 32, and -1.
+import sqlite/api
+import sqlite/btree
+import sqlite/os
+import sqlite/pager
+import sqlite/value.{SqlNull, SqlBlob}
+import check
+
+pub fn run[log]() waits -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  now counts <= lruOrderCases(counts)
+  now counts <= hotRetentionCases(counts)
+  now counts <= resizeAndEdgeCases(counts)
+  now counts <= writeAndInvalidationCases(counts)
+  now counts <= btreePromotionCases(counts)
+  now counts <= sqlJoinCases(counts)
+  counts
+
+fn same[log](counts: check.Counts, name: str, got: str, want: str) -> check.Counts:
+  check.tally(counts, check.same("pager lru", name, got, want))
+
+struct Stats:
+  reads: int
+  bytes: int
+
+service ReadMeter:
+  let file: os.MemFile = os.memFile()
+  let reads: int = 0
+  let bytes: int = 0
+
+  fn load(img: Bytes):
+    mut f = os.memFile()
+    _ = now f.write(0, img)
+    now file = f
+    now reads = 0
+    now bytes = 0
+
+  fn resetStats():
+    now reads = 0
+    now bytes = 0
+
+  fn stats() -> Stats:
+    Stats(reads: reads, bytes: bytes)
+
+  fn image() -> Bytes:
+    mut f = file
+    sz = now f.size()
+    if sz is os.Rc or sz <= 0: return Bytes.withCapacity(0)
+    r = now f.read(0, sz)
+    if r is os.Rc: return Bytes.withCapacity(0)
+    r.data
+
+  fn read(offset: int, n: int) -> os.Read | os.Rc:
+    now reads = reads.add(1, saturate)
+    now bytes = bytes.add(n, saturate)
+    mut f = file
+    r = now f.read(offset, n)
+    now file = f
+    r
+
+  fn write(offset: int, data: Bytes) -> null | os.Rc:
+    mut f = file
+    r = now f.write(offset, data)
+    now file = f
+    r
+
+  fn truncate(size: int) -> null | os.Rc:
+    mut f = file
+    r = now f.truncate(size)
+    now file = f
+    r
+
+  fn sync(flags: int) -> null | os.Rc:
+    null
+
+  fn size() -> int | os.Rc:
+    mut f = file
+    r = now f.size()
+    now file = f
+    r
+
+  fn lock(level: int) -> null | os.Rc:
+    mut f = file
+    r = now f.lock(level)
+    now file = f
+    r
+
+  fn unlock(level: int) -> null | os.Rc:
+    mut f = file
+    r = now f.unlock(level)
+    now file = f
+    r
+
+  fn checkReservedLock() -> bool | os.Rc:
+    false
+
+struct MeterFile impl os.File:
+  meter: ReadMeter
+
+  fn read(mut self, offset: int, n: int) waits -> os.Read | os.Rc:
+    r <= self.meter.read(offset, n)
+    r
+
+  fn write(mut self, offset: int, data: Bytes) waits -> null | os.Rc:
+    r <= self.meter.write(offset, data)
+    r
+
+  fn truncate(mut self, size: int) waits -> null | os.Rc:
+    r <= self.meter.truncate(size)
+    r
+
+  fn sync(mut self, flags: int) waits -> null | os.Rc:
+    r <= self.meter.sync(flags)
+    r
+
+  fn size(mut self) waits -> int | os.Rc:
+    r <= self.meter.size()
+    r
+
+  fn lock(mut self, level: int) waits -> null | os.Rc:
+    r <= self.meter.lock(level)
+    r
+
+  fn unlock(mut self, level: int) waits -> null | os.Rc:
+    r <= self.meter.unlock(level)
+    r
+
+  fn checkReservedLock(mut self) waits -> bool | os.Rc:
+    r <= self.meter.checkReservedLock()
+    r
+
+  fn sectorSize(self) -> int:
+    4096
+
+  fn characteristics(self) -> int:
+    os.iocapPowersafeOverwrite()
+
+  fn close(mut self):
+    pass
+
+fn pageOf(page_size: int, tag: int in 0..255) -> Bytes:
+  mut b = Bytes.withCapacity(page_size)
+  while b.length() < 100:
+    now b.push(uint8(0))
+  while b.length() < page_size:
+    now b.push(uint8(tag))
+  b
+
+fn pagerOpts(cache_pages: int in 0..1000000) -> pager.Options:
+  pager.Options(
+    memory: false
+    no_sync: true
+    full_sync: false
+    seed: 1
+    cache_pages: cache_pages
+    omit_journal: false
+    read_only: false
+  )
+
+fn buildRawImage(n_pages: int, page_size: int) -> Bytes:
+  mut out = Bytes.withCapacity(n_pages.mul(page_size, saturate))
+  let i = 1
+  while i <= n_pages:
+    tag = i.bitAnd(0xff)
+    now out.append(pageOf(page_size, tag))
+    now i = i.add(1, saturate)
+  out
+
+fn residentList(p: pager.Pager, max_pg: int) -> str:
+  mut out: List<str> = []
+  let i = 1
+  while i <= max_pg:
+    if p.cached(i) != null: now out.push(i.text())
+    now i = i.add(1, saturate)
+  out.join(",")
+
+fn pageTag(r: Bytes | os.Rc) -> int:
+  if r is os.Rc: return 0.sub(r.code, saturate)
+  int(r.get(500) ?: uint8(0))
+
+fn rcOk(r: null | os.Rc) -> bool:
+  r == null
+
+// 1. Exact LRU eviction ordering on hits and misses.
+fn lruOrderCases[log](start: check.Counts) waits -> check.Counts:
+  let counts = start
+  img = buildRawImage(10, 1024)
+  m = ReadMeter()
+  await m.load(img)
+  mut p = pager.open(MeterFile(meter: m) as os.File, os.memFile() as os.File, pagerOpts(3), 1024)
+  ok1 = rcOk((now p.sharedLock()).await)
+  await m.resetStats()
+  // Load 1, 2, 3 -> MRU..LRU is [3, 2, 1].
+  t1 = pageTag((now p.get(1)).await)
+  t2 = pageTag((now p.get(2)).await)
+  t3 = pageTag((now p.get(3)).await)
+  st1 <= m.stats()
+  now counts = same(
+    counts
+    "lru order: initial fill 1..3"
+    f'${ok1} ${t1},${t2},${t3} res=${residentList(p, 10)} reads=${st1.reads}'
+    "true 1,2,3 res=1,2,3 reads=3"
+  )
+  // Touch 1 -> MRU..LRU is [1, 3, 2]. Must be 0 file reads.
+  t1b = pageTag((now p.get(1)).await)
+  st2 <= m.stats()
+  now counts = same(
+    counts
+    "lru order: touch 1 is a cache hit"
+    f'${t1b} reads=${st2.reads}'
+    "1 reads=3"
+  )
+  // Load 4 -> evicts LRU (page 2), keeping 1, 3, 4. MRU..LRU is [4, 1, 3].
+  t4 = pageTag((now p.get(4)).await)
+  now counts = same(
+    counts
+    "lru order: load 4 evicts 2 only"
+    f'${t4} res=${residentList(p, 10)}'
+    "4 res=1,3,4"
+  )
+  // Touch 3 -> MRU..LRU is [3, 4, 1]. Load 5 -> evicts 1, keeping 3, 4, 5.
+  t3b = pageTag((now p.get(3)).await)
+  t5 = pageTag((now p.get(5)).await)
+  st3 <= m.stats()
+  now counts = same(
+    counts
+    "lru order: touch 3 then load 5 evicts 1 only"
+    f'${t3b},${t5} res=${residentList(p, 10)} reads=${st3.reads}'
+    "3,5 res=3,4,5 reads=5"
+  )
+  // Touch MRU (5) repeatedly: stays resident and costs 0 file reads.
+  t5b = pageTag((now p.get(5)).await)
+  t5c = pageTag((now p.get(5)).await)
+  st4 <= m.stats()
+  now counts = same(
+    counts
+    "lru order: repeated MRU hit"
+    f'${t5b},${t5c} res=${residentList(p, 10)} reads=${st4.reads}'
+    "5,5 res=3,4,5 reads=5"
+  )
+  await now p.close()
+  counts
+
+// 2. Hot pages stay resident across a long scan of cold pages (> cachePages()).
+fn hotRetentionCases[log](start: check.Counts) waits -> check.Counts:
+  let counts = start
+  img = buildRawImage(40, 1024)
+  m = ReadMeter()
+  await m.load(img)
+  mut p = pager.open(MeterFile(meter: m) as os.File, os.memFile() as os.File, pagerOpts(5), 1024)
+  _ <= now p.sharedLock()
+  await m.resetStats()
+  // Load hot pages 1 and 2, then scan cold pages 3..40 while touching 1 and 2
+  // on every step (matching root + interior B-tree page accesses during a scan).
+  t1 = pageTag((now p.get(1)).await)
+  t2 = pageTag((now p.get(2)).await)
+  let ok_tags = t1 == 1 and t2 == 2
+  let always_hot = true
+  let i = 3
+  while i <= 40:
+    h1 = pageTag((now p.get(1)).await)
+    h2 = pageTag((now p.get(2)).await)
+    hi = pageTag((now p.get(i)).await)
+    if h1 != 1 or h2 != 2 or hi != i: now ok_tags = false
+    if p.cached(1) == null or p.cached(2) == null: now always_hot = false
+    now i = i.add(1, saturate)
+  st <= m.stats()
+  // With LRU, each of the 40 pages is read from disk exactly once (40 reads).
+  // With whole-cache wipe, every 5 pages wipes 1 and 2, causing 50+ reads.
+  now counts = same(
+    counts
+    "hot retention: 40-page scan with 2 hot pages in 5-page cache"
+    f'ok=${ok_tags} hot=${always_hot} reads=${st.reads} res=${residentList(p, 40)}'
+    "ok=true hot=true reads=40 res=1,2,38,39,40"
+  )
+  await now p.close()
+  counts
+
+// 3. setCacheSize shrink/grow and cache_size = 0 / 1 / -1 edge cases.
+fn resizeAndEdgeCases[log](start: check.Counts) waits -> check.Counts:
+  let counts = start
+  img = buildRawImage(12, 1024)
+  m = ReadMeter()
+  await m.load(img)
+  mut p = pager.open(MeterFile(meter: m) as os.File, os.memFile() as os.File, pagerOpts(10), 1024)
+  _ <= now p.sharedLock()
+  await m.resetStats()
+  // Load 1..10, then touch 1, 2, 3 so MRU..LRU is [3, 2, 1, 10, 9, 8, 7, 6, 5, 4].
+  let i = 1
+  while i <= 10:
+    _ <= now p.get(i)
+    now i = i.add(1, saturate)
+  _ <= now p.get(1)
+  _ <= now p.get(2)
+  _ <= now p.get(3)
+  // Shrink to 3: must evict 4..10 immediately and retain 1, 2, 3.
+  now p.setCacheSize(3)
+  res_shrink = residentList(p, 12)
+  await m.resetStats()
+  h1 = pageTag((now p.get(1)).await)
+  h2 = pageTag((now p.get(2)).await)
+  h3 = pageTag((now p.get(3)).await)
+  st_hit <= m.stats()
+  now counts = same(
+    counts
+    "resize: shrink 10 -> 3 keeps MRU pages 1,2,3"
+    f'res=${res_shrink} tags=${h1},${h2},${h3} reads=${st_hit.reads}'
+    "res=1,2,3 tags=1,2,3 reads=0"
+  )
+  // Grow 3 -> 6: keeps 1,2,3 and caches 4,5,6 without eviction.
+  now p.setCacheSize(6)
+  _ <= now p.get(4)
+  _ <= now p.get(5)
+  _ <= now p.get(6)
+  now counts = same(
+    counts
+    "resize: grow 3 -> 6 keeps existing and adds 4,5,6"
+    residentList(p, 12)
+    "1,2,3,4,5,6"
+  )
+  // Shrink to 1: keeps only MRU (page 6).
+  now p.setCacheSize(1)
+  res_one = residentList(p, 12)
+  await m.resetStats()
+  g6 = pageTag((now p.get(6)).await)
+  st_one_hit <= m.stats()
+  g7 = pageTag((now p.get(7)).await)
+  res_one_after = residentList(p, 12)
+  g7b = pageTag((now p.get(7)).await)
+  st_one_after <= m.stats()
+  now counts = same(
+    counts
+    "resize: cache_size = 1 caches single MRU page"
+    f'before=${res_one} g6=${g6} hit_reads=${st_one_hit.reads} g7=${g7},${g7b} after=${res_one_after} reads=${st_one_after.reads}'
+    "before=6 g6=6 hit_reads=0 g7=7,7 after=7 reads=1"
+  )
+  // Shrink to 0: evicts everything and caches nothing on subsequent gets.
+  now p.setCacheSize(0)
+  res_zero = residentList(p, 12)
+  await m.resetStats()
+  z1 = pageTag((now p.get(1)).await)
+  res_zero_after = residentList(p, 12)
+  z1b = pageTag((now p.get(1)).await)
+  st_zero <= m.stats()
+  now counts = same(
+    counts
+    "resize: cache_size = 0 evicts all and caches nothing"
+    f'before=${res_zero} after=${res_zero_after} tags=${z1},${z1b} reads=${st_zero.reads}'
+    "before= after= tags=1,1 reads=2"
+  )
+  await now p.close()
+
+  // Negative cache_size (-1 KiB) on 4096-byte pages -> cachePages() == 0.
+  img4 = buildRawImage(4, 4096)
+  m4 = ReadMeter()
+  await m4.load(img4)
+  mut p4 = pager.open(MeterFile(meter: m4) as os.File, os.memFile() as os.File, pagerOpts(4), 4096)
+  _ <= now p4.sharedLock()
+  _ <= now p4.get(1)
+  _ <= now p4.get(2)
+  now p4.setCacheSize(-1)
+  res_neg = residentList(p4, 4)
+  await m4.resetStats()
+  _ <= now p4.get(1)
+  _ <= now p4.get(1)
+  st_neg <= m4.stats()
+  now counts = same(
+    counts
+    "resize: cache_size = -1 on 4096B pages (0 pages)"
+    f'cap=${p4.cachePages()} res=${res_neg} res2=${residentList(p4, 4)} reads=${st_neg.reads}'
+    "cap=0 res= res2= reads=2"
+  )
+  await now p4.close()
+  counts
+
+fn counterAt(mut p: pager.Pager) waits -> int:
+  g <= now p.get(1)
+  if g is os.Rc: return 0.sub(g.code, saturate)
+  int(g.u32Be(24) ?: uint32(0))
+
+// 4. Dirty/overwrite, commit > cachePages() + header tracking, rollback,
+//    external commit checkCache invalidation, and WAL closeLog invalidation.
+fn writeAndInvalidationCases[log](start: check.Counts) waits -> check.Counts:
+  let counts = start
+  img = buildRawImage(10, 1024)
+  m = ReadMeter()
+  await m.load(img)
+  mut p = pager.open(MeterFile(meter: m) as os.File, os.memFile() as os.File, pagerOpts(3), 1024)
+  _ <= now p.sharedLock()
+  // Load 1, 2, 3 clean.
+  _ <= now p.get(1)
+  _ <= now p.get(2)
+  _ <= now p.get(3)
+  // Begin write and overwrite page 2 -> page 2 moves from clean to dirty,
+  // freeing a clean slot so page 4 can be cached alongside 1 and 3.
+  _ <= now p.begin()
+  _ <= now p.put(2, pageOf(1024, 99))
+  _ <= now p.get(4)
+  // Clean holds 1, 3, 4; dirty holds 2 (tag 99).
+  d2 = pageTag((now p.get(2)).await)
+  res_dirty = residentList(p, 10)
+  now counts = same(
+    counts
+    "write: putDirty frees clean slot for page 4"
+    f'd2=${d2} res=${res_dirty}'
+    "d2=99 res=1,2,3,4"
+  )
+  // Rollback drops dirty page 2; clean 1, 3, 4 stay valid; get(2) reads 2.
+  _ <= now p.rollback()
+  r2 = pageTag((now p.get(2)).await)
+  now counts = same(
+    counts
+    "write: rollback drops dirty and restores page 2"
+    f'r2=${r2} p1=${pageTag((now p.get(1)).await)} p3=${pageTag((now p.get(3)).await)}'
+    "r2=2 p1=1 p3=3"
+  )
+
+  // Commit 6 dirty pages with cache_pages = 2: clean cache must stay <= 2,
+  // and a second commit without unlocking must increment change counter 1 -> 2.
+  now p.setCacheSize(2)
+  _ <= now p.begin()
+  let k = 1
+  while k <= 6:
+    _ <= now p.put(k, pageOf(1024, k.add(50, saturate).max(0).min(255)))
+    now k = k.add(1, saturate)
+  c1 = rcOk((now p.commit()).await)
+  let n_clean = 0
+  let j = 1
+  while j <= 10:
+    if p.cached(j) != null: now n_clean = n_clean.add(1, saturate)
+    now j = j.add(1, saturate)
+  cnt1 <= counterAt(mut p)
+  _ <= now p.begin()
+  _ <= now p.put(2, pageOf(1024, 77))
+  c2 = rcOk((now p.commit()).await)
+  cnt2 <= counterAt(mut p)
+  now counts = same(
+    counts
+    "write: commit > cachePages bounds clean cache and tracks header counter"
+    f'c1=${c1} clean_le_2=${n_clean <= 2} cnt1=${cnt1} c2=${c2} cnt2=${cnt2}'
+    "c1=true clean_le_2=true cnt1=1 c2=true cnt2=2"
+  )
+
+  // Commit with cache_size = 0: clean stays empty and counter increments 2 -> 3 -> 4.
+  now p.setCacheSize(0)
+  _ <= now p.begin()
+  _ <= now p.put(3, pageOf(1024, 88))
+  c3 = rcOk((now p.commit()).await)
+  res_c3 = residentList(p, 10)
+  cnt3 <= counterAt(mut p)
+  _ <= now p.begin()
+  _ <= now p.put(4, pageOf(1024, 89))
+  c4 = rcOk((now p.commit()).await)
+  cnt4 <= counterAt(mut p)
+  now counts = same(
+    counts
+    "write: commit with cache_size = 0 keeps empty cache and increments counter"
+    f'c3=${c3} res=${res_c3} cnt3=${cnt3} c4=${c4} cnt4=${cnt4}'
+    "c3=true res= cnt3=3 c4=true cnt4=4"
+  )
+
+  // External commit invalidation via checkCache: pager A caches pages, unlocks,
+  // pager B modifies page 2 and commits, pager A re-locks and sees B's page 2.
+  now p.setCacheSize(5)
+  _ <= now p.get(1)
+  _ <= now p.get(2)
+  await now p.unlock()
+  mut pb = pager.open(MeterFile(meter: m) as os.File, os.memFile() as os.File, pagerOpts(5), 1024)
+  _ <= now pb.sharedLock()
+  _ <= now pb.begin()
+  _ <= now pb.put(2, pageOf(1024, 123))
+  _ <= now pb.commit()
+  await now pb.close()
+  _ <= now p.sharedLock()
+  now counts = same(
+    counts
+    "invalidation: checkCache drops stale LRU entries after external commit"
+    f'cached2_before=${p.cached(2) != null} got2=${pageTag((now p.get(2)).await)}'
+    "cached2_before=false got2=123"
+  )
+  await now p.close()
+
+  // WAL mode: LRU holds within snapshot and closeLog clears clean cache.
+  mw = ReadMeter()
+  await mw.load(buildRawImage(12, 1024))
+  mut pw = pager.openWithLog(
+    MeterFile(meter: mw) as os.File
+    os.memFile() as os.File
+    os.memFile() as os.File
+    pagerOpts(4)
+    1024
+  )
+  ow = rcOk((now pw.openLog()).await)
+  _ <= now pw.sharedLock()
+  await mw.resetStats()
+  _ <= now pw.get(1)
+  let wi = 2
+  while wi <= 12:
+    _ <= now pw.get(1)
+    _ <= now pw.get(wi)
+    now wi = wi.add(1, saturate)
+  stw <= mw.stats()
+  wal_hot = pw.cached(1) != null
+  await now pw.unlock()
+  cl = rcOk((now pw.closeLog()).await)
+  _ <= now pw.sharedLock()
+  after_close = residentList(pw, 12)
+  now counts = same(
+    counts
+    "wal: hot page stays resident and closeLog clears clean cache"
+    f'open=${ow} hot=${wal_hot} reads=${stw.reads} close=${cl} after=${after_close}'
+    "open=true hot=true reads=12 close=true after="
+  )
+  await now pw.close()
+  counts
+
+fn rowsText(r: api.Rows | api.SqlError) -> str:
+  if r is api.SqlError: return "error: " + api.errorMessage(r)
+  mut lines: List<str> = []
+  for row in r.rows:
+    mut cells: List<str> = []
+    let i = 0
+    while i < row.length():
+      v = row.value(i)
+      cell = if v is SqlNull:
+        "NULL"
+      elif v is SqlBlob:
+        f'blob(${v.v.length()})'
+      else:
+        row.text(i) ?: "NULL"
+      now cells.push(cell)
+      now i = i.add(1, saturate)
+    now lines.push(cells.join("|"))
+  lines.join("\n")
+
+fn openOnImage(
+  img: Bytes
+  page_size: int
+  cache_pages: int in 0..1000000
+) waits -> (api.Database, ReadMeter) | str:
+  m = ReadMeter()
+  if img.length() > 0: await m.load(img)
+  p = pager.open(
+    MeterFile(meter: m) as os.File
+    os.memFile() as os.File
+    pagerOpts(cache_pages)
+    page_size
+  )
+  bt <= btree.openPaged(p)
+  if bt is btree.Rc: return f'openPaged rc ${bt.code}'
+  db <= api.openOn(bt)
+  if db is api.SqlError: return "openOn: " + api.errorMessage(db)
+  await m.resetStats()
+  (db, m)
+
+fn openBtreeOnImage(
+  img: Bytes
+  page_size: int
+  cache_pages: int in 0..1000000
+) waits -> (btree.Btree, ReadMeter) | str:
+  m = ReadMeter()
+  if img.length() > 0: await m.load(img)
+  p = pager.open(
+    MeterFile(meter: m) as os.File
+    os.memFile() as os.File
+    pagerOpts(cache_pages)
+    page_size
+  )
+  bt <= btree.openPaged(p)
+  if bt is btree.Rc: return f'openPaged rc ${bt.code}'
+  await m.resetStats()
+  (bt, m)
+
+fn runBtreeFetchWalk(
+  img: Bytes
+  root_hot: int
+  root_cold: int
+  cache_pages: int in 0..1000000
+) waits -> (Stats, bool) | str:
+  opened <= openBtreeOnImage(img, 1024, cache_pages)
+  if opened is str: return opened
+  (bt0, m) = opened
+  mut bt = bt0
+  b <= now bt.beginTrans(false)
+  if b is btree.Rc:
+    await now bt.close()
+    return f'beginTrans rc ${b.code}'
+  c_hot <= now bt.tableCursor(root_hot, false)
+  if c_hot is btree.Rc:
+    await now bt.close()
+    return f'hot cursor rc ${c_hot.code}'
+  c_cold <= now bt.tableCursor(root_cold, false)
+  if c_cold is btree.Rc:
+    now bt.closeCursor(c_hot)
+    await now bt.close()
+    return f'cold cursor rc ${c_cold.code}'
+  await m.resetStats()
+  let ok = true
+  let visited = 0
+  let more <= now bt.first(c_cold)
+  while more is bool and more:
+    now visited = visited.add(1, saturate)
+    // Probe both ends of the hot table on every cold row so hot root+leaves
+    // stay resident only if Btree.fetch promotes clean-cache hits to MRU.
+    m1 <= now bt.tableMoveto(c_hot, 1)
+    p1 <= now bt.payload(c_hot, 100, 1)
+    if not (m1 is int and m1 == 0 and p1 is Bytes and int(p1.get(0) ?: uint8(0)) == 11):
+      now ok = false
+    m2 <= now bt.tableMoveto(c_hot, 10)
+    p2 <= now bt.payload(c_hot, 100, 1)
+    if not (m2 is int and m2 == 0 and p2 is Bytes and int(p2.get(0) ?: uint8(0)) == 20):
+      now ok = false
+    now more <= now bt.next(c_cold)
+  if visited != 90: now ok = false
+  st <= m.stats()
+  now bt.closeCursor(c_cold)
+  now bt.closeCursor(c_hot)
+  await now bt.close()
+  (st, ok)
+
+fn runBtreeRawWalk(
+  img: Bytes
+  root_ovf: int
+  cache_pages: int in 0..1000000
+) waits -> (Stats, bool) | str:
+  opened <= openBtreeOnImage(img, 1024, cache_pages)
+  if opened is str: return opened
+  (bt0, m) = opened
+  mut bt = bt0
+  b <= now bt.beginTrans(false)
+  if b is btree.Rc:
+    await now bt.close()
+    return f'beginTrans rc ${b.code}'
+  c <= now bt.tableCursor(root_ovf, false)
+  if c is btree.Rc:
+    await now bt.close()
+    return f'ovf cursor rc ${c.code}'
+  await m.resetStats()
+  let ok = true
+  let k = 2
+  while k <= 31:
+    // Read tail of hot row 1's overflow chain (exercises Btree.raw), then
+    // read tail of cold row k's overflow chain (2 fresh overflow pages).
+    mh <= now bt.tableMoveto(c, 1)
+    ph <= now bt.payload(c, 1600, 200)
+    if not (mh is int and mh == 0 and ph is Bytes and int(ph.get(0) ?: uint8(0)) == 77):
+      now ok = false
+    mc <= now bt.tableMoveto(c, k)
+    pc <= now bt.payload(c, 1600, 200)
+    if not (mc is int and mc == 0 and pc is Bytes and int(pc.get(0) ?: uint8(0)) == k):
+      now ok = false
+    now k = k.add(1, saturate)
+  st <= m.stats()
+  now bt.closeCursor(c)
+  await now bt.close()
+  (st, ok)
+
+// 5. B-tree hit promotion via btree.openPaged: both Btree.fetch and Btree.raw
+//    must go through Pager.get (not Pager.cached) so hot pages promote to MRU.
+fn btreePromotionCases[log](start: check.Counts) waits -> check.Counts:
+  let counts = start
+
+  // 5a. Btree.fetch promotion: hot table (root + 2 leaves) probed on every step
+  //     of a 90-row (~30-page) cold table scan under cache_size = 8.
+  b1 <= openBtreeOnImage(Bytes.withCapacity(0), 1024, 256)
+  if b1 is str: return same(counts, "btree fetch: build open", b1, "ok")
+  (bt1_0, bm1) = b1
+  mut bt1 = bt1_0
+  _ <= now bt1.beginTrans(true)
+  r_hot <= now bt1.createTable(true)
+  r_cold <= now bt1.createTable(true)
+  if r_hot is btree.Rc or r_cold is btree.Rc:
+    await now bt1.close()
+    return same(counts, "btree fetch: create tables", "rc", "ok")
+  ch <= now bt1.tableCursor(r_hot, true)
+  cc <= now bt1.tableCursor(r_cold, true)
+  if ch is btree.Rc or cc is btree.Rc:
+    await now bt1.close()
+    return same(counts, "btree fetch: open write cursors", "rc", "ok")
+  ins_flags = btree.InsertFlags(append: true, save_position: false)
+  let h = 1
+  while h <= 10:
+    tag = h.add(10, saturate).max(0).min(255)
+    _ <= now bt1.tableInsert(ch, h, pageOf(200, tag), 0, ins_flags)
+    now h = h.add(1, saturate)
+  let c = 1
+  while c <= 90:
+    tag = c.max(0).min(255)
+    _ <= now bt1.tableInsert(cc, c, pageOf(300, tag), 0, ins_flags)
+    now c = c.add(1, saturate)
+  now bt1.closeCursor(cc)
+  now bt1.closeCursor(ch)
+  _ <= now bt1.commit()
+  img1 <= bm1.image()
+  await now bt1.close()
+
+  f_ref <= runBtreeFetchWalk(img1, r_hot, r_cold, 256)
+  f_small <= runBtreeFetchWalk(img1, r_hot, r_cold, 8)
+  if f_ref is str: return same(counts, "btree fetch: ref walk", f_ref, "ok")
+  if f_small is str: return same(counts, "btree fetch: small walk", f_small, "ok")
+  (f_ref_st, f_ref_ok) = f_ref
+  (f_small_st, f_small_ok) = f_small
+  f_bounded = f_small_st.reads <= f_ref_st.reads.add(2, saturate)
+  now counts = same(
+    counts
+    "btree fetch: hot root+leaves stay resident under cache_size=8"
+    f'ok=${f_ref_ok and f_small_ok} touched>25=${f_ref_st.reads > 25} bounded=${f_bounded}'
+    "ok=true touched>25=true bounded=true"
+  )
+  log(f'pager lru btree fetch: ref=${f_ref_st.reads} reads, small8=${f_small_st.reads} reads')
+
+  // 5b. Btree.raw promotion: hot row's overflow chain probed on every step
+  //     of 30 cold overflowing rows (~60 overflow pages) under cache_size = 8.
+  b2 <= openBtreeOnImage(Bytes.withCapacity(0), 1024, 256)
+  if b2 is str: return same(counts, "btree raw: build open", b2, "ok")
+  (bt2_0, bm2) = b2
+  mut bt2 = bt2_0
+  _ <= now bt2.beginTrans(true)
+  r_ovf <= now bt2.createTable(true)
+  if r_ovf is btree.Rc:
+    await now bt2.close()
+    return same(counts, "btree raw: create table", "rc", "ok")
+  co <= now bt2.tableCursor(r_ovf, true)
+  if co is btree.Rc:
+    await now bt2.close()
+    return same(counts, "btree raw: open write cursor", "rc", "ok")
+  _ <= now bt2.tableInsert(co, 1, pageOf(2500, 77), 0, ins_flags)
+  let k = 2
+  while k <= 31:
+    tag = k.max(0).min(255)
+    _ <= now bt2.tableInsert(co, k, pageOf(2500, tag), 0, ins_flags)
+    now k = k.add(1, saturate)
+  now bt2.closeCursor(co)
+  _ <= now bt2.commit()
+  img2 <= bm2.image()
+  await now bt2.close()
+
+  r_ref <= runBtreeRawWalk(img2, r_ovf, 256)
+  r_small <= runBtreeRawWalk(img2, r_ovf, 8)
+  if r_ref is str: return same(counts, "btree raw: ref walk", r_ref, "ok")
+  if r_small is str: return same(counts, "btree raw: small walk", r_small, "ok")
+  (r_ref_st, r_ref_ok) = r_ref
+  (r_small_st, r_small_ok) = r_small
+  r_bounded = r_small_st.reads <= r_ref_st.reads.add(4, saturate)
+  now counts = same(
+    counts
+    "btree raw: hot overflow pages stay resident under cache_size=8"
+    f'ok=${r_ref_ok and r_small_ok} touched>50=${r_ref_st.reads > 50} bounded=${r_bounded}'
+    "ok=true touched>50=true bounded=true"
+  )
+  log(f'pager lru btree raw: ref=${r_ref_st.reads} reads, small8=${r_small_st.reads} reads')
+
+  counts
+
+// 6. End-to-end SQL multi-table indexed join exceeding PRAGMA cache_size.
+//    Models notedb-search's docs + chunks join (trailing 2 KB blob per chunk,
+//    DB > 50x larger than cache_size = 16 pages).
+fn sqlJoinCases[log](start: check.Counts) waits -> check.Counts:
+  let counts = start
+  opened <= openOnImage(Bytes.withCapacity(0), 4096, 4096)
+  if opened is str: return same(counts, "sql join: build db", opened, "ok")
+  (db0, build_m) = opened
+  mut db = db0
+  e1 <= now db.exec(
+    "CREATE TABLE docs (id INTEGER PRIMARY KEY, source TEXT, uri TEXT, deleted_at TEXT); CREATE TABLE chunks (id INTEGER PRIMARY KEY, doc_id INTEGER, ordinal INTEGER, body TEXT, vec BLOB); CREATE INDEX idx_docs_src ON docs(source, id); CREATE INDEX idx_chunks_doc ON chunks(doc_id, ordinal);"
+  )
+  if e1 is api.SqlError:
+    await now db.close()
+    return same(counts, "sql join: schema", api.errorMessage(e1), "ok")
+  _ <= now db.exec("BEGIN;")
+  // 400 docs x 2 chunks = 800 chunks, each with a 2 KB blob -> ~600+ pages (~2.5 MB).
+  let d = 1
+  let cid = 1
+  while d <= 400:
+    src = if d % 2 == 0: "po" else: "md"
+    del = if d % 20 == 0: "'2026-12-01'" else: "NULL"
+    _ <= now db.exec(f'INSERT INTO docs VALUES (${d}, \'${src}\', \'doc://item/${d}\', ${del});')
+    let ord = 0
+    while ord < 2:
+      _ <= now db.exec(
+        f'INSERT INTO chunks VALUES (${cid}, ${d}, ${ord}, \'chunk body ${d}-${ord}\', zeroblob(2048));'
+      )
+      now cid = cid.add(1, saturate)
+      now ord = ord.add(1, saturate)
+    now d = d.add(1, saturate)
+  _ <= now db.exec("COMMIT;")
+  img <= build_m.image()
+  db_pages = img.length() / 4096
+  await now db.close()
+
+  join_sql = "SELECT count(*), sum(length(c.body)), sum(length(d.uri)) FROM docs d JOIN chunks c ON c.doc_id = d.id WHERE d.source = 'po' AND d.deleted_at IS NULL;"
+  gone_sql = "SELECT count(*), sum(length(c.body)) FROM chunks c LEFT JOIN docs d ON d.id = c.doc_id AND d.deleted_at IS NULL WHERE d.id IS NULL;"
+  // Baseline with large cache (4096 pages, whole DB fits): exact reference result & min reads.
+  ref_open <= openOnImage(img, 4096, 4096)
+  if ref_open is str: return same(counts, "sql join: ref open", ref_open, "ok")
+  (rdb0, rm) = ref_open
+  mut rdb = rdb0
+  _ <= now rdb.exec("PRAGMA cache_size = 4096;")
+  await rm.resetStats()
+  ref_res = rowsText((now rdb.query(join_sql, [])).await)
+  ref_st <= rm.stats()
+  await now rdb.close()
+
+  // Small cache (16 pages << db_pages): with LRU and B-tree hit promotion, hot
+  // roots and interior pages stay resident across the entire join.
+  small_open <= openOnImage(img, 4096, 16)
+  if small_open is str: return same(counts, "sql join: small open", small_open, "ok")
+  (sdb0, sm) = small_open
+  mut sdb = sdb0
+  _ <= now sdb.exec("PRAGMA cache_size = 16;")
+  await sm.resetStats()
+  small_res = rowsText((now sdb.query(join_sql, [])).await)
+  small_st <= sm.stats()
+  await now sdb.close()
+
+  // Fresh connections for anti-join (goneFromDbSql shape) so cold-start reads compare fairly.
+  ref_g_open <= openOnImage(img, 4096, 4096)
+  if ref_g_open is str: return same(counts, "sql anti-join: ref open", ref_g_open, "ok")
+  (rgdb0, rgm) = ref_g_open
+  mut rgdb = rgdb0
+  _ <= now rgdb.exec("PRAGMA cache_size = 4096;")
+  await rgm.resetStats()
+  ref_gone = rowsText((now rgdb.query(gone_sql, [])).await)
+  ref_gone_st <= rgm.stats()
+  await now rgdb.close()
+
+  small_g_open <= openOnImage(img, 4096, 16)
+  if small_g_open is str: return same(counts, "sql anti-join: small open", small_g_open, "ok")
+  (sgdb0, sgm) = small_g_open
+  mut sgdb = sgdb0
+  _ <= now sgdb.exec("PRAGMA cache_size = 16;")
+  await sgm.resetStats()
+  small_gone = rowsText((now sgdb.query(gone_sql, [])).await)
+  small_gone_st <= sgm.stats()
+  await now sgdb.close()
+
+  // Join touches > 200 distinct table pages (> 12x cache_size=16); reads stay
+  // within ref_st.reads + 25 (fails on whole-cache wipe and without B-tree promotion).
+  join_bounded = small_st.reads <= ref_st.reads.add(25, saturate)
+  now counts = same(
+    counts
+    "sql join: parity and bounded reads at cache_size=16"
+    f'db_pages>300=${db_pages > 300} touched>200=${ref_st.reads > 200} ref=${ref_res} small=${small_res} bounded=${join_bounded}'
+    f'db_pages>300=true touched>200=true ref=${ref_res} small=${ref_res} bounded=true'
+  )
+  log(
+    f'pager lru sql join: db_pages=${db_pages}, ref=${ref_st.reads} reads (${ref_st.bytes} B), small16=${small_st.reads} reads (${small_st.bytes} B)'
+  )
+
+  gone_bounded = small_gone_st.reads <= ref_gone_st.reads.add(25, saturate)
+  now counts = same(
+    counts
+    "sql anti-join: parity and bounded reads at cache_size=16"
+    f'ref=${ref_gone} small=${small_gone} bounded=${gone_bounded}'
+    f'ref=${ref_gone} small=${ref_gone} bounded=true'
+  )
+  log(
+    f'pager lru sql anti-join: ref=${ref_gone_st.reads} reads (${ref_gone_st.bytes} B), small16=${small_gone_st.reads} reads (${small_gone_st.bytes} B)'
+  )
+
+  // Parity across edge PRAGMA cache_size values: 0, 1, 16, 32, -1 (0 pages on 4096B).
+  for cs in [0, 1, 16, 32, -1]:
+    e_open <= openOnImage(img, 4096, 32)
+    if e_open is str:
+      now counts = same(counts, f'sql join: open cache_size=${cs}', e_open, "ok")
+      continue
+    (edb0, em) = e_open
+    mut edb = edb0
+    _ <= now edb.exec(f'PRAGMA cache_size = ${cs};')
+    got = rowsText((now edb.query(join_sql, [])).await)
+    await now edb.close()
+    now counts = same(counts, f'sql join: parity at PRAGMA cache_size=${cs}', got, ref_res)
+
+  counts

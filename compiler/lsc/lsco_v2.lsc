@@ -1,0 +1,1907 @@
+// `.lsco` v2: canonical-symbol relocatable object format for x86_64 Linux.
+//
+// Unlike `.lsco` v1 (lsco_x86_64.lsc), which uses whole-program sequential
+// global integer IDs (`0..globals-1`) and a monolithic start data block,
+// `.lsco` v2 is standalone per object:
+// - Distinct magic `"LSC2"`, u32 LE version `2`, arch `"x86_64-linux"`.
+// - Per-object canonical symbol table (zero cross-object sequential IDs):
+//   each symbol carries a canonical name (e.g. `<mod>::<sym>`,
+//   `__lsc_str_<hash>`, `__lsc_ty_<hash>`, `__lsc_spec_<hash>`, `__lsc_rt_*`),
+//   binding (`undef`, `strong`, `weak`, `comdat`, `local`), section (`none`,
+//   `text`, `rodata`, `data`, `tls`), offset, size, and 64-bit FNV-1a payload
+//   hash for fast COMDAT pre-checks (always verified by exact bytes +
+//   normalized relocations).
+// - Per-object `.text`, `.rodata`, and `.data` sections.
+// - Object-local relocations naming their source section (`text`, `rodata`,
+//   `data`), kind (`PC32` or `ABS64`), local symbol index, and addend.
+// - Pre-encoded `.eh_fde` entries tagged with `sym_idx + 1` (0 = whole object,
+//   so every wire integer stays strictly below 2^31).
+//
+// `.lsco` v1 remains completely untouched and default ON. `.lsco` v2 is wired
+// behind `LSC_OBJECT_V2=on|verify` (default `off`).
+
+import codegen
+import elf
+import x86_64
+
+const lsco_v2_magic = "LSC2"
+
+const lsco_v2_version = 2
+
+const lsco_v2_arch = "x86_64-linux"
+
+// Symbol bindings.
+fn lscoBindUndef() -> int:
+  0
+
+fn lscoBindStrong() -> int:
+  1
+
+fn lscoBindWeak() -> int:
+  2
+
+fn lscoBindComdat() -> int:
+  3
+
+fn lscoBindLocal() -> int:
+  4
+
+// Section kinds.
+fn lscoSecNone() -> int:
+  0
+
+fn lscoSecText() -> int:
+  1
+
+fn lscoSecRodata() -> int:
+  2
+
+fn lscoSecData() -> int:
+  3
+
+fn lscoSecTls() -> int:
+  4
+
+// Header flags (bitmask).
+fn lscoFlagRoot() -> int:
+  1
+
+// Explicitly marks objects emitted while whole-program immediates (marker
+// site IDs, call location constants, drop words, TLS offsets) are still
+// embedded unrelocated. Future cache loaders MUST refuse to cache objects
+// carrying this flag.
+fn lscoFlagWholeProgramImmediatesUnrelocated() -> int:
+  2
+
+// Enables the compact `local_text_offsets: List<int>` table (`u32Le` entries;
+// `0xffffffff` marks unplaced sentinel stored as `-1`). Unified reloc indices
+// are `0..syms.length()-1` followed by `syms.length()..syms.length()+locals-1`.
+fn lscoFlagCompactLocals() -> int:
+  4
+
+// Relocation kinds.
+fn lscoRelocPc32() -> int:
+  0
+
+fn lscoRelocAbs64() -> int:
+  1
+
+fn lscoRelocTpoff32() -> int:
+  2
+
+fn lscoRelocSite32() -> int:
+  3
+
+fn lscoRelocDropIndex32() -> int:
+  4
+
+fn lscoRelocWidth(kind: int) -> int:
+  if kind == lscoRelocAbs64(): 8 else: 4
+
+fn lscoBindName(binding: int) -> str:
+  if binding == lscoBindUndef():
+    "undef"
+  elif binding == lscoBindStrong():
+    "strong"
+  elif binding == lscoBindWeak():
+    "weak"
+  elif binding == lscoBindComdat():
+    "comdat"
+  elif binding == lscoBindLocal():
+    "local"
+  else:
+    f'unknown(${binding})'
+
+fn lscoSecName(sec: int) -> str:
+  if sec == lscoSecNone():
+    "none"
+  elif sec == lscoSecText():
+    "text"
+  elif sec == lscoSecRodata():
+    "rodata"
+  elif sec == lscoSecData():
+    "data"
+  elif sec == lscoSecTls():
+    "tls"
+  else:
+    f'unknown(${sec})'
+
+fn lscoRelocName(kind: int) -> str:
+  if kind == lscoRelocPc32():
+    "PC32"
+  elif kind == lscoRelocAbs64():
+    "ABS64"
+  elif kind == lscoRelocTpoff32():
+    "TPOFF32"
+  elif kind == lscoRelocSite32():
+    "SITE32"
+  elif kind == lscoRelocDropIndex32():
+    "DROP_INDEX32"
+  else:
+    f'unknown(${kind})'
+
+// A canonical symbol table entry in a `.lsco` v2 object.
+struct LscoV2Sym:
+  name: str
+  binding: int
+  section: int
+  offset: int
+  size: int
+  payload_hash: uint64
+  is_func: bool = false
+
+// A relocation targeting `sym_idx` in this object's own symbol table.
+// `src_section` is `text`, `rodata`, or `data`.
+// For `PC32`, the patched value is `S + (field - end + addend_extra) - P`.
+// For `ABS64`, the patched value is `S + addend_extra`.
+struct LscoV2Reloc:
+  src_section: int
+  field: int
+  end: int
+  kind: int
+  sym_idx: int
+  addend_extra: int
+
+// A pre-encoded FDE entry for an object's `.text`.
+// `sym_idx` is -1 for a whole-object FDE, or the owning symbol's index.
+// On wire it is encoded as `sym_idx + 1` (0 = whole-object) so every varint
+// fits strictly below 2^31.
+struct LscoV2Fde:
+  entry: int
+  sym_idx: int
+  bytes: Bytes
+
+// Root-object metadata (present only when `is_root` is true).
+struct LscoV2Root:
+  entry_sym: str
+  tls_image: Bytes | null
+  tcb_sym: str
+  spans: List<codegen.UnwindSpan>
+  no_fde_syms: List<str>
+
+// Complete decoded `.lsco` v2 object (used by encoder, inspector, and tests).
+struct LscoV2Object:
+  is_root: bool
+  whole_program_immediates_unrelocated: bool = false
+  whole_program_digest: uint64 = uint64(0)
+  whole_program_part_digests: List<uint64> = []
+  root: LscoV2Root | null
+  align: int
+  phase: int
+  text: Bytes
+  rodata: Bytes
+  data: Bytes
+  syms: List<LscoV2Sym>
+  has_compact_locals: bool = false
+  local_text_offsets: List<int> = []
+  frame_marks: List<int>
+  fdes: List<LscoV2Fde>
+  relocs: List<LscoV2Reloc>
+  raw_relocs: Bytes | null = null
+  reloc_at: int = -1
+  reloc_count: int = 0
+  sym_name_at: List<int> = []
+  sym_name_len: List<int> = []
+  sym_name_hash: List<uint64> = []
+
+// FNV-1a 64-bit offset basis `0xcbf29ce484222325` constructed from 32-bit halves
+// so integer literals stay within signed `int` range.
+fn lscoV2FnvOffset() -> uint64:
+  uint64(0xcbf29ce4).shiftLeft(32, wrap).bitOr(uint64(0x84222325))
+
+// Word-chunked 64-bit FNV-1a variant over little-endian u64 words plus tail bytes
+// (NOT byte-wise FNV-1a; used consistently inside .lsco v2 manifests and COMDAT headers).
+fn lscoV2Hash(bytes: Bytes, from: int, to: int) -> uint64:
+  let h = lscoV2FnvOffset()
+  prime = uint64(0x100000001b3)
+  let i = from
+  end = if to < bytes.length(): to else: bytes.length()
+  while i.add(8, saturate) <= end:
+    w = bytes.u64Le(i) ?: uint64(0)
+    now h = h.bitXor(w).mul(prime, wrap)
+    now i = i.add(8, saturate)
+  while i < end:
+    b = uint64(int(bytes.get(i) ?: 0))
+    now h = h.bitXor(b).mul(prime, wrap)
+    now i = i.add(1, saturate)
+  h
+
+fn lscoV2Hex64(v: uint64) -> str:
+  digits = "0123456789abcdef"
+  let out = ""
+  let shift = 60
+  while shift >= 0:
+    nib = int(v.shiftRight(shift).bitAnd(uint64(15)))
+    now out = out + (digits.slice(nib, nib.add(1, saturate)) ?: "0")
+    now shift = shift.sub(4, saturate)
+  out
+
+// Zigzag encode a signed int into a non-negative integer below 2^31.
+fn lscoV2PushSigned(mut out: Bytes, n: int) -> null | LscoError:
+  encoded = if n >= 0: n.mul(2, saturate) else: 0.sub(n, saturate).mul(2, saturate).sub(1, saturate)
+  if encoded < 0 or encoded > 2147483647:
+    return LscoError(message: f'signed addend ${n} exceeds .lsco v2 varint range')
+  lscoPush(mut out, encoded)
+  null
+
+fn lscoV2TakeSigned(mut r: LscoReader, what: str) -> int | LscoError:
+  z = lscoTake(mut r, what)!
+  if z % 2 == 0: z / 2 else: 0 - (z.add(1, saturate) / 2)
+
+fn lscoV2PushStr(mut out: Bytes, s: str):
+  lscoPushBytes(mut out, s.bytes())
+
+fn lscoV2TakeStr(mut r: LscoReader, what: str) -> str | LscoError:
+  b = lscoTakeBytes(mut r, what)!
+  text = b.text()
+  if text is not str: return lscoBad(r, f'${what} is not valid UTF-8')
+  text
+
+// Reads a length-prefixed UTF-8 string's wire coordinates `(at, len, hash)`
+// without allocating a `Bytes` slice or `str` on the common ASCII path.
+// Reuses `Bytes.text()` for full UTF-8 validation whenever any byte >= 128.
+fn lscoV2TakeNameSlice(mut r: LscoReader, what: str) -> (int, int, uint64) | LscoError:
+  len = lscoTake(mut r, what)!
+  bytes = r.bytes
+  at = r.at
+  if len < 0 or at.add(len, saturate) > bytes.length(): return lscoBad(r, f'${what} is truncated')
+  end = at.add(len, saturate)
+  let has_non_ascii = false
+  let h = lscoV2FnvOffset()
+  prime = uint64(0x100000001b3)
+  high_bits = uint64(0x7f7f7f7f7f7f7f7f).bitNot()
+  let i = at
+  while i.add(8, saturate) <= end:
+    w = bytes.u64Le(i) ?: uint64(0)
+    if w.bitAnd(high_bits) != uint64(0): now has_non_ascii = true
+    now h = h.bitXor(w).mul(prime, wrap)
+    now i = i.add(8, saturate)
+  while i < end:
+    bv = bytes.get(i) ?: uint8(0)
+    if bv >= uint8(128): now has_non_ascii = true
+    now h = h.bitXor(uint64(int(bv))).mul(prime, wrap)
+    now i = i.add(1, saturate)
+  now r.at = end
+  if has_non_ascii:
+    sub = bytes.slice(at, end) ?: return lscoBad(r, f'${what} is truncated')
+    if sub.text() is not str: return lscoBad(r, f'${what} is not valid UTF-8')
+  (at, len, lscV2Mix64(h))
+
+// Materializes symbol `si`'s name lazily from raw wire bytes when present,
+// or returns `obj.syms[si].name` on the oracle/full-decode path.
+fn lscoV2SymName(obj: LscoV2Object, si: int) -> str:
+  if raw := obj.raw_relocs:
+    if si >= 0 and si < obj.sym_name_at.length() and si < obj.sym_name_len.length():
+      at = obj.sym_name_at.get(si) ?: 0
+      ln = obj.sym_name_len.get(si) ?: 0
+      sub = raw.slice(at, at.add(ln, saturate)) ?: return ""
+      t = sub.text()
+      if t is str: return t
+      return ""
+  if sym := obj.syms.get(si): return sym.name
+  ""
+
+fn lscoV2SectionBytes(obj: LscoV2Object, sec: int) -> Bytes:
+  if sec == lscoSecText():
+    obj.text
+  elif sec == lscoSecRodata():
+    obj.rodata
+  elif sec == lscoSecData():
+    obj.data
+  else:
+    Bytes()
+
+fn lscoV2SectionLen(obj: LscoV2Object, sec: int) -> int:
+  lscoV2SectionBytes(obj, sec).length()
+
+// Validates a `.lsco` v2 object's header and root record (shared by oracle and stream paths).
+fn validateLscoV2HeaderAndRoot(obj: LscoV2Object, object_idx: int) -> null | LscoError:
+  if obj.align < 1 or obj.align > 64 or obj.align.bitAnd(obj.align.sub(1, saturate)) != 0:
+    return LscoError(
+      message: f'object ${object_idx}: align ${obj.align} is not a power of two up to 64'
+    )
+  if obj.phase < 0 or obj.phase >= obj.align or obj.phase > 63:
+    return LscoError(
+      message: f'object ${object_idx}: phase ${obj.phase} is not below align ${obj.align}'
+    )
+  if obj.is_root and obj.root == null:
+    return LscoError(message: f'object ${object_idx}: root flag set without root record')
+  if not obj.is_root and obj.root != null:
+    return LscoError(message: f'object ${object_idx}: non-root object carries a root record')
+  if root := obj.root:
+    if root.entry_sym.length() == 0:
+      return LscoError(message: f'object ${object_idx}: root.entry_sym must not be empty')
+    if root.tls_image != null and root.tcb_sym.length() == 0:
+      return LscoError(
+        message: f'object ${object_idx}: root.tcb_sym must not be empty when tls_image is present'
+      )
+    for nf in root.no_fde_syms:
+      if nf.length() == 0:
+        return LscoError(
+          message: f'object ${object_idx}: root.no_fde_syms contains an empty symbol name'
+        )
+    for span in root.spans:
+      if span.start < 0 or span.start > span.end or span.end > obj.text.length():
+        return LscoError(
+          message: f'object ${object_idx}: unwind span ${span.start}..${span.end} outside text (${obj.text.length()} bytes)'
+        )
+      for row in span.rows:
+        if row.at < span.start or row.at > span.end:
+          return LscoError(
+            message: f'object ${object_idx}: unwind row at ${row.at} outside span ${span.start}..${span.end}'
+          )
+  null
+
+// Validates a `.lsco` v2 object's locals, frame marks, and FDEs (shared by
+// oracle and stream paths).
+fn validateLscoV2Tail(obj: LscoV2Object, object_idx: int, use_stream: bool) -> int | LscoError:
+  if not obj.has_compact_locals and obj.local_text_offsets.length() > 0:
+    return LscoError(
+      message: f'object ${object_idx}: non-empty local_text_offsets requires compact locals flag'
+    )
+  total_syms = obj.syms.length().add(obj.local_text_offsets.length(), saturate)
+  if total_syms > 0x7fffffff:
+    msg = if use_stream:
+      f'object ${object_idx}: combined sym_count + local_count exceeds int32'
+    else:
+      f'object ${object_idx}: combined sym + local_text_offsets count (${total_syms}) exceeds 31-bit limit'
+    return LscoError(message: msg)
+  let li = 0
+  for off in obj.local_text_offsets:
+    if off < -1 or off > obj.text.length():
+      return LscoError(
+        message: f'object ${object_idx}: local_text_offsets[${li}] = ${off} outside -1..${obj.text.length()}'
+      )
+    now li = li.add(1, saturate)
+  for mark in obj.frame_marks:
+    if mark < 0 or mark > obj.text.length():
+      return LscoError(
+        message: f'object ${object_idx}: frame mark ${mark} outside text (${obj.text.length()} bytes)'
+      )
+  let prev_fde_entry = -1
+  for fde in obj.fdes:
+    if fde.entry < 0 or fde.entry >= obj.text.length():
+      return LscoError(
+        message: f'object ${object_idx}: FDE entry ${fde.entry} outside text (${obj.text.length()} bytes)'
+      )
+    if fde.entry <= prev_fde_entry:
+      return LscoError(
+        message: f'object ${object_idx}: FDE entries must be unique and strictly ascending (got ${fde.entry} after ${prev_fde_entry})'
+      )
+    now prev_fde_entry = fde.entry
+    if fde.sym_idx < -1 or fde.sym_idx >= obj.syms.length():
+      return LscoError(message: f'object ${object_idx}: FDE sym_idx ${fde.sym_idx} out of bounds')
+  total_syms
+
+// Shared symbol validation across oracle (`use_stream=false`) and streaming
+// (`use_stream=true`, flat `LscV2SymTable` over raw wire slices) paths.
+fn validateLscoV2Syms(
+  obj: LscoV2Object
+  object_idx: int
+  use_stream: bool
+) -> (List<(int, int, int)>, List<(int, int, int)>, List<(int, int, int)>) | LscoError:
+  mut seen_names = Map<str, int>()
+  mut seen_tbl = lscV2SymTableNew(if use_stream: obj.syms.length() else: 0)
+  mut seen_sym_idx: List<int> = []
+  if use_stream: now seen_sym_idx.reserve(obj.syms.length())
+  raw = if use_stream: (obj.raw_relocs ?: Bytes()) else: Bytes()
+  mut text_ranges: List<(int, int, int)> = []
+  mut rodata_ranges: List<(int, int, int)> = []
+  mut data_ranges: List<(int, int, int)> = []
+  let i = 0
+  while i < obj.syms.length():
+    sym = obj.syms.get(i) ?: break
+    if sym.binding < lscoBindUndef() or sym.binding > lscoBindLocal():
+      return LscoError(
+        message: f'object ${object_idx}: symbol ${i} has invalid binding ${sym.binding}'
+      )
+    if sym.section < lscoSecNone() or sym.section > lscoSecTls():
+      return LscoError(
+        message: f'object ${object_idx}: symbol ${i} has invalid section ${sym.section}'
+      )
+    if sym.offset < 0 or sym.size < 0:
+      sname = if use_stream: lscoV2SymName(obj, i) else: sym.name
+      return LscoError(
+        message: f'object ${object_idx}: symbol ${sname} has negative offset or size'
+      )
+    if sym.binding == lscoBindUndef():
+      if sym.section != lscoSecNone():
+        sname = if use_stream: lscoV2SymName(obj, i) else: sym.name
+        return LscoError(
+          message: f'object ${object_idx}: undef symbol ${sname} must have section none'
+        )
+      if sym.is_func:
+        sname = if use_stream: lscoV2SymName(obj, i) else: sym.name
+        return LscoError(
+          message: f'object ${object_idx}: undef symbol ${sname} cannot be marked is_func'
+        )
+    elif sym.is_func and sym.section != lscoSecText():
+      sname = if use_stream: lscoV2SymName(obj, i) else: sym.name
+      return LscoError(
+        message: f'object ${object_idx}: non-text symbol ${sname} cannot be marked is_func'
+      )
+    elif (
+      sym.section == lscoSecText()
+      or sym.section == lscoSecRodata()
+      or sym.section == lscoSecData()
+    ):
+      sec_len = lscoV2SectionLen(obj, sym.section)
+      sym_end = sym.offset.add(sym.size, saturate)
+      if sym.offset > sec_len or sym_end > sec_len:
+        sname = if use_stream: lscoV2SymName(obj, i) else: sym.name
+        return LscoError(
+          message: f'object ${object_idx}: symbol ${sname} (${sym.offset}..${sym_end}) exceeds ${lscoSecName(sym.section)} (${sec_len} bytes)'
+        )
+      if sym.binding != lscoBindLocal() and sym.size > 0:
+        if sym.section == lscoSecText():
+          now text_ranges.push((sym.offset, sym_end, i))
+        elif sym.section == lscoSecRodata():
+          now rodata_ranges.push((sym.offset, sym_end, i))
+        else:
+          now data_ranges.push((sym.offset, sym_end, i))
+    if sym.binding != lscoBindLocal():
+      if use_stream:
+        nat = obj.sym_name_at.get(i) ?: 0
+        nlen = obj.sym_name_len.get(i) ?: 0
+        nh = obj.sym_name_hash.get(i) ?: uint64(0)
+        if nlen == 0:
+          return LscoError(message: f'object ${object_idx}: non-local symbol ${i} has empty name')
+        prev_cnt = seen_tbl.count
+        slot_id = lscV2SymTableIntern(mut seen_tbl, raw, nat, nlen, nh)
+        if slot_id < prev_cnt:
+          prev_i = seen_sym_idx.get(slot_id) ?: 0
+          return LscoError(
+            message: f'object ${object_idx}: duplicate non-local symbol `${lscoV2SymName(obj, i)}` (indices ${prev_i} and ${i})'
+          )
+        now seen_sym_idx.push(i)
+      else:
+        if sym.name.length() == 0:
+          return LscoError(message: f'object ${object_idx}: non-local symbol ${i} has empty name')
+        if prev := seen_names.get(sym.name):
+          return LscoError(
+            message: f'object ${object_idx}: duplicate non-local symbol `${sym.name}` (indices ${prev} and ${i})'
+          )
+        now seen_names[sym.name] = i
+    now i = i.add(1, saturate)
+  sorted_text = lscoV2CheckDisjointIdx(obj, object_idx, "text", text_ranges)!
+  sorted_rodata = lscoV2CheckDisjointIdx(obj, object_idx, "rodata", rodata_ranges)!
+  sorted_data = lscoV2CheckDisjointIdx(obj, object_idx, "data", data_ranges)!
+  (sorted_text, sorted_rodata, sorted_data)
+
+// Mutable cursor state shared across relocation records. Decode and validation
+// use separate instances because each has its own section and offset history.
+struct LscoV2RelocState:
+  last_sec: int = -1
+  last_end: int = 0
+  range_idx: int = 0
+
+// Validates a `.lsco` v2 object's structural invariants before encoding or
+// after decoding.
+fn validateLscoV2(obj: LscoV2Object, object_idx: int) -> null | LscoError:
+  validateLscoV2HeaderAndRoot(obj, object_idx)!
+  (sorted_text, sorted_rodata, sorted_data) = validateLscoV2Syms(obj, object_idx, false)!
+  _ = validateLscoV2Tail(obj, object_idx, false)!
+  mut validation_state = LscoV2RelocState()
+  for rel in obj.relocs:
+    ranges = if rel.src_section == lscoSecText():
+      sorted_text
+    elif rel.src_section == lscoSecRodata():
+      sorted_rodata
+    else:
+      sorted_data
+    lscoV2ValidateReloc(
+      obj
+      object_idx
+      rel.src_section
+      rel.field
+      rel.end
+      rel.kind
+      rel.sym_idx
+      ranges
+      mut validation_state
+    )!
+  null
+
+// Streaming variant of `validateLscoV2` for header/syms/locals/fdes (relocs are
+// validated inline by `decodeLscoV2Stream`).
+fn validateLscoV2Stream(
+  obj: LscoV2Object
+  object_idx: int
+) -> (List<(int, int, int)>, List<(int, int, int)>, List<(int, int, int)>) | LscoError:
+  validateLscoV2HeaderAndRoot(obj, object_idx)!
+  (sorted_text, sorted_rodata, sorted_data) = validateLscoV2Syms(obj, object_idx, true)!
+  _ = validateLscoV2Tail(obj, object_idx, true)!
+  (sorted_text, sorted_rodata, sorted_data)
+
+fn lscoV2CheckDisjointIdx(
+  obj: LscoV2Object
+  object_idx: int
+  sec_name: str
+  ranges: List<(int, int, int)>
+) -> List<(int, int, int)> | LscoError:
+  if ranges.length() < 2: return ranges
+  let presorted_disjoint = true
+  let prev_start = -1
+  let prev_end = -1
+  for r in ranges:
+    (start, end, _) = r
+    if start < prev_start or start < prev_end:
+      now presorted_disjoint = false
+      break
+    now prev_start = start
+    now prev_end = end
+  if presorted_disjoint: return ranges
+  sorted = ranges.sortedBy(((start, _, _)) => start)
+  now prev_end = -1
+  let prev_idx = -1
+  for r in sorted:
+    (start, end, si) = r
+    if start < prev_end:
+      return LscoError(
+        message: f'object ${object_idx}: ${sec_name} symbols `${lscoV2SymName(obj, prev_idx)}` and `${lscoV2SymName(obj, si)}` overlap at ${start}'
+      )
+    now prev_end = end
+    now prev_idx = si
+  sorted
+
+// The same per-record structural and fragment-boundary validation is used by
+// both the in-memory encoder/oracle and the zero-reloc-allocation stream path.
+// Ranges are sorted and disjoint, and the cursor resets at section changes.
+fn lscoV2ValidateReloc(
+  obj: LscoV2Object
+  object_idx: int
+  src_section: int
+  field: int
+  end: int
+  kind: int
+  sym_idx: int
+  ranges: List<(int, int, int)>
+  mut state: LscoV2RelocState
+) -> null | LscoError:
+  if (
+    src_section != lscoSecText()
+    and src_section != lscoSecRodata()
+    and src_section != lscoSecData()
+  ):
+    return LscoError(
+      message: f'object ${object_idx}: reloc has invalid source section ${src_section}'
+    )
+  if kind < lscoRelocPc32() or kind > lscoRelocDropIndex32():
+    return LscoError(message: f'object ${object_idx}: reloc has invalid kind ${kind}')
+  total_syms = obj.syms.length().add(obj.local_text_offsets.length(), saturate)
+  if sym_idx < 0 or sym_idx >= total_syms:
+    return LscoError(
+      message: f'object ${object_idx}: reloc sym_idx ${sym_idx} out of bounds (${total_syms} syms)'
+    )
+  if sym_idx >= obj.syms.length():
+    local_idx = sym_idx.sub(obj.syms.length(), saturate)
+    local_off = obj.local_text_offsets.get(local_idx) ?: -1
+    if local_off < 0:
+      return LscoError(
+        message: f'object ${object_idx}: reloc at ${lscoSecName(src_section)}+${field} references unplaced local_text_offsets[${local_idx}]'
+      )
+  w = lscoRelocWidth(kind)
+  sec_len = lscoV2SectionLen(obj, src_section)
+  field_end = field.add(w, saturate)
+  if field < 0 or field_end > sec_len:
+    return LscoError(
+      message: f'object ${object_idx}: reloc field ${field}..${field_end} past ${lscoSecName(src_section)} (${sec_len} bytes)'
+    )
+  if kind == lscoRelocPc32() and end < field_end:
+    return LscoError(
+      message: f'object ${object_idx}: PC32 reloc at ${field} ends at ${end}, inside field'
+    )
+  if kind != lscoRelocPc32() and end != field_end:
+    return LscoError(
+      message: f'object ${object_idx}: non-PC32 reloc ${lscoRelocName(kind)} at ${field} must have end_delta 0 (got end ${end}, field_end ${field_end})'
+    )
+  if src_section < state.last_sec:
+    return LscoError(message: f'object ${object_idx}: relocs not sorted by source section')
+  if src_section != state.last_sec:
+    now state.last_sec = src_section
+    now state.last_end = 0
+    now state.range_idx = 0
+  if field < state.last_end:
+    return LscoError(
+      message: f'object ${object_idx}: reloc at ${field} overlaps previous ending at ${state.last_end}'
+    )
+  while state.range_idx < ranges.length():
+    (_, re, _) = ranges.get(state.range_idx) ?: break
+    if re <= field: now state.range_idx = state.range_idx.add(1, saturate) else: break
+  if state.range_idx < ranges.length():
+    (rs, re, rsi) = ranges.get(state.range_idx) ?: (0, 0, -1)
+    if field < re and field_end > rs and (field < rs or field_end > re):
+      return LscoError(
+        message: f'object ${object_idx}: reloc at ${lscoSecName(src_section)}+${field}..${field_end} crosses fragment `${lscoV2SymName(obj, rsi)}` (${rs}..${re})'
+      )
+  now state.last_end = field_end
+  null
+
+// Serializes a `.lsco` v2 object to bytes.
+fn encodeLscoV2(obj: LscoV2Object) -> Bytes | LscoError:
+  validateLscoV2(obj, 0)!
+  mut out = Bytes.withCapacity(
+    obj.text.length().add(
+      obj.rodata.length()
+      saturate
+    ).add(
+      obj.data.length()
+      saturate
+    ).add(
+      obj.syms.length().mul(24, saturate)
+      saturate
+    ).add(obj.relocs.length().mul(6, saturate), saturate).add(128, saturate)
+  )
+  now out.append(lsco_v2_magic.bytes())
+  now out.pushU32Le(uint32(lsco_v2_version))
+  lscoPushBytes(mut out, lsco_v2_arch.bytes())
+  flags = (
+    if obj.is_root: lscoFlagRoot() else: 0
+  ).bitOr(
+    if obj.whole_program_immediates_unrelocated: lscoFlagWholeProgramImmediatesUnrelocated() else: 0
+  ).bitOr(if obj.has_compact_locals: lscoFlagCompactLocals() else: 0)
+  lscoPush(mut out, flags)
+  if obj.whole_program_immediates_unrelocated:
+    now out.pushU64Le(obj.whole_program_digest)
+    if obj.is_root:
+      lscoPush(mut out, obj.whole_program_part_digests.length())
+      for pd in obj.whole_program_part_digests:
+        now out.pushU64Le(pd)
+  if root := obj.root:
+    lscoV2PushStr(mut out, root.entry_sym)
+    if tls_img := root.tls_image:
+      lscoPushFlag(mut out, true)
+      lscoPushBytes(mut out, tls_img)
+      lscoV2PushStr(mut out, root.tcb_sym)
+    else:
+      lscoPushFlag(mut out, false)
+    lscoPush(mut out, root.spans.length())
+    for span in root.spans:
+      lscoPush(mut out, span.start)
+      lscoPush(mut out, span.end)
+      lscoPushFlag(mut out, span.outermost)
+      lscoPush(mut out, span.rows.length())
+      for row in span.rows:
+        lscoPush(mut out, row.at)
+        lscoPush(mut out, row.reg)
+        lscoPush(mut out, row.off)
+        lscoPushFlag(mut out, row.rbp_saved)
+    lscoPush(mut out, root.no_fde_syms.length())
+    for sym in root.no_fde_syms:
+      lscoV2PushStr(mut out, sym)
+  lscoPush(mut out, obj.align)
+  lscoPush(mut out, obj.phase)
+  lscoPushBytes(mut out, obj.text)
+  lscoPushBytes(mut out, obj.rodata)
+  lscoPushBytes(mut out, obj.data)
+  lscoPush(mut out, obj.syms.length())
+  for sym in obj.syms:
+    lscoV2PushStr(mut out, sym.name)
+    lscoPush(mut out, sym.binding)
+    lscoPushFlag(mut out, sym.is_func)
+    lscoPush(mut out, sym.section)
+    lscoPush(mut out, sym.offset)
+    lscoPush(mut out, sym.size)
+    now out.pushU64Le(sym.payload_hash)
+  if obj.has_compact_locals:
+    lscoPush(mut out, obj.local_text_offsets.length())
+    for off in obj.local_text_offsets:
+      if off < 0:
+        now out.pushU32Le(uint32(0xffffffff))
+      elif off <= 0xfffffffe:
+        now out.pushU32Le(uint32(off))
+      else:
+        return LscoError(message: f'compact local offset ${off} exceeds u32 max before sentinel')
+  lscoPush(mut out, obj.frame_marks.length())
+  for mark in obj.frame_marks:
+    lscoPush(mut out, mark)
+  lscoPush(mut out, obj.fdes.length())
+  for fde in obj.fdes:
+    lscoPush(mut out, fde.entry)
+    // Encode -1 as 0, sym_idx k as k + 1 so wire value stays < 2^31.
+    lscoPush(mut out, fde.sym_idx.add(1, saturate))
+    lscoPushBytes(mut out, fde.bytes)
+  lscoPush(mut out, obj.relocs.length())
+  let last_sec = -1
+  let last_end = 0
+  for rel in obj.relocs:
+    if rel.src_section != last_sec:
+      now last_sec = rel.src_section
+      now last_end = 0
+    lscoPush(mut out, rel.src_section)
+    lscoPush(mut out, rel.field.sub(last_end, saturate))
+    w = lscoRelocWidth(rel.kind)
+    end_delta = if rel.kind == lscoRelocPc32():
+      rel.end.sub(rel.field, saturate).sub(w, saturate)
+    else:
+      0
+    lscoPush(mut out, end_delta)
+    lscoPush(mut out, rel.kind)
+    lscoPush(mut out, rel.sym_idx)
+    lscoV2PushSigned(mut out, rel.addend_extra)!
+    now last_end = rel.field.add(w, saturate)
+  out
+
+// Fast shortest-form 1-, 2-, or 3-byte LEB128 varint reader returning
+// `value * 8 + length`, or -1 to fall back to `lscoTake` (byte-identical errors).
+fn lscoV2VarAt(bytes: Bytes, at: int) -> int:
+  n = bytes.length()
+  if at >= n: return -1
+  b0 = int(bytes.get(at) ?: 0)
+  if b0 < 128: return b0.mul(8, saturate).add(1, saturate)
+  at1 = at.add(1, saturate)
+  if at1 >= n: return -1
+  b1 = int(bytes.get(at1) ?: 0)
+  if b1 < 128:
+    if b1 == 0: return -1
+    v = b0.bitAnd(127).bitOr(b1.shiftLeft(7, wrap))
+    return v.mul(8, saturate).add(2, saturate)
+  at2 = at.add(2, saturate)
+  if at2 >= n: return -1
+  b2 = int(bytes.get(at2) ?: 0)
+  if b2 < 128:
+    if b2 == 0: return -1
+    v = b0.bitAnd(127).bitOr(b1.bitAnd(127).shiftLeft(7, wrap)).bitOr(b2.shiftLeft(14, wrap))
+    return v.mul(8, saturate).add(3, saturate)
+  -1
+
+fn lscoV2CheckCount(r: LscoReader, what: str, count: int, min_bytes: int) -> null | LscoError:
+  rem = r.bytes.length().sub(r.at, saturate)
+  if count < 0 or min_bytes <= 0 or count > rem / min_bytes:
+    return lscoBad(r, f'${what} (${count}) exceeds remaining bytes (${rem})')
+  null
+
+// Deserializes and validates a `.lsco` v2 object from bytes (fail-closed).
+fn decodeLscoV2(bytes: Bytes, object_idx: int) -> LscoV2Object | LscoError:
+  lscoV2DecodeBody(bytes, object_idx, false)
+
+// Deserializes and validates a `.lsco` v2 object from bytes (fail-closed),
+// keeping relocations as a validated raw-byte cursor (`reloc_at >= 0`). Decode
+// and non-COMDAT Pass 1 allocate zero `LscoV2Reloc` structs.
+fn decodeLscoV2Stream(bytes: Bytes, object_idx: int) -> LscoV2Object | LscoError:
+  lscoV2DecodeBody(bytes, object_idx, true)
+
+// Decodes the 6 raw wire fields of one relocation record (fast varint path +
+// exact `lscoTake`/`lscoV2TakeSigned` fallback error messages).
+fn lscoV2NextRelocRaw(mut r: LscoReader) -> (int, int, int, int, int, int) | LscoError:
+  bytes = r.bytes
+  g_rs = lscoV2VarAt(bytes, r.at)
+  src_section = if g_rs >= 0:
+    now r.at = r.at.add(g_rs.bitAnd(7), saturate)
+    g_rs.shiftRight(3)
+  else:
+    lscoTake(mut r, "reloc.src_section")!
+  g_fd = lscoV2VarAt(bytes, r.at)
+  field_delta = if g_fd >= 0:
+    now r.at = r.at.add(g_fd.bitAnd(7), saturate)
+    g_fd.shiftRight(3)
+  else:
+    lscoTake(mut r, "reloc.field_delta")!
+  g_ed = lscoV2VarAt(bytes, r.at)
+  end_delta = if g_ed >= 0:
+    now r.at = r.at.add(g_ed.bitAnd(7), saturate)
+    g_ed.shiftRight(3)
+  else:
+    lscoTake(mut r, "reloc.end_delta")!
+  g_k = lscoV2VarAt(bytes, r.at)
+  kind = if g_k >= 0:
+    now r.at = r.at.add(g_k.bitAnd(7), saturate)
+    g_k.shiftRight(3)
+  else:
+    lscoTake(mut r, "reloc.kind")!
+  g_si = lscoV2VarAt(bytes, r.at)
+  sym_idx = if g_si >= 0:
+    now r.at = r.at.add(g_si.bitAnd(7), saturate)
+    g_si.shiftRight(3)
+  else:
+    lscoTake(mut r, "reloc.sym_idx")!
+  g_addend = lscoV2VarAt(bytes, r.at)
+  addend_extra = if g_addend >= 0:
+    now r.at = r.at.add(g_addend.bitAnd(7), saturate)
+    z = g_addend.shiftRight(3)
+    if z % 2 == 0: z / 2 else: 0 - (z.add(1, saturate) / 2)
+  else:
+    lscoV2TakeSigned(mut r, "reloc.addend_extra")!
+  (src_section, field_delta, end_delta, kind, sym_idx, addend_extra)
+
+// Decodes one relocation record and advances delta state `(last_sec, last_end)`.
+// Returns `(src_section, field, end, kind, sym_idx, addend_extra)` without
+// allocating a `LscoV2Reloc` struct.
+fn lscoV2NextReloc(
+  mut r: LscoReader
+  mut state: LscoV2RelocState
+) -> (int, int, int, int, int, int) | LscoError:
+  (src_section, field_delta, end_delta, kind, sym_idx, addend_extra) = lscoV2NextRelocRaw(mut r)!
+  if src_section != state.last_sec:
+    now state.last_sec = src_section
+    now state.last_end = 0
+  field = state.last_end.add(field_delta, saturate)
+  w = lscoRelocWidth(kind)
+  field_end = field.add(w, saturate)
+  end = field_end.add(end_delta, saturate)
+  // Saturation at int.max must not hide a malformed non-PC32 delta.
+  if kind != lscoRelocPc32() and end_delta != 0 and end == field_end:
+    return LscoError(
+      message: f'object ${r.object}: non-PC32 reloc ${lscoRelocName(kind)} at ${field} must have end_delta 0 (got end ${end}, field_end ${field_end})'
+    )
+  now state.last_end = field_end
+  (src_section, field, end, kind, sym_idx, addend_extra)
+
+// Lazy-decodes relocations from an object whose relocs are stored as a raw
+// cursor (`reloc_at >= 0`). Returns `obj.relocs` directly otherwise.
+fn lscoV2DecodeRelocsAt(obj: LscoV2Object, object_idx: int) -> List<LscoV2Reloc> | LscoError:
+  if obj.reloc_at < 0: return obj.relocs
+  bytes = obj.raw_relocs ?: return obj.relocs
+  mut r = LscoReader(bytes: bytes, at: obj.reloc_at, object: object_idx)
+  reloc_count = obj.reloc_count
+  mut relocs: List<LscoV2Reloc> = []
+  now relocs.reserve(reloc_count)
+  mut decode_state = LscoV2RelocState()
+  let i = 0
+  while i < reloc_count:
+    (src_sec, field, end, kind, sym_idx, addend_extra) = lscoV2NextReloc(mut r, mut decode_state)!
+    now relocs.push(
+      LscoV2Reloc(
+        src_section: src_sec
+        field: field
+        end: end
+        kind: kind
+        sym_idx: sym_idx
+        addend_extra: addend_extra
+      )
+    )
+    now i = i.add(1, saturate)
+  relocs
+
+struct LscoV2DecodeSplit:
+  obj: LscoV2Object
+  sym_ms: int
+  tail_ms: int
+  reloc_ms: int
+
+struct LscoV2HeaderSyms:
+  r_at: int
+  is_root: bool
+  unrelocated: bool
+  has_compact_locals: bool
+  wp_digest: uint64
+  wp_part_digests: List<uint64>
+  root: LscoV2Root | null
+  align: int
+  phase: int
+  text: Bytes
+  rodata: Bytes
+  data: Bytes
+  syms: List<LscoV2Sym>
+  sym_name_at: List<int>
+  sym_name_len: List<int>
+  sym_name_hash: List<uint64>
+
+struct LscoV2PreReloc:
+  base_obj: LscoV2Object
+  reloc_at: int
+  reloc_count: int
+  sorted_text: List<(int, int, int)>
+  sorted_rodata: List<(int, int, int)>
+  sorted_data: List<(int, int, int)>
+
+fn decodeLscoV2StreamTimed[clock](bytes: Bytes, object_idx: int) -> LscoV2DecodeSplit | LscoError:
+  t0 = clock.monoMs()
+  hs = lscoV2DecodeHeaderAndSyms(bytes, object_idx, true)!
+  t1 = clock.monoMs()
+  pre = lscoV2DecodeStreamPreReloc(bytes, object_idx, hs)!
+  t2 = clock.monoMs()
+  obj = lscoV2ValidateStreamRelocs(bytes, object_idx, pre)!
+  t3 = clock.monoMs()
+  LscoV2DecodeSplit(
+    obj: obj
+    sym_ms: t1.sub(t0, saturate)
+    tail_ms: t2.sub(t1, saturate)
+    reloc_ms: t3.sub(t2, saturate)
+  )
+
+fn lscoV2DecodeBody(bytes: Bytes, object_idx: int, stream_relocs: bool) -> LscoV2Object | LscoError:
+  hs = lscoV2DecodeHeaderAndSyms(bytes, object_idx, stream_relocs)!
+  if stream_relocs:
+    pre = lscoV2DecodeStreamPreReloc(bytes, object_idx, hs)!
+    return lscoV2ValidateStreamRelocs(bytes, object_idx, pre)
+  mut r = LscoReader(bytes: bytes, at: hs.r_at, object: object_idx)
+  (
+    local_text_offsets,
+    frame_marks,
+    fdes,
+    reloc_count,
+  ) = lscoV2DecodeLocalsMarksFdes(mut r, hs.has_compact_locals)!
+  mut relocs: List<LscoV2Reloc> = []
+  now relocs.reserve(reloc_count)
+  mut decode_state = LscoV2RelocState()
+  let i = 0
+  while i < reloc_count:
+    (src_sec, field, end, kind, sym_idx, addend_extra) = lscoV2NextReloc(mut r, mut decode_state)!
+    now relocs.push(
+      LscoV2Reloc(
+        src_section: src_sec
+        field: field
+        end: end
+        kind: kind
+        sym_idx: sym_idx
+        addend_extra: addend_extra
+      )
+    )
+    now i = i.add(1, saturate)
+  if r.at != bytes.length():
+    extra = bytes.length().sub(r.at, saturate)
+    return lscoBad(r, f'${extra} bytes past its end')
+  obj = LscoV2Object(
+    is_root: hs.is_root
+    whole_program_immediates_unrelocated: hs.unrelocated
+    whole_program_digest: hs.wp_digest
+    whole_program_part_digests: hs.wp_part_digests
+    root: hs.root
+    align: hs.align
+    phase: hs.phase
+    text: hs.text
+    rodata: hs.rodata
+    data: hs.data
+    syms: hs.syms
+    has_compact_locals: hs.has_compact_locals
+    local_text_offsets: local_text_offsets
+    frame_marks: frame_marks
+    fdes: fdes
+    relocs: relocs
+  )
+  validateLscoV2(obj, object_idx)!
+  obj
+
+fn lscoV2DecodeHeaderAndSyms(
+  bytes: Bytes
+  object_idx: int
+  stream_relocs: bool
+) -> LscoV2HeaderSyms | LscoError:
+  mut r = LscoReader(bytes: bytes, at: 0, object: object_idx)
+  magic = bytes.slice(0, 4) ?: return lscoBad(r, "the object is too short for LSC2 magic")
+  if magic != lsco_v2_magic.bytes():
+    return lscoBad(r, "the file is not a .lsco v2 object (expected LSC2 magic)")
+  version = bytes.u32Le(4) ?: return lscoBad(r, "the version is truncated")
+  if version != uint32(lsco_v2_version):
+    return lscoBad(r, f'the .lsco v2 version ${version} is not ${lsco_v2_version}')
+  now r.at = 8
+  arch = lscoTakeBytes(mut r, "the arch")!
+  if arch != lsco_v2_arch.bytes(): return lscoBad(r, f'the object is not for `${lsco_v2_arch}`')
+  flags = lscoTake(mut r, "the header flags")!
+  known_flags = lscoFlagRoot().bitOr(
+    lscoFlagWholeProgramImmediatesUnrelocated()
+  ).bitOr(lscoFlagCompactLocals())
+  if flags.bitAnd(known_flags) != flags: return lscoBad(r, f'unknown header flags ${flags}')
+  is_root = flags.bitAnd(lscoFlagRoot()) != 0
+  unrelocated = flags.bitAnd(lscoFlagWholeProgramImmediatesUnrelocated()) != 0
+  has_compact_locals = flags.bitAnd(lscoFlagCompactLocals()) != 0
+  let wp_digest = uint64(0)
+  mut wp_part_digests: List<uint64> = []
+  if unrelocated:
+    now wp_digest = bytes.u64Le(r.at) ?: return lscoBad(r, "whole_program_digest is truncated")
+    now r.at = r.at.add(8, saturate)
+    if is_root:
+      pd_count = lscoTake(mut r, "whole_program_part_digest_count")!
+      lscoV2CheckCount(r, "whole_program_part_digest_count", pd_count, 8)!
+      now wp_part_digests.reserve(pd_count)
+      let pk = 0
+      while pk < pd_count:
+        pd = bytes.u64Le(r.at) ?: return lscoBad(r, "whole_program_part_digest is truncated")
+        now r.at = r.at.add(8, saturate)
+        now wp_part_digests.push(pd)
+        now pk = pk.add(1, saturate)
+  let root: LscoV2Root | null = null
+  if is_root:
+    entry_sym = lscoV2TakeStr(mut r, "entry_sym")!
+    has_tls = lscoTakeFlag(mut r, "tls flag")!
+    let tls_image: Bytes | null = null
+    let tcb_sym = ""
+    if has_tls:
+      now tls_image = lscoTakeBytes(mut r, "tls_image")!
+      now tcb_sym = lscoV2TakeStr(mut r, "tcb_sym")!
+    span_count = lscoTake(mut r, "span_count")!
+    mut spans: List<codegen.UnwindSpan> = []
+    let s = 0
+    while s < span_count:
+      start = lscoTake(mut r, "span.start")!
+      end = lscoTake(mut r, "span.end")!
+      outermost = lscoTakeFlag(mut r, "span.outermost")!
+      row_count = lscoTake(mut r, "span.row_count")!
+      mut rows: List<codegen.UnwindRow> = []
+      let k = 0
+      while k < row_count:
+        at = lscoTake(mut r, "row.at")!
+        reg = lscoTake(mut r, "row.reg")!
+        off = lscoTake(mut r, "row.off")!
+        saved = lscoTakeFlag(mut r, "row.rbp_saved")!
+        if reg < 6 or reg > 7: return lscoBad(r, f'row.reg ${reg} is not 6 or 7')
+        if off < 8 or off > 64: return lscoBad(r, f'row.off ${off} is not 8 to 64')
+        now rows.push(codegen.UnwindRow(at: at, reg: reg, off: off, rbp_saved: saved))
+        now k = k.add(1, saturate)
+      now spans.push(codegen.UnwindSpan(start: start, end: end, rows: rows, outermost: outermost))
+      now s = s.add(1, saturate)
+    nf_count = lscoTake(mut r, "no_fde_count")!
+    mut no_fde_syms: List<str> = []
+    let f = 0
+    while f < nf_count:
+      now no_fde_syms.push(lscoV2TakeStr(mut r, "no_fde_sym")!)
+      now f = f.add(1, saturate)
+    now root = LscoV2Root(
+      entry_sym: entry_sym
+      tls_image: tls_image
+      tcb_sym: tcb_sym
+      spans: spans
+      no_fde_syms: no_fde_syms
+    )
+  align = lscoTake(mut r, "text align")!
+  phase = lscoTake(mut r, "text phase")!
+  text = lscoTakeBytes(mut r, "text")!
+  rodata = lscoTakeBytes(mut r, "rodata")!
+  data = lscoTakeBytes(mut r, "data")!
+  sym_count = lscoTake(mut r, "sym_count")!
+  lscoV2CheckCount(r, "sym_count", sym_count, 14)!
+  mut syms: List<LscoV2Sym> = []
+  mut sym_name_at: List<int> = []
+  mut sym_name_len: List<int> = []
+  mut sym_name_hash: List<uint64> = []
+  now syms.reserve(sym_count)
+  if stream_relocs:
+    now sym_name_at.reserve(sym_count)
+    now sym_name_len.reserve(sym_count)
+    now sym_name_hash.reserve(sym_count)
+  let i = 0
+  while i < sym_count:
+    name = if stream_relocs:
+      (nat, nlen, nhash) = lscoV2TakeNameSlice(mut r, "sym.name")!
+      now sym_name_at.push(nat)
+      now sym_name_len.push(nlen)
+      now sym_name_hash.push(nhash)
+      ""
+    else:
+      lscoV2TakeStr(mut r, "sym.name")!
+    g_b = lscoV2VarAt(bytes, r.at)
+    binding = if g_b >= 0:
+      now r.at = r.at.add(g_b.bitAnd(7), saturate)
+      g_b.shiftRight(3)
+    else:
+      lscoTake(mut r, "sym.binding")!
+    is_func = lscoTakeFlag(mut r, "sym.is_func")!
+    g_s = lscoV2VarAt(bytes, r.at)
+    section = if g_s >= 0:
+      now r.at = r.at.add(g_s.bitAnd(7), saturate)
+      g_s.shiftRight(3)
+    else:
+      lscoTake(mut r, "sym.section")!
+    g_o = lscoV2VarAt(bytes, r.at)
+    offset = if g_o >= 0:
+      now r.at = r.at.add(g_o.bitAnd(7), saturate)
+      g_o.shiftRight(3)
+    else:
+      lscoTake(mut r, "sym.offset")!
+    g_z = lscoV2VarAt(bytes, r.at)
+    size = if g_z >= 0:
+      now r.at = r.at.add(g_z.bitAnd(7), saturate)
+      g_z.shiftRight(3)
+    else:
+      lscoTake(mut r, "sym.size")!
+    payload_hash = bytes.u64Le(r.at) ?: return lscoBad(r, "sym.payload_hash is truncated")
+    now r.at = r.at.add(8, saturate)
+    now syms.push(
+      LscoV2Sym(
+        name: name
+        binding: binding
+        section: section
+        offset: offset
+        size: size
+        payload_hash: payload_hash
+        is_func: is_func
+      )
+    )
+    now i = i.add(1, saturate)
+  LscoV2HeaderSyms(
+    r_at: r.at
+    is_root: is_root
+    unrelocated: unrelocated
+    has_compact_locals: has_compact_locals
+    wp_digest: wp_digest
+    wp_part_digests: wp_part_digests
+    root: root
+    align: align
+    phase: phase
+    text: text
+    rodata: rodata
+    data: data
+    syms: syms
+    sym_name_at: sym_name_at
+    sym_name_len: sym_name_len
+    sym_name_hash: sym_name_hash
+  )
+
+fn lscoV2DecodeLocalsMarksFdes(
+  mut r: LscoReader
+  has_compact_locals: bool
+) -> (List<int>, List<int>, List<LscoV2Fde>, int) | LscoError:
+  bytes = r.bytes
+  mut local_text_offsets: List<int> = []
+  if has_compact_locals:
+    local_count = lscoTake(mut r, "local_count")!
+    lscoV2CheckCount(r, "local_count", local_count, 4)!
+    now local_text_offsets.reserve(local_count)
+    let i = 0
+    while i < local_count:
+      raw_off = bytes.u32Le(r.at) ?: return lscoBad(r, "local_text_offset is truncated")
+      now r.at = r.at.add(4, saturate)
+      if raw_off == uint32(0xffffffff):
+        now local_text_offsets.push(-1)
+      else:
+        now local_text_offsets.push(int(raw_off))
+      now i = i.add(1, saturate)
+  mark_count = lscoTake(mut r, "frame_mark_count")!
+  lscoV2CheckCount(r, "frame_mark_count", mark_count, 1)!
+  mut frame_marks: List<int> = []
+  now frame_marks.reserve(mark_count)
+  let i = 0
+  while i < mark_count:
+    g_m = lscoV2VarAt(bytes, r.at)
+    mk = if g_m >= 0:
+      now r.at = r.at.add(g_m.bitAnd(7), saturate)
+      g_m.shiftRight(3)
+    else:
+      lscoTake(mut r, "frame_mark")!
+    now frame_marks.push(mk)
+    now i = i.add(1, saturate)
+  fde_count = lscoTake(mut r, "fde_count")!
+  lscoV2CheckCount(r, "fde_count", fde_count, 3)!
+  mut fdes: List<LscoV2Fde> = []
+  now fdes.reserve(fde_count)
+  now i = 0
+  while i < fde_count:
+    g_e = lscoV2VarAt(bytes, r.at)
+    entry = if g_e >= 0:
+      now r.at = r.at.add(g_e.bitAnd(7), saturate)
+      g_e.shiftRight(3)
+    else:
+      lscoTake(mut r, "fde.entry")!
+    g_es = lscoV2VarAt(bytes, r.at)
+    encoded_sym = if g_es >= 0:
+      now r.at = r.at.add(g_es.bitAnd(7), saturate)
+      g_es.shiftRight(3)
+    else:
+      lscoTake(mut r, "fde.sym_idx_plus_1")!
+    fde_bytes = lscoTakeBytes(mut r, "fde.bytes")!
+    now fdes.push(LscoV2Fde(entry: entry, sym_idx: encoded_sym.sub(1, saturate), bytes: fde_bytes))
+    now i = i.add(1, saturate)
+  reloc_count = lscoTake(mut r, "reloc_count")!
+  lscoV2CheckCount(r, "reloc_count", reloc_count, 6)!
+  (local_text_offsets, frame_marks, fdes, reloc_count)
+
+fn lscoV2DecodeStreamPreReloc(
+  bytes: Bytes
+  object_idx: int
+  hs: LscoV2HeaderSyms
+) -> LscoV2PreReloc | LscoError:
+  mut r = LscoReader(bytes: bytes, at: hs.r_at, object: object_idx)
+  (
+    local_text_offsets,
+    frame_marks,
+    fdes,
+    reloc_count,
+  ) = lscoV2DecodeLocalsMarksFdes(mut r, hs.has_compact_locals)!
+  reloc_at = r.at
+  base_obj = LscoV2Object(
+    is_root: hs.is_root
+    whole_program_immediates_unrelocated: hs.unrelocated
+    whole_program_digest: hs.wp_digest
+    whole_program_part_digests: hs.wp_part_digests
+    root: hs.root
+    align: hs.align
+    phase: hs.phase
+    text: hs.text
+    rodata: hs.rodata
+    data: hs.data
+    syms: hs.syms
+    has_compact_locals: hs.has_compact_locals
+    local_text_offsets: local_text_offsets
+    frame_marks: frame_marks
+    fdes: fdes
+    relocs: []
+    raw_relocs: bytes
+    reloc_at: reloc_at
+    reloc_count: reloc_count
+    sym_name_at: hs.sym_name_at
+    sym_name_len: hs.sym_name_len
+    sym_name_hash: hs.sym_name_hash
+  )
+  (sorted_text, sorted_rodata, sorted_data) = validateLscoV2Stream(base_obj, object_idx)!
+  LscoV2PreReloc(
+    base_obj: base_obj
+    reloc_at: reloc_at
+    reloc_count: reloc_count
+    sorted_text: sorted_text
+    sorted_rodata: sorted_rodata
+    sorted_data: sorted_data
+  )
+
+fn lscoV2ValidateStreamRelocs(
+  bytes: Bytes
+  object_idx: int
+  pre: LscoV2PreReloc
+) -> LscoV2Object | LscoError:
+  base_obj = pre.base_obj
+  mut r = LscoReader(bytes: bytes, at: pre.reloc_at, object: object_idx)
+  mut decode_state = LscoV2RelocState()
+  mut validation_state = LscoV2RelocState()
+  let i = 0
+  while i < pre.reloc_count:
+    (src_section, field, end, kind, sym_idx, _) = lscoV2NextReloc(mut r, mut decode_state)!
+    ranges = if src_section == lscoSecText():
+      pre.sorted_text
+    elif src_section == lscoSecRodata():
+      pre.sorted_rodata
+    else:
+      pre.sorted_data
+    lscoV2ValidateReloc(
+      base_obj
+      object_idx
+      src_section
+      field
+      end
+      kind
+      sym_idx
+      ranges
+      mut validation_state
+    )!
+    now i = i.add(1, saturate)
+  if r.at != bytes.length():
+    extra = bytes.length().sub(r.at, saturate)
+    return lscoBad(r, f'${extra} bytes past its end')
+  base_obj
+
+// Builds canonical symbol names for a program's `codegen.X86Start` labels.
+// This mapping is used only when bridging today's `X86Start`/`X86Part` into
+// standalone `.lsco` v2 objects; the serialized `.lsco` v2 bytes contain only
+// canonical string names and object-local symbol indices.
+fn lscoV2GlobalNames(start: codegen.X86Start) -> List<str>:
+  globals = x86_64.labelCount(start.labels)
+  mut names: List<str> = []
+  now names.reserve(globals)
+  let id = 0
+  while id < globals:
+    now names.push("")
+    now id = id.add(1, saturate)
+  g = start.g
+  // Functions.
+  let fi = 0
+  while fi < g.entries.length():
+    label = g.entries.get(fi) ?: break
+    raw = g.names.get(fi) ?: ""
+    name = if raw.length() > 0: f'fn::${raw}' else: f'__lsc_fn_${fi}'
+    lid = label.id
+    if lid >= 0 and lid < names.length():
+      // Duplicate names are made unique below.
+      now names[lid] = name
+    now fi = fi.add(1, saturate)
+  // Op labels (marks).
+  let mi = 0
+  while mi < g.marks.length():
+    label = g.marks.get(mi) ?: break
+    lid = label.id
+    if lid >= 0 and lid < names.length() and (names.get(lid) ?: "") == "":
+      now names[lid] = f'__lsc_mark_${mi}'
+    now mi = mi.add(1, saturate)
+  // Data items.
+  let di = 0
+  while di < g.data.length():
+    label = g.data.get(di) ?: break
+    lid = label.id
+    if lid >= 0 and lid < names.length() and (names.get(lid) ?: "") == "":
+      now names[lid] = f'__lsc_data_${di}'
+    now di = di.add(1, saturate)
+  // String literals: content-hashed `__lsc_str_<hash>`.
+  mut data_off = Map<int, int>()
+  for label, offset in start.placements:
+    now data_off[label.id] = offset
+  let si = 0
+  while si < g.strings.length():
+    label = g.strings.get(si) ?: break
+    sz = g.sizes.get(si) ?: 0
+    off = data_off.get(label.id) ?: -1
+    h = if off >= 0 and off.add(sz, saturate) <= start.data.length():
+      lscoV2Hash(start.data, off, off.add(sz, saturate))
+    else:
+      uint64(si)
+    lid = label.id
+    if lid >= 0 and lid < names.length() and (names.get(lid) ?: "") == "":
+      now names[lid] = f'__lsc_str_${lscoV2Hex64(h)}_${si}'
+    now si = si.add(1, saturate)
+  // Runtime preamble routines.
+  lscoV2SetName(mut names, g.print_int.id, "__lsc_rt_print_int")
+  lscoV2SetName(mut names, g.print_bool.id, "__lsc_rt_print_bool")
+  lscoV2SetName(mut names, g.print_line.id, "__lsc_rt_print_line")
+  lscoV2SetName(mut names, g.write_all.id, "__lsc_rt_write_all")
+  lscoV2SetName(mut names, g.true_text.id, "__lsc_rt_true_text")
+  lscoV2SetName(mut names, g.false_text.id, "__lsc_rt_false_text")
+  if tcb := g.tcb: lscoV2SetName(mut names, tcb.id, "__lsc_rt_tcb")
+  // Disambiguate any remaining unnamed labels.
+  now id = 0
+  while id < globals:
+    if id < names.length() and (names.get(id) ?: "") == "": now names[id] = f'__lsc_g_${id}'
+    now id = id.add(1, saturate)
+  // Guarantee uniqueness across all global IDs even if two functions share raw name.
+  mut used = Map<str, int>()
+  now id = 0
+  while id < globals:
+    nm = names.get(id) ?: f'__lsc_g_${id}'
+    if prev := used.get(nm):
+      next = prev.add(1, saturate)
+      now used[nm] = next
+      if id < names.length(): now names[id] = f'${nm}#${next}'
+    else:
+      now used[nm] = 0
+    now id = id.add(1, saturate)
+  names
+
+fn lscoV2SetName(mut names: List<str>, id: int, name: str):
+  if id >= 0 and id < names.length() and (names.get(id) ?: "") == "": now names[id] = name
+
+// Computes a shared whole-program numbering/layout digest for flagged
+// (unrelocated-immediate) `.lsco` v2 objects so the linker refuses to mix
+// objects emitted under different whole-program numberings.
+fn lscoV2WholeProgramDigestWith(start: codegen.X86Start, names: List<str>) -> uint64:
+  let h = lscoV2FnvOffset()
+  prime = uint64(0x100000001b3)
+  globals = x86_64.labelCount(start.labels)
+  now h = h.bitXor(globals.to(uint64, wrap)).mul(prime, wrap)
+  now h = h.bitXor(start.g.entries.length().to(uint64, wrap)).mul(prime, wrap)
+  now h = h.bitXor(start.g.strings.length().to(uint64, wrap)).mul(prime, wrap)
+  now h = h.bitXor(start.g.data.length().to(uint64, wrap)).mul(prime, wrap)
+  for t_off in start.g.threads:
+    now h = h.bitXor(t_off.to(uint64, wrap)).mul(prime, wrap)
+  for site in start.g.sites:
+    now h = h.bitXor(site.to(uint64, wrap)).mul(prime, wrap)
+  for nm in names:
+    nb = nm.bytes()
+    now h = h.bitXor(lscoV2Hash(nb, 0, nb.length())).mul(prime, wrap)
+  now h = h.bitXor(lscoV2Hash(start.data, 0, start.data.length())).mul(prime, wrap)
+  h
+
+// Emits a standalone `.lsco` v2 root object from `codegen.X86Start`.
+fn lscoV2OfStart(
+  start: codegen.X86Start
+  no_fde: List<int>
+  part_digests: List<uint64> = []
+) -> Bytes | LscoError:
+  names = lscoV2GlobalNames(start)
+  lscoV2OfStartWith(start, no_fde, part_digests, names, lscoV2WholeProgramDigestWith(start, names))
+
+// The compiler already has these values for the shards: reuse them for root.
+fn lscoV2OfStartWith(
+  start: codegen.X86Start
+  no_fde: List<int>
+  part_digests: List<uint64>
+  names: List<str>
+  wp_digest: uint64
+) -> Bytes | LscoError:
+  labels = start.labels
+  globals = x86_64.labelCount(labels)
+  let data = start.data
+  let tcb_id = -1
+  let tcb_sym = ""
+  let tls_image: Bytes | null = null
+  if tls := start.tls:
+    pointer = (
+      start.g.tcb
+      ?: return LscoError(message: "the start has thread-local storage and no thread pointer")
+    )
+    now tcb_id = pointer.id
+    now tcb_sym = names.get(tcb_id) ?: "__lsc_rt_tcb"
+    now data = (
+      start.data.slice(0, tls.offset)
+      ?: return LscoError(message: "the thread-local image lies outside the data")
+    )
+    now tls_image = (
+      start.data.slice(tls.offset, tls.offset.add(tls.size, saturate))
+      ?: return LscoError(message: "the thread-local image lies outside the data")
+    )
+  mut syms: List<LscoV2Sym> = []
+  mut id_to_sym = Map<int, int>()
+  // Track which global IDs are function entry labels so `is_func` is set accurately.
+  mut func_ids = Map<int, bool>()
+  for label in start.g.entries:
+    now func_ids[label.id] = true
+  // Text definitions in start preamble.
+  let id = 0
+  while id < globals:
+    if at := labels.offset(x86_64.Label(id: id)):
+      nm = names.get(id) ?: f'__lsc_g_${id}'
+      now id_to_sym[id] = syms.length()
+      now syms.push(
+        LscoV2Sym(
+          name: nm
+          binding: lscoBindStrong()
+          section: lscoSecText()
+          offset: at
+          size: 0
+          payload_hash: uint64(0)
+          is_func: func_ids.has(id)
+        )
+      )
+    now id = id.add(1, saturate)
+  // Data definitions (excluding tcb, which the linker places after TLS image).
+  for label, offset in start.placements:
+    if label.id != tcb_id:
+      if not id_to_sym.has(label.id):
+        nm = names.get(label.id) ?: f'__lsc_g_${label.id}'
+        now id_to_sym[label.id] = syms.length()
+        now syms.push(
+          LscoV2Sym(
+            name: nm
+            binding: lscoBindStrong()
+            section: lscoSecData()
+            offset: offset
+            size: 0
+            payload_hash: uint64(0)
+          )
+        )
+  // Relocations in preamble text; add undef imports as needed.
+  mut relocs: List<LscoV2Reloc> = []
+  for fixup in labels.fixups:
+    fid = fixup.label.id
+    sym_idx = if existing := id_to_sym.get(fid):
+      existing
+    else:
+      nm = names.get(fid) ?: f'__lsc_g_${fid}'
+      idx = syms.length()
+      now id_to_sym[fid] = idx
+      now syms.push(
+        LscoV2Sym(
+          name: nm
+          binding: lscoBindUndef()
+          section: lscoSecNone()
+          offset: 0
+          size: 0
+          payload_hash: uint64(0)
+        )
+      )
+      idx
+    now relocs.push(
+      LscoV2Reloc(
+        src_section: lscoSecText()
+        field: fixup.field
+        end: fixup.end
+        kind: lscoRelocPc32()
+        sym_idx: sym_idx
+        addend_extra: 0
+      )
+    )
+  mut no_fde_syms: List<str> = []
+  for fi in no_fde:
+    if label := start.g.entries.get(fi):
+      now no_fde_syms.push(names.get(label.id) ?: f'__lsc_fn_${fi}')
+  entry_sym = if first := start.g.entries.get(0): names.get(first.id) ?: "__lsc_fn_0" else: "_start"
+  line = 64
+  obj = LscoV2Object(
+    is_root: true
+    whole_program_immediates_unrelocated: true
+    whole_program_digest: wp_digest
+    whole_program_part_digests: part_digests
+    root: LscoV2Root(
+      entry_sym: entry_sym
+      tls_image: tls_image
+      tcb_sym: tcb_sym
+      spans: start.spans
+      no_fde_syms: no_fde_syms
+    )
+    align: line
+    phase: elf.textOffset(start.tls) % line
+    text: start.code
+    rodata: Bytes()
+    data: data
+    syms: syms
+    frame_marks: []
+    fdes: []
+    relocs: relocs
+  )
+  encodeLscoV2(obj)
+
+// Emits a standalone `.lsco` v2 part object from `codegen.X86Part`.
+// When `exported` has length `globals`, any `below` label with `exported[id] == 0`
+// (proven shard-private by `lscoV2ExportedFlags`) is emitted as `lscoBindLocal()`
+// with empty name so it never enters the global symbol table or string allocator.
+fn lscoV2OfPart(
+  part: codegen.X86Part
+  names: List<str>
+  globals: int
+  wp_digest: uint64
+  func_ids: Set<int>
+  exported: List<int> = []
+) -> Bytes | LscoError:
+  labels = part.labels
+  if labels.from != globals:
+    return LscoError(
+      message: f'the part\'s own labels start at ${labels.from}, not after the ${globals} it shares'
+    )
+  use_exported = exported.length() == globals
+  locals = x86_64.labelCount(labels).sub(globals, saturate)
+  mut syms: List<LscoV2Sym> = []
+  mut local_text_offsets: List<int> = []
+  mut id_to_sym = Map<int, int>()
+  mut id_to_local = Map<int, int>()
+  // Defined symbols in this part's text (`below` labels < globals).
+  // Proven shard-private text labels go straight into compact `local_text_offsets`.
+  if below := labels.below:
+    for id, offset in below:
+      is_private = use_exported and id >= 0 and id < globals and (exported.get(id) ?: 1) == 0
+      if is_private:
+        now id_to_local[id] = local_text_offsets.length()
+        now local_text_offsets.push(offset)
+      else:
+        now id_to_sym[id] = syms.length()
+        nm = names.get(id) ?: f'__lsc_g_${id}'
+        now syms.push(
+          LscoV2Sym(
+            name: nm
+            binding: lscoBindStrong()
+            is_func: func_ids.has(id)
+            section: lscoSecText()
+            offset: offset
+            size: 0
+            payload_hash: uint64(0)
+          )
+        )
+  // Object-private local symbols (never enter the global linker table).
+  local_base = local_text_offsets.length()
+  let n = 0
+  while n < locals:
+    at = labels.offset(x86_64.Label(id: globals.add(n, saturate))) ?: -1
+    now local_text_offsets.push(if at >= 0: at else: -1)
+    now n = n.add(1, saturate)
+  // Pass 1 over fixups: intern ALL missing `undef` imports BEFORE freezing
+  // `final_syms_len = syms.length()`, so compact-local reloc indices stay valid
+  // even when a compact-local reloc precedes a later new `undef` import.
+  for fixup in labels.fixups:
+    fid = fixup.label.id
+    if fid >= globals: continue
+    if id_to_local.has(fid): continue
+    if id_to_sym.has(fid): continue
+    nm = names.get(fid) ?: f'__lsc_g_${fid}'
+    idx = syms.length()
+    now id_to_sym[fid] = idx
+    now syms.push(
+      LscoV2Sym(
+        name: nm
+        binding: lscoBindUndef()
+        section: lscoSecNone()
+        offset: 0
+        size: 0
+        payload_hash: uint64(0)
+      )
+    )
+  final_syms_len = syms.length()
+  // Pass 2 over fixups: emit relocations using frozen `final_syms_len`.
+  mut relocs: List<LscoV2Reloc> = []
+  for fixup in labels.fixups:
+    fid = fixup.label.id
+    sym_idx = if fid >= globals:
+      final_syms_len.add(local_base, saturate).add(fid.sub(globals, saturate), saturate)
+    elif lidx := id_to_local.get(fid):
+      final_syms_len.add(lidx, saturate)
+    elif existing := id_to_sym.get(fid):
+      existing
+    else:
+      return LscoError(message: f'internal error: fixup label ${fid} was not indexed')
+    now relocs.push(
+      LscoV2Reloc(
+        src_section: lscoSecText()
+        field: fixup.field
+        end: fixup.end
+        kind: lscoRelocPc32()
+        sym_idx: sym_idx
+        addend_extra: 0
+      )
+    )
+  // Pre-encoded FDEs (whole-object for now: sym_idx = -1).
+  pre = part.pre_fdes
+  mut fdes: List<LscoV2Fde> = []
+  let from = 0
+  let i = 0
+  while i < pre.entries.length():
+    entry = pre.entries.get(i) ?: 0
+    end = pre.ends.get(i) ?: from
+    fde_bytes = (
+      pre.data.slice(from, end)
+      ?: return LscoError(
+        message: f'FDE ${i} slice ${from}..${end} exceeds pre_fdes data (${pre.data.length()} bytes)'
+      )
+    )
+    now fdes.push(LscoV2Fde(entry: entry, sym_idx: -1, bytes: fde_bytes))
+    now from = end
+    now i = i.add(1, saturate)
+  obj = LscoV2Object(
+    is_root: false
+    whole_program_immediates_unrelocated: true
+    whole_program_digest: wp_digest
+    root: null
+    align: part.align
+    phase: part.phase
+    text: part.code
+    rodata: Bytes()
+    data: Bytes()
+    syms: syms
+    has_compact_locals: true
+    local_text_offsets: local_text_offsets
+    frame_marks: part.frame_marks
+    fdes: fdes
+    relocs: relocs
+  )
+  encodeLscoV2(obj)
+
+fn lscoV2Unplaced() -> int:
+  x86_64.unplaced()
+
+fn lscoV2MarkExport(mut flags: List<int>, id: int):
+  if id >= 0 and id < flags.length(): now flags[id] = 1
+
+fn lscoV2ExportedFlagsCore(
+  globals: int
+  root_exports: List<int>
+  root_fixup_ids: List<int>
+  shards: List<codegen.X86Part>
+) -> List<int>:
+  mut flags: List<int> = []
+  mut def_shard: List<int> = []
+  now flags.reserve(globals)
+  now def_shard.reserve(globals)
+  let id = 0
+  while id < globals:
+    now flags.push(0)
+    now def_shard.push(-1)
+    now id = id.add(1, saturate)
+  // 1. Record unique defining shard for each `below` label; duplicate defs stay global.
+  let si = 0
+  while si < shards.length():
+    sh = shards.get(si) ?: break
+    if sb := sh.labels.below:
+      for lid, _ in sb:
+        if lid >= 0 and lid < globals:
+          prev = def_shard.get(lid) ?: -1
+          if prev == -1:
+            (if lid < def_shard.length(): now def_shard[lid] = si)
+          else:
+            if lid < def_shard.length(): now def_shard[lid] = -2
+            if lid < flags.length(): now flags[lid] = 1
+    now si = si.add(1, saturate)
+  // 2. Conservatively mark all root/start/entry/runtime/data/TLS/placement consumers global.
+  for eid in root_exports:
+    lscoV2MarkExport(mut flags, eid)
+  for fid in root_fixup_ids:
+    lscoV2MarkExport(mut flags, fid)
+  // 3. Any fixup referencing a label not uniquely defined in the SAME shard stays global.
+  now si = 0
+  while si < shards.length():
+    sh = shards.get(si) ?: break
+    for fx in sh.labels.fixups:
+      fid = fx.label.id
+      if fid >= 0 and fid < flags.length():
+        if (def_shard.get(fid) ?: -1) != si: now flags[fid] = 1
+    now si = si.add(1, saturate)
+  flags
+
+// Computes a dense `0/1` export flag list over `0..globals-1`.
+// A `below` label may be emitted as shard-private `lscoBindLocal()` ONLY when
+// `flags[id] == 0` — i.e., it is defined in exactly one shard and is NOT
+// referenced by:
+//   - any other shard's fixups
+//   - root (`start.labels.fixups` or root-defined `start.labels.offset`)
+//   - `start.g.entries` (entry_sym, no_fde_syms, unwind table)
+//   - `start.placements`, `start.g.tcb`, or runtime preamble helpers
+//   - `start.g.strings` or `start.g.data`
+// Anything uncertain stays `1` (global `lscoBindStrong()`).
+fn lscoV2ExportedFlags(
+  start: codegen.X86Start
+  shards: List<codegen.X86Part>
+  globals: int
+) -> List<int>:
+  mut root_exports: List<int> = []
+  g = start.g
+  for label in g.entries:
+    now root_exports.push(label.id)
+  for label in g.strings:
+    now root_exports.push(label.id)
+  for label in g.data:
+    now root_exports.push(label.id)
+  for label, _ in start.placements:
+    now root_exports.push(label.id)
+  if tcb := g.tcb: now root_exports.push(tcb.id)
+  now root_exports.push(g.print_int.id)
+  now root_exports.push(g.print_bool.id)
+  now root_exports.push(g.print_line.id)
+  now root_exports.push(g.write_all.id)
+  now root_exports.push(g.true_text.id)
+  now root_exports.push(g.false_text.id)
+  let id = 0
+  while id < globals:
+    if start.labels.offset(x86_64.Label(id: id)) is int: now root_exports.push(id)
+    now id = id.add(1, saturate)
+  mut root_fixup_ids: List<int> = []
+  for fx in start.labels.fixups:
+    now root_fixup_ids.push(fx.label.id)
+  lscoV2ExportedFlagsCore(globals, root_exports, root_fixup_ids, shards)
+
+// Default caps for byte-preserving `.lsco` v2 shard grouping:
+// 23,890 application parts -> ~187 shards; 5,159 selfhost parts -> ~41 shards.
+fn lscoV2ShardMaxParts() -> int:
+  128
+
+fn lscoV2ShardMaxBytes() -> int:
+  262144
+
+// Validates that `align` is a power of 2 in `1..64` and `phase` is in `0..align-1`.
+// Kept unrefined so tests can directly assert rejection of `128`, `0`, non-pow2, and bad phase.
+fn lscoV2ValidatePartAlignPhase(align: int, phase: int) -> null | LscoError:
+  if align < 1 or align > 64: return LscoError(message: f'part align ${align} out of range 1..64')
+  if align.bitAnd(align.sub(1, saturate)) != 0:
+    return LscoError(message: f'part align ${align} is not a power of 2')
+  if phase < 0 or phase >= align:
+    return LscoError(message: f'part phase ${phase} out of range 0..${align.sub(1, saturate)}')
+  null
+
+// Groups contiguous non-root `X86Part`s into byte-preserving shard `X86Part`s.
+// Exact-v1-layout proof (`lsc_link_v2.lsc` placement):
+//   Start shard `S` at `P_0` with `S.align = P_0.align`, `S.phase = P_0.phase`, `cur_off = 0`.
+//   Append `P_j` only while `P_j.align <= S.align` (so `P_j.align | S.align`, since both are
+//   powers of 2) and within `(max_parts, max_bytes)`.
+//   Because `text_vaddr_off + t_base_S ≡ S.phase (mod S.align)` and `P_j.align | S.align`,
+//   `codegen.alignPad(S.phase + cur_off, P_j.align, P_j.phase)` equals v1's exact inter-part pad.
+//   Emits `x86_64.nops(pad)` (zero trailing pad) and closes `S` on upward `align` steps.
+fn lscoV2ShardParts(
+  parts: List<codegen.X86Part>
+  globals: int
+  max_parts: int
+  max_bytes: int
+) -> List<codegen.X86Part> | LscoError:
+  if max_parts < 1: return LscoError(message: f'shard max_parts ${max_parts} must be >= 1')
+  if max_bytes < 0: return LscoError(message: f'shard max_bytes ${max_bytes} must be >= 0')
+  mut out: List<codegen.X86Part> = []
+  let i = 0
+  let n = parts.length()
+  while i < n:
+    first = parts.get(i) ?: break
+    lscoV2ValidatePartAlignPhase(first.align, first.phase)!
+    if first.labels.from != globals:
+      return LscoError(
+        message: f'part ${i}: labels start at ${first.labels.from}, expected ${globals}'
+      )
+    s_align = first.align
+    s_phase = first.phase
+    let end = i.add(1, saturate)
+    let est_bytes = first.code.length()
+    while end < n and end.sub(i, saturate) < max_parts:
+      nxt = parts.get(end) ?: break
+      lscoV2ValidatePartAlignPhase(nxt.align, nxt.phase)!
+      if nxt.labels.from != globals:
+        return LscoError(
+          message: f'part ${end}: labels start at ${nxt.labels.from}, expected ${globals}'
+        )
+      if nxt.align > s_align: break
+      pad = codegen.alignPad(s_phase.add(est_bytes, saturate), nxt.align, nxt.phase)
+      next_bytes = est_bytes.add(pad, saturate).add(nxt.code.length(), saturate)
+      if max_bytes > 0 and next_bytes > max_bytes: break
+      now est_bytes = next_bytes
+      now end = end.add(1, saturate)
+    if end == i.add(1, saturate):
+      now out.push(first)
+      now i = end
+      continue
+    // Merge parts[i..end) into one shard with exact NOP padding and disjoint local IDs.
+    mut code = Bytes.withCapacity(est_bytes)
+    mut placed: List<int> = []
+    mut below = Map<int, int>()
+    mut fixups: List<x86_64.Fixup> = []
+    mut frame_marks: List<int> = []
+    mut fde_entries: List<int> = []
+    mut fde_ends: List<int> = []
+    let mut fde_data = Bytes()
+    let total_fde_bytes = 0
+    let k = i
+    while k < end:
+      pk = parts.get(k) ?: break
+      now total_fde_bytes = total_fde_bytes.add(pk.pre_fdes.data.length(), saturate)
+      now k = k.add(1, saturate)
+    if total_fde_bytes > 0: now fde_data = Bytes.withCapacity(total_fde_bytes)
+    let local_count = 0
+    now k = i
+    while k < end:
+      pk = parts.get(k) ?: break
+      pad = if k == i:
+        0
+      else:
+        codegen.alignPad(s_phase.add(code.length(), saturate), pk.align, pk.phase)
+      if pad > 0: x86_64.nops(mut code, pad)
+      part_base = code.length()
+      now code.append(pk.code)
+      // Shift `labels.below` VALUES by `part_base` (never shift ID keys).
+      if pb := pk.labels.below:
+        for id, off in pb:
+          if below.has(id):
+            return LscoError(message: f'duplicate global label ${id} inside shard at part ${k}')
+          now below[id] = off.add(part_base, saturate)
+      // Remap part-local labels (`id >= globals`) to disjoint shard local range.
+      local_base = local_count
+      pk_locals = x86_64.labelCount(pk.labels).sub(globals, saturate)
+      let li = 0
+      while li < pk_locals:
+        raw_off = pk.labels.placed.get(li)
+        if off := pk.labels.offset(x86_64.Label(id: globals.add(li, saturate))):
+          now placed.push(off.add(part_base, saturate))
+        elif raw := raw_off:
+          now placed.push(raw)
+        else:
+          now placed.push(lscoV2Unplaced())
+        now li = li.add(1, saturate)
+      now local_count = local_count.add(pk_locals, saturate)
+      // Shift fixup offsets by `part_base`; remap only local label IDs (`>= globals`).
+      for fx in pk.labels.fixups:
+        old_id = fx.label.id
+        new_id = if old_id >= globals:
+          globals.add(local_base, saturate).add(old_id.sub(globals, saturate), saturate)
+        else:
+          old_id
+        now fixups.push(
+          x86_64.Fixup(
+            field: fx.field.add(part_base, saturate)
+            end: fx.end.add(part_base, saturate)
+            label: x86_64.Label(id: new_id)
+          )
+        )
+      // Shift frame_marks by `part_base`.
+      for mk in pk.frame_marks:
+        now frame_marks.push(mk.add(part_base, saturate))
+      // Shift pre_fdes.entries by `part_base`; shift pre_fdes.ends by prior FDE buffer length.
+      fde_base = fde_data.length()
+      now fde_data.append(pk.pre_fdes.data)
+      for fe in pk.pre_fdes.entries:
+        now fde_entries.push(fe.add(part_base, saturate))
+      for fd_end in pk.pre_fdes.ends:
+        now fde_ends.push(fd_end.add(fde_base, saturate))
+      now k = k.add(1, saturate)
+    shard_labels = x86_64.Labels(
+      count: globals.add(local_count, saturate)
+      from: globals
+      placed: placed
+      below: if below.length() > 0: below else: null
+      fixups: fixups
+    )
+    now out.push(
+      codegen.X86Part(
+        code: code
+        labels: shard_labels
+        align: s_align
+        phase: s_phase
+        frame_marks: frame_marks
+        pre_fdes: codegen.X86PreFdes(entries: fde_entries, ends: fde_ends, data: fde_data)
+      )
+    )
+    now i = end
+  out

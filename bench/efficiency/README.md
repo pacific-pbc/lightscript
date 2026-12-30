@@ -178,8 +178,8 @@ So, for such a change:
    odd multiple of 32 bytes. A win that is gone, or reversed, at the
    second layout is alignment, not the change.
 3. Measure it on a large real program too, such as the compiler building
-   one of these programs, not only on the small programs here. jsonbench
-   in particular is layout-sensitive.
+   one of these programs, not only on the small programs here. jsonbench,
+   which is not one of them, is especially layout-sensitive.
 
 `--recheck on`'s placement pads (above) shift the code after a program's
 main file; they do not change function alignment, so they do not replace
@@ -231,7 +231,7 @@ item 2. The harness does not yet run both layouts by itself.
 | `borrow_chosen.lsc` | structural `==` on operands a flag chooses each pass, `x = if flip: a else: b`, 10,000,000 times each, on a `Name`, a `Units` and a `Name \| Units` union; each row prints its own ms. It guards `x` borrowing the chosen parameter (`lower_moves.lsc`, `borrowedArms`), where it copied the arm and counted each buffer it held; not in compare's set (no ports) |
 | `list_pass.lsc` | 1,000,000 calls that pass a 1,000-item list; about 200 s on the node target, which copies the list at each call |
 | `small_eq_paths.lsc` | 2,000,000 structural `==` per row on `List<int>` paths of length 1 to 8, and on a small struct; each row prints its own ms, on native and on node (`lsc build --target node --main`) |
-| `str_eq_same.lsc` | 20,000,000 String `==` per row on 64-byte texts: `same` (one String against itself), `equal` (the same bytes in two buffers), `differ_end`, `differ_first` and `lengths`; each row prints its own ms; the measure for any change to String `==` (a same-data shortcut was dropped on Nov 26 for `differ_first` 1.149); not in compare's set (no ports) |
+| `str_eq_same.lsc` | 20,000,000 String `==` per row on 64-byte texts: `same` (one String against itself), `equal` (the same bytes in two buffers), `differ_end`, `differ_first` and `lengths`; each row prints its own ms; the measure for any change to String `==` (a same-data shortcut was dropped on Nov 26: in its runs on a bench host, `differ_first` rose to 1.149 of base); not in compare's set (no ports) |
 | `read_split.lsc` | `fs.readTextStrict` of jsonbench's 10 MiB input and `split("\n")` of it, 5 times; each row prints its median ms (the compare harness passes the input) |
 | `read_files.lsc` | 1,000 files of about 1 KB in a temporary folder: `fs.list` and `fs.readTextStrict` of each, 20 times a round; prints the median ms of 5 rounds (the Rust port reads them with `read_dir` and `read_to_string`) |
 | `trim_lines.lsc` | 850,000 generated source-like lines (30 MB, about 10% starting with `import `, ASCII and non-ASCII White_Space at the ends, non-space non-ASCII in the middle), split on `"\n"`, each trimmed and tested with `startsWith("import ")`, 5 times; `split_ms`, `trim_ms` and `total_ms` are the medians, and the time to generate the text is in the wall time only. It guards `trim` reading only the ends of a line: on Nov 13 a `trim` that looked up every code point made that program's `testrunner.affected` 16 times slower. Rust's `str::trim` and Go's `strings.TrimSpace` strip the same set, Unicode White_Space, and every port prints the same `trimmed_bytes` |

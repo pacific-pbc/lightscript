@@ -7,9 +7,13 @@
 //! as a plain call of the function. Each program runs natively and on node, and
 //! the two print the same; each error is the same on both.
 
+#[path = "support/ci.rs"]
+mod ci;
+
+use ci::node_available;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::time::Duration;
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 #[path = "support/fix_edit_heads.rs"]
 mod fix_edit_heads;
@@ -19,14 +23,6 @@ use fix_edit_heads::edit_heads;
 mod lsc_test_compiler;
 
 mod cpu_limit;
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 fn workspace(name: &str, files: &[(&str, &str)]) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("builtin_names").join(name);
@@ -45,6 +41,26 @@ fn lsc(dir: &Path, args: &[&str]) -> Output {
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Fails a timed `lsc check` that read under a tenth of its wall time as
+/// CPU time. Started as `lsc` without `LSC_TEST_COMPILER`, lsc runs `check`
+/// in a child and returns once the child writes its status, without reaping
+/// it, so `wait4` can miss the child's CPU (compiler/lsc/front.lsc,
+/// `childWaitOn`). The callers set `LSC_CHILD_WAIT=on`; this fails the test
+/// where the check's work still ran somewhere uncounted, rather than
+/// letting it pass with nothing measured.
+fn assert_cpu_counted(name: &str, label: &str, cpu: Duration, wall: Duration) {
+    // Only where lsc wraps the command: with `LSC_TEST_COMPILER` set it runs in
+    // the process itself, and a loaded host can read low CPU for real work.
+    if std::env::var_os("LSC_TEST_COMPILER").is_some_and(|named| !named.is_empty()) {
+        return;
+    }
+    assert!(
+        cpu >= wall / 10,
+        "{name} {label}: read {cpu:?} of CPU time for a check that took {wall:?} by the clock: the \
+         check's work ran somewhere this test does not count (lsc's child, with LSC_CHILD_WAIT ignored?)"
+    );
 }
 
 /// What `lsc fix` or `lsc migrate` printed on standard error, less its
@@ -1334,10 +1350,13 @@ fn a_nest_of_closures_beside_a_function_of_their_name_checks_in_time() {
         let with_dir = workspace(&format!("{name}-with"), &[("main.lsc", &format!("{function}\n{main}"))]);
         let check = |dir: &Path, label: &str| {
             let mut command = Command::new(lsc_test_compiler::path());
-            command.current_dir(dir).args(["check", "--dev", "main.lsc"]);
+            command.current_dir(dir).args(["check", "--dev", "main.lsc"]).env("LSC_CHILD_WAIT", "on");
+            let started = Instant::now();
             let (output, took) = cpu_limit::run_timed(&mut command, Duration::from_secs(60))
                 .unwrap_or_else(|e| panic!("{name} {label}: {e}"));
+            let wall = started.elapsed();
             assert!(output.status.success(), "{name} {label}:\n{}", text(&output.stderr));
+            assert_cpu_counted(name, label, took, wall);
             took
         };
         let mut rounds = vec![];
@@ -1412,10 +1431,13 @@ fn a_nest_beside_the_programs_function_checks_in_linear_time() {
             (0..3)
                 .map(|_| {
                     let mut command = Command::new(lsc_test_compiler::path());
-                    command.current_dir(&dir).args(["check", "main.lsc"]);
+                    command.current_dir(&dir).args(["check", "main.lsc"]).env("LSC_CHILD_WAIT", "on");
+                    let started = Instant::now();
                     let (output, took) = cpu_limit::run_timed(&mut command, Duration::from_secs(120))
                         .unwrap_or_else(|e| panic!("{name} {label}: {e}"));
+                    let wall = started.elapsed();
                     assert!(output.status.success(), "{name} {label}:\n{}", text(&output.stderr));
+                    assert_cpu_counted(name, label, took, wall);
                     took
                 })
                 .min()

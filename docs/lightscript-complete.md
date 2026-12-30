@@ -376,6 +376,7 @@ fn main():
     print(f'${c} ${c.isLetter()} ${c.isAsciiDigit()}')
   t = "héllo😀"
   print(f'${t.length()} ${t.charCount()} ${t.utf16Count()} ${t.takeChars(2)} ${t.sliceChars(1, 3)} ${t.lastChar() ?: ""} ${t.takeBytes(2)}')
+  print(f'${t.byteAt(2) ?: 0} ${t.charAt(5) ?: ""}')
   print("=".repeat(5))
   print(char'A'.codePointText())
   print(int.parse("-42"))
@@ -403,6 +404,7 @@ v
 98 true false
 49 false true
 10 6 7 hé él 😀 h
+169 😀
 =====
 A
 -42
@@ -411,13 +413,13 @@ two
   lines
 ```
 
-1. The type is `str`; write `str`. `length()`, `indexOf`, `slice` count UTF-8 bytes; `slice` gives `null` inside a character. `indexOf(t, from: n)` and `split(sep, limit: n)` need their labels, and `from:` takes no negative literal.
-2. A `str` cannot be indexed or looped: use `slice`, `chars()`, `codePoints()` (`List<uint32>`) or `bytes()`. `"a" + 1` is an error: `"a" + 1.text()`. `<` and `==` compare strings.
-3. Test and search: `contains`, `startsWith`, `endsWith`, `indexOf`, `lastIndexOf`. Cut: `slice(a, b)`, `slice(a)`, `split(sep)`, `lines()` (no `\r`), `fields()` (on white space), `chars()`, `graphemes()`, `cut(sep)`, `stripPrefix(p)`, `stripSuffix(p)`.
-4. Also: `trim()`, `trimStart()`, `trimEnd()`, `lower()`, `upper()`, `replace(a, b)`, `repeat(n)`, `bytes()`, `charCount()`, `utf16Count()`, `takeChars(n)`, `sliceChars(from, to)`, `takeBytes(n)` (never cuts a character), `lastChar()`, `s.to(str in 1..64)` (by length, `| null`).
-5. `x.text()` converts a number or bool. `float64.fromText(s)` and `T.parse(s)` give `T | ParseError`.
-6. A multi-line string drops its common indentation and its first and last line breaks.
-7. Quotes: `"..."` is plain (no interpolation, `"${x}"` is an error); `f'...${x}...'` interpolates; a plain `'...'` is an error; `char'x'` is a code point.
+1. `str` offsets (`length`, `indexOf`, `slice`) count UTF-8 bytes; `slice` gives `null` inside a character. `indexOf(t, from: n)` and `split(sep, limit: n)` need labels; `from:` is nonnegative.
+2. No `s[i]`: `byteAt(i)` gives a UTF-8 byte (`uint8 | null`); `charAt(i)` gives a code point (`str | null`). Negative or past-end `i` gives `null`. Loop over `chars()`, `codePoints()` (`List<uint32>`) or `bytes()`.
+3. Search: `contains`, `startsWith`, `endsWith`, `indexOf`, `lastIndexOf`. Cut: `slice(a, b)`, `slice(a)`, `split(sep)`, `lines()` (no `\r`), `fields()` (white space), `chars()`, `graphemes()`, `cut(sep)`, `stripPrefix(p)`, `stripSuffix(p)`.
+4. Also: `trim()`, `trimStart()`, `trimEnd()`, `lower()`, `upper()`, `replace(a, b)`, `repeat(n)`, `charCount()`, `utf16Count()`, `takeChars(n)`, `sliceChars(from, to)`, `takeBytes(n)` (no split character), `takeUtf16(n)` (at most `n` UTF-16 units, no split pair), `lastChar()`, `s.to(str in 1..64)` (by length, `| null`).
+5. `x.text()` converts a number or bool. `float64.fromText(s)` and `T.parse(s)` give `T | ParseError`. `"a" + 1` needs `"a" + 1.text()`; `<` and `==` compare strings.
+6. Multi-line strings drop common indentation and first/last line breaks.
+7. Quotes: `"..."` is plain (no interpolation); `f'...${x}...'` interpolates; plain `'...'` is an error; `char'x'` is a code point.
 
 ```lsc-error
 // error: `{x}` in an f-string prints the braces
@@ -527,10 +529,10 @@ fn main():
 [1, 3, 8, 9]
 ```
 
-1. `xs.get(i)` is `T | null`, no proof needed. `xs[i]` is `T` and needs the checker to prove `0 <= i < xs.length()`, as does `now xs[i] = x`. `xs` must be a local name: for a field bind it first (`xs = self.xs`) or use `.get`. `xs.isEmpty()` proves nothing: write `if xs.length() > 0:` before `xs[0]`, or use `xs.first()`.
+1. `xs.get(i)` is `T | null`, no proof needed. `xs[i]` is `T` and needs `0 <= i < xs.length()` proven, as does `now xs[i] = x`. `xs` may be a local, field path (`self.xs`), or indexed list (`g[r]`); bind other expressions (`xs = f()`). `xs.isEmpty()` proves nothing: check `xs.length() > 0`, or use `xs.first()`.
 2. Proofs: an `if` or `while` condition around the index (`i >= 0 and i < xs.length()`) while neither `xs` nor `i` changes; `if i + 1 < xs.length():` proves `xs[i + 1]`. `push` keeps earlier proofs; `insert(i, x)` needs `0 <= i <= length()` proven.
 3. `sum()` adds when the total provably fits; else `sum(wrap)`, `sum(saturate)` or `sum(checked)` (gives `T | null`).
-4. Methods: `length`, `isEmpty`, `get`, `first`, `last` (`T | null`), `contains`, `indexOf`, `findIndex` (`int | null`), `slice(a, b)`, `slice(a)` (`List | null`), `concat`, `sorted`, `reversed`, `take(n)`, `drop(n)`, `repeat(n)`, `join(sep)`, `sortedBy(x => key)`, `sortedWith((a, b) => a.compare(b))`, `min`, `max` (`T | null`), `minBy`, `maxBy`, `sum`, `fold(start, (t, x) => e)`, `enumerate`, `zip(ys)`, `unique`, `map`, `flatMap`, `flatten`, `filter`, `find`, `any`, `all`, `count`, `each`; changing: `now xs.push(x)`, `insert(i, x)`, `pop()` (`T | null`), `remove(i)` (`T`, `i` proven).
+4. Methods: `length`, `isEmpty`, `get`, `first`, `last` (`T | null`), `contains`, `indexOf`, `findIndex` (`int | null`), `slice(a, b)`, `slice(a)` (`List | null`), `concat`, `sorted`, `reversed`, `take(n)`, `drop(n)`, `repeat(n)`, `join(sep)`, `sortedBy(x => key)`, `sortedWith((a, b) => a.compare(b))`, `min`, `max` (`T | null`), `minBy`, `maxBy`, `sum`, `fold(start, (t, x) => e)`, `enumerate`, `zip(ys)`, `unique`, `map`, `flatMap`, `flatten`, `filter`, `find`, `any`, `all`, `count`, `each`; changing: `now xs.push(x)`, `insert(i, x)`, `pop()` (`T | null`), `remove(i)` (`T`, `i` proven), `truncate(n)` (`bool`: keeps the first `n` elements and gives `true`, or gives `false` and changes nothing for an `n` below 0 or past `length()`; on x86_64 Linux with the growable default heap it gives the room back where 1 MiB or more of elements stays, which `Bytes`' `truncate` does not).
 5. A List has no `text()` and `f'${xs}'` is an error: use `xs.map(x => x.text()).join(", ")`. `now xs = xs.concat(ys)` needs `let xs` (or `let mut`). `mut out = xs` copies.
 6. An empty `[]` needs a type: `xs: List<int> = []` (`List<int>()` is an error).
 
@@ -1068,8 +1070,9 @@ timeout
 2. `x <= h` waits and binds the result; an `await h` statement drops it
    and needs a result with no error member (else `await f()!` or
    `_ <= f()`). `f().await` waits inside a line.
-3. Built-in I/O takes `<=` or `await`: files, sockets, processes, log
-   writes and `clock.sleepMs`. Your own function waits when any path of
+3. Built-in I/O takes `<=` or `await`: files, sockets, processes, Stream
+   writes and `clock.sleepMs` (a log line never waits). Your own function
+   waits when any path of
    its body may wait. On a function that doesn't, `<=` is "nothing to wait
    for"; a plain call of one that waits is an error. `lsc fix` repairs both.
 4. `tasks.all:` and `tasks.settle:` are block calls that wait for every
@@ -1177,7 +1180,9 @@ no args
      `l.accept(timeout_ms: t)` and `l.port()`. `Port(n)` needs `n` proven in
      0..65535; `Port(0)` picks a free one.
    - `stdio.input`, `stdio.output`, `stdio.error`: Streams for fd 0, 1, 2;
-     `stdio.prompt(q)`; `stdio.readSecret(q)` reads with echo off.
+     `stdio.prompt(q)`; `stdio.readSecret(q)` reads with echo off;
+     `stdio.inherited(fd: n)`, a `Stream` for an fd from 3 to 9 that a
+     parent left open (a pipe, a socket or a file).
    - `signals.next(timeout_ms: t)`: `"hup"`, `"int"` or `"term"`.
    - Stream methods: `s.read(max: n)`, `s.write(bytes)`, `s.close()`,
      `s.reader()`, `s.writer()`, `s.isTerminal()`.
@@ -1236,8 +1241,8 @@ key file
    `fs.makeTempFile(prefix)`, `fs.symlink`, `fs.chmod`.
 3. Each call waits and gives `T | IoError`; `fs.exists` is `false` only
    for "not found". Test a cause with `e is NotFoundError`, not its
-   message. `fs.info`'s `kind` is `"file"`, `"dir"`, `"link"`, `"socket"` or
-   `"other"`, with `size`, `mode`, `modifiedMs`.
+   message. `fs.info`'s `kind` is `"file"`, `"dir"`, `"link"`, `"socket"`,
+   `"pipe"` or `"other"`, with `size`, `mode`, `modifiedMs`.
 4. For a big or held file: `fs.open(path)` gives a `FileHandle`;
    `fs.lock(p, timeout_ms: t)` a `FileLock`.
 
@@ -1272,7 +1277,7 @@ done
 2. `w = s.writer()` makes a buffered `Writer`: `w.write(bytes)`,
    `w.writeText(t)`, `w.writeLine(t)` and `r <= w.flush()`. Flush before you
    drop a socket or `p.stdin`. A Writer has no `close`: flush it, then
-   `now s.close()`. Write each Stream one way (`print`/`log.out` or a Writer).
+   `now s.close()`. Write each Stream one way (`print`/`log(x)` or a Writer).
 3. `line <= stdio.prompt("Name? ")` writes the question on stderr and reads
    one line (`str | End | IoError`). Once a Reader holds `stdio.input`, read
    every line through it.
@@ -1384,7 +1389,7 @@ true
 1. `random.int(lo, hi)` (both included), `random.bytes(n)`, `random.token(bytes: n)`, `random.hex(bytes: n)` wait (`<=`) and give `IoError` on failure. The checker must prove `lo <= hi`: `random.int(0, n - 1)` needs `if n > 0:` first.
 2. `random.seeded(seed)` gives a repeatable `Rng` (no capability, not for secrets): keep it in a `mut` binding; `now rng.int(lo, hi)`, `rng.float()`, `rng.shuffle(mut xs)`.
 3. Compare secrets and MACs with `a.equalSecret(b)` on `Bytes`, never `==`.
-4. `Secret(x)` makes a `Secret<T>`; `print`, `${s}` and logs write `(secret)`. `s.reveal()` gives the value; `log.outSecret(s)` writes it (`log.out(s.reveal())` is an error). No `==`, no map key.
+4. `Secret(x)` makes a `Secret<T>`; `print`, `${s}` and logs write `(secret)`. `s.reveal()` gives the value; `stdio.output.writeSecret(s)` writes a `Secret<Bytes>` (`log(s.reveal())` is an error). No `==`, no map key.
 5. Crypto needs no import: `hash.sha256/512`, `hmac.sha256`, `hmac.verify`, `uuid.v4()`, `uuid.v7()`, `ed25519.generate()`, `ed25519.verify`, `crypto.chacha20Poly1305Seal/Open(key, nonce, aad, data)`, `aes128GcmSeal/Open`, `fernetEncrypt/Decrypt`, `p256Sign/Verify`, `rs256Sign/Verify`. Failures are `crypto.CryptoError`.
 
 ## JSON
@@ -1593,7 +1598,7 @@ lsc doc guide                    # the shorter guide; `lsc doc` lists topics; `l
 2. A failed `check`, `build` or `run` runs `lsc fix --errors-only` itself,
    lists its edits and logs them to `.lightscript/fix.log`: read them,
    your source changed. In a prod build it also rewrites each `print` of
-   a number, a bool or a string as `_ <= log.out(x)`. A `build` or
+   a number, a bool or a string as `log(x)`. A `build` or
    `check` that passes only after that exits 3: run it again. `lsc test`
    never fixes. It writes only the program's own folder (an error in a
    dependency's gets a hint to run `lsc fix <folder>`) and nothing in a

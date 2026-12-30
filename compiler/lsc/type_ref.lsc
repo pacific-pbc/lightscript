@@ -1,0 +1,890 @@
+// `TypeRef`: the 64-bit tagged type word of the flat-arena checker, and
+// `TypeArena`, the interned store of the types that do not fit in one
+// (the planned per-file checker's type representation).
+//
+// The word mirrors the Sorbet type checker's `TypePtr`: a low tag, a
+// `NOT_INLINED` bit, and a payload above them. Bit 63 is always 0, so a raw
+// word is never negative.
+//
+//   bits 0-7   tag (`trTag`)
+//   bit 8      NOT_INLINED (`trNotInlined`): set for an arena type
+//   bits 9-62  payload
+//
+// Inlined types need no arena and compare as one integer, `a.raw == b.raw`:
+// - every primitive (`int` to `uint128`, `float32`, `float64`, `bool`,
+//   `str`, `null`, `unit`, `never`, `Bytes`, `End`), payload 0;
+// - a built-in opaque type such as `Process`, `IoError` or `Channel` (as a
+//   generic base), payload its index in `trOpaqueNames()`, which derives
+//   the list from the compiler's own built-in catalogs;
+// - a plain nominal reference to a `struct`, `error` struct, `enum`
+//   (closed `.case` union alias), `interface`, `error interface`, `type`
+//   alias or `service`: payload `(module << 32) | local`, a `SymRef` with a module id of
+//   22 bits (`trMaxModuleId`) and a local id of 32 bits (`trMaxLocalId`);
+// - a `.case` member and a name the indexer could not resolve: payload a
+//   `NameRef` id.
+//
+// Every other type is a `TypeArena` node: payload its index, tag its kind.
+// The arena interns nodes structurally (hash-consing over an
+// open-addressed table of `(hash32 << 32) | index` words, as `NameTable`
+// does) and builds unions in one canonical form of its own
+// (`TypeArena.union`), so within one arena two refs built by its
+// constructors are the same arena shape exactly when their raw words are
+// equal (`typeRefEquals`); unlike the checker's `Env.union`, it merges no
+// ranges and folds no error family into its family type.
+// `typeRefEqualsAcross` compares refs of two arenas by structure.
+//
+// Bounds are checked, never assumed: `trNominal` refuses a module or local
+// id out of range, and every arena read goes through `List.get`; `holds`,
+// which the readers call, checks the index and the node's kind. So an index
+// past the arena's end or a word whose tag is not its node's kind reads as
+// no node, but a word of another arena whose index and kind match a node
+// here reads that node: keep words in their own arena and compare across
+// arenas with `typeRefEqualsAcross`.
+
+struct TypeRef:
+  raw: int
+
+// The absent type: raw 0, tag 0, inlined.
+fn typeRefNone() -> TypeRef:
+  TypeRef(raw: 0)
+
+error struct TypeRefError:
+  message: str
+
+fn trTagMask() -> int:
+  0xFF
+
+fn trNotInlined() -> int:
+  0x100
+
+fn trPayloadShift() -> int:
+  9
+
+fn trLow32() -> int:
+  0xFFFFFFFF
+
+// The largest module id a nominal `TypeRef` holds: 22 bits.
+fn trMaxModuleId() -> int:
+  0x3FFFFF
+
+// The largest local symbol id a nominal `TypeRef` holds: 32 bits.
+fn trMaxLocalId() -> int:
+  0xFFFFFFFF
+
+// ---- Tags ----
+
+// The primitives, in tag order from 1: the integer types as types.lsc's
+// `intTypeNames()` lists them, then `trScalarNames()`. The tags are this
+// word's layout, so `trPrimitiveCount()`, `trTagNull()`, `trTagUnit()` and
+// `trTagNever()` are constants; type_ref.test.lsc holds them to
+// `intTypeNames()` and to types.lsc's built-in lists, so a change there
+// fails a test rather than drifting.
+fn trPrimitiveNames() -> List<str>:
+  mut out = intTypeNames()
+  for name in trScalarNames():
+    now out.push(name)
+  out
+
+// The primitives after the integer types.
+fn trScalarNames() -> List<str>:
+  ["float32", "float64", "bool", "str", "null", "unit", "never", "Bytes", "End"]
+
+fn trPrimitiveCount() -> int:
+  19
+
+// The names that spell a primitive another way: `String` and `None` (in
+// types.lsc's `builtinTypeNames()`) and `int64` (`intTypeId`).
+fn trPrimitiveAlias(name: str) -> str | null:
+  if name == "String": return "str"
+  if name == "None": return "null"
+  if name == "int64": return "int"
+  null
+
+// The built-in generic bases with arena kinds of their own.
+fn trArenaKindNames() -> List<str>:
+  ["List", "Map"]
+
+// The built-in types of a runtime unit alone (types.lsc's `newEnv`, under
+// `program.runtime_unit`), which no catalog list names.
+fn trRuntimeUnitNames() -> List<str>:
+  ["Addr", "Span"]
+
+// The built-in types that are no primitive and no declaration of a
+// program, derived from the compiler's own catalogs: types.lsc's
+// `builtinTypeNames()`, `builtinInterfaceNames()` and `plainKinds()`,
+// modules.lsc's `builtinNames()` (its type names, which start with a
+// capital), then `trRuntimeUnitNames()`; less the primitives, their
+// aliases and `trArenaKindNames()`. In first-seen order, without repeats.
+// An opaque word's payload is its index here, so a word is good only
+// within one compiler build (no `TypeRef` is written to disk).
+fn trOpaqueNames() -> List<str>:
+  primitives = trPrimitiveNames()
+  arena_kinds = trArenaKindNames()
+  mut out: List<str> = []
+  for names in [
+    builtinTypeNames()
+    builtinInterfaceNames()
+    plainKinds()
+    builtinNames()
+    trRuntimeUnitNames()
+  ]:
+    for name in names:
+      if not trIsTypeName(name): continue
+      if primitives.contains(name) or arena_kinds.contains(name): continue
+      if trPrimitiveAlias(name) is str or out.contains(name): continue
+      now out.push(name)
+  out
+
+// Whether `name` starts with a capital letter, as a built-in type's name
+// does (`builtinNames()` also holds functions and namespaces).
+fn trIsTypeName(name: str) -> bool:
+  first = if b := name.bytes().get(0): int(b) else: 0
+  first >= 65 and first <= 90
+
+// The built-in names as words, made once for each `TypeArena`
+// (`TypeArena.builtin`, `TypeArena.builtinText`): a lookup in a list made
+// at each call was a measured cost of the current checker (types.lsc's
+// `intTypeId` and `BuiltinNameSets`).
+struct TrCatalog:
+  primitives: List<str>
+  opaques: List<str>
+  // Each built-in name and alias to its word's raw value.
+  by_name: Map<str, int>
+  // The raw words of the built-in errors (`trBuiltinErrorNames`): opaque
+  // words, as `IoError`, `NotFoundError` and `ParseError`.
+  errors: Map<int, bool>
+  // The raw words of closed nongeneric non-error built-in opaques
+  // (`trPlainOpaqueNames`): opaque primitives and nongeneric non-error
+  // built-in structs registered by `newEnv`, excluding interfaces.
+  plain_opaques: Map<int, bool>
+
+fn trCatalog() -> TrCatalog:
+  primitives = trPrimitiveNames()
+  opaques = trOpaqueNames()
+  mut by_name = Map<str, int>()
+  for i, name in primitives.enumerate():
+    now by_name[name] = trInline(i.add(1, saturate), 0).raw
+  for i, name in opaques.enumerate():
+    now by_name[name] = trInline(trTagOpaque(), i).raw
+  for alias in ["String", "None", "int64"]:
+    target = trPrimitiveAlias(alias) ?: ""
+    if raw := by_name.get(target): now by_name[alias] = raw
+  mut errors = Map<int, bool>()
+  mut plain_opaques = Map<int, bool>()
+  if env := trEmptyEnv():
+    for name in trBuiltinErrorNamesFrom(env):
+      if raw := by_name.get(name): now errors[raw] = true
+    for name in trPlainOpaqueNamesFrom(env):
+      if raw := by_name.get(name): now plain_opaques[raw] = true
+  TrCatalog(
+    primitives: primitives
+    opaques: opaques
+    by_name: by_name
+    errors: errors
+    plain_opaques: plain_opaques
+  )
+
+fn trEmptyEnv() -> Env | null:
+  parsed = syntax("")
+  if parsed is Diagnostic: return null
+  env = newEnv(parsed)
+  if env is Diagnostic: return null
+  env
+
+// The built-in errors, as the checker registers them (types.lsc's
+// `newEnv`, read here and never changed): its `builtin_errors` (the error
+// structs, as `ParseError`, `Utf8Error` and each `IoError` member such as
+// `NotFoundError`) and then its built-in error families (`Env.isFamily`,
+// `IoError`). In the checker's order. type_ref.test.lsc holds each to a
+// word of `trOpaqueNames()`, so a new built-in error the catalogs miss
+// fails a test rather than going uncounted. The empty program always
+// parses and makes an environment; were either to fail, the list would be
+// empty and no built-in error counted in `FnSym.errors`, which
+// type_ref.test.lsc's built-in errors case fails on (it asks for
+// `IoError`, `ParseError` and four more by name).
+fn trBuiltinErrorNames() -> List<str>:
+  env = trEmptyEnv() ?: return []
+  trBuiltinErrorNamesFrom(env)
+
+fn trBuiltinErrorNamesFrom(env: Env) -> List<str>:
+  mut out: List<str> = []
+  for name in env.builtin_errors:
+    if not out.contains(name): now out.push(name)
+  for name in env.interfaces:
+    if env.isFamily(name) and not out.contains(name): now out.push(name)
+  out
+
+// Closed nongeneric non-error built-in opaque types, derived from the same
+// `newEnv(syntax(""))` catalog: opaque primitives (`t.kind == t.name`) and
+// nongeneric non-error built-in structs (`d.params.length() == 0` and not in
+// `env.builtin_errors`), excluding built-in interfaces and primitives.
+fn trPlainOpaqueNames() -> List<str>:
+  env = trEmptyEnv() ?: return []
+  trPlainOpaqueNamesFrom(env)
+
+fn trPlainOpaqueNamesFrom(env: Env) -> List<str>:
+  primitives = trPrimitiveNames()
+  interfaces = builtinInterfaceNames()
+  mut out: List<str> = []
+  for t in env.types:
+    if (
+      t.kind == t.name
+      and not interfaces.contains(t.name)
+      and not primitives.contains(t.name)
+      and not out.contains(t.name)
+    ):
+      now out.push(t.name)
+  for d in env.definitions:
+    if (
+      d.params.length() == 0
+      and trIsTypeName(d.name)
+      and not env.builtin_errors.contains(d.name)
+      and not interfaces.contains(d.name)
+      and not primitives.contains(d.name)
+      and not out.contains(d.name)
+    ):
+      now out.push(d.name)
+  out
+
+fn trTagNull() -> int:
+  15
+
+fn trTagUnit() -> int:
+  16
+
+fn trTagNever() -> int:
+  17
+
+fn trTagOpaque() -> int:
+  20
+
+fn trTagCase() -> int:
+  21
+
+fn trTagUnresolved() -> int:
+  22
+
+fn trTagStruct() -> int:
+  32
+
+fn trTagError() -> int:
+  33
+
+fn trTagEnum() -> int:
+  34
+
+fn trTagInterface() -> int:
+  35
+
+fn trTagErrorInterface() -> int:
+  36
+
+fn trTagAlias() -> int:
+  37
+
+// A `service`, named as a type (`dropped: MeasureDrops`).
+fn trTagService() -> int:
+  38
+
+// Arena kinds.
+fn trKindList() -> int:
+  64
+
+fn trKindMap() -> int:
+  65
+
+fn trKindTuple() -> int:
+  66
+
+fn trKindUnion() -> int:
+  67
+
+fn trKindOptional() -> int:
+  68
+
+fn trKindFn() -> int:
+  69
+
+fn trKindApply() -> int:
+  70
+
+fn trKindParam() -> int:
+  71
+
+fn trKindRanged() -> int:
+  72
+
+// ---- Inlined constructors ----
+
+fn trInline(tag: int, payload: int) -> TypeRef:
+  TypeRef(raw: payload.shiftLeft(trPayloadShift(), wrap).bitOr(tag.bitAnd(trTagMask())))
+
+// Whether `tag` is a nominal tag (`struct` to `service`).
+fn trIsNominalTag(tag: int) -> bool:
+  tag >= trTagStruct() and tag <= trTagService()
+
+// A nominal reference of kind `tag` to `sym`, checked: `tag` must be a
+// nominal tag, `sym.module` in `0..trMaxModuleId()` and `sym.local` in
+// `1..trMaxLocalId()` (local 0 is no symbol).
+fn trNominal(tag: int, sym: SymRef) -> TypeRef | TypeRefError:
+  if not trIsNominalTag(tag): return TypeRefError(message: f'tag ${tag} is not a nominal tag')
+  if sym.module < 0 or sym.module > trMaxModuleId():
+    return TypeRefError(message: f'module id ${sym.module} is outside 0..${trMaxModuleId()}')
+  if sym.local < 1 or sym.local > trMaxLocalId():
+    return TypeRefError(message: f'local symbol id ${sym.local} is outside 1..${trMaxLocalId()}')
+  trInline(tag, sym.module.shiftLeft(32, wrap).bitOr(sym.local))
+
+// A `.case` member, named `name` (without its dot).
+fn trCase(name: NameRef) -> TypeRef | TypeRefError:
+  trNamed(trTagCase(), name)
+
+// A name the indexer could not resolve, kept by its text.
+fn trUnresolved(name: NameRef) -> TypeRef | TypeRefError:
+  trNamed(trTagUnresolved(), name)
+
+fn trNamed(tag: int, name: NameRef) -> TypeRef | TypeRefError:
+  if name.id < 1 or name.id > trLow32():
+    return TypeRefError(message: f'name id ${name.id} is outside 1..${trLow32()}')
+  trInline(tag, name.id)
+
+// Arena node `index` of kind `kind`: the `NOT_INLINED` bit set.
+fn trArenaRef(kind: int, index: int) -> TypeRef:
+  TypeRef(raw: trInline(kind, index).raw.bitOr(trNotInlined()))
+
+// ---- Reading a word ----
+
+fn trTag(r: TypeRef) -> int:
+  r.raw.bitAnd(trTagMask())
+
+fn trPayload(r: TypeRef) -> int:
+  r.raw.shiftRight(trPayloadShift())
+
+fn trIsInlined(r: TypeRef) -> bool:
+  r.raw.bitAnd(trNotInlined()) == 0
+
+fn trIsNone(r: TypeRef) -> bool:
+  r.raw == 0
+
+fn trIsPrimitive(r: TypeRef) -> bool:
+  tag = trTag(r)
+  trIsInlined(r) and tag >= 1 and tag <= trPrimitiveCount()
+
+fn trIsNull(r: TypeRef) -> bool:
+  trIsInlined(r) and trTag(r) == trTagNull()
+
+fn trIsNominal(r: TypeRef) -> bool:
+  trIsInlined(r) and trIsNominalTag(trTag(r))
+
+// Whether `r` is a nominal reference to an `error` struct or an `error
+// interface`.
+fn trIsErrorNominal(r: TypeRef) -> bool:
+  trIsInlined(r) and (trTag(r) == trTagError() or trTag(r) == trTagErrorInterface())
+
+// The symbol a nominal `r` refers to, or null.
+fn trNominalSym(r: TypeRef) -> SymRef | null:
+  if not trIsNominal(r): return null
+  payload = trPayload(r)
+  SymRef(module: payload.shiftRight(32).bitAnd(trMaxModuleId()), local: payload.bitAnd(trLow32()))
+
+// The name a `.case` or unresolved `r` holds, or null.
+fn trNameOf(r: TypeRef) -> NameRef | null:
+  if not trIsInlined(r): return null
+  tag = trTag(r)
+  if tag != trTagCase() and tag != trTagUnresolved(): return null
+  NameRef(id: trPayload(r).bitAnd(trLow32()))
+
+// The arena index of a not-inlined `r`, or null.
+fn trArenaIndex(r: TypeRef) -> int | null:
+  if trIsInlined(r): return null
+  trPayload(r)
+
+// Within one arena (whose nodes are interned), whether `a` and `b` are the
+// same arena shape: one integer compare, for inlined and arena types alike.
+// Not the checker's type equality: see `TypeArena.union`.
+fn typeRefEquals(a: TypeRef, b: TypeRef) -> bool:
+  a.raw == b.raw
+
+// Whether `a` of arena `ta` and `b` of arena `tb` are the same arena shape, by
+// structure: for refs of two arenas, whose node indexes differ. Inlined
+// words compare as words; arena nodes compare kind, words and kids.
+fn typeRefEqualsAcross(ta: TypeArena, a: TypeRef, tb: TypeArena, b: TypeRef) -> bool:
+  if trIsInlined(a) or trIsInlined(b): return a.raw == b.raw
+  if not ta.holds(a) or not tb.holds(b): return false
+  if ta.kindOf(a) != tb.kindOf(b): return false
+  if ta.wordsOf(a) != tb.wordsOf(b): return false
+  kids_a = ta.kidsOf(a)
+  kids_b = tb.kidsOf(b)
+  if kids_a.length() != kids_b.length(): return false
+  // A union's members are in raw-word order, which differs between arenas:
+  // compare them as sets (each arena's members are distinct).
+  if ta.kindOf(a) == trKindUnion():
+    for ka in kids_a:
+      let found = false
+      for kb in kids_b:
+        if not found and typeRefEqualsAcross(ta, ka, tb, kb): now found = true
+      if not found: return false
+    return true
+  for i, ka in kids_a.enumerate():
+    kb = kids_b.get(i) ?: typeRefNone()
+    if not typeRefEqualsAcross(ta, ka, tb, kb): return false
+  true
+
+// The text of `r`, spelled as `fhTypeText` (file_header.lsc) spells a type:
+// `List<str>`, `(int, str)`, `(A | B)`, `(T | null)`, `(int) -> str`,
+// `int in 0..9`. A function type that waits shows ` waits` before its
+// arrow. A nominal type of module `from` shows its name, and one of another
+// module `<module>.<name>`, `<module>` the last part of its path
+// (`SymTable.nominalText`). A ref neither inlined nor in `types` shows as
+// `<bad type ...>`.
+fn typeRefDebug(types: TypeArena, names: NameTable, syms: SymTable, from: int, r: TypeRef) -> str:
+  if trIsNone(r): return "<none>"
+  if builtin := types.builtinText(r): return builtin
+  if trIsInlined(r):
+    tag = trTag(r)
+    if name := trNameOf(r):
+      text = names.resolve(name) ?: f'<bad name ${name.id}>'
+      return if tag == trTagCase(): "." + text else: text
+    if sym := trNominalSym(r): return syms.nominalText(names, from, sym)
+    return f'<bad type ${r.raw}>'
+  if not types.holds(r): return f'<bad type ${r.raw}>'
+  kind = types.kindOf(r)
+  mut parts: List<str> = []
+  for k in types.kidsOf(r):
+    now parts.push(typeRefDebug(types, names, syms, from, k))
+  if kind == trKindList(): return "List<" + parts.join(", ") + ">"
+  if kind == trKindMap(): return "Map<" + parts.join(", ") + ">"
+  if kind == trKindTuple(): return "(" + parts.join(", ") + ")"
+  if kind == trKindUnion():
+    // By text, `null` last, so the spelling is the same in every arena.
+    mut others: List<str> = []
+    let null_text = ""
+    for part in parts:
+      if part == "null": now null_text = " | null" else: now others.push(part)
+    return "(" + others.sorted().join(" | ") + null_text + ")"
+  if kind == trKindOptional(): return "(" + parts.join(" | ") + " | null)"
+  (x, y, z) = types.wordsOf(r)
+  if kind == trKindFn():
+    mut params = parts.slice(0, x) ?: []
+    if y.bitAnd(2) == 2 and params.length() > 0: now params[0] = "." + (params.get(0) ?: "")
+    ret = parts.get(x) ?: "unit"
+    waits = if y.bitAnd(1) == 1: " waits" else: ""
+    return "(" + params.join(", ") + ")" + waits + " -> " + ret
+  if kind == trKindApply():
+    base = parts.get(0) ?: ""
+    return base + "<" + (parts.slice(1, parts.length()) ?: []).join(", ") + ">"
+  if kind == trKindParam(): return names.resolve(NameRef(id: z)) ?: f'<bad name ${z}>'
+  if kind == trKindRanged():
+    range = names.resolve(NameRef(id: x)) ?: f'<bad name ${x}>'
+    return (parts.get(0) ?: "") + " in " + range
+  f'<bad type ${r.raw}>'
+
+// ---- The arena ----
+
+// One FNV-1a step over the 8 bytes of `word`.
+fn trMix(hash32: int, word: int) -> int:
+  let h = hash32
+  let shift = 0
+  while shift < 64:
+    now h = h.bitXor(word.shiftRight(shift).bitAnd(0xFF)).mul(16777619, wrap).bitAnd(trLow32())
+    now shift = shift + 8
+  h
+
+struct TypeArena:
+  // By node index (entry 0 is unused, so index 0 is no node): the kind, three
+  // kind-specific words, and where the node's kids start in `kids` and how
+  // many it has.
+  kinds: List<int>
+  xs: List<int>
+  ys: List<int>
+  zs: List<int>
+  kid_starts: List<int>
+  kid_lens: List<int>
+  // Every node's kids, as raw `TypeRef` words, one node's after another's.
+  kids: List<int>
+  // Interning buckets: 0 for empty, else `(hash32 << 32) | index`. A power of
+  // two long, at most half full.
+  slots: List<int>
+  // The built-in names, made once (`trCatalog`).
+  catalog: TrCatalog
+
+  fn new() -> TypeArena:
+    Self(
+      kinds: [0]
+      xs: [0]
+      ys: [0]
+      zs: [0]
+      kid_starts: [0]
+      kid_lens: [0]
+      kids: []
+      slots: ntEmptySlots(ntInitialSlots())
+      catalog: trCatalog()
+    )
+
+  // The word of the built-in type `name` (a primitive, one of its aliases
+  // or an opaque type), or null.
+  fn builtin(self, name: str) -> TypeRef | null:
+    raw = self.catalog.by_name.get(name) ?: return null
+    TypeRef(raw: raw)
+
+  // The text of an inlined primitive or opaque `r`, or null.
+  fn builtinText(self, r: TypeRef) -> str | null:
+    if not trIsInlined(r): return null
+    tag = trTag(r)
+    if tag >= 1 and tag <= trPrimitiveCount():
+      return self.catalog.primitives.get(tag.sub(1, saturate))
+    if tag == trTagOpaque(): return self.catalog.opaques.get(trPayload(r))
+    null
+
+  // Whether `r` is a built-in error's word (`IoError`, `NotFoundError`,
+  // `ParseError`, ...).
+  fn isBuiltinError(self, r: TypeRef) -> bool:
+    trIsInlined(r) and trTag(r) == trTagOpaque() and self.catalog.errors.has(r.raw)
+
+  // Whether `r` is a closed nongeneric non-error built-in opaque type
+  // derived from `newEnv` (`Stream`, `FileHandle`, `FileInfo`, ...).
+  fn isPlainOpaque(self, r: TypeRef) -> bool:
+    trIsInlined(r) and trTag(r) == trTagOpaque() and self.catalog.plain_opaques.has(r.raw)
+
+  // Whether `r` is an error: a program's `error` struct or `error
+  // interface` (`trIsErrorNominal`) or a built-in error.
+  fn isError(self, r: TypeRef) -> bool:
+    trIsErrorNominal(r) or self.isBuiltinError(r)
+
+  // An empty arena for one worker, with this arena's built-in catalog (made
+  // once, not again): a parallel check of one file interns its compound
+  // types here and `mergeFrom` brings them into this arena after. A copy of
+  // this arena (`mut scratch = workspace`) also works as a scratch arena,
+  // seeded with every node this one has: merging it back finds those nodes
+  // where they are.
+  fn scratch(self) -> TypeArena:
+    Self(
+      kinds: [0]
+      xs: [0]
+      ys: [0]
+      zs: [0]
+      kid_starts: [0]
+      kid_lens: [0]
+      kids: []
+      slots: ntEmptySlots(ntInitialSlots())
+      catalog: self.catalog
+    )
+
+  // Interns every node of `scratch` into this arena, in node order (a
+  // node's kids are always earlier nodes), and gives the remap from each
+  // scratch word to this arena's. A union is built again with `union`, so
+  // its members take this arena's canonical order and a union this arena
+  // already has is found; every other node is found or added by its shape.
+  // The words that hold a name (a `.case` member, an unresolved name, a type
+  // parameter's name, a range's text) are interned again by their text:
+  // `scratch_names` is the `NameTable` the worker interned into (the
+  // workspace table itself, or a copy of it that went on to add names), and
+  // `names` the workspace table. Refused, with nothing to undo in the
+  // remap, when the catalogs differ (another compiler build) or a kid
+  // names a node that is not before it (a word of another arena). Merging
+  // the same scratch arenas in the same order gives the same words; in
+  // another order, the same shapes (`typeRefEqualsAcross`).
+  fn mergeFrom(
+    mut self
+    scratch: TypeArena
+    scratch_names: NameTable
+    mut names: NameTable
+  ) -> TrMerge | TypeRefError:
+    if scratch.catalog.opaques != self.catalog.opaques:
+      return TypeRefError(message: "the scratch arena's built-in catalog is another build's")
+    before = self.count()
+    mut remap: List<int> = [0]
+    mut name_cache = Map<int, int>()
+    let i = 1
+    while i < scratch.kinds.length():
+      kind = scratch.kinds.get(i) ?: 0
+      r = trArenaRef(kind, i)
+      mut kids: List<TypeRef> = []
+      for k in scratch.kidsOf(r):
+        mapped = trRemapWord(remap, k.raw, scratch_names, mut names, mut name_cache)!
+        now kids.push(TypeRef(raw: mapped))
+      (x, y, z) = scratch.wordsOf(r)
+      let merged = typeRefNone()
+      if kind == trKindUnion():
+        now merged = now self.union(kids)
+      elif kind == trKindOptional():
+        now merged = now self.optional(kids.get(0) ?: typeRefNone())
+      elif kind == trKindParam():
+        name_id = trRemapName(z, scratch_names, mut names, mut name_cache)!
+        now merged = now self.node(kind, x, y, name_id, kids)
+      elif kind == trKindRanged():
+        range_id = trRemapName(x, scratch_names, mut names, mut name_cache)!
+        now merged = now self.node(kind, range_id, y, z, kids)
+      else:
+        now merged = now self.node(kind, x, y, z, kids)
+      now remap.push(merged.raw)
+      now i = i + 1
+    added = self.count().sub(before, saturate)
+    TrMerge(remap: remap, added: added, reused: scratch.count().sub(added, saturate))
+
+  // How many nodes the arena holds.
+  fn count(self) -> int:
+    self.kinds.length().sub(1, saturate)
+
+  // Whether `r` names a node of this arena: its index is in range and the
+  // node's kind is its tag. A word of another arena passes when both match.
+  fn holds(self, r: TypeRef) -> bool:
+    index = trArenaIndex(r) ?: return false
+    index > 0 and index < self.kinds.length() and (self.kinds.get(index) ?: 0) == trTag(r)
+
+  // The kind of arena `r`, or 0 when `r` is inlined or not a node here.
+  fn kindOf(self, r: TypeRef) -> int:
+    if not self.holds(r): return 0
+    self.kinds.get(trArenaIndex(r) ?: 0) ?: 0
+
+  // The kids of arena `r`, or [] when `r` is inlined or not a node here.
+  fn kidsOf(self, r: TypeRef) -> List<TypeRef>:
+    if not self.holds(r): return []
+    index = trArenaIndex(r) ?: 0
+    start = self.kid_starts.get(index) ?: 0
+    len = self.kid_lens.get(index) ?: 0
+    mut out: List<TypeRef> = []
+    let i = 0
+    while i < len:
+      now out.push(TypeRef(raw: self.kids.get(start.add(i, saturate)) ?: 0))
+      now i = i + 1
+    out
+
+  // The three kind-specific words of arena `r`, or zeros.
+  fn wordsOf(self, r: TypeRef) -> (int, int, int):
+    if not self.holds(r): return (0, 0, 0)
+    index = trArenaIndex(r) ?: 0
+    (self.xs.get(index) ?: 0, self.ys.get(index) ?: 0, self.zs.get(index) ?: 0)
+
+  fn list(mut self, elem: TypeRef) -> TypeRef:
+    now self.node(trKindList(), 0, 0, 0, [elem])
+
+  fn map(mut self, key: TypeRef, value: TypeRef) -> TypeRef:
+    now self.node(trKindMap(), 0, 0, 0, [key, value])
+
+  fn tuple(mut self, items: List<TypeRef>) -> TypeRef:
+    now self.node(trKindTuple(), 0, 0, 0, items)
+
+  // `inner | null`: `null` itself for `null` and for `never` (as
+  // `union([never, null])` gives it), and no type for no type.
+  fn optional(mut self, inner: TypeRef) -> TypeRef:
+    if trIsNone(inner): return inner
+    if trIsNull(inner): return inner
+    if trIsInlined(inner) and trTag(inner) == trTagNever(): return trInline(trTagNull(), 0)
+    kind = self.kindOf(inner)
+    if kind == trKindOptional(): return inner
+    if kind == trKindUnion(): return now self.union([inner, trInline(trTagNull(), 0)])
+    now self.node(trKindOptional(), 0, 0, 0, [inner])
+
+  // The union of `members` in one canonical form: nested unions and
+  // optionals are flattened, `never` is dropped (a union of `never` alone
+  // is `never`), a repeated member is kept once, and the members are in one
+  // order whatever order they came in: by raw word, with `null` last. One
+  // member is itself, and exactly one member beside `null` is `optional`.
+  // So `int | str` and `str | int` are one word. Unlike the checker's
+  // `Env.union` (types.lsc), it does not merge the ranges of a repeated
+  // member or fold an error family's members into the family.
+  fn union(mut self, members: List<TypeRef>) -> TypeRef:
+    mut raws: List<int> = []
+    let has_null = false
+    let has_never = false
+    mut queue = members
+    let i = 0
+    while i < queue.length():
+      m = queue.get(i) ?: typeRefNone()
+      now i = i + 1
+      kind = self.kindOf(m)
+      if kind == trKindUnion() or kind == trKindOptional():
+        if kind == trKindOptional(): now has_null = true
+        for inner in self.kidsOf(m):
+          now queue.push(inner)
+      elif trIsNull(m):
+        now has_null = true
+      elif trIsInlined(m) and trTag(m) == trTagNever():
+        now has_never = true
+      elif not trIsNone(m) and not raws.contains(m.raw):
+        now raws.push(m.raw)
+    if raws.length() == 0:
+      if has_null: return trInline(trTagNull(), 0)
+      return if has_never: trInline(trTagNever(), 0) else: typeRefNone()
+    if raws.length() == 1:
+      only = TypeRef(raw: raws.get(0) ?: 0)
+      return if has_null: now self.optional(only) else: only
+    mut flat: List<TypeRef> = []
+    for raw in raws.sorted():
+      now flat.push(TypeRef(raw: raw))
+    if has_null: now flat.push(trInline(trTagNull(), 0))
+    now self.node(trKindUnion(), 0, 0, 0, flat)
+
+  // A function type: `params`, `ret`, whether it waits, `errors`, the
+  // error members of `ret` (`typeRefNone()` for none), and whether its
+  // first parameter is a receiver (a block's `(.Kids<M>) -> ...`, whose
+  // body runs with that value as its receiver). Its `y` word holds the
+  // flags: bit 0 waits, bit 1 receiver.
+  fn function(
+    mut self
+    params: List<TypeRef>
+    ret: TypeRef
+    waits: bool
+    errors: TypeRef
+    receiver: bool = false
+  ) -> TypeRef:
+    mut kids = params
+    now kids.push(ret)
+    now kids.push(errors)
+    let flags = if waits: 1 else: 0
+    if receiver and params.length() > 0: now flags = flags.bitOr(2)
+    now self.node(trKindFn(), params.length(), flags, 0, kids)
+
+  // A generic application: `base<args>`.
+  fn apply(mut self, base: TypeRef, args: List<TypeRef>) -> TypeRef:
+    mut kids = [base]
+    for a in args:
+      now kids.push(a)
+    now self.node(trKindApply(), 0, 0, 0, kids)
+
+  // Type parameter number `index` (from 0) of `owner`, named `name`.
+  fn param(mut self, owner: SymRef, index: int, name: NameRef) -> TypeRef:
+    now self.node(trKindParam(), symRefPack(owner), index, name.id, [])
+
+  // `base in <range>`, the range kept as its text's name (`0..100`).
+  fn ranged(mut self, base: TypeRef, range: NameRef) -> TypeRef:
+    now self.node(trKindRanged(), range.id, 0, 0, [base])
+
+  // The interned node of this shape: the existing one when the arena has it.
+  fn node(mut self, kind: int, x: int, y: int, z: int, kids: List<TypeRef>) -> TypeRef:
+    let hash32 = trMix(trMix(trMix(trMix(2166136261, kind), x), y), z)
+    for k in kids:
+      now hash32 = trMix(hash32, k.raw)
+    found = self.find(hash32, kind, x, y, z, kids)
+    if found > 0: return trArenaRef(kind, found)
+    if self.kinds.length().mul(2, saturate) > self.slots.length(): now self.grow()
+    index = self.kinds.length()
+    now self.kinds.push(kind)
+    now self.xs.push(x)
+    now self.ys.push(y)
+    now self.zs.push(z)
+    now self.kid_starts.push(self.kids.length())
+    now self.kid_lens.push(kids.length())
+    for k in kids:
+      now self.kids.push(k.raw)
+    mut slots = self.slots
+    now self.slots = []
+    ntPlace(mut slots, hash32, ntBucket(hash32, index))
+    now self.slots = slots
+    trArenaRef(kind, index)
+
+  // The index of the node of this shape, or 0.
+  fn find(self, hash32: int, kind: int, x: int, y: int, z: int, kids: List<TypeRef>) -> int:
+    mask = self.slots.length().sub(1, saturate)
+    let at = hash32.bitAnd(mask)
+    let step = 0
+    while step <= mask:
+      bucket = self.slots.get(at) ?: 0
+      if bucket == 0: return 0
+      if ntBucketHash(bucket) == hash32:
+        index = ntBucketId(bucket)
+        if self.sameNode(index, kind, x, y, z, kids): return index
+      now step = step.add(1, saturate)
+      now at = at.add(step, saturate).bitAnd(mask)
+    0
+
+  fn sameNode(self, index: int, kind: int, x: int, y: int, z: int, kids: List<TypeRef>) -> bool:
+    if (self.kinds.get(index) ?: -1) != kind: return false
+    if (self.xs.get(index) ?: -1) != x: return false
+    if (self.ys.get(index) ?: -1) != y: return false
+    if (self.zs.get(index) ?: -1) != z: return false
+    if (self.kid_lens.get(index) ?: -1) != kids.length(): return false
+    start = self.kid_starts.get(index) ?: 0
+    for i, k in kids.enumerate():
+      if (self.kids.get(start.add(i, saturate)) ?: -1) != k.raw: return false
+    true
+
+  fn grow(mut self):
+    mut fresh = ntEmptySlots(self.slots.length().mul(2, saturate))
+    for bucket in self.slots:
+      if bucket != 0: ntPlace(mut fresh, ntBucketHash(bucket), bucket)
+    now self.slots = fresh
+
+// ---- Merging a worker's scratch arena ----
+
+// What `TypeArena.mergeFrom` did.
+struct TrMerge:
+  // By scratch node index: the raw word of that node in the workspace
+  // arena (entry 0, no node, is 0). `trRemap` reads it.
+  remap: List<int>
+  // Workspace nodes the merge added.
+  added: int
+  // Scratch nodes the workspace already had.
+  reused: int
+
+// The workspace word of scratch word `raw`: an arena word through `remap`
+// (refused when its node is not one already merged), a word that holds a
+// name with that name interned again (`trRemapName`), and any other
+// inlined word as it is (primitives, built-ins and nominal words mean the
+// same in every arena of one build and one `SymTable`).
+fn trRemapWord(
+  remap: List<int>
+  raw: int
+  scratch_names: NameTable
+  mut names: NameTable
+  mut cache: Map<int, int>
+) -> int | TypeRefError:
+  r = TypeRef(raw: raw)
+  if index := trArenaIndex(r):
+    mapped = remap.get(index) ?: 0
+    if index < 1 or mapped == 0:
+      return TypeRefError(
+        message: f'scratch word ${raw} names node ${index}, not one merged before it'
+      )
+    return mapped
+  tag = trTag(r)
+  if tag == trTagCase() or tag == trTagUnresolved():
+    id = trRemapName(trPayload(r).bitAnd(trLow32()), scratch_names, mut names, mut cache)!
+    return trInline(tag, id).raw
+  raw
+
+// The workspace id of scratch name `id`: its text interned in `names`.
+// Id 0 stays 0; an id `scratch_names` never gave out is refused.
+fn trRemapName(
+  id: int
+  scratch_names: NameTable
+  mut names: NameTable
+  mut cache: Map<int, int>
+) -> int | TypeRefError:
+  if id == 0: return 0
+  if found := cache.get(id): return found
+  text = (
+    scratch_names.resolve(NameRef(id: id))
+    ?: return TypeRefError(message: f'scratch name ${id} is not in the scratch name table')
+  )
+  mapped = (now names.intern(text)).id
+  now cache[id] = mapped
+  mapped
+
+// The workspace word of scratch word `r` after `merge`: an arena word
+// through its remap; an inlined word as it is, except one that holds a
+// name, which this cannot map without the name tables (it gives
+// `typeRefNone()` for it: `trRemapWord` maps those).
+fn trRemap(merge: TrMerge, r: TypeRef) -> TypeRef:
+  if index := trArenaIndex(r): return TypeRef(raw: merge.remap.get(index) ?: 0)
+  tag = trTag(r)
+  if tag == trTagCase() or tag == trTagUnresolved(): return typeRefNone()
+  r
+
+// Merges each worker's scratch arena (`TypeArena.scratch`) into
+// `workspace`, in the order given, and gives each one's `TrMerge`. Give the
+// scratches in one fixed order, as their files' paths sorted, so the
+// workspace words do not depend on which worker ended first. Each scratch
+// comes with the `NameTable` its worker interned into. Stops at the first
+// refusal; the scratches merged before it stay merged.
+fn trMergeScratch(
+  mut workspace: TypeArena
+  mut names: NameTable
+  scratches: List<(TypeArena, NameTable)>
+) -> List<TrMerge> | TypeRefError:
+  mut out: List<TrMerge> = []
+  for pair in scratches:
+    (scratch, scratch_names) = pair
+    merged = (now workspace.mergeFrom(scratch, scratch_names, mut names))!
+    now out.push(merged)
+  out

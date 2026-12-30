@@ -105,10 +105,11 @@ const EXPECTED: [(&str, &[&str]); 16] = [
 
 /// The settings of lsc's caches a test's environment may hold, which this
 /// test unsets (most of tests/compiler_lsc_home.rs's `CACHE_SETTINGS`, with
-/// the run cache's log and the build cache's read layer).
-const CACHE_SETTINGS: [&str; 10] = [
+/// the run cache's log and read layer and the build cache's read layer).
+const CACHE_SETTINGS: [&str; 11] = [
     "LSC_RUN_CACHE",
     "LSC_RUN_CACHE_LOG",
+    "LSC_RUN_CACHE_READ",
     "LSC_BUILD_CACHE",
     "LSC_BUILD_CACHE_LOG",
     "LSC_BUILD_CACHE_READ",

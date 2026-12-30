@@ -28,12 +28,14 @@ fn expr(mut self: Typer, mut env: Env, id: int, expected: int) -> Typing | Diagn
     stored!
     now env.storedType(t.ty)
     now env.missEnd(stored_miss)
+  else:
+    now env.startFound(53, t.ty)
   affine = affineType(self.type_bounds, self.affine_substitution, mut env, t.ty)
   // `storageType` checked the type itself.
   if affine != t.ty:
     e = self.nodeAt(id)
     moved = generatorStorage(mut env, affine, e.line, e.col)
-    moved!
+    if refused := moved: return affineHelped(env, refused, t.ty, affine)
   keyed = now self.requireMapKeys(mut env, t.ty, id)
   keyed!
   now self.record(id, t.ty, t.range)
@@ -43,7 +45,10 @@ fn expr(mut self: Typer, mut env: Env, id: int, expected: int) -> Typing | Diagn
 // `dispatch` notes a call of `method` on a value of
 // `receiver` that no call expression shows, once per function.
 fn dispatch(mut self: Typer, env: Env, receiver: int, method: str, route: str):
-  if not reachesMethods(env, receiver): return
+  // An erased iterator still invokes its table's next; effect closure needs
+  // the symbolic call even though no concrete receiver is visible here.
+  erased_next = env.kind(receiver) == "Iterator" and isIteratorCallRoute(route)
+  if not reachesMethods(env, receiver) and not erased_next: return
   d = Dispatch(receiver: receiver, method: method, route: route)
   for known in self.dispatches:
     if sameDispatch(known, d): return
@@ -85,6 +90,8 @@ fn requireMapKeys(mut self: Typer, mut env: Env, ty: int, id: int) -> null | Dia
     now env.cacheKeyTypes(ty, found)
     now env.missEnd(keys_miss)
     now cached = env.key_types.get(ty)
+  else:
+    now env.startFound(54, ty)
   keys = cached ?: []
   if keys.length() == 0: return null
   e = self.nodeAt(id)
@@ -126,6 +133,12 @@ fn requireMapKeys(mut self: Typer, mut env: Env, ty: int, id: int) -> null | Dia
           return hasherHandleFirst(mut env, d, key)
         now env.keyFits(key)
         now env.missEnd(fitting_miss)
+      else:
+        now env.startFound(55, key)
+      continue
+    // A key the function's own `: Key` bounds make fit needs nothing of
+    // its callers: each call meets the bounds.
+    if keyDischarged(env, self.type_bounds, key):
       continue
     let known = false
     for r in self.key_requirements:
@@ -137,8 +150,21 @@ fn requireMapKeys(mut self: Typer, mut env: Env, ty: int, id: int) -> null | Dia
       now self.key_requirements = requirements
   null
 
-// `now m[k] = v`: a list's or a `Bytes`' index is proven
-// in bounds after the value runs, which may change it.
+// `now m[k] = v`, `now s.f[k] = v`, `now a.b.m[k] = v`, `now xs[i].f = v`,
+// `now s.entries[p].next = n`, `now s.grid[i][j] = v`, etc.
+// A list's or a `Bytes`' index is proven in bounds after the value runs,
+// which may change it.
+struct PendingIndexProof:
+  shown: str
+  target: ListTarget | null
+  index_id: int
+  range: RangeSet
+  element_text: str
+  saved_local: int
+  saved_rev: int
+  target_idx_locals: List<int>
+  target_idx_revs: List<int>
+
 fn indexAssign(mut self: Typer, mut env: Env, id: int) -> null | Diagnostic:
   s = self.nodeAt(id)
   if self.cond_depth > 0:
@@ -147,36 +173,180 @@ fn indexAssign(mut self: Typer, mut env: Env, id: int) -> null | Diagnostic:
   now self.recordBinding(id, local.id)
   if self.inBlock(): callerTask(self, mut env, id, s.text, local.ty)!
   if env.kind(local.ty) == "GpuBuffer": return self.at(id, gpuHandleUse())
-  if not local.mut_value: return self.notMutBinding(env, id, local)
+  steps = indexAssignSteps(self.program.names, id)
+  plain = isPlainIndexSteps(steps)
+  index_ids = indexAssignIndexKids(s)
+  value_id = self.kid(id, 1)
+  facts = if self.flow.live: self.flow.narrowed else: self.dead_narrowed
+  root_ty = facts.get(local.id) ?: local.ty
+  first_step = steps.get(0) ?: ""
+  if first_step == "": (if not local.mut_value: return self.notMutBinding(env, id, local))
+  inside_refused = now self.refuseChangeInsideInterface(mut env, s.text, id)
+  inside_refused!
   // uses.lsc records a slot only where the elements may hold a task.
   mut roots = self.assignment_roots
   now self.assignment_roots = Map<int, int>()
-  now roots[self.kid(id, 1)] = local.ty
+  now roots[value_id] = root_ty
   now self.assignment_roots = roots
-  k = env.kind(local.ty)
-  if k == "Map":
-    key = now self.elementValue(mut env, self.kid(id, 0), env.part(local.ty, 0))
-    key!
-    value = now self.elementValue(mut env, self.kid(id, 1), env.part(local.ty, 1))
-    return value
-  if k != "List" and k != "Bytes":
-    unindexed = self.at(id, f'cannot index a value of type `${env.text(local.ty)}`')
-    if k == "Set": return withHelp(unindexed, f'add an element with `now ${s.text}.add(x)`')
-    return unindexed
-  element = if k == "List": env.part(local.ty, 0) else: env.plain(intTypeId("uint8") ?: tyInt())
-  index = self.kid(id, 0)
-  it = (now self.intOperand(mut env, index, tyInt()))!
-  self.expect(env, index, tyInt(), it.ty)!
-  term = self.indexTerm(index)
-  saved = if t := term: t.local else: -1
-  revision = self.revisionOf(saved)
-  stored = now self.elementValue(mut env, self.kid(id, 1), element)
-  stored!
-  if self.flow.live and saved >= 0 and self.revisionOf(saved) != revision:
-    return now self.proofError(self.indexError(s.text, index, id))
-  now self.proofError(
-    self.proveIndexAt(env, s.text, index, it.range, id, self.afterPos(self.kid(id, 1)))
-  )
+  root_rev = self.revisionOf(local.id)
+  let ty = root_ty
+  let place = s.text
+  let cur_path = ""
+  mut cur_indices: List<int> = []
+  let cur_target_valid = true
+  let idx_cursor = 0
+  let last_owner = root_ty
+  let last_field = ""
+  let final_goal: Declared | null = null
+  let final_is_field = false
+  let first_list_parent: str | null = null
+  let final_list_parent: str | null = null
+  mut pending: List<PendingIndexProof> = []
+  let step_idx = 0
+  for step in steps:
+    is_last = step_idx == steps.length().sub(1, saturate)
+    next_is_index = (not is_last) and ((steps.get(step_idx.add(1, saturate)) ?: "") == "")
+    if step != "":
+      field = (now self.writableField(mut env, ty, step, id, place))!
+      if is_last or next_is_index:
+        self.checkWritableFieldMut(
+          env
+          ty
+          field
+          id
+          place
+          step_idx == 0
+          local.mut_value
+          env.text(field.declared.ty)
+        )!
+      now last_owner = ty
+      now last_field = step
+      now ty = field.declared.ty
+      now place = place + "." + step
+      if cur_path == "": now cur_path = step else: now cur_path = cur_path + "." + step
+      if is_last:
+        now final_goal = field.declared
+        now final_is_field = true
+    else:
+      idx_node = index_ids.get(idx_cursor) ?: -1
+      now idx_cursor = idx_cursor.add(1, saturate)
+      k = env.kind(ty)
+      if k == "GpuBuffer": return self.at(id, gpuHandleUse())
+      if k == "Map":
+        if is_last:
+          key = now self.elementValue(mut env, idx_node, env.part(ty, 0))
+          key!
+          now final_goal = env.part(ty, 1)
+        else:
+          key_shown = self.literalIndexText(idx_node)
+          return withHelp(
+            self.at(
+              id
+              f'cannot mutate through a Map index `${place}[${key_shown}]`: the key may be absent'
+            )
+            f'copy the entry out with `mut item = ${place}.get(${key_shown}) ?: <default>`, mutate `item`, and write it back with `now ${place}[${key_shown}] = item`'
+          )
+      elif k == "List" or (is_last and k == "Bytes"):
+        element = if k == "List": env.part(ty, 0) else: env.plain(intTypeId("uint8") ?: tyInt())
+        it = (now self.intOperand(mut env, idx_node, tyInt()))!
+        self.expect(env, idx_node, tyInt(), it.ty)!
+        term = self.indexTerm(idx_node)
+        saved = if t := term: t.local else: -1
+        saved_rev = self.revisionOf(saved)
+        mut target_revs: List<int> = []
+        for ti in cur_indices:
+          now target_revs.push(self.revisionOf(ti))
+        target: (
+          ListTarget
+          | null
+        ) = if cur_target_valid:
+          ListTarget(root: local.id, path: cur_path, indices: cur_indices)
+        else:
+          null
+        now pending.push(
+          PendingIndexProof(
+            shown: place
+            target: target
+            index_id: idx_node
+            range: it.range
+            element_text: if plain: "" else: env.text(element.ty)
+            saved_local: saved
+            saved_rev: saved_rev
+            target_idx_locals: cur_indices
+            target_idx_revs: target_revs
+          )
+        )
+        if k == "List":
+          if first_list_parent is null: now first_list_parent = cur_path
+          if is_last: now final_list_parent = cur_path
+        if is_last:
+          now final_goal = element
+        else:
+          idx_shown = self.indexText(idx_node)
+          now place = place + "[" + idx_shown + "]"
+          idx_n = self.nodeAt(idx_node)
+          if cur_target_valid and idx_n.kind == "name":
+            if idx_loc := self.lookup(idx_n.text):
+              now cur_path = cur_path + "[*]"
+              now cur_indices.push(idx_loc.id)
+            else:
+              now cur_target_valid = false
+          elif cur_target_valid and idx_n.kind == "int":
+            now cur_path = cur_path + f'[#${idx_n.value}]'
+          else:
+            now cur_target_valid = false
+          now ty = element.ty
+      else:
+        unindexed = self.at(id, f'cannot index a value of type `${env.text(ty)}`')
+        if k == "Set": return withHelp(unindexed, f'add an element with `now ${place}.add(x)`')
+        return unindexed
+    now step_idx = step_idx.add(1, saturate)
+  goal = final_goal ?: return aside("an index assignment without a target type")
+  if final_is_field:
+    now self.checkFieldValue(mut env, last_owner, last_field, value_id, goal)!
+  else:
+    stored = now self.elementValue(mut env, value_id, goal)
+    stored!
+  order = self.afterPos(value_id)
+  for p in pending:
+    let rev_changed = false
+    if self.flow.live:
+      if self.revisionOf(local.id) != root_rev: now rev_changed = true
+      if p.saved_local >= 0 and self.revisionOf(p.saved_local) != p.saved_rev:
+        now rev_changed = true
+      let ti = 0
+      for idx_loc in p.target_idx_locals:
+        if self.revisionOf(idx_loc) != (p.target_idx_revs.get(ti) ?: -1): now rev_changed = true
+        now ti = ti.add(1, saturate)
+    if target := p.target:
+      proof = now self.proofError(
+        self.proveIndexAtTarget(
+          env
+          p.shown
+          target
+          p.index_id
+          p.range
+          id
+          order
+          p.element_text
+        )
+      )
+      proof!
+      if rev_changed: return now self.proofError(self.indexError(p.shown, p.index_id, id))
+    else:
+      return now self.proofError(self.indexError(p.shown, p.index_id, id))
+  if self.flow.live:
+    mut flow = self.flow
+    now self.flow = deadFlow()
+    if not plain: now flow.dropFieldFacts(local.id)
+    if parent := final_list_parent:
+      now flow.dropElementBounds(local.id, parent)
+    elif final_is_field:
+      gk = env.kind(goal.ty)
+      if gk == "List" or gk == "Bytes" or gk == "adt" or gk == "union" or gk == "tuple":
+        if first_parent := first_list_parent: now flow.dropElementBounds(local.id, first_parent)
+    now self.flow = flow
+  null
 
 fn intOperand(mut self: Typer, mut env: Env, id: int, expected: int) -> Typing | Diagnostic:
   t = (now self.expr(mut env, id, expected))!
@@ -382,8 +552,6 @@ fn exprInner(mut self: Typer, mut env: Env, id: int, expected: int) -> Typing | 
     self.neverInside(mut env, self.kid(id, 0), subject.ty, tested, inside, id)!
     looked = now self.lookInside(mut env, self.kid(id, 0), subject.ty, tested, inside, negated, id)
     looked!
-    looks = self.testLooksInside(mut env, self.kid(id, 0), subject.ty, tested)
-    if looks or genericMayLookInside(env, subject.ty, tested): now self.looks_inside = true
     if not self.live_tests.has(id):
       dead = now self.deadTypeTest(mut env, self.kid(id, 0), subject.ty, tested, negated, id)
       mut dead_tests = self.dead_tests
@@ -521,7 +689,8 @@ fn nameExpr(mut self: Typer, mut env: Env, id: int, expected: int) -> Typing | D
     affine = affineType(self.type_bounds, self.affine_substitution, mut env, local.ty)
     sequence = holdsSeq(mut env, affine)
     if sequence and self.flow.live:
-      if self.flow.consumed.contains(local.id): return self.at(id, readOnce())
+      if self.flow.consumed.contains(local.id):
+        return affineHelped(env, self.at(id, readOnce()), local.ty, affine)
       if not self.seq_borrow:
         mut flow = self.flow
         now self.flow = deadFlow()
@@ -529,11 +698,6 @@ fn nameExpr(mut self: Typer, mut env: Env, id: int, expected: int) -> Typing | D
         now self.flow = flow
     facts = if self.flow.live: self.flow.narrowed else: self.dead_narrowed
     ty = facts.get(local.id) ?: local.ty
-    // lsc's `local_as` reads a narrowed binding inside the interface
-    // value that may hold it, on live and dead flow alike.
-    if ty != local.ty:
-      inside = self.insideInterface(mut env, local.ty, ty)
-      if inside: now self.looks_inside = true
     range = if env.hasRange(ty): self.rangeOf(local.id) else: rangeEmpty()
     if kept := self.kept_errors.get(local.id):
       mut reads = self.kept_reads
@@ -882,6 +1046,10 @@ fn arith(
   if op == "/" or op == "%":
     info = env.info(it)
     low = intMin(info.signed, info.bits)
+    // A planted prover bug, for a test of `--checked-bounds`: the divisor
+    // is taken as proven, whatever its range (checked_bounds.lsc).
+    if self.program.plant_proofs and (r.containsInt(0) or (info.signed and r.containsInt(-1))):
+      return env.full(it)
     // `MIN / -1` overflows too: lsc's
     // help names both checks at once.
     both = info.signed and l.contains(low) and r.containsInt(-1)
@@ -927,6 +1095,10 @@ fn arith(
       receiver = if swap: rid else: self.kid(id, 0)
       if self.kindAt(receiver) == "int" and it != tyInt(): now a = f'${env.text(it)}(${a})'
     info = env.info(it)
+    // A planted prover bug, for a test of `--checked-bounds`: the sum is
+    // taken as proven, its range cut to the type's (checked_bounds.lsc).
+    if self.program.plant_proofs:
+      return result.clamp(intMin(info.signed, info.bits), intMax(info.signed, info.bits))
     // In a test program's own file, outside a build that can ship, the
     // site traps at run time instead (test_traps.lsc). Units,
     // money and other widths than `int` keep their error.
@@ -937,6 +1109,7 @@ fn arith(
       and info.bits == 64
       and (op == "+" or op == "-" or op == "*")
     ):
+      now self.noteTestFile(e.line)
       if site := self.trapSite(e.line, e.col):
         method = if:
           | op == "+": "add"
@@ -954,6 +1127,7 @@ fn arith(
     if ranged != "": now refused = withHelpFirst(refused, ranged)
     // A test file's site in a prod build: the build refuses it, and the
     // error says how the test program runs instead.
+    now self.noteTestFile(e.line)
     if lineInFiles(self.program, self.program.prod_test_files, e.line):
       now refused = withHelp(refused, prodTestHelp())
     recorded = now self.proofError(refused)

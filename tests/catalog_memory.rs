@@ -91,11 +91,11 @@ fn serve[stdio, fs.read, fs.write, log.stderr, random, clock](dir: str, key: Byt
       if call is Call:
         replayed = store.replay(call)
         if replayed is CallResult:
-          now out <= finishCall(server, call, replayed)
+          now out = finishCall(server, call, replayed)
         else:
           result <= dispatch.dispatch(server, call, dir)
           now store.keep(call, result)
-          now out <= finishCall(server, call, result)
+          now out = finishCall(server, call, result)
       if out != "": await respond(out)!
   null
 

@@ -22,9 +22,9 @@ the publish check's design decision
    the version published and the comparison it skipped (pkg_publish.lsc,
    `pkgPublishSurface`): at the new version's own surface, `warning: the
    public surface of ... was not read, so the version published is not
-   checked against its line`; at a neighbour's, `warning: the public
+   checked against its line`; at a neighbour's, ``warning: the public
    surface of `<pkg>` <neighbour>, the release before <version> in its
-   line, was not read, so <version> is not compared with it` (or "after"),
+   line, was not read, so <version> is not compared with it`` (or "after"),
    and the other neighbour is still compared.
 2. It also checks the line's release above the new version, so a backport
    cannot add what a later release lacks.

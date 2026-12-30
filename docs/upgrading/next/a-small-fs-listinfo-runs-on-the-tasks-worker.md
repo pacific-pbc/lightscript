@@ -6,7 +6,7 @@ pr: 37283
 
 # A small `fs.listInfo` runs on the task's worker
 
-From goal 6's testrunner_affected row, after `fs.list`
+From a follow-up to the `fs.list` change, after `fs.list`
 (docs/upgrading/next/a-small-fs-list-runs-on-the-tasks-worker.md).
 
 1. What changed. Natively, `fs.listInfo` of a small directory runs on

@@ -1,5 +1,7 @@
-//! A node build keeps the licence of each package it links (compiler/lsc/js_notice.lsc): the root's `LICENSE` and a path
-//! dependency's, each once, as a `/*!` comment after the code and before the
+//! A node build keeps the licence of each package it links
+//! (compiler/lsc/js_notice.lsc): the root's `LICENSE`, a path dependency's, a
+//! registry dependency's from its checked snapshot, and a `--dep lsc=<folder>`
+//! stand-in's, each once, as a `/*!` comment after the code and before the
 //! source map's comment. lsc/icons's carried licence is tests/lib_icons.rs's.
 
 #[path = "support/lsc_test_compiler.rs"]
@@ -116,7 +118,7 @@ fn a_node_build_keeps_a_registry_and_a_stand_in_dependency_s_licence() {
 }
 
 /// A path dependency whose LICENSE is not UTF-8 builds for node too, its
-/// notice with U+FFFD for each bad byte, as a registry package's does.
+/// notice with U+FFFD for each invalid UTF-8 sequence, as a registry package's does.
 /// Before, the build stopped: "cannot read
 /// ../dep/LICENSE, the licence a JS build keeps".
 #[test]
@@ -147,7 +149,7 @@ fn a_path_dependency_licence_that_is_not_utf8_ships_with_replacement_characters(
 }
 
 /// A registry package whose LICENSE is not UTF-8 still builds, natively
-/// and on node, and its notice still ships, with U+FFFD for each bad byte,
+/// and on node, and its notice still ships, with U+FFFD for each invalid UTF-8 sequence,
 /// rather than stop every read of the program.
 #[test]
 fn a_registry_licence_that_is_not_utf8_ships_with_replacement_characters() {

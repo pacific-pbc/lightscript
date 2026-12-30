@@ -2,11 +2,15 @@
 //! Each run of a test program is bounded by its CPU time, not the clock
 //! (tests/cpu_limit/mod.rs, `run_timed`): on a loaded hv host, node took
 //! 19.8 s by the clock for a pattern that takes 1 to 1.6 s (#815).
+
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
 mod cpu_limit;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -124,14 +128,6 @@ fn poisoned(script: &Path) -> PathBuf {
     out
 }
 
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
-
 /// The same program on node:
 /// `lsc build --target node --main`, run plain and under the poisoned
 /// prelude. Each run must pass what the native run above passes, under the
@@ -151,7 +147,7 @@ fn the_same_cases_pass_on_node() {
     assert_eq!(native.len(), 5, "native: {native:?}");
     assert_eq!(native[0], "regex cases passed: 403", "native: {native:?}");
     if !node_available() {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
         return;
     }
     let script = directory.join("cases.mjs");
@@ -263,6 +259,6 @@ fn memory_grows_with_the_program_not_with_saves_times_slots() {
     memory_lines("native", &succeeded(native.0));
     match node {
         Some((node, _)) => memory_lines("node", &succeeded(node)),
-        None => eprintln!("skipped the node run: `node` is not on PATH"),
+        None => eprintln!("skipped the node run: `node` does not run here"),
     }
 }

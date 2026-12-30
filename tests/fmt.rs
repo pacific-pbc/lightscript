@@ -242,3 +242,148 @@ fn fmt_and_fix_rewrite_programs_whose_located_calls_move() {
         }
     }
 }
+
+/// A small deterministic generator (xorshift), so the layouts below are the
+/// same on every run.
+struct Layouts(u64);
+
+impl Layouts {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// The words of every `//` comment of `source`, sorted: the formatter may
+/// move a comment to the block its column puts it in, so the order is not
+/// held, only that no word is lost or made.
+fn comment_words(source: &str) -> Vec<String> {
+    let mut words: Vec<String> = source
+        .lines()
+        .filter(|line| line.trim_start().starts_with("//"))
+        .flat_map(|line| {
+            line.trim_start()
+                .trim_start_matches("//")
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    words.sort();
+    words
+}
+
+/// `count` lines of comment prose, each a run of words from a pool that has
+/// long words in it, at columns that wander off the code's indent.
+fn comment_block(rng: &mut Layouts, indent: usize) -> String {
+    const WORDS: [&str; 12] = [
+        "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa", "lambda", "mu",
+    ];
+    const LONG: [usize; 6] = [10, 40, 55, 58, 60, 61];
+    let mut text = String::new();
+    let runs = 1 + rng.below(3);
+    for run in 0..runs {
+        if run > 0 && rng.below(2) == 0 {
+            text.push('\n');
+        }
+        let lines = 1 + rng.below(3);
+        for _ in 0..lines {
+            let column = match rng.below(5) {
+                0 => 0,
+                1 => indent + 2,
+                2 => indent + 5,
+                _ => indent,
+            };
+            text.push_str(&" ".repeat(column));
+            text.push_str("//");
+            let words = 1 + rng.below(24);
+            for _ in 0..words {
+                text.push(' ');
+                if rng.below(14) == 0 {
+                    text.push_str(&"w".repeat(LONG[rng.below(LONG.len() as u64) as usize]));
+                } else {
+                    text.push_str(WORDS[rng.below(WORDS.len() as u64) as usize]);
+                }
+            }
+            text.push('\n');
+        }
+    }
+    text
+}
+
+/// A program with a comment block in the place number `place`, `depth`
+/// blocks deep (each `if true:` or `if true {`).
+fn comment_layout(rng: &mut Layouts, place: u64, depth: usize) -> String {
+    let braces = place == 4 || place == 5;
+    let mut text = String::from("fn layout() {\n");
+    for level in 0..depth {
+        text.push_str(&" ".repeat(2 * (level + 1)));
+        text.push_str(if braces { "if true {\n" } else { "if true:\n" });
+    }
+    let indent = 2 * (depth + 1);
+    let pad = " ".repeat(indent);
+    let block = comment_block(rng, indent);
+    match place {
+        0 => text.push_str(&format!("{pad}x = 1\n{block}{pad}y = 2\n")),
+        1 => text.push_str(&format!("{pad}xs = [\n{pad}  1\n{block}{pad}]\n")),
+        2 => text.push_str(&format!("{pad}f(\n{pad}  1\n{block}{pad})\n")),
+        3 => text.push_str(&format!("{pad}if a:\n{pad}  1\n{block}{pad}else:\n{pad}  2\n")),
+        4 => text.push_str(&format!("{pad}x = 1\n{block}")),
+        5 => text.push_str(&format!("{pad}y = (\n{pad}  xs\n{block}{pad}  .length()\n{pad})\n")),
+        6 => text.push_str(&format!("{pad}x = 1  // a trailing comment\n{block}{pad}y = 2\n")),
+        _ => text.push_str(&format!("{pad}x = (f(p)\n{block}{pad}  .await!)\n")),
+    }
+    if braces {
+        for level in (0..depth).rev() {
+            text.push_str(&" ".repeat(2 * (level + 1)));
+            text.push_str("}\n");
+        }
+    }
+    text.push_str("}\n");
+    text
+}
+
+/// A second `lsc fmt` changes no comment, and none loses a word, over
+/// generated layouts: comment runs at wandering columns, with and without a
+/// blank line between them, in front of a statement, before `]`, `)` and
+/// `}`, between `if` and `else`, after a trailing comment and in a method
+/// chain, at depths from 0 to 22.
+#[test]
+fn comment_layouts_format_to_a_fixed_point() {
+    let mut rng = Layouts(0x9E37_79B9_7F4A_7C15);
+    let mut cases: Vec<(usize, PathBuf)> = Vec::new();
+    let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("fmt-layouts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    for index in 0..320usize {
+        let place = (index % 8) as u64;
+        let depth = [0usize, 3, 12, 22][rng.below(4) as usize];
+        let path = tmp.join(format!("layout-{index}.lsc"));
+        std::fs::write(&path, comment_layout(&mut rng, place, depth)).unwrap();
+        cases.push((index, path));
+    }
+    let failures = run_in_parallel(&cases, |(index, path)| {
+        let mut failures = Vec::new();
+        let source = std::fs::read_to_string(path).unwrap();
+        let once = fmt(path);
+        let second = path.with_extension("again.lsc");
+        std::fs::write(&second, &once).unwrap();
+        let twice = fmt(&second);
+        if once != twice {
+            failures.push(format!("layout {index}: a second pass changes it:\n--- input\n{source}--- first\n{once}--- second\n{twice}"));
+        }
+        if comment_words(&source) != comment_words(&once) {
+            failures.push(format!(
+                "layout {index}: the comment words changed:\n--- input\n{source}--- output\n{once}"
+            ));
+        }
+        failures
+    });
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}

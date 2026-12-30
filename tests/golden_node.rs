@@ -12,7 +12,7 @@
 //! growable task stack.
 //!
 //! The whole file skips cleanly, printing a message rather than failing,
-//! when `node` is not on PATH, except on CI: with `CI` set, a missing `node`
+//! when `node` is not on PATH, except on CI: with `CI` or `LSC_CI_HOME` set and non-empty, a missing `node`
 //! fails, so a runner without node cannot pass the node suite unseen.
 //!
 //! The tests that needed the Rust lsc's library (every node blocker of a
@@ -21,6 +21,8 @@
 //! table) went with its sources when it was deleted. The tests that read
 //! the emitted JS read what the lsc under test's `lsc build` writes.
 
+#[path = "support/ci.rs"]
+mod ci;
 mod cpu_limit;
 
 #[path = "support/comments.rs"]
@@ -29,6 +31,7 @@ mod comments;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -108,16 +111,6 @@ fn directive(source: &str, key: &str) -> Vec<String> {
         .filter_map(|l| comments::directive(l, &key))
         .map(|rest| rest.strip_prefix(' ').unwrap_or(rest).to_string())
         .collect()
-}
-
-/// `true` when `node` answers on PATH. Off CI its absence skips these tests
-/// cleanly; with `CI` set it fails.
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 /// Runs `script` (a built `.mjs` file) under `node`, its standard input
@@ -305,7 +298,7 @@ process.exit = $poisoned("process.exit");
 // `Number.foo(...)` lookup at call time. The `math.*` transcendentals
 // (`sin`..`hypot`) are no longer captured at all;
 // they stay poisoned to prove nothing reaches them: `math.sin` and the rest
-// are runtime/math.lsc's ports in jsgen-runtime-math.js which call
+// are runtime/math.lsc's ports in jsgen-runtime-math.js, which call
 // none of V8's. `Number.prototype.toExponential` is captured at load again
 // (`$toExponentialFn`, called through `$apply` with no argument by
 // `$floatText`'s fast path), so its patch below proves that capture, as
@@ -556,10 +549,10 @@ globalThis.Uint32Array = $poisoned("Uint32Array");
 globalThis.RangeError = $poisoned("RangeError");
 // Slice 4's `String` methods cut strings with the `String.prototype.slice`
 // and `codePointAt` captured at load, find a substring with the
-// `String.prototype.indexOf` captured at load, and match ends,
-// split, replace and trim by hand: `split` and `replace` would look up
-// `Symbol.split` and `Symbol.replace` at call time, and JS's `trim` uses a
-// different whitespace set. Every method listed below is poisoned on the
+// `String.prototype.indexOf` captured at load, and match ends and the last
+// match, split, replace and trim by hand: `split` and `replace` would look
+// up `Symbol.split` and `Symbol.replace` at call time, and JS's `trim` uses
+// a different whitespace set. Every method listed below is poisoned on the
 // prototype, so a call at run time that does not go through a captured
 // copy fails, as do the `Symbol.split`, `Symbol.replace` and
 // `Symbol.iterator` hooks.
@@ -1306,7 +1299,7 @@ fn the_shards_take_each_program_once() {
 fn programs_print_expected_output_on_node(shard: usize) {
     pin_umask();
     if !node_available() {
-        eprintln!("skipping node-target golden tests: `node` is not on PATH");
+        eprintln!("skipping node-target golden tests: `node` does not run here");
         return;
     }
     let out_dir = target_tmpdir().join("programs_node");
@@ -1389,7 +1382,7 @@ fn and_or_right_operands_that_bubble_build_and_short_circuit_on_node() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs/and-or-right-operand-bubbles.lsc");
     let source = std::fs::read_to_string(&path).unwrap();
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let out_dir = target_tmpdir().join("and_or_right_operands");
@@ -1423,7 +1416,7 @@ fn pipe_case_structural_compares_build_and_match_native_on_node() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs/pipe-case-structural-compare.lsc");
     let source = std::fs::read_to_string(&path).unwrap();
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let out_dir = target_tmpdir().join("pipe_case_structural_compare");
@@ -1456,7 +1449,7 @@ fn list_sorted_builds_and_matches_native_on_node() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs/list-sorted.lsc");
     let source = std::fs::read_to_string(&path).unwrap();
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let out_dir = target_tmpdir().join("list_sorted");
@@ -1491,7 +1484,7 @@ fn optional_method_calls_build_and_match_native_on_node() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs/optional-method-calls.lsc");
     let source = std::fs::read_to_string(&path).unwrap();
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let out_dir = target_tmpdir().join("optional_method_calls");
@@ -1568,7 +1561,7 @@ const ITERATOR_GATE_PROBE: &str = r#"
 #[test]
 fn the_iterator_gate_refuses_the_module_and_passes_node() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs/hello.lsc");
@@ -1737,8 +1730,8 @@ fn string_method_lists_are_not_copied_on_node() {
     }
 }
 
-/// Only a library build freezes its structs (`exports_to_host`): its exports hand them to host code. A program
-/// and a page have no route out, so their factories skip the freeze, which
+/// Only a library build freezes its structs (`exports_to_host`): its exports hand them to host code. A
+/// program and a page have no route out, so their factories skip the freeze, which
 /// was 12 to 15% of ReadyGo's gallery flip. Every build's factory makes the
 /// struct the same way otherwise.
 #[test]
@@ -1833,7 +1826,7 @@ const NODE_CPU_SECONDS: f64 = 10.0;
 /// CPU seconds are printed.
 fn runs_on_node_within_cpu(name: &str, what: &str) {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs").join(name);
@@ -1892,7 +1885,7 @@ fn runs_on_node_within_cpu(name: &str, what: &str) {
 #[test]
 fn unsupported_programs_get_a_clean_node_error() {
     if !node_available() {
-        eprintln!("skipping node-target golden tests: `node` is not on PATH");
+        eprintln!("skipping node-target golden tests: `node` does not run here");
         return;
     }
     let out_dir = target_tmpdir().join("programs_node_unsupported");
@@ -2016,7 +2009,7 @@ fn main[log, task, fs]():
 #[test]
 fn node_task_schedule_is_fifo_and_repeatable() {
     if !node_available() {
-        eprintln!("skipping node task schedule test: `node` is not on PATH");
+        eprintln!("skipping node task schedule test: `node` does not run here");
         return;
     }
     const EXPECTED: &[&str] = &[
@@ -2099,7 +2092,7 @@ fn main[task, log]():
 #[test]
 fn a_plain_task_waited_at_once_keeps_the_fifo_wake_order() {
     if !node_available() {
-        eprintln!("skipping node wake order test: `node` is not on PATH");
+        eprintln!("skipping node wake order test: `node` does not run here");
         return;
     }
     for poisoned in [false, true] {
@@ -2161,7 +2154,7 @@ fn run_node_stderr_closed(script: &Path) -> std::process::Output {
 #[test]
 fn node_die_paths_sigkill_even_when_stderr_is_a_closed_pipe() {
     if !node_available() {
-        eprintln!("skipping node deadlock test: `node` is not on PATH");
+        eprintln!("skipping node deadlock test: `node` does not run here");
         return;
     }
     let abort = build_task_script("abort-stderr-closed", DEEP_PLAIN_SOURCE, false);
@@ -2196,7 +2189,7 @@ fn main[task, log]():
 #[test]
 fn node_channel_deadlock_matches_native() {
     if !node_available() {
-        eprintln!("skipping node deadlock test: `node` is not on PATH");
+        eprintln!("skipping node deadlock test: `node` does not run here");
         return;
     }
     for poisoned in [false, true] {
@@ -2231,7 +2224,7 @@ fn main[task, log]():
 #[test]
 fn node_then_deadlock_matches_native() {
     if !node_available() {
-        eprintln!("skipping node deadlock test: `node` is not on PATH");
+        eprintln!("skipping node deadlock test: `node` does not run here");
         return;
     }
     for poisoned in [false, true] {
@@ -2259,7 +2252,7 @@ fn node_then_deadlock_matches_native() {
 #[test]
 fn node_schedule_runs_then_continuations_in_fifo_order() {
     if !node_available() {
-        eprintln!("skipping node then order test: `node` is not on PATH");
+        eprintln!("skipping node then order test: `node` does not run here");
         return;
     }
     const PRELUDE: &str = "fn say[log](s: str) -> int:\n  print(s)\n  1\n\nfn late[task, log]() -> int:\n  n <= task say(\"inner\")\n  print(\"late\")\n  n\n\n";
@@ -2297,7 +2290,7 @@ fn node_schedule_runs_then_continuations_in_fifo_order() {
 fn lsc_run_ends_a_killed_program_the_same_way_on_both_targets() {
     use std::os::unix::process::ExitStatusExt;
     if !node_available() {
-        eprintln!("skipping node abort test: `node` is not on PATH");
+        eprintln!("skipping node abort test: `node` does not run here");
         return;
     }
     let dir = target_tmpdir().join("lsc_run_killed");
@@ -2411,7 +2404,7 @@ fn main[log, task]():
 #[test]
 fn node_step_exception_takes_the_abort_path() {
     if !node_available() {
-        eprintln!("skipping node abort test: `node` is not on PATH");
+        eprintln!("skipping node abort test: `node` does not run here");
         return;
     }
     for poisoned in [false, true] {
@@ -2469,7 +2462,7 @@ fn main[log, task]():
 #[test]
 fn an_exception_inside_a_generator_takes_the_abort_path() {
     if !node_available() {
-        eprintln!("skipping node abort test: `node` is not on PATH");
+        eprintln!("skipping node abort test: `node` does not run here");
         return;
     }
     for (name, source) in DEEP_GENERATOR_SOURCES {
@@ -2585,7 +2578,7 @@ fn pin_umask() {
 #[test]
 fn a_held_scrub_line_across_a_sleep_on_node() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let out_dir = target_tmpdir().join("scrub_held_sleep");
@@ -2647,7 +2640,7 @@ fn a_held_scrub_line_across_a_sleep_on_node() {
 #[test]
 fn scrub_routes_write_under_the_poisoned_prelude_on_node() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let out_dir = target_tmpdir().join("scrub_routes_poisoned");
@@ -2687,4 +2680,69 @@ fn scrub_routes_write_under_the_poisoned_prelude_on_node() {
             );
         }
     }
+}
+
+/// The name of the function whose call holds byte `at` of `js` among its
+/// arguments: the identifier before the nearest `(` that encloses `at`, or
+/// "" where a `{`, `}` or `;` outside parentheses comes first, so `at` is
+/// in no call's argument list. A paren inside a string literal before `at`
+/// can mislead it; the caller looks only at calls of `finish`, whose
+/// arguments here hold no such string.
+fn enclosing_callee(js: &str, at: usize) -> &str {
+    let bytes = js.as_bytes();
+    let mut depth = 0usize;
+    let mut i = at;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b')' => depth += 1,
+            b'(' if depth == 0 => {
+                let end = i;
+                let mut start = end;
+                while start > 0
+                    && (bytes[start - 1].is_ascii_alphanumeric() || b"_$.".contains(&bytes[start - 1]))
+                {
+                    start -= 1;
+                }
+                return &js[start..end];
+            }
+            b'(' => depth -= 1,
+            b'{' | b'}' | b';' if depth == 0 => return "",
+            _ => {}
+        }
+    }
+    ""
+}
+
+/// L1: in tests/programs/param-defaults-by-receiver.lsc, the linker fills
+/// each `.finish(a, b)` by the method's name with `SyntheticStatus.finish`'s
+/// default for `cause`, `"reply_rejected"`, and a call that reaches another
+/// `finish` (a changing method's, a service's, `x?.finish`, an interface's,
+/// a bound's or one in a copied block) takes its two arguments as written.
+/// The program's output can't show every such call keeping a filled
+/// argument (node drops a JS call's extra argument), so this reads the JS:
+/// every call of a `finish` that passes the default's value is a call of
+/// `SyntheticStatus`'s, and some call is.
+#[test]
+fn a_default_reaches_only_its_own_method_in_the_node_build() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs/param-defaults-by-receiver.lsc");
+    let js = built_js(&path, NODE_MAIN);
+    let value = "\"reply_rejected\"";
+    let mut owned = 0;
+    let mut foreign: Vec<String> = Vec::new();
+    for (at, _) in js.match_indices(value) {
+        let callee = enclosing_callee(&js, at);
+        if !callee.contains("finish") {
+            continue;
+        }
+        if callee.contains("SyntheticStatus") {
+            owned += 1;
+        } else {
+            let line = js[..at].rsplit('\n').next().unwrap_or("");
+            let rest = js[at..].split('\n').next().unwrap_or("");
+            foreign.push(format!("{callee}: {line}{rest}"));
+        }
+    }
+    assert!(owned > 0, "no call of `SyntheticStatus`'s `finish` passes {value}:\n{js}");
+    assert!(foreign.is_empty(), "calls of another `finish` pass {value}:\n{}", foreign.join("\n"));
 }

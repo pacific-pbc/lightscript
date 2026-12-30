@@ -31,6 +31,25 @@
 //! (a copy of the tree with no `.git`), the test walks the tree instead, as
 //! tests/compiler_lsc_n6.rs does, and both skip hidden folders, `target`
 //! and `vendor`. In a checkout with a `.git` that git can't list, it fails.
+//!
+//! On a pull's run in our CI it checks only the committed `.lsc` sources the
+//! pull changes, since the others are main's, which main's runs check with
+//! the same formatter (agreed with the CI's owners, Dec 4 2026). It
+//! learns that from the CI's variables (`scope_for`): `LSC_CI_RUN=branch`,
+//! a `LSC_CI_RUN_KIND` that is not `main`, and `LSC_CI_PULL_PATHS`, the
+//! paths the pull changes against its merge base. It checks every file
+//! anywhere else: on main, a train or a merge-train candidate, in a rerun
+//! part, outside our CI, where the CI gave no paths (it could not read
+//! them, or they did not fit), and on a pull that changes what `lsc fmt`
+//! writes or how this test judges it (`formatter_input`): lsc's sources
+//! (`compiler/`, `runtime/` and the other packages lsc is built from,
+//! at least the paths our CI builds lsc's whole test set for), its
+//! bootstrap pin and seed and any `carried.lsc`, the Rust toolchain and
+//! cargo files, this test, its `UNFORMATTED` list and the support files it
+//! loads, and an odd or quoted name (`odd_name`), as our CI's full-suite
+//! rule has them. A listed path
+//! that is gone fails a pull's run too, as it costs no `lsc` run. The test
+//! says on standard error which files it checks and why.
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
@@ -117,6 +136,360 @@ fn sources() -> Vec<String> {
     files.sort();
     assert!(files.len() > 2000, "only {} .lsc files", files.len());
     files
+}
+
+/// Our CI's variables, as its job runner sets them: `LSC_CI_RUN` is
+/// `branch` on a pull's head and `main` on main, a train or a merge-train
+/// candidate, unset in a rerun part and outside the CI; `LSC_CI_RUN_KIND` is
+/// `main` where a pull runs main's copy of a step; `LSC_CI_PULL_PATHS` is
+/// every path the pull changes against its merge base, joined by commas,
+/// unset where the CI could not read them or they did not fit.
+const RUN: &str = "LSC_CI_RUN";
+const RUN_KIND: &str = "LSC_CI_RUN_KIND";
+const PULL_PATHS: &str = "LSC_CI_PULL_PATHS";
+
+/// The files a run checks.
+#[derive(Debug, PartialEq)]
+enum Scope {
+    /// Every committed source, and why.
+    Every(String),
+    /// On a pull that changes no input of `lsc fmt`: the paths it changes.
+    Changed(BTreeSet<String>),
+}
+
+/// Which files a run checks, from the CI's `LSC_CI_RUN`, `LSC_CI_RUN_KIND`
+/// and `LSC_CI_PULL_PATHS` (`None` when unset) and the packages lsc is
+/// built from (`lsc_packages`, or why they can't be listed). Only a pull's
+/// run that names its paths, none of them an input of `lsc fmt`, checks
+/// fewer than every file, so an unknown context checks every file, as
+/// main does (tests/secret_scan.rs's `mutants_wanted_for` reads the same
+/// variables the same way).
+fn scope_for(
+    run: Option<&str>,
+    run_kind: Option<&str>,
+    paths: Option<&str>,
+    lsc_packages: Result<&[String], &str>,
+) -> Scope {
+    if run != Some("branch") {
+        return Scope::Every(match run {
+            Some(run) => format!("{RUN}={run}, not a pull's run"),
+            None => format!("{RUN} is unset, so this is not a pull's run in our CI"),
+        });
+    }
+    if run_kind == Some("main") {
+        return Scope::Every(format!("{RUN_KIND}=main: main's copy of a step"));
+    }
+    let paths: Vec<&str> = paths.unwrap_or("").split(',').filter(|path| !path.is_empty()).collect();
+    if paths.is_empty() {
+        return Scope::Every(format!(
+            "{PULL_PATHS} is unset or empty: the CI did not say what the pull changes"
+        ));
+    }
+    let lsc_packages = match lsc_packages {
+        Ok(packages) => packages,
+        Err(why) => return Scope::Every(format!("the packages lsc is built from can't be listed: {why}")),
+    };
+    if let Some(why) = paths.iter().find_map(|path| formatter_input(path, lsc_packages)) {
+        return Scope::Every(why);
+    }
+    Scope::Changed(paths.into_iter().map(str::to_string).collect())
+}
+
+/// The files of `sources` (`sources()`) that `scope` checks, in order.
+fn to_check(scope: &Scope, sources: &[String]) -> Vec<String> {
+    match scope {
+        Scope::Every(_) => sources.to_vec(),
+        Scope::Changed(changed) => sources.iter().filter(|path| changed.contains(*path)).cloned().collect(),
+    }
+}
+
+/// Why a pull that changes `path` checks every file: a change there can
+/// change what `lsc fmt` writes or how this test judges a file. `None`
+/// when it can't. lsc's sources are `compiler/`, `runtime/` and the other
+/// packages lsc is built from (`lsc_packages`), which covers at least the
+/// paths our CI builds lsc's whole test set for; then
+/// the bootstrap pin and seed, any `carried.lsc`, an odd or quoted name
+/// and the Rust build's files, as its full-suite rule has them, and this
+/// test's own files.
+fn formatter_input(path: &str, lsc_packages: &[String]) -> Option<String> {
+    let under = |folder: &str| in_folder(path, folder);
+    if odd_name(path) {
+        return Some(format!("the pull changes {path}, an odd or quoted name, which our CI checks in full"));
+    }
+    if path == "carried.lsc" || path.ends_with("/carried.lsc") {
+        return Some(format!("the pull changes {path}, part of lsc's bootstrap"));
+    }
+    if under("compiler") {
+        return Some(format!("the pull changes {path}, lsc's source"));
+    }
+    if under("runtime") {
+        return Some(format!("the pull changes {path}, which lsc compiles"));
+    }
+    if let Some(package) = lsc_packages.iter().find(|package| under(package)) {
+        return Some(format!("the pull changes {path}, and lsc is built from {package}"));
+    }
+    const INPUTS: &[&str] = &[
+        "release-hashes/bootstrap.pin",
+        ".lsc-seed",
+        "tools/ci/test-compiler",
+        "Cargo.toml",
+        "Cargo.lock",
+        "build.rs",
+        "rust-toolchain",
+        "rust-toolchain.toml",
+        ".cargo",
+        ".config",
+        "tests/fmt_repo.rs",
+        "tests/fmt_repo",
+        "tests/support/lsc_test_compiler.rs",
+        "tests/support/lsc_build.rs",
+        "tests/support/shared_build.rs",
+        "tests/support/scratch_dirs.rs",
+        "tests/support/pick_jobs.rs",
+    ];
+    INPUTS
+        .iter()
+        .any(|input| under(input))
+        .then(|| format!("the pull changes {path}, an input of lsc fmt or of this test"))
+}
+
+/// Whether `path` is a name our CI's full-suite rule reads as odd or
+/// quoted (one git quotes, with an edge space, or a control character,
+/// `"` or `\`), or one with a byte its list of a pull's paths leaves out
+/// (anything but ASCII letters, digits and `_-.+@/`) or an empty, `.` or
+/// `..` part. Wider than the full-suite rule, which is the safe side: such
+/// a pull checks every file. The CI itself never sends such a path: it
+/// leaves `LSC_CI_PULL_PATHS` unset unless every path the pull changes is
+/// made of exactly these bytes and parts (the CI's own `changedPathsFit`,
+/// read on Dec 4 2026), and it joins them with commas, so no path it sends
+/// holds one. This guards a value set by hand.
+fn odd_name(path: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"_-.+@/".contains(&b);
+    !path.bytes().all(plain) || path.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+}
+
+/// Whether `path`, relative to the repository, is `folder` or under it.
+fn in_folder(path: &str, folder: &str) -> bool {
+    path == folder || path.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The folders outside `compiler/` and `runtime/` that lsc is built from:
+/// the packages compiler/lsc/package.lsc names in its `path:` lines, and
+/// those they name in turn, sorted (our CI's list takes only the
+/// first level's `lib/` ones). Today they are all under `lib/`. `read`
+/// gives a folder's package.lsc, `None` when it can't be read; the error
+/// names the package file that couldn't.
+fn lsc_packages_with(read: impl Fn(&str) -> Option<String>) -> Result<Vec<String>, String> {
+    let mut seen = BTreeSet::new();
+    let mut todo = vec!["compiler/lsc".to_string()];
+    let mut packages = Vec::new();
+    while let Some(dir) = todo.pop() {
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        let text = read(&dir).ok_or_else(|| format!("{dir}/package.lsc can't be read"))?;
+        for dep in package_deps(&dir, &text) {
+            let lsc_own = in_folder(&dep, "compiler") || in_folder(&dep, "runtime");
+            if !lsc_own && !packages.contains(&dep) {
+                packages.push(dep.clone());
+            }
+            todo.push(dep);
+        }
+    }
+    packages.sort();
+    Ok(packages)
+}
+
+/// `lsc_packages_with` this checkout's package files.
+fn lsc_packages() -> Result<Vec<String>, String> {
+    lsc_packages_with(|dir| std::fs::read_to_string(root().join(dir).join("package.lsc")).ok())
+}
+
+/// The folders a package.lsc in `dir` depends on, relative to the
+/// repository, from its `path: "../<name>"` lines, as our CI reads them: a
+/// comment line is skipped, and so is a key that only ends in `path:`, such
+/// as `main_path:`.
+fn package_deps(dir: &str, text: &str) -> Vec<String> {
+    text.lines()
+        .filter(|line| !line.trim().starts_with("//"))
+        .filter_map(|line| {
+            let key = line
+                .match_indices("path:")
+                .map(|(at, _)| at)
+                .find(|&at| !line[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_'))?;
+            let rest = &line[key + "path:".len()..];
+            let inner = rest.trim().strip_prefix('"')?;
+            let mut relative = &inner[..inner.find('"')?];
+            let mut base = dir;
+            while let Some(rest) = relative.strip_prefix("../") {
+                relative = rest;
+                base = base.rsplit_once('/').map_or("", |(parent, _)| parent);
+            }
+            Some(if base.is_empty() { relative.to_string() } else { format!("{base}/{relative}") })
+        })
+        .collect()
+}
+
+/// This run's `scope_for`, from its environment.
+fn run_scope() -> Scope {
+    let var = |name: &str| std::env::var(name).ok();
+    let packages = lsc_packages();
+    let packages = packages.as_deref().map_err(String::as_str);
+    scope_for(var(RUN).as_deref(), var(RUN_KIND).as_deref(), var(PULL_PATHS).as_deref(), packages)
+}
+
+/// The packages lsc is built from, as its package files name them.
+fn libs_for_tests() -> Vec<String> {
+    lsc_packages().expect("compiler/lsc/package.lsc and the packages it names can be read")
+}
+
+#[test]
+fn lsc_is_built_from_the_packages_its_package_names() {
+    let libs = libs_for_tests();
+    for lib in ["lib/gzip", "lib/json", "lib/jsonpath", "lib/pin", "lib/sha256"] {
+        assert!(libs.iter().any(|have| have == lib), "{lib} is not in {libs:?}");
+    }
+    assert!(!libs.iter().any(|lib| lib == "lib/ui"), "lib/ui is in {libs:?}");
+    assert!(!libs.iter().any(|lib| in_folder(lib, "compiler")), "a compiler/ folder is in {libs:?}");
+    assert_eq!(
+        package_deps(
+            "compiler/lsc",
+            concat!(
+                "  // path: \"../../lib/x\"\n",
+                "  Dep(name: \"a\", path: \"../../lib/a\")\n",
+                "  main_path: \"m.lsc\"\n",
+            )
+        ),
+        ["lib/a"]
+    );
+}
+
+/// A package outside `compiler/`, `runtime/` and `lib/` that lsc is built
+/// from, even through another package, sends a pull that changes it to the
+/// full check; a package file that can't be read checks every file and
+/// names that file.
+#[test]
+fn every_package_lsc_is_built_from_counts_and_an_unread_one_is_named() {
+    const LSC: &str = "Dep(name: \"c\", path: \"../codegen\")\nDep(name: \"j\", path: \"../../lib/json\")\n";
+    const CODEGEN: &str = "Dep(name: \"t\", path: \"../../tools/tables\")\n";
+    let files = |dir: &str| -> Option<String> {
+        match dir {
+            "compiler/lsc" => Some(LSC.into()),
+            "compiler/codegen" => Some(CODEGEN.into()),
+            "lib/json" | "tools/tables" => Some(String::new()),
+            _ => None,
+        }
+    };
+    let packages = lsc_packages_with(files).unwrap();
+    assert_eq!(packages, ["lib/json", "tools/tables"]);
+    let scope =
+        scope_for(Some("branch"), None, Some("docs/a.md,tools/tables/t.lsc"), Ok(packages.as_slice()));
+    assert!(matches!(&scope, Scope::Every(why) if why.contains("tools/tables")), "{scope:?}");
+
+    let unread = |dir: &str| if dir == "lib/json" { None } else { files(dir) };
+    let why = lsc_packages_with(unread).unwrap_err();
+    assert_eq!(why, "lib/json/package.lsc can't be read");
+    let scope = scope_for(Some("branch"), None, Some("lib/ui/check.lsc"), Err(why.as_str()));
+    assert!(matches!(&scope, Scope::Every(why) if why.contains("lib/json/package.lsc")), "{scope:?}");
+}
+
+/// A pull's run that changes no input of `lsc fmt` checks exactly the
+/// committed sources it changes: not its other files, deleted paths or
+/// the rest of the tree.
+#[test]
+fn a_pull_checks_exactly_the_lsc_files_it_changes() {
+    let libs = libs_for_tests();
+    let sources: Vec<String> = ["lib/ui/check.lsc", "lib/ui/node.lsc", "examples/hello/main.lsc"]
+        .iter()
+        .map(|path| path.to_string())
+        .collect();
+    let changed = "lib/ui/check.lsc,docs/reference.md,tests/dom_layers.rs,lib/ui/gone.lsc,lib/ui/package.lsc";
+    for run_kind in [None, Some("pull")] {
+        let scope = scope_for(Some("branch"), run_kind, Some(changed), Ok(libs.as_slice()));
+        assert!(matches!(scope, Scope::Changed(_)), "{scope:?}");
+        assert_eq!(to_check(&scope, &sources), ["lib/ui/check.lsc"]);
+    }
+    let scope = scope_for(Some("branch"), None, Some("docs/reference.md"), Ok(libs.as_slice()));
+    assert_eq!(to_check(&scope, &sources), Vec::<String>::new());
+}
+
+/// A pull that changes lsc, its pin or seed, the toolchain or this test's
+/// own files checks every file, whatever else it changes.
+#[test]
+fn a_pull_that_changes_the_formatter_checks_every_file() {
+    let libs = libs_for_tests();
+    let sources: Vec<String> =
+        ["lib/ui/check.lsc", "examples/hello/main.lsc"].iter().map(|path| path.to_string()).collect();
+    for input in [
+        "compiler/lsc/fmt.lsc",
+        "compiler/lsc/carried.lsc",
+        "compiler/codegen/emit.lsc",
+        "runtime/lsc_rt.c",
+        "lib/json/json.lsc",
+        "lib/pin/pin.lsc",
+        "release-hashes/bootstrap.pin",
+        ".lsc-seed/lsc",
+        "tools/ci/test-compiler",
+        "Cargo.lock",
+        "rust-toolchain.toml",
+        ".cargo/config.toml",
+        "tests/fmt_repo.rs",
+        "tests/fmt_repo/unformatted",
+        "tests/support/lsc_test_compiler.rs",
+        "tests/support/lsc_build.rs",
+        "carried.lsc",
+        "tools/x/carried.lsc",
+        "\"lib/ui/a b.lsc\"",
+        "lib/ui/a b.lsc",
+        "lib/ui/a\\b.lsc",
+        "lib/ui/caf\u{e9}.lsc",
+        "lib//ui/a.lsc",
+        "lib/./ui/a.lsc",
+        "lib/ui/../a.lsc",
+        "/lib/ui/a.lsc",
+    ] {
+        let paths = format!("lib/ui/check.lsc,{input}");
+        let scope = scope_for(Some("branch"), Some("pull"), Some(&paths), Ok(libs.as_slice()));
+        assert!(matches!(&scope, Scope::Every(why) if why.contains(input)), "{input}: {scope:?}");
+        assert_eq!(to_check(&scope, &sources), sources, "{input}");
+    }
+    for not_input in [
+        "lib/ui/node.lsc",
+        "compilers.md",
+        "lib/jsonx/a.lsc",
+        "tests/fmt_repo_other.rs",
+        "tools/x/notcarried.lsc",
+        "lib/ui/a-b_c+d@e.v2.lsc",
+    ] {
+        assert_eq!(formatter_input(not_input, &libs), None, "{not_input}");
+    }
+    let scope = scope_for(Some("branch"), None, Some("lib/ui/check.lsc"), Err("x/package.lsc can't be read"));
+    assert!(matches!(scope, Scope::Every(_)), "{scope:?}");
+}
+
+/// Main, main's copy of a step on a pull, a rerun part or a run outside
+/// our CI, and a pull the CI gave no paths for check every file.
+#[test]
+fn main_and_an_unknown_run_check_every_file() {
+    let libs = libs_for_tests();
+    let sources: Vec<String> =
+        ["lib/ui/check.lsc", "examples/hello/main.lsc"].iter().map(|path| path.to_string()).collect();
+    let changed = Some("lib/ui/check.lsc");
+    for (run, run_kind, paths) in [
+        (Some("main"), None, changed),
+        (Some("main"), Some("main"), changed),
+        (None, None, changed),
+        (None, None, None),
+        (Some(""), None, changed),
+        (Some("branch"), Some("main"), changed),
+        (Some("branch"), None, None),
+        (Some("branch"), Some("pull"), Some("")),
+        (Some("branch"), Some("pull"), Some(",")),
+    ] {
+        let scope = scope_for(run, run_kind, paths, Ok(libs.as_slice()));
+        assert!(matches!(scope, Scope::Every(_)), "{run:?} {run_kind:?} {paths:?}: {scope:?}");
+        assert_eq!(to_check(&scope, &sources), sources);
+    }
 }
 
 /// The paths `UNFORMATTED` lists. Blank lines and `#` comments are skipped.
@@ -235,7 +608,19 @@ fn check_all(files: &[String]) -> Vec<Found> {
 
 #[test]
 fn every_committed_lsc_file_is_formatted() {
-    let files = sources();
+    let scope = run_scope();
+    let sources = sources();
+    let files = to_check(&scope, &sources);
+    match &scope {
+        Scope::Every(why) => eprintln!("fmt_repo: checks all {} committed .lsc files: {why}", files.len()),
+        Scope::Changed(changed) => eprintln!(
+            "fmt_repo: checks the {} committed .lsc file(s) among the {} path(s) this pull changes, which change \
+             no input of lsc fmt (main checks all {})",
+            files.len(),
+            changed.len(),
+            sources.len()
+        ),
+    }
     let listed = unformatted();
     let found = check_all(&files);
     let mut not_formatted = Vec::new();
@@ -249,7 +634,7 @@ fn every_committed_lsc_file_is_formatted() {
             _ => {}
         }
     }
-    let present: BTreeSet<&str> = files.iter().map(String::as_str).collect();
+    let present: BTreeSet<&str> = sources.iter().map(String::as_str).collect();
     let gone: Vec<&str> = listed.iter().map(String::as_str).filter(|path| !present.contains(path)).collect();
     let mut problems = Vec::new();
     if !not_formatted.is_empty() {

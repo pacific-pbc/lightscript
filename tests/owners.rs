@@ -245,7 +245,7 @@ fn a_block_withholds_the_files_for_good() {
     w.ok(&["pkg", "fetch", "app"]);
     w.ok(&args(&["pkg", "block"], &["lsc/json", "1.0.0", "malware, reported by a user"]));
     assert!(!w.path("reg/lsc/json/1.0.0").exists());
-    // The note: the trust record is only as fresh as the last
+    // The trust record is only as fresh as the last
     // fetch, so an offline build that has not fetched since still builds.
     assert_eq!(w.ok(&["run", "--dev", "app"]).0, "1\n");
     // lock and fetch see the block, and the offline build then refuses it.

@@ -9,6 +9,10 @@
 //! (tests/ot_lsc_common/mod.rs). This file holds one part of each, under
 //! the names the whole-program tests had; tests/ot_lsc_vectors.rs,
 //! tests/ot_lsc_node.rs and tests/ot_lsc_bench.rs hold the other parts.
+
+#[path = "support/ci.rs"]
+mod ci;
+
 #[allow(dead_code)]
 mod ot;
 mod ot_lsc_common;
@@ -126,12 +130,7 @@ fn the_scenario_vectors_library_runs_in_headless_chrome_as_natively() {
     assert!(module.contains("export {") && module.contains("vectors"), "the library exports no `vectors`");
     std::fs::write(directory.join("vectors.html"), VECTORS_PAGE).unwrap();
     let started = Instant::now();
-    let mut run = chrome_dump(&chrome, &directory, true);
-    // A Linux runner whose kernel refuses Chrome's sandbox: the page is
-    // this test's own file, with no network, so run it once without.
-    if String::from_utf8_lossy(&run.stderr).contains("No usable sandbox") {
-        run = chrome_dump(&chrome, &directory, false);
-    }
+    let run = retry_output_without_sandbox(|sandbox| chrome_dump(&chrome, &directory, sandbox));
     let seconds = started.elapsed().as_secs_f64();
     let dom = String::from_utf8_lossy(&run.stdout);
     let browser = page_output(&dom).unwrap_or_else(|e| {

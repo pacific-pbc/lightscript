@@ -20,6 +20,8 @@
 //! Rust lsc's IR and of clang's code of the unit (no select or branch, the
 //! drop that zeroes a secret result, its stack and its wipe, ctgrind), and
 //! the freestanding build's refusal, went with the Rust lsc's sources.
+#[path = "support/base64.rs"]
+mod base64;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 #[path = "support/sha256.rs"]
@@ -1585,28 +1587,10 @@ fn rsa_case(kind: &str, name: &str, fields: &[&str], result: &str) -> Case {
     Case { input: format!("{kind} {name} {}", fields.join(" ")), expect: format!("{name} {result}") }
 }
 
-/// Standard base64 with padding, for PEM.
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
 /// `der`, in hex, as PEM text under `label`, 64 characters a line, in hex
 /// for the vectors program, with `before` ahead of its BEGIN line.
 fn pem_hex(label: &str, der: &str, before: &str) -> String {
-    let body = base64(&unhex(der));
+    let body = base64::encode(&unhex(der));
     let mut text = format!("{before}-----BEGIN {label}-----\n");
     for line in body.as_bytes().chunks(64) {
         text.push_str(std::str::from_utf8(line).unwrap());
@@ -2003,7 +1987,7 @@ fn rsa_rfc7515_and_refusals() -> Vec<Case> {
     let two_pads = text.replacen("=\n-----END", "==\n-----END", 1);
     let at = text.find("=\n-----END").unwrap() - 1;
     let last = text.as_bytes()[at];
-    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let alphabet = base64::STANDARD;
     let value = alphabet.iter().position(|&c| c == last).unwrap();
     let mut unused = text.clone().into_bytes();
     unused[at] = alphabet[value | 1];
@@ -2266,34 +2250,13 @@ const FERNET_INVALID_CASES: [(&str, &str, u64, bool); 8] = [
     ),
 ];
 
-/// RFC 4648's base64url alphabet.
-const BASE64URL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-/// `bytes` in base64url with its padding, as Python's
-/// `urlsafe_b64encode` writes a Fernet token.
-fn base64url(bytes: &[u8]) -> String {
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(BASE64URL[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
 /// The bytes of a padded base64url token.
 fn unbase64url(text: &str) -> Vec<u8> {
     let mut bits = 0u32;
     let mut held = 0;
     let mut out = Vec::new();
     for c in text.bytes().filter(|&c| c != b'=') {
-        bits = (bits << 6) | BASE64URL.iter().position(|&a| a == c).unwrap() as u32;
+        bits = (bits << 6) | base64::URL_SAFE.iter().position(|&a| a == c).unwrap() as u32;
         held += 6;
         if held >= 8 {
             held -= 8;
@@ -2307,7 +2270,7 @@ fn unbase64url(text: &str) -> Vec<u8> {
 fn fernet_flipped(at: usize, bit: u8) -> String {
     let mut bytes = unbase64url(FERNET_TOKEN);
     bytes[at] ^= 1 << bit;
-    base64url(&bytes)
+    base64::encode_url(&bytes)
 }
 
 fn fernet_decrypt_case(name: &str, key: &str, token: &str, result: &str) -> Case {
@@ -2380,7 +2343,7 @@ fn fernet_vectors() -> Vec<Case> {
         let token = fernet_flipped(at, 0);
         cases.push(fernet_decrypt_case(&format!("flipped-{name}"), FERNET_SECRET, &token, &refused));
     }
-    let cut = base64url(&unbase64url(FERNET_TOKEN)[..unbase64url(FERNET_TOKEN).len() - 3]);
+    let cut = base64::encode_url(&unbase64url(FERNET_TOKEN)[..unbase64url(FERNET_TOKEN).len() - 3]);
     cases.push(fernet_decrypt_case("cut", FERNET_SECRET, &cut, &refused));
     let other = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
     cases.push(fernet_decrypt_case("other-key", other, FERNET_TOKEN, &refused));
@@ -3104,8 +3067,8 @@ fn taken_secrets() -> [(&'static str, Vec<u8>); 3] {
 /// the buffer unique (src/codegen/moves.rs, item 3; compiler/lsc/
 /// lower_moves.lsc, item 3). lib/tls_client zeroes every key so, and a
 /// change that copied the buffer zeroed the copy and left the key whole,
-/// as lsc's builds did until that was fixed. tests/l8_crypto/taken.lsc stops after
-/// three such changes, of a binding's field, a `mut` parameter's and a
+/// as lsc's builds did until that was fixed. tests/l8_crypto/taken.lsc stops
+/// after three such changes, of a binding's field, a `mut` parameter's and a
 /// field of a field taken out of a `mut` parameter, and before the
 /// binding's store-back, where a copy would leave its field holding its
 /// secret and the parameters' freed buffers holding theirs: read from

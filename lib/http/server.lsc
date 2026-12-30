@@ -30,7 +30,8 @@ fn refuse(status: int, message: str) -> RequestError:
   RequestError(status: status, message: message)
 
 // The 413 for a body past `limit` bytes: `length` is the declared
-// Content-Length, or for a chunked body the bytes read so far. With a
+// Content-Length, or for a chunked body the bytes read so far and the
+// rest of the chunk being read, whose size line passed the limit. With a
 // `hook`, its answer goes in `reply`.
 fn bodyTooLong(limit: int, length: int, hook: BodyTooLarge | null) -> RequestError:
   e = refuse(413, f'the body is longer than ${limit} bytes')
@@ -51,9 +52,10 @@ pub struct Refusal:
 // `RequestLimits.body_bytes`, in place of lsc/http's plain-text 413, so
 // that it can word the refusal ("send photos only; a video is too
 // large"). `limit` is `body_bytes`; `length` is the request's
-// Content-Length, or for a chunked body the bytes read so far (more than
-// `limit`). It runs while the request is parsed, before any handler, and
-// holds no capability. lsc/web sets one by default (an RFC 9457 problem).
+// Content-Length, or for a chunked body the bytes read so far and the
+// rest of the chunk being read (more than `limit`). It runs while the
+// request is parsed, before any handler, and holds no capability. lsc/web
+// sets one by default (an RFC 9457 problem).
 pub interface BodyTooLarge:
   fn reply(self, limit: int, length: int) -> Refusal
 
@@ -66,6 +68,21 @@ pub interface BodyTooLarge:
 // itself.
 pub interface Refused:
   fn reply(self, status: int, message: str) -> Refusal
+
+// An app's observer for decoded request-body bytes as `readRequest` reads
+// them (`RequestLimits.body_progress`): `received_bytes` is the positive
+// cumulative count of decoded body bytes read so far, passed after each
+// feed that yields more than zero decoded bytes (including body bytes that
+// arrived with the head in `start` or `parser.rest`). It is not called for
+// request head bytes, `100 Continue`, a zero-length body, reads that yield
+// zero decoded body bytes (such as chunk framing or the final `0\r\n\r\n`
+// terminator), or a failing feed (a malformed chunk or a body past
+// `body_bytes`, though earlier valid feeds remain reported). It holds no
+// capability and sees only the byte count, never headers, payload bytes or
+// secrets. It covers `readRequest` only, not an app that drives
+// `requestParserWith` and `head.body.feed` itself.
+pub interface BodyProgress:
+  fn onProgress(self, received_bytes: int) waits
 
 // The bytes of an app's refusal, or `e`'s own plain answer when lsc/http
 // refuses to write it (a status outside 400 to 599, a header it refuses).
@@ -92,7 +109,8 @@ fn refusalBytes(r: Refusal, e: RequestError) -> Bytes:
 //    line ends and empty lines before the request line included.
 // 2. `header_lines`: the header lines.
 // 3. `body_bytes`: the body, checked against its Content-Length before
-//    any of it is read, and as a chunked body's data arrives.
+//    any of it is read, and at each chunk-size line of a chunked body,
+//    before that chunk's data is read.
 // 4. `read_timeout_ms`: how long each read of the connection waits for a
 //    byte, or null for no limit. Past it the read gives
 //    `IoError("timed out")`. It bounds each read, not the whole request:
@@ -109,6 +127,9 @@ fn refusalBytes(r: Refusal, e: RequestError) -> Bytes:
 //    lsc/http's own plain-text answers. An answer lsc/http can't write (a
 //    status outside 400 to 599, a header it refuses) falls back to its own.
 //    A read that times out is an `IoError`, not a refusal, and gets none.
+// 7. `body_progress`: the app's observer for positive cumulative decoded
+//    request-body bytes (`BodyProgress`) while `readRequest` reads the
+//    body, or null for none.
 pub struct RequestLimits:
   head_bytes: int
   header_lines: int
@@ -116,6 +137,7 @@ pub struct RequestLimits:
   read_timeout_ms: int | null
   body_too_large: BodyTooLarge | null = null
   refused: Refused | null = null
+  body_progress: BodyProgress | null = null
 
 // 16 KiB of head (node's own default), 100 header lines, 1 MiB of body,
 // and 30 seconds for each read.
@@ -143,7 +165,12 @@ pub struct RequestBody:
     now self.decoder = decoder
     if piece is HttpError: return refuse(400, piece.message)
     now self.seen = self.seen.add(piece.length(), saturate)
-    if self.seen > self.limit: return bodyTooLong(self.limit, self.seen, self.too_large)
+    // The decoder's `remaining` is the rest of the chunk it is reading
+    // (0 between chunks), or of the Content-Length, which was checked
+    // before any of it was read: a chunk-size line that takes the body
+    // past the limit is refused at once, before its data.
+    announced = self.seen.add(decoder.remaining.max(0), saturate)
+    if announced > self.limit: return bodyTooLong(self.limit, announced, self.too_large)
     piece
 
   fn done(self) -> bool:
@@ -281,9 +308,9 @@ fn parseRequestLine(line: Bytes) -> RequestLine | RequestError:
   if sp1 <= 0: return bad
   sp2 = byteIndex(line, 32, sp1.add(1, saturate))
   if sp2 < 0 or byteIndex(line, 32, sp2.add(1, saturate)) >= 0: return bad
-  method = lossyText(line.slice(0, sp1) ?: noBytes())
+  method = (line.slice(0, sp1) ?: noBytes()).textLossy()
   if not isToken(method): return refuse(400, "the method is not a token")
-  target = lossyText(line.slice(sp1.add(1, saturate), sp2) ?: noBytes())
+  target = (line.slice(sp1.add(1, saturate), sp2) ?: noBytes()).textLossy()
   if not isTarget(target):
     return refuse(
       400
@@ -310,7 +337,7 @@ fn parseHeaderLine(line: Bytes) -> Header | RequestError:
   if isOws(byteAt(line, 0)): return refuse(400, "a header line starts with white space")
   colon = byteIndex(line, 58, 0)
   if colon < 0: return refuse(400, "a header line has no colon")
-  name = lossyText(line.slice(0, colon) ?: noBytes())
+  name = (line.slice(0, colon) ?: noBytes()).textLossy()
   if not isToken(name): return refuse(400, "a header name is not a token")
   let i = colon.add(1, saturate)
   while i < line.length():
@@ -318,7 +345,7 @@ fn parseHeaderLine(line: Bytes) -> Header | RequestError:
     if (c < 32 and c != 9) or c == 127:
       return refuse(400, f'the value of ${name} holds a control character')
     now i = i.add(1, saturate)
-  value = lossyText(line.slice(colon.add(1, saturate), line.length()) ?: noBytes())
+  value = (line.slice(colon.add(1, saturate), line.length()) ?: noBytes()).textLossy()
   Header(name: name, value: trimOws(value))
 
 // The request line, the headers and the body framing of a whole head.
@@ -423,12 +450,23 @@ pub fn readRequest(
   s: Stream
   start: Bytes
   limits: RequestLimits
-) -> ServerRequest | RequestError | IoError | null:
+) waits -> ServerRequest | RequestError | IoError | null:
   got <= readRequestOwn(s, start, limits)
-  hook = limits.refused
-  if got is RequestError and got.reply == null and hook is Refused:
-    return RequestError(...got, reply: refusalBytes(hook.reply(got.status, got.message), got))
+  if got is RequestError and got.reply == null: return withRefused(got, limits)
   got
+
+// The refusal `readRequest` gives for `status` and `message`, answered by
+// `limits.refused` when the app set one, as `readRequest`'s own are: for
+// a host that refuses a request itself, such as a 408 at its own
+// deadline for the whole request.
+pub fn refusal(limits: RequestLimits, status: int, message: str) -> RequestError:
+  withRefused(refuse(status, message), limits)
+
+fn withRefused(e: RequestError, limits: RequestLimits) -> RequestError:
+  hook = limits.refused
+  if hook is Refused:
+    return RequestError(...e, reply: refusalBytes(hook.reply(e.status, e.message), e))
+  e
 
 // `readRequest` with lsc/http's own refusals (`RequestLimits.refused`
 // aside).
@@ -436,7 +474,7 @@ fn readRequestOwn(
   s: Stream
   start: Bytes
   limits: RequestLimits
-) -> ServerRequest | RequestError | IoError | null:
+) waits -> ServerRequest | RequestError | IoError | null:
   mut parser = requestParserWith(limits)
   let data = start
   let seen = start.length()
@@ -463,6 +501,9 @@ fn readRequestOwn(
     got = now body.feed(piece)
     if got is RequestError: return got
     now all.append(got)
+    if got.length() > 0:
+      hook = limits.body_progress
+      if hook is BodyProgress: await hook.onProgress(all.length())
     if body.done(): return ServerRequest(head: head, body: all, rest: body.leftover())
     chunk <= readSome(s, limits.read_timeout_ms)
     if chunk is IoError: return chunk

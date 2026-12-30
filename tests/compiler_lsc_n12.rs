@@ -4,7 +4,9 @@
 //! stage 2 is lsc as stage 1 builds it, and stage 3 is lsc as stage 2
 //! builds it. Stage 3 is stage 2, byte for byte: this checkout's lsc,
 //! built by itself, checks and lowers all of compiler/lsc as the release's
-//! build of it does, within its heap.
+//! build of it does, within its heap. Stage 2's build also reports its field
+//! borrows (`LSC_BORROW_FIELDS_REPORT`), and none of lsc's hot lowering
+//! helpers may count a borrow it does not take.
 
 #[path = "support/comments.rs"]
 mod comments;
@@ -63,13 +65,17 @@ fn scratch() -> PathBuf {
     shared_lsc::homed_scratch("compiler-lsc-n12-stages")
 }
 
-/// `compiler` builds compiler/lsc for `target` to `out`; `what` names the
-/// build in a failure.
-fn build(compiler: &Path, target: &str, out: &Path, what: &str) {
+/// `compiler` builds compiler/lsc for `target` to `out`, with `env` set for
+/// the build; `what` names the build in a failure. Gives the build's
+/// standard error.
+fn build(compiler: &Path, target: &str, out: &Path, what: &str, env: &[(&str, &str)]) -> String {
     let mut command = Command::new(compiler);
     // A stack arena, as tests/support/lsc.rs builds stage 1: lsc is a
     // scheduled program.
     command.current_dir(root()).args(["--stack", "1_gib", "--target", target, "compiler/lsc", "-o"]).arg(out);
+    for (name, value) in env {
+        command.env(name, value);
+    }
     let output = cpu_limit::run(&mut command, STAGE_LIMIT).unwrap_or_else(|error| panic!("{what}: {error}"));
     assert!(
         output.status.success(),
@@ -78,6 +84,43 @@ fn build(compiler: &Path, target: &str, out: &Path, what: &str) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// The lowering helpers that `LSC_BORROW_FIELDS_REPORT`'s hot line counts
+/// (compiler/lsc/borrow_fields.lsc, `hotHelpers`), the six whose `Env` and
+/// `TypeFacts` copies a profile of lsc's own lowering named.
+const HOT_HELPERS: [&str; 6] =
+    ["branchValue", "discardFresh", "fitTo", "heldTargets", "ownFitted", "returnValue"];
+
+/// The field borrows of `LSC_BORROW_FIELDS_REPORT`'s hot line in `stderr`,
+/// a build's standard error, that the analysis counted and did not borrow,
+/// each as `name counted/borrowed`; panics where the line is missing or does
+/// not name each of `HOT_HELPERS` once.
+fn dropped_hot_borrows(stderr: &str) -> Vec<String> {
+    let prefix = "lsc borrow-fields hot (counted/borrowed): ";
+    let line = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix))
+        .unwrap_or_else(|| panic!("no `{prefix}` line in the build's standard error:\n{stderr}"));
+    let mut names = Vec::new();
+    let mut dropped = Vec::new();
+    for entry in line.split(", ").filter(|entry| !entry.is_empty()) {
+        let (name, counts) = entry.split_once(' ').unwrap_or_else(|| panic!("`{entry}` in `{line}`"));
+        let (counted, borrowed) = counts.split_once('/').unwrap_or_else(|| panic!("`{entry}` in `{line}`"));
+        let counted: u64 = counted.parse().unwrap_or_else(|_| panic!("`{entry}` in `{line}`"));
+        let borrowed: u64 = borrowed.parse().unwrap_or_else(|_| panic!("`{entry}` in `{line}`"));
+        names.push(name.to_string());
+        if borrowed != counted {
+            dropped.push(entry.to_string());
+        }
+    }
+    names.sort();
+    assert_eq!(
+        names, HOT_HELPERS,
+        "the hot line names other helpers than borrow_fields.lsc's `hotHelpers` and this test: a renamed or moved helper is renamed in both"
+    );
+    dropped
 }
 
 #[test]
@@ -89,8 +132,31 @@ fn lsc_builds_itself_to_the_same_bytes() {
     let directory = scratch();
     let stage2 = directory.join("stage2");
     let stage3 = directory.join("stage3");
-    build(lsc(), target, &stage2, "stage 1's build of compiler/lsc");
-    build(&stage2, target, &stage3, "stage 2's build of compiler/lsc");
+    build(lsc(), target, &stage2, "stage 1's build of compiler/lsc", &[]);
+    // Stage 2 says how many field borrows its analysis gave lsc's own hot
+    // lowering helpers (`LSC_BORROW_FIELDS_REPORT`, compiler/lsc/
+    // borrow_fields.lsc, `printBorrowReport`), which writes nothing the
+    // build makes; the build cache stays off, so the build reaches it.
+    let report = build(
+        &stage2,
+        target,
+        &stage3,
+        "stage 2's build of compiler/lsc",
+        &[("LSC_BORROW_FIELDS_REPORT", "1"), ("LSC_BUILD_CACHE", "off")],
+    );
+    // Each borrow the analysis counts in them, it borrows (`0/6`
+    // dropped): under `LSC_BORROW_FIELDS_INTRA_FILE=on`, the default, a
+    // `mut l: Lowering` passed across files may write any field of it, so a
+    // local bound to `l.facts` in one of them copies `TypeFacts`, retaining
+    // and releasing its ~96 shared buffers on each call, rather than borrow
+    // it: on compiler/lsc that once made `lowerProgramFrom` 32.6% slower.
+    // Pass the facts the frame holds instead
+    // (compiler/lsc/lower.lsc, `Frame`).
+    let dropped = dropped_hot_borrows(&report);
+    assert!(
+        dropped.is_empty(),
+        "stage 2's analysis dropped field borrows in lsc's hot lowering helpers: {dropped:?}; pass the frame's facts (`f.facts`) or a `facts` parameter rather than binding `l.facts`"
+    );
     let two = std::fs::read(&stage2).unwrap();
     let three = std::fs::read(&stage3).unwrap();
     let first = two.iter().zip(&three).position(|(a, b)| a != b).unwrap_or(two.len().min(three.len()));

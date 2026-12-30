@@ -708,6 +708,40 @@ function $strTakeBytes(s, n) {
   return i === len ? s : $cut(s, 0, i);
 }
 
+// `s.takeUtf16(n)`: the longest start of `s` of at most `n` UTF-16 code units
+// that cuts no pair, as native's `lsc_string_take_utf16`. A code point above
+// U+FFFF counts 2, so a cut that would fall inside one stops before it.
+function $strTakeUtf16(s, n) {
+  const asked = $big(n);
+  if (asked <= 0n) return "";
+  const len = s.length;
+  if (asked >= $BigInt(len)) return s;
+  let cut = $Number(asked);
+  // A pair straddles the cut when the code point read at `cut - 1` is astral.
+  if ($codePointAt(s, cut - 1) > 0xffff) cut--;
+  return $cut(s, 0, cut);
+}
+
+// `s.byteAt(index)`: one UTF-8 byte, including a continuation byte, or
+// `null` outside the byte range. Reuse bytes()'s bounded encoding cache;
+// unlike native's UTF-8 buffer, a JS string holds UTF-16 code units.
+function $strByteAt(s, index) {
+  return $bytesGet($stringBytes(s), index);
+}
+
+// `s.charAt(index)`: one Unicode scalar, not one UTF-16 code unit. An
+// astral scalar is returned with both halves of its surrogate pair.
+function $strCharAt(s, index) {
+  // Every character occupies at least one UTF-16 code unit, so this upper
+  // bound also rejects integers too large to convert to Number exactly.
+  const at = typeof index === "bigint" ? $Number(index) : index;
+  if (at < 0 || at >= s.length) return null;
+  const start = $charUnit(s, at);
+  if (start === s.length) return null;
+  const width = $codePointAt(s, start) > 0xffff ? 2 : 1;
+  return $cut(s, start, start + width);
+}
+
 // `s.lastChar()`: the last code point as a String, or `null` for "".
 function $strLastChar(s) {
   const len = s.length;

@@ -1,22 +1,18 @@
 //! `signals` on `--target node` (docs/j1-js-backend.md, "signals"): the
 //! programs of tests/m13.rs and tests/bounded_waits.rs, built for node, give
 //! native's output for the same signals (docs/m13-signals.md).
+
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 /// `source`, built with `lsc build --target node --main`.
 fn build(name: &str, source: &str) -> PathBuf {

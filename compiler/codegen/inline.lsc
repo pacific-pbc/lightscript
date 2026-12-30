@@ -47,10 +47,10 @@
 // `grownHoisted`'s hoist may raise `kept` past them, where it moves ops
 // out of a loop with a safe point.
 //
-// Where a call passes a literal to a leaf that runs straight through, the
-// copy works out what the literal makes constant (`literalsFolded`): a rotate helper such as SHA-512's `rotr64`, called with a
-// literal count, keeps its two shifts by immediates and loses the compare
-// and selects that guard a count past the width.
+// Where a call passes a literal to a leaf that runs straight through, the copy works out what the
+// literal makes constant (`literalsFolded`): a rotate helper such as SHA-512's `rotr64`, called
+// with a literal count, keeps its two shifts by immediates and loses the compare and selects that
+// guard a count past the width.
 //
 // compiler/lsc runs this on a program's linked ops, before it makes the
 // checked entries and their adapters (stacks.lsc, `checkedEntries`).
@@ -103,11 +103,52 @@ pub struct Found:
   stubs: Map<int, bool>
   bodies: Map<int, List<Op>>
 
+// Policy gating which calls `findLeaves` and `inlinedOps` may inline (007E2P
+// Falsifier 1 and Falsifier 3 per-file switches). Its fields default to
+// off/empty, as `noInlinePolicy()` gives, but `lower.lsc`'s `inlinePolicyOf`
+// turns each on unless its own switch is off (`LSC_INLINE_INTRA_FILE=off` for
+// `intra_file`, `LSC_NO_INSTANCE_FIND_LEAVES=off` for
+// `no_instance_find_leaves`):
+// - `intra_file` (`LSC_INLINE_INTRA_FILE=on`): restrict heuristic leaf/stub
+//   inlining to intra-file callees (`func_files[caller] == func_files[callee]`),
+//   keeping explicit `@inline` functions, block functions, generators,
+//   and runtime/lowering helpers (`>= program_funcs`) allowed across files.
+// - `no_instance_find_leaves` (`LSC_NO_INSTANCE_FIND_LEAVES=on`): disable
+//   heuristic `findLeaves` inside generic instances (`instances.has(caller)`),
+//   keeping explicit `@inline` items and runtime/lowering helpers allowed.
+pub struct InlinePolicy:
+  intra_file: bool = false
+  no_instance_find_leaves: bool = false
+  program_funcs: int = 0
+  func_files: List<int> = []
+  explicit_inline: Map<int, bool> = Map<int, bool>()
+  cross_file_exempt: Map<int, bool> = Map<int, bool>()
+  instances: Map<int, bool> = Map<int, bool>()
+
+// The default unrestricted policy: every call follows the normal leaf/stub
+// rules with no extra checks.
+pub fn noInlinePolicy() -> InlinePolicy:
+  InlinePolicy()
+
+// Whether `policy` allows `caller` to inline `callee`.
+fn inlineAllowed(policy: InlinePolicy, caller: int, callee: int) -> bool:
+  if not policy.intra_file and not policy.no_instance_find_leaves: return true
+  if policy.program_funcs > 0 and callee >= policy.program_funcs: return true
+  if policy.no_instance_find_leaves and policy.instances.has(caller):
+    if not policy.explicit_inline.has(callee): return false
+  if policy.intra_file:
+    if policy.explicit_inline.has(callee) or policy.cross_file_exempt.has(callee): return true
+    if policy.program_funcs > 0 and caller >= policy.program_funcs: return true
+    cf = policy.func_files.get(caller) ?: -1
+    tf = policy.func_files.get(callee) ?: -1
+    return cf >= 0 and cf == tf
+  true
+
 // `code` with each call of a leaf replaced by the leaf's ops, and
 // `Code.labels` raised past the labels that the copies take; or an error
 // for code whose checked entries are made.
-pub fn inlineLeaves(code: Code) -> Code | CodegenError:
-  plan = inlinePlan(code)!
+pub fn inlineLeaves(code: Code, policy: InlinePolicy = noInlinePolicy()) -> Code | CodegenError:
+  plan = inlinePlan(code, policy: policy)!
   run = inlinedOps(plan, code.ops, 0, code.ops.length(), plan.labels)
   mut ops = run.ops
   lateLabelsPlaced(mut ops, run.late_spans, run.labels)
@@ -133,6 +174,7 @@ pub struct InlinePlan:
   copies: Map<int, int>
   sites: List<int>
   safe_point: int = -1
+  policy: InlinePolicy = noInlinePolicy()
 
 // A run of ops with its leaves inlined (`inlinedOps`), and the first label
 // after the ones its copies took. The loops it unrolled once their leaves
@@ -184,20 +226,98 @@ fn lateMoved(op: Op, base: int, to: int) -> Op | null:
     | is Branch: Branch(...op, label: moved)
     | else: null
 
-// `InlinePlan` for `code`, or an error for code whose checked entries are
-// made.
-pub fn inlinePlan(code: Code) -> InlinePlan | CodegenError:
-  if code.entries:
-    return CodegenError(
-      message: "lsc inlines leaves only before it makes the checked entries, so each entry's bound counts its body's values"
-    )
-  scan = funcScanOf(code.ops)
-  mut labels = Labels(next: code.labels)
-  found = findLeaves(code.ops, scan, code.sites, mut labels)
+// What `inlinePlanFromScans` needs from one chunk of whole functions
+// (`leafScanOf`): every function's index in order (`order`), the ops of
+// functions that may be leaves (`candidates`, with their spans in
+// `cand_funcs`), and every function in the chunk with an `Asm` op (`asm`).
+pub struct LeafScan:
+  order: List<int>
+  candidates: List<Op>
+  cand_funcs: List<FuncOps>
+  asm: Map<int, bool>
+
+// Scans one chunk of whole functions (`ops`, starting at an `Enter`
+// boundary) for `inlinePlanFromScans`: collects all function indexes and
+// `Asm` flags, and copies only the small `mayBeLeaf` functions' ops.
+pub fn leafScanOf(ops: List<Op>) -> LeafScan:
+  scan = funcScanOf(ops)
+  mut order: List<int> = []
+  now order.reserve(scan.funcs.length())
+  mut candidates: List<Op> = []
+  mut cand_funcs: List<FuncOps> = []
+  for f in scan.funcs:
+    now order.push(f.index)
+    if mayBeLeaf(ops, f):
+      start = candidates.length()
+      let i = f.start
+      while i < f.end:
+        now candidates.push(ops.get(i) ?: break)
+        now i = i.add(1, saturate)
+      now cand_funcs.push(FuncOps(index: f.index, start: start, end: candidates.length()))
+  LeafScan(order: order, candidates: candidates, cand_funcs: cand_funcs, asm: scan.asm)
+
+// Refusal returned when `inlinePlan` or `inlinePlanFromScans` is asked to
+// inline code whose checked entries are already made.
+fn inlinePlanEntriesError() -> CodegenError:
+  CodegenError(
+    message: "lsc inlines leaves only before it makes the checked entries, so each entry's bound counts its body's values"
+  )
+
+// Builds an `InlinePlan` from a `Found` leaf analysis and next free label,
+// shared by `inlinePlan` and `inlinePlanFromScans`.
+fn inlinePlanFromFound(
+  found: Found
+  next_label: int
+  sites: List<int>
+  policy: InlinePolicy = noInlinePolicy()
+) -> InlinePlan:
   mut copies = Map<int, int>()
   for index, leaf in found.leaves:
     now copies[index] = copyLabels(leaf)
-  InlinePlan(found: found, labels: labels.next, copies: copies, sites: code.sites)
+  InlinePlan(found: found, labels: next_label, copies: copies, sites: sites, policy: policy)
+
+// `InlinePlan` from per-chunk `LeafScan`s, matching `inlinePlan` on the
+// concatenated ops without flattening the whole program.
+pub fn inlinePlanFromScans(
+  scans: List<LeafScan>
+  labels: int
+  sites: List<int>
+  entries: bool
+  policy: InlinePolicy = noInlinePolicy()
+) -> InlinePlan | CodegenError:
+  if entries: return inlinePlanEntriesError()
+  let total_cands = 0
+  let total_funcs = 0
+  for s in scans:
+    now total_cands = total_cands.add(s.candidates.length(), saturate)
+    now total_funcs = total_funcs.add(s.cand_funcs.length(), saturate)
+  mut candidates: List<Op> = []
+  now candidates.reserve(total_cands)
+  mut funcs: List<FuncOps> = []
+  now funcs.reserve(total_funcs)
+  mut asm = Map<int, bool>()
+  for s in scans:
+    base = candidates.length()
+    for op in s.candidates:
+      now candidates.push(op)
+    for f in s.cand_funcs:
+      now funcs.push(
+        FuncOps(index: f.index, start: f.start.add(base, saturate), end: f.end.add(base, saturate))
+      )
+    for idx, _ in s.asm:
+      now asm[idx] = true
+  mut next = Labels(next: labels)
+  found = findLeaves(candidates, FuncScan(funcs: funcs, asm: asm), sites, mut next, policy)
+  inlinePlanFromFound(found, next.next, sites, policy)
+
+// `InlinePlan` for `code`, or an error for code whose checked entries are
+// made.
+pub fn inlinePlan(code: Code, policy: InlinePolicy = noInlinePolicy()) -> InlinePlan | CodegenError:
+  if code.entries: return inlinePlanEntriesError()
+  scan = funcScanOf(code.ops)
+  mut labels = Labels(next: code.labels)
+  found = findLeaves(code.ops, scan, code.sites, mut labels, policy)
+  inlinePlanFromFound(found, labels.next, code.sites, policy)
 
 // How many labels a copy of `leaf` takes: those `inlineCall` takes for a
 // call that fits it.
@@ -226,9 +346,10 @@ pub fn inlineLabels(plan: InlinePlan, ops: List<Op>, first: int, end: int) -> in
       now open = not worked(plan.found, op.index)
       now stubs = takesStubs(plan.sites, op.index)
     elif open and op is Call and op.callee != index:
-      if leaf := plan.found.leaves.get(op.callee):
-        if argsFit(op, leaf) and (stubs or not plan.found.stubs.has(op.callee)):
-          now count = count.add(plan.copies.get(op.callee) ?: 0, saturate)
+      if inlineAllowed(plan.policy, index, op.callee):
+        if leaf := plan.found.leaves.get(op.callee):
+          if argsFit(op, leaf) and (stubs or not plan.found.stubs.has(op.callee)):
+            now count = count.add(plan.copies.get(op.callee) ?: 0, saturate)
     now at = at.add(1, saturate)
   count
 
@@ -255,6 +376,8 @@ pub fn inlinedOps(plan: InlinePlan, ops: List<Op>, first: int, end: int, labels:
   leaves = plan.found.leaves
   stubs = plan.found.stubs
   mut out: List<Op> = []
+  span = end.sub(runStart(first), saturate)
+  if span > 0: now out.reserve(span)
   mut fresh = Labels(next: labels)
   let enter = Enter(index: -1, params: 0, values: 0, kept: 0, noinline: false)
   let at_enter = -1
@@ -300,11 +423,11 @@ pub fn inlinedOps(plan: InlinePlan, ops: List<Op>, first: int, end: int, labels:
         for worked_op in plan.found.bodies.get(op.index) ?: []:
           now out.push(worked_op)
     elif open:
-      taken = inlinedOp(op, enter, leaves, stubs, takes, mut fresh, mut out)
+      taken = inlinedOp(op, enter, leaves, stubs, takes, plan.policy, mut fresh, mut out)
       now block = widest(block, taken)
       now leaf_count = leafLoopSeen(mut leaf_placed, mut leaf_tops, leaf_count, op, taken.copied)
     elif worked_open:
-      copied = leafCopied(op, enter, leaves, stubs, takes)
+      copied = leafCopied(op, enter, leaves, stubs, takes, plan.policy)
       now leaf_count = leafLoopSeen(mut leaf_placed, mut leaf_tops, leaf_count, op, copied)
     elif not seen:
       now out.push(op)
@@ -333,8 +456,10 @@ fn leafCopied(
   leaves: Map<int, List<Op>>
   stubs: Map<int, bool>
   takes: bool
+  policy: InlinePolicy
 ) -> bool:
   if not (op is Call) or op.callee == enter.index: return false
+  if not inlineAllowed(policy, enter.index, op.callee): return false
   leaf = leaves.get(op.callee) ?: return false
   (takes or not stubs.has(op.callee)) and argsFit(op, leaf)
 
@@ -488,6 +613,7 @@ fn leafOp(op: Op) -> bool:
     | is DataAddr: true
     | is ThreadAddr: true
     | is FuncAddr: true
+    | is DropIndex: true
     | is CallAddr: false
     | is CopyBytes: true
     | is EqualBytes: true
@@ -503,9 +629,15 @@ fn leafOp(op: Op) -> bool:
 // another walk's leaves (compiler/lsc/lower_forms.lsc,
 // `formLeafDifference`): `scan` may name functions with an `Asm` op whose
 // ops `ops` leaves out.
-pub fn foundOf(ops: List<Op>, scan: FuncScan, sites: List<int>, labels: int) -> Found:
+pub fn foundOf(
+  ops: List<Op>
+  scan: FuncScan
+  sites: List<int>
+  labels: int
+  policy: InlinePolicy = noInlinePolicy()
+) -> Found:
   mut next = Labels(next: labels)
-  findLeaves(ops, scan, sites, mut next)
+  findLeaves(ops, scan, sites, mut next, policy)
 
 // The leaves among `scan.funcs`, callees first: a function that may be a
 // leaf (`mayBeLeaf`) is worked out after each such function it calls, and
@@ -513,7 +645,13 @@ pub fn foundOf(ops: List<Op>, scan: FuncScan, sites: List<int>, labels: int) -> 
 // inlined, and it still has at most `leafLimit()` ops. A call back into a
 // function still being worked out, on a cycle of calls, stays a call, so
 // no function on a cycle is a leaf.
-fn findLeaves(ops: List<Op>, scan: FuncScan, sites: List<int>, mut labels: Labels) -> Found:
+fn findLeaves(
+  ops: List<Op>
+  scan: FuncScan
+  sites: List<int>
+  mut labels: Labels
+  policy: InlinePolicy = noInlinePolicy()
+) -> Found:
   mut leaves = Map<int, List<Op>>()
   mut stubs = Map<int, bool>()
   mut bodies = Map<int, List<Op>>()
@@ -530,13 +668,13 @@ fn findLeaves(ops: List<Op>, scan: FuncScan, sites: List<int>, mut labels: Label
     mut stack: List<FuncOps> = [root]
     while stack.length() > 0:
       f = stack.get(stack.length().sub(1, saturate)) ?: break
-      next = unworkedCallee(ops, f, maybe, phase)
+      next = unworkedCallee(ops, f, maybe, phase, policy)
       if next is FuncOps:
         now phase[next.index] = 1
         now stack.push(next)
         continue
       mut body: List<Op> = []
-      inlineInto(ops, f, leaves, stubs, takesStubs(sites, f.index), mut labels, mut body)
+      inlineInto(ops, f, leaves, stubs, takesStubs(sites, f.index), policy, mut labels, mut body)
       now bodies[f.index] = body
       if isLeaf(body):
         now leaves[f.index] = body
@@ -554,11 +692,17 @@ fn unworkedCallee(
   f: FuncOps
   maybe: Map<int, FuncOps>
   phase: Map<int, int>
+  policy: InlinePolicy
 ) -> FuncOps | null:
   let i = f.start.add(1, saturate)
   while i < f.end:
     op = ops.get(i) ?: break
-    if op is Call and op.callee != f.index and not phase.has(op.callee):
+    if (
+      op is Call
+      and op.callee != f.index
+      and not phase.has(op.callee)
+      and inlineAllowed(policy, f.index, op.callee)
+    ):
       if callee := maybe.get(op.callee): return callee
     now i = i.add(1, saturate)
   null
@@ -581,6 +725,7 @@ fn inlineInto(
   leaves: Map<int, List<Op>>
   stubs: Map<int, bool>
   takes: bool
+  policy: InlinePolicy
   mut labels: Labels
   mut out: List<Op>
 ):
@@ -592,7 +737,7 @@ fn inlineInto(
   while i < f.end:
     op = ops.get(i) ?: break
     now i = i.add(1, saturate)
-    taken = inlinedOp(op, enter, leaves, stubs, takes, mut labels, mut out)
+    taken = inlinedOp(op, enter, leaves, stubs, takes, policy, mut labels, mut out)
     now block = widest(block, taken)
   grown(mut out, at_enter, enter, block)
 
@@ -624,10 +769,11 @@ fn inlinedOp(
   leaves: Map<int, List<Op>>
   stubs: Map<int, bool>
   takes: bool
+  policy: InlinePolicy
   mut labels: Labels
   mut out: List<Op>
 ) -> Taken:
-  if op is Call and op.callee != enter.index:
+  if op is Call and op.callee != enter.index and inlineAllowed(policy, enter.index, op.callee):
     if leaf := leaves.get(op.callee):
       stub = stubs.has(op.callee)
       if takes or not stub:
@@ -1050,6 +1196,7 @@ fn valuesRead(op: Op) -> List<int>:
     | is DataAddr: []
     | is ThreadAddr: []
     | is FuncAddr: []
+    | is DropIndex: []
     | is CopyBytes: valuesOf([op.to, op.from, op.bytes])
     | is EqualBytes: valuesOf([op.a, op.b, op.bytes])
     | is Syscall: valuesOf(op.args)
@@ -1100,6 +1247,7 @@ fn writtenBy(op: Op) -> List<int>:
     | is DataAddr: [op.dst]
     | is ThreadAddr: [op.dst]
     | is FuncAddr: [op.dst]
+    | is DropIndex: [op.dst]
     | is CopyBytes: []
     | is EqualBytes: [op.dst]
     | is Syscall: [op.dst]
@@ -1234,6 +1382,7 @@ fn renumbered(
     | is DataAddr: DataAddr(...op, dst: op.dst.add(base, saturate))
     | is ThreadAddr: ThreadAddr(...op, dst: op.dst.add(base, saturate))
     | is FuncAddr: FuncAddr(...op, dst: op.dst.add(base, saturate))
+    | is DropIndex: DropIndex(...op, dst: op.dst.add(base, saturate))
     | is CopyBytes:
       CopyBytes(
         to: shifted(op.to, base, in_place)

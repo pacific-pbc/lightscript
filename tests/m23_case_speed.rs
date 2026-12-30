@@ -5,22 +5,17 @@
 //! runs at the same time. Its results are checked against the full mapping
 //! in `tests/m23_strings.rs` and `tests/node_unicode.rs`.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 #[path = "support/traced.rs"]
 mod traced;
 
+use ci::node_available;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 fn lsc(args: &[&str]) -> Output {
     Command::new(lsc_test_compiler::path()).args(args).output().unwrap()

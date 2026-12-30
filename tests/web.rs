@@ -3,12 +3,16 @@
 //! `examples/web-notes`, which serves one set of handlers at `/api/v1` and
 //! as MCP tools at `/mcp/v1`, natively and on node, against a scripted
 //! client over TCP.
+
+#[path = "support/ci.rs"]
+mod ci;
 mod cpu_limit;
 mod port_lock;
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use port_lock::free_port;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -63,17 +67,9 @@ fn unit_workspace(name: &str) -> PathBuf {
     directory
 }
 
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
-
 /// What the unit cases print: each table's count, then the total.
-const UNIT_OUTPUT: &str = "router=14 problems=9 api=39 mcp=21 same=4 middleware=4 wire=89 openapi=5 auth=19 body=15 idem=33 page=12 client=29 serve=141 multipart=5\n\
-                           web unit cases passed: 439\n";
+const UNIT_OUTPUT: &str = "router=14 problems=9 api=39 mcp=21 same=4 middleware=9 wire=97 openapi=5 auth=19 body=15 idem=33 page=12 client=29 serve=141 multipart=5\n\
+                           web unit cases passed: 452\n";
 
 /// The router (parameters, rest, 404 and 405), RFC 9457 problems and their
 /// JSON, `/api` (decode problems, 404 with `did_you_mean`, 405, 415, GET,
@@ -94,7 +90,7 @@ fn web_cases_over_requests_in_memory() {
 #[test]
 fn the_same_web_cases_pass_on_node() {
     if !node_available() {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
         return;
     }
     let directory = unit_workspace("node");
@@ -133,12 +129,12 @@ fn main[log, clock, net]():
 fn a_typed_call_with_the_wrong_request_type_does_not_compile() {
     let directory = unit_workspace("wrong-request");
     std::fs::write(directory.join("main.lsc"), WRONG_REQUEST).unwrap();
-    // This program listens on nothing: the unit cases' `listen` (their
-    // failed sends) would be a capability no function uses.
+    // This program listens on nothing and starts no task: the unit
+    // cases' `listen` and `task` would be capabilities no function uses.
     let manifest = std::fs::read_to_string(directory.join("package.lsc")).unwrap();
     std::fs::write(
         directory.join("package.lsc"),
-        manifest.replace("[log, clock, net, listen]", "[log, clock, net]"),
+        manifest.replace("[log, clock, net, listen, task]", "[log, clock, net]"),
     )
     .unwrap();
     let output = invoke(&directory, &["check", "."]);
@@ -227,6 +223,17 @@ fn a_reply_only_route_writes_no_decoder() {
     assert!(codecs.contains("struct TypedEncoder0 impl Codec<"), "{codecs}");
     assert!(codecs.contains("struct TypedEither0 impl Codec<"), "{codecs}");
     assert!(!codecs.contains("struct TypedCodec"), "{codecs}");
+    // The either codec is no tagged union: it reports no tag key and no
+    // tag values.
+    let either = &codecs[codecs.find("struct TypedEither0 impl Codec<").unwrap()..];
+    let either = either.split("\n\nfn ").next().unwrap();
+    let body_of = |method: &str| -> String {
+        let at =
+            either.find(&format!("fn {method}(self)")).unwrap_or_else(|| panic!("no `{method}`: {either}"));
+        either[at..].lines().nth(1).unwrap_or("").trim().to_string()
+    };
+    assert_eq!(body_of("tagKey"), "null", "{either}");
+    assert_eq!(body_of("tagValues"), "[]", "{either}");
     let decoders: Vec<&str> = codecs.lines().filter(|l| l.starts_with("fn typedDecode")).collect();
     assert!(decoders.is_empty(), "a reply-only program wrote decoders {decoders:?}");
     let (ran, codecs) = codecs_of("reply-and-read", REPLY_AND_READ);
@@ -237,6 +244,149 @@ fn a_reply_only_route_writes_no_decoder() {
     assert_eq!(count("struct TypedEncoder"), 0, "{codecs}");
     assert_eq!(count("fn typedEncoder0() -> Codec<"), 1, "{codecs}");
     assert!(codecs.lines().any(|l| l.starts_with("fn typedDecode")), "{codecs}");
+}
+
+/// A paged route's either codec (`route_server.lsc`, `eitherSource`) wires each
+/// side's `@wire(layout:)` plan into `encode`, `encodeSpaced`, `encodeIndented`,
+/// `encodeInlineLeaves`, and `encodeCompactItems`, so every method matches
+/// `json.encode<T>` whether both sides, either single side, or neither side
+/// declares `@wire(layout:)`.
+const ROUTE_EITHER_LAYOUT: &str = "import lsc/json
+import lsc/web
+
+struct LaidReply:
+  @wire(layout: spaced)
+  pair: List<int>
+  label: str
+
+struct PlainReply:
+  label: str
+
+struct LaidCard:
+  @wire(layout: spaced)
+  nums: List<int>
+
+struct PlainCard:
+  nums: List<int>
+
+@route(get: \"/v1/both\", reply: LaidReply, paged: web.Page<LaidCard>, auth: \"any\", max_limit: 20)
+struct BothLaid:
+  page: web.PageAsk | null
+
+@route(get: \"/v1/paged\", reply: PlainReply, paged: web.Page<LaidCard>, auth: \"any\", max_limit: 20)
+struct PagedLaid:
+  page: web.PageAsk | null
+
+@route(get: \"/v1/reply\", reply: LaidReply, paged: web.Page<PlainCard>, auth: \"any\", max_limit: 20)
+struct ReplyLaid:
+  page: web.PageAsk | null
+
+@route(get: \"/v1/neither\", reply: PlainReply, paged: web.Page<PlainCard>, auth: \"any\", max_limit: 20)
+struct NeitherLaid:
+  page: web.PageAsk | null
+
+fn bodyOf(r: web.Reply) -> str:
+  if body := r.body: return body.text() catch \"?\"
+  \"\"
+
+fn main[log]():
+  laid = LaidReply(pair: [1, 2], label: \"ok\")
+  plain = PlainReply(label: \"ok\")
+  laid_page = web.page([LaidCard(nums: [3, 4])], null)
+  plain_page = web.page([PlainCard(nums: [3, 4])], null)
+  r1 = bodyOf(web.replyTo<BothLaid>(laid))
+  r2 = bodyOf(web.replyTo<BothLaid>(laid_page))
+  r3 = bodyOf(web.replyTo<PagedLaid>(plain))
+  r4 = bodyOf(web.replyTo<PagedLaid>(laid_page))
+  r5 = bodyOf(web.replyTo<ReplyLaid>(laid))
+  r6 = bodyOf(web.replyTo<ReplyLaid>(plain_page))
+  r7 = bodyOf(web.replyTo<NeitherLaid>(plain))
+  r8 = bodyOf(web.replyTo<NeitherLaid>(plain_page))
+  log(f'both-reply:${r1 == json.encode<LaidReply>(laid)}:${r1}')
+  log(f'both-paged:${r2 == json.encode<web.Page<LaidCard>>(laid_page)}:${r2}')
+  log(f'paged-reply:${r3 == json.encode<PlainReply>(plain)}:${r3}')
+  log(f'paged-paged:${r4 == json.encode<web.Page<LaidCard>>(laid_page)}:${r4}')
+  log(f'reply-reply:${r5 == json.encode<LaidReply>(laid)}:${r5}')
+  log(f'reply-paged:${r6 == json.encode<web.Page<PlainCard>>(plain_page)}:${r6}')
+  log(f'neither-reply:${r7 == json.encode<PlainReply>(plain)}:${r7}')
+  log(f'neither-paged:${r8 == json.encode<web.Page<PlainCard>>(plain_page)}:${r8}')
+";
+
+#[test]
+fn a_route_either_codec_wires_each_sides_layout_plan() {
+    let directory = scratch("either-layout");
+    std::fs::write(directory.join("main.lsc"), ROUTE_EITHER_LAYOUT).unwrap();
+    let ran = succeeded(invoke(&directory, &["run", "main.lsc"]));
+    assert_eq!(
+        ran,
+        concat!(
+            "both-reply:true:{\"pair\":[1, 2],\"label\":\"ok\"}\n",
+            "both-paged:true:{\"data\":[{\"nums\":[3, 4]}],\"next_cursor\":null}\n",
+            "paged-reply:true:{\"label\":\"ok\"}\n",
+            "paged-paged:true:{\"data\":[{\"nums\":[3, 4]}],\"next_cursor\":null}\n",
+            "reply-reply:true:{\"pair\":[1, 2],\"label\":\"ok\"}\n",
+            "reply-paged:true:{\"data\":[{\"nums\":[3,4]}],\"next_cursor\":null}\n",
+            "neither-reply:true:{\"label\":\"ok\"}\n",
+            "neither-paged:true:{\"data\":[{\"nums\":[3,4]}],\"next_cursor\":null}\n",
+        )
+    );
+    let codecs = succeeded(invoke(&directory, &["expand", "main.lsc", "--target", "wire"]));
+    let struct_block = |name: &str| -> &str {
+        let start = codecs
+            .find(&format!("struct {name} impl Codec<"))
+            .unwrap_or_else(|| panic!("no `struct {name}`:\n{codecs}"));
+        codecs[start..].split("\n\nfn ").next().unwrap()
+    };
+    let method_block = |block: &str, method: &str| -> String {
+        let needle = format!("  fn {method}(self");
+        let start = block.find(&needle).unwrap_or_else(|| panic!("no `{method}` in:\n{block}"));
+        block[start..].split("\n\n  fn ").next().unwrap().to_string()
+    };
+
+    // Both sides have layout plans (`LaidReply` and `web.Page<LaidCard>`).
+    let both = struct_block("TypedEither0");
+    for method in ["encode", "encodeSpaced", "encodeIndented", "encodeInlineLeaves"] {
+        let body = method_block(both, method);
+        assert_eq!(
+            body.matches("typedLaid(done, typedLaidPlan").count(),
+            2,
+            "TypedEither0.{method} should apply each side's layout plan:\n{body}"
+        );
+    }
+    let both_items = method_block(both, "encodeCompactItems");
+    assert_eq!(
+        both_items.matches("typedLaidItems(done, typedLaidPlan").count(),
+        2,
+        "TypedEither0.encodeCompactItems should apply each side's layout plan:\n{both_items}"
+    );
+
+    // One-sided plans (`PagedLaid` -> TypedEither1, `ReplyLaid` -> TypedEither2).
+    for name in ["TypedEither1", "TypedEither2"] {
+        let one = struct_block(name);
+        let one_encode = method_block(one, "encode");
+        assert_eq!(
+            one_encode.matches("typedLaid(done, typedLaidPlan").count(),
+            1,
+            "{name}.encode should apply only the planned side:\n{one_encode}"
+        );
+        let one_spaced = method_block(one, "encodeSpaced");
+        assert_eq!(one_spaced.matches("typedLaid(done, typedLaidPlan").count(), 1, "{one_spaced}");
+        assert!(one_spaced.contains("typedSpaced(done)"), "{one_spaced}");
+        let one_indent = method_block(one, "encodeIndented");
+        assert_eq!(one_indent.matches("typedLaid(done, typedLaidPlan").count(), 1, "{one_indent}");
+        assert!(one_indent.contains("typedIndented(done, indent)"), "{one_indent}");
+        let one_leaves = method_block(one, "encodeInlineLeaves");
+        assert_eq!(one_leaves.matches("typedLaid(done, typedLaidPlan").count(), 1, "{one_leaves}");
+        assert!(one_leaves.contains("typedIndentedLeaves(done, indent, true)"), "{one_leaves}");
+        let one_items = method_block(one, "encodeCompactItems");
+        assert_eq!(one_items.matches("typedLaidItems(done, typedLaidPlan").count(), 1, "{one_items}");
+        assert!(one_items.contains("typedLaidItems(done, [], indent, true, [])"), "{one_items}");
+    }
+
+    // Neither side has a layout plan (`NeitherLaid` -> TypedEither3): no plan pass.
+    let neither = struct_block("TypedEither3");
+    assert!(!neither.contains("typedLaidPlan"), "TypedEither3 should carry no plan:\n{neither}");
+    assert!(method_block(neither, "encodeSpaced").contains("self.encode(value)"), "{neither}");
 }
 
 /// Each program in tests/web_client_errors misuses a typed call or a
@@ -576,7 +726,7 @@ fn the_notes_example_serves_api_and_mcp_from_one_set_of_handlers() {
     drop(service);
 
     if !node_available() {
-        eprintln!("skipping the node run: `node` is not on PATH");
+        eprintln!("skipping the node run: `node` does not run here");
         return;
     }
     let script = directory.join("web-notes.mjs");

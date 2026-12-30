@@ -15,7 +15,7 @@
 // `getAttribute`, `getClientRects`, the `textContent`, `parentElement`,
 // `nodeType`, `localName`, the `value` of an input, a textarea and a select,
 // `NodeList.length`, `DOMRectList.length` and `DOMRectReadOnly`
-// getters, and the viewport's size. A page script that later replaces any
+// getters, `isConnected`, `checkVisibility` and the viewport's size. A page script that later replaces any
 // of them changes nothing a callable reads. An element is told by its
 // captured `nodeType` (1), never by `instanceof`, which a page can bend with
 // `Symbol.hasInstance`. A selector is always a string constant of the
@@ -204,6 +204,51 @@ function $domReadInView(n) {
     if (right > 0 && bottom > 0 && left < w && top < h) return true;
   }
   return false;
+}
+
+// `dom.read.visible(n)`: "yes", "no" or "unknown", a CSS-visibility read.
+// "yes" only where the element is connected, has a client rect with
+// positive width and height (anywhere on the page: `inView` is the one
+// that asks about the viewport) and the browser's own
+// `Element.checkVisibility` says it is visible with its opacity,
+// `visibility` options on (so `display:
+// none` or `content-visibility: hidden` on it or an ancestor, an ancestor's
+// `opacity: 0`, and a `visibility: hidden` that no nearer element
+// overrides, all say "no"). "no" where any of those fails. "unknown" where
+// `checkVisibility` is missing from this browser, `n` is no element, or a
+// read throws: never "yes", so an unsupported check cannot read as
+// visible. A page script that replaces or deletes
+// `Element.prototype.checkVisibility` after load changes nothing: the
+// function is captured as the file loads, so a world that had none at
+// load answers "unknown" for good. It does not establish occlusion by
+// another element, `clip` or `clip-path`, colour or contrast, an
+// off-screen position (`inView`), who the vendor of a marker is, or which
+// document or origin it belongs to.
+const $readCheckVisibility = Element.prototype.checkVisibility;
+const $readConnectedGet = Object.getOwnPropertyDescriptor(Node.prototype, "isConnected").get;
+function $domReadVisible(n) {
+  try {
+    if (!$readIsElement(n)) return "unknown";
+    if (typeof $readCheckVisibility !== "function") return "unknown";
+    if ($apply($readConnectedGet, n, []) !== true) return "no";
+    const rects = $apply($readRects, n, []);
+    const count = $apply($readRectsLength, rects, []);
+    let sized = false;
+    for (let i = 0; i < count; i++) {
+      const r = $apply($readRectAt, rects, [i]);
+      if ($apply($readRectWidth, r, []) > 0 && $apply($readRectHeight, r, []) > 0) {
+        sized = true;
+        break;
+      }
+    }
+    if (!sized) return "no";
+    const seen = $apply($readCheckVisibility, n, [
+      { opacityProperty: true, visibilityProperty: true },
+    ]);
+    return seen === true ? "yes" : "no";
+  } catch (e) {
+    return "unknown";
+  }
 }
 
 // ---------------------------------------------------------------------

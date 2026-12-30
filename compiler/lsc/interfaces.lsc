@@ -82,7 +82,11 @@
 // The digests' version: a change to what they hash bumps it, so no record
 // of an older one is compared with a newer.
 fn ifaceVersion() -> str:
-  "lsc2 module interfaces 6"
+  "lsc2 module interfaces 9"
+
+fn ifaceVersionFor(waits_mode: str) -> str:
+  if waits_mode == "" or waits_mode == "off": return ifaceVersion()
+  ifaceVersion() + " waits=" + waits_mode
 
 // `LSC_MODULE_INTERFACES`'s mode: as given; unset, "verify" in CI and on
 // our runners, "off" elsewhere.
@@ -157,6 +161,7 @@ struct IfaceWaits:
   stops: Map<str, bool>
   answers: Map<str, bool>
   generators: bool
+  parity_error: Diagnostic | null = null
 
 fn noIfaceWaits() -> IfaceWaits:
   IfaceWaits(
@@ -164,6 +169,7 @@ fn noIfaceWaits() -> IfaceWaits:
     stops: Map<str, bool>()
     answers: Map<str, bool>()
     generators: false
+    parity_error: null
   )
 
 // The waits of the checked program `typed`: the functions that wait by
@@ -175,7 +181,8 @@ fn noIfaceWaits() -> IfaceWaits:
 // waits is written with `<=`, which the walk of its caller sees, and one
 // that is not is the check's error (or a body `lsc fix` set aside). Both
 // need the check alone.
-fn ifaceWaitsOf[task](typed: Typed) -> IfaceWaits:
+fn ifaceWaitsOf[task](typed: Typed, force_legacy: bool = false) waits -> IfaceWaits:
+  if not force_legacy and typed.env.waits_mode == "on": return declaredIfaceWaits(typed)
   plain = typed.env.program
   checker = waitingFunctions(plain)
   w <= stopWaitingOf(accessorClosures(plain, typed), typed)
@@ -183,7 +190,18 @@ fn ifaceWaitsOf[task](typed: Typed) -> IfaceWaits:
   for name in w.names:
     for method in stopAnswers(name):
       now answers[method] = true
-  IfaceWaits(checker: checker, stops: w.functions, answers: answers, generators: w.generators)
+  legacy = IfaceWaits(
+    checker: checker
+    stops: w.functions
+    answers: answers
+    generators: w.generators
+    parity_error: null
+  )
+  if not force_legacy and typed.env.waits_mode == "verify":
+    declared = declaredIfaceWaits(typed)
+    if err := verifyIfaceWaitsParity(plain, legacy, declared):
+      return IfaceWaits(...legacy, parity_error: err)
+  legacy
 
 // Function `name`'s two wait bits as text: the checker's, then the last
 // step's.
@@ -209,6 +227,25 @@ fn moduleInterfacesOf(program: Program, waits: IfaceWaits = noIfaceWaits()) -> M
   if program.module_bases.length() == 0: return noModuleInterfaces(program)
   items = ifaceItemsOf(program)
   reads = ifaceReadsOf(program, items)
+  ModuleInterfaces(
+    program: program
+    prefixes: program.module_prefixes
+    items: items
+    reads: reads.reads
+    methods: reads.methods
+    waits: waits
+  )
+
+// `moduleInterfacesOf` with the items and the modules' reads worked out in
+// striped tasks (`ifaceItemsTasked`, `ifaceReadsTasked`): the same result,
+// in a fraction of the time on a program of many modules.
+fn moduleInterfacesTasked[task](
+  program: Program
+  waits: IfaceWaits = noIfaceWaits()
+) waits -> ModuleInterfaces:
+  if program.module_bases.length() == 0: return noModuleInterfaces(program)
+  items <= ifaceItemsTasked(program)
+  reads <= ifaceReadsTasked(program, items)
   ModuleInterfaces(
     program: program
     prefixes: program.module_prefixes
@@ -282,12 +319,9 @@ fn ifaceTakesBlock(program: Program, id: int) -> bool:
   ty = program.nodes.get(p.kids.get(0) ?: -1) ?: return false
   ty.kind == "type" and ty.text == "->"
 
-// Every item of `program`, by linked name, with what its interface
-// covers (`IfaceItem`); no digest yet.
-fn ifaceItemsOf(program: Program) -> Map<str, IfaceItem>:
-  // An exported name, or a `pub(package)` mark (`package <name>`, with the
-  // item's own name left out of the list): both put the item in the
-  // interface, since the modules of its package read it.
+// Cross-module visible item names in `program.public`: `public` covers both
+// `pub` and `pub(package)` items, and `package` covers `pub(package)` marks.
+fn ifacePublicMaps(program: Program) -> (Map<str, bool>, Map<str, bool>):
   mut public = Map<str, bool>()
   mut package = Map<str, bool>()
   for entry in program.public:
@@ -296,6 +330,51 @@ fn ifaceItemsOf(program: Program) -> Map<str, IfaceItem>:
       now package[packageMarkName(entry)] = true
     else:
       now public[entry] = true
+  (public, package)
+
+// Whether function `name` (its linked name) is visible under `visibility`
+// (`ifacePublicMaps`): exported itself or a method of an exported type.
+fn ifaceFnIsPublic(visibility: Map<str, bool>, name: str) -> bool:
+  owner = ifaceOwnerOf(name)
+  visibility.has(name) or (owner != "" and visibility.has(owner))
+
+// Every item of `program`, by linked name, with what its interface
+// covers (`IfaceItem`); no digest yet.
+fn ifaceItemsOf(program: Program) -> Map<str, IfaceItem>:
+  given = ifaceItemsGiven(program)
+  ifaceItemsJoined([ifaceItemsBatch(program, given, 0, 1)], given.declared.length())
+
+// `ifaceItemsOf` with the items made in `checkStripesOf` striped tasks
+// (`ifaceItemsBatch`) and put in the map in the program's order, as
+// `ifaceItemsOf` puts them: the same map.
+fn ifaceItemsTasked[task](program: Program) waits -> Map<str, IfaceItem>:
+  given = ifaceItemsGiven(program)
+  count = given.declared.length()
+  batches = checkStripesOf(count)
+  mut started: List<Task<List<(str, IfaceItem)>>> = []
+  let b = 0
+  while b < batches:
+    now started.push(task ifaceItemsBatch(program, given, b, batches))
+    now b = b.add(1, saturate)
+  got <= started
+  ifaceItemsJoined(got, count)
+
+// What every item of a program reads to make its `IfaceItem`: the exported
+// names and `pub(package)` marks (`ifacePublicMaps`), every declaration
+// (`ifaceDeclared`), each non-function's node by its linked name, and each
+// type's methods by its linked name.
+struct IfaceItemsGiven:
+  public: Map<str, bool>
+  package: Map<str, bool>
+  declared: List<(str, int, str)>
+  decl_ids: Map<str, int>
+  methods: Map<str, List<str>>
+
+fn ifaceItemsGiven(program: Program) -> IfaceItemsGiven:
+  // An exported name, or a `pub(package)` mark (`package <name>`, with the
+  // item's own name left out of the list): both put the item in the
+  // interface, since the modules of its package read it.
+  (public, package) = ifacePublicMaps(program)
   declared = ifaceDeclared(program)
   mut decl_ids = Map<str, int>()
   for (name, id, kind) in declared:
@@ -309,38 +388,80 @@ fn ifaceItemsOf(program: Program) -> Map<str, IfaceItem>:
     mut listed = methods.get(owner) ?: []
     now listed.push(name)
     now methods[owner] = listed
+  IfaceItemsGiven(
+    public: public
+    package: package
+    declared: declared
+    decl_ids: decl_ids
+    methods: methods
+  )
+
+// The declarations `start`, `start + stride`, ... of `given.declared`,
+// each with its `IfaceItem`; one outside every module's slot has module -1,
+// which `ifaceItemsJoined` leaves out.
+fn ifaceItemsBatch(
+  program: Program
+  given: IfaceItemsGiven
+  start: int
+  stride: int
+) -> List<(str, IfaceItem)>:
+  mut out: List<(str, IfaceItem)> = []
+  let i = start
+  while i < given.declared.length():
+    (name, id, kind) = given.declared.get(i) ?: ("", -1, "")
+    now out.push((name, ifaceItemAt(program, given, name, id, kind)))
+    now i = i.add(stride, saturate)
+  out
+
+// The item declared at `id` as `name` of `kind` (`ifaceItemsOf`).
+fn ifaceItemAt(
+  program: Program
+  given: IfaceItemsGiven
+  name: str
+  id: int
+  kind: str
+) -> IfaceItem:
+  module = ifaceModuleAt(program, id)
+  if module < 0: return IfaceItem(module: -1, kind: kind, node: id, public: false)
+  if kind == "fn":
+    owner = ifaceOwnerOf(name)
+    owner_id = if owner == "": -1 else: given.decl_ids.get(owner) ?: -1
+    whole = ifaceGeneric(program, id, owner_id) or ifaceTakesBlock(program, id)
+    return IfaceItem(
+      module: module
+      kind: kind
+      node: id
+      public: ifaceFnIsPublic(given.public, name)
+      package: ifaceFnIsPublic(given.package, name)
+      skip_body: if whole: -1 else: id
+    )
+  // A service's methods are its kids: their bodies are left out as a
+  // function's are.
+  IfaceItem(
+    module: module
+    kind: kind
+    node: id
+    public: given.public.has(name)
+    package: given.package.has(name)
+    skip_kids: if kind == "service": id else: -1
+    methods: (given.methods.get(name) ?: []).sorted()
+  )
+
+// Striped batches' items (`ifaceItemsBatch`) by linked name, put in the
+// program's order, a later declaration of a name over an earlier one, as
+// `ifaceItemsOf` puts them; those outside every slot left out.
+fn ifaceItemsJoined(batches: List<List<(str, IfaceItem)>>, count: int) -> Map<str, IfaceItem>:
   mut out = Map<str, IfaceItem>()
-  for (name, id, kind) in declared:
-    module = ifaceModuleAt(program, id)
-    if module < 0: continue
-    if kind == "fn":
-      owner = ifaceOwnerOf(name)
-      owner_id = if owner == "": -1 else: decl_ids.get(owner) ?: -1
-      whole = ifaceGeneric(program, id, owner_id) or ifaceTakesBlock(program, id)
-      now out[
-        name
-      ] = IfaceItem(
-        module: module
-        kind: kind
-        node: id
-        public: public.has(name) or (owner != "" and public.has(owner))
-        package: package.has(name) or (owner != "" and package.has(owner))
-        skip_body: if whole: -1 else: id
-      )
-    else:
-      // A service's methods are its kids: their bodies are left out as a
-      // function's are.
-      now out[
-        name
-      ] = IfaceItem(
-        module: module
-        kind: kind
-        node: id
-        public: public.has(name)
-        package: package.has(name)
-        skip_kids: if kind == "service": id else: -1
-        methods: (methods.get(name) ?: []).sorted()
-      )
+  for (
+    name,
+    item
+  ) in checkUnstripe(
+    batches
+    count,
+    ("", IfaceItem(module: -1, kind: "", node: -1, public: false))
+  ):
+    if item.module < 0: continue
+    now out[name] = item
   out
 
 // Item `name`'s interface digest and the items its interface names, from
@@ -424,18 +545,21 @@ fn ifaceYields(program: Program, root: int) -> bool:
 // value, data and count of kids, and its entries in `names`, `more`,
 // `const_uses` and `defaults`, by where it sits in that order, with no line
 // or column. A name lsc makes from a place (`$it12_5`) is written by its
-// stem (cases.lsc, `placeNameStem`), so moved lines change nothing. A node
-// in `skips` is written as a mark alone, and so is a doc comment where
-// `docs` is false: an interface leaves out what only `lsc doc` reads. Each
-// text that may name another module's item (a linked name, with `::`)
-// goes into `names_out`.
-fn ifacePutTree(
+// stem (cases.lsc, `placeNameStem`), a `line:col` place is normalized to
+// `"line:col"`, and a `const` node's `data` (`line:col` of `:`) is zeroed so
+// moved lines change nothing. A node in `skips` is written as a mark alone,
+// and so is a doc comment where `docs` is false: an interface leaves out what
+// only `lsc doc` reads. Each text that may name another module's item (a
+// linked name, with `::`) goes into `names_out`, and every visited node ID is
+// recorded in `visited`.
+fn ifacePutTreeVisited(
   mut out: Bytes
   program: Program
   root: int
   skips: Map<int, bool>
   mut names_out: Map<str, bool>
-  docs: bool = true
+  docs: bool
+  mut visited: Map<int, bool>
 ):
   mut stack = [root]
   mut seen = Map<int, int>()
@@ -454,6 +578,7 @@ fn ifacePutTree(
       continue
     now seen[at] = order
     now order = order.add(1, saturate)
+    now visited[at] = true
     node = program.nodes.get(at) ?: noNode()
     if not docs and node.kind == "doc":
       now out.push(uint8(7))
@@ -464,8 +589,12 @@ fn ifacePutTree(
     ifacePutName(mut out, node.text, exact)
     ifaceNoteName(node.text, mut names_out)
     putInt(mut out, reachNodeValue(node))
-    putInt(mut out, node.data.length())
-    now out.append(node.data)
+    // `const` nodes store `line:col` of `:` in `node.data`; never hash it.
+    if node.kind == "const":
+      putInt(mut out, 0)
+    else:
+      putInt(mut out, node.data.length())
+      now out.append(node.data)
     putInt(mut out, node.kids.length())
     if names := program.names.get(at):
       now out.push(uint8(3))
@@ -477,7 +606,8 @@ fn ifacePutTree(
       now out.push(uint8(4))
       putInt(mut out, more.length())
       for name in more:
-        ifacePutName(mut out, name, exact)
+        // Even on `asm` nodes, `more` holds source `line:col`.
+        ifacePutName(mut out, name, exact and node.kind != "asm")
         ifaceNoteName(name, mut names_out)
     if name := program.const_uses.get(at):
       now out.push(uint8(5))
@@ -489,6 +619,17 @@ fn ifacePutTree(
       now i = i.sub(1, saturate)
       now stack.push(node.kids.get(i) ?: -1)
 
+fn ifacePutTree(
+  mut out: Bytes
+  program: Program
+  root: int
+  skips: Map<int, bool>
+  mut names_out: Map<str, bool>
+  docs: bool = true
+):
+  mut ignored = Map<int, bool>()
+  ifacePutTreeVisited(mut out, program, root, skips, mut names_out, docs, mut ignored)
+
 // Notes `text` in `names` where it may name an item: a linked name, which
 // holds `::`. A root module's items, which have no prefix, are named by no
 // other module.
@@ -496,11 +637,15 @@ fn ifaceNoteName(text: str, mut names: Map<str, bool>):
   if text.contains("::"): now names[text] = true
 
 // `text` as `ifacePutTree` writes it: as written for a kind that holds its
-// own text (`heldAsWritten`), a place's name by its stem, else as the
-// reach digest writes it (`reachPutText`).
+// own text (`heldAsWritten`), a `line:col` place normalized to `"line:col"`,
+// a place's name by its stem, else as the reach digest writes it
+// (`reachPutText`).
 fn ifacePutName(mut out: Bytes, text: str, exact: bool):
   if exact:
     csText(mut out, text)
+    return
+  if isLineCol(text):
+    csText(mut out, "line:col")
     return
   if stem := placeNameStem(text):
     csText(mut out, stem)
@@ -517,41 +662,84 @@ struct IfaceReads:
 // slot names, as text, in `names`, in `more` or in `const_uses`, and each
 // method name its calls take (a `method` or `optional-method-call` node).
 fn ifaceReadsOf(program: Program, items: Map<str, IfaceItem>) -> IfaceReads:
+  ifaceReadsJoined([ifaceReadsBatch(program, items, 0, 1)], program.module_bases.length())
+
+// `ifaceReadsOf` in `checkStripesOf` tasks, each a stripe of the modules
+// (`ifaceReadsBatch`), put back in module order: the same reads, as each
+// module's are its own slot's alone.
+fn ifaceReadsTasked[task](program: Program, items: Map<str, IfaceItem>) waits -> IfaceReads:
+  count = program.module_bases.length()
+  batches = checkStripesOf(count)
+  mut started: List<Task<List<(Map<int, List<str>>, List<str>)>>> = []
+  let b = 0
+  while b < batches:
+    now started.push(task ifaceReadsBatch(program, items, b, batches))
+    now b = b.add(1, saturate)
+  got <= started
+  ifaceReadsJoined(got, count)
+
+// The modules `start`, `start + stride`, ... of `program`: each one's reads
+// by module and the method names it calls, as `ifaceReadsOf` works them out.
+fn ifaceReadsBatch(
+  program: Program
+  items: Map<str, IfaceItem>
+  start: int
+  stride: int
+) -> List<(Map<int, List<str>>, List<str>)>:
+  mut out: List<(Map<int, List<str>>, List<str>)> = []
+  let k = start
+  while k < program.module_bases.length():
+    now out.push(ifaceModuleReads(program, items, k))
+    now k = k.add(stride, saturate)
+  out
+
+// Striped batches' reads (`ifaceReadsBatch`) in module order.
+fn ifaceReadsJoined(
+  batches: List<List<(Map<int, List<str>>, List<str>)>>
+  count: int
+) -> IfaceReads:
   mut reads: List<Map<int, List<str>>> = []
   mut methods: List<List<str>> = []
-  let k = 0
-  while k < program.module_bases.length():
-    // A hidden module is lsc's own code, the same in every build of this
-    // lsc: its reads never move, so none are worked out (its record still
-    // holds its stamp).
-    hidden = (program.module_prefixes.get(k) ?: "").startsWith("lsc-builtin::")
-    from = program.module_bases.get(k) ?: 0
-    end = if hidden: from else: ifaceSlotEnd(program, k)
-    mut found = Map<str, bool>()
-    mut called = Map<str, bool>()
-    let id = from
-    while id < end:
-      node = program.nodes.get(id) ?: noNode()
-      ifaceNoteRead(node.text, k, items, mut found)
-      if node.kind == "method" or node.kind == "optional-method-call": now called[node.text] = true
-      if names := program.names.get(id):
-        for name in names:
-          ifaceNoteRead(name, k, items, mut found)
-      if more := program.more.get(id):
-        for name in more:
-          ifaceNoteRead(name, k, items, mut found)
-      if name := program.const_uses.get(id): ifaceNoteRead(name, k, items, mut found)
-      now id = id.add(1, saturate)
-    mut by_module = Map<int, List<str>>()
-    for name in found.keys().sorted():
-      item = items.get(name) ?: continue
-      mut listed = by_module.get(item.module) ?: []
-      now listed.push(name)
-      now by_module[item.module] = listed
-    now reads.push(by_module)
-    now methods.push(called.keys().sorted())
-    now k = k.add(1, saturate)
+  for (read, called) in checkUnstripe(batches, count, (Map<int, List<str>>(), [])):
+    now reads.push(read)
+    now methods.push(called)
   IfaceReads(reads: reads, methods: methods)
+
+// Module `k`'s reads of each other module and the method names its calls
+// take (`ifaceReadsOf`).
+fn ifaceModuleReads(
+  program: Program
+  items: Map<str, IfaceItem>
+  k: int
+) -> (Map<int, List<str>>, List<str>):
+  // A hidden module is lsc's own code, the same in every build of this
+  // lsc: its reads never move, so none are worked out (its record still
+  // holds its stamp).
+  hidden = (program.module_prefixes.get(k) ?: "").startsWith("lsc-builtin::")
+  from = program.module_bases.get(k) ?: 0
+  end = if hidden: from else: ifaceSlotEnd(program, k)
+  mut found = Map<str, bool>()
+  mut called = Map<str, bool>()
+  let id = from
+  while id < end:
+    node = program.nodes.get(id) ?: noNode()
+    ifaceNoteRead(node.text, k, items, mut found)
+    if node.kind == "method" or node.kind == "optional-method-call": now called[node.text] = true
+    if names := program.names.get(id):
+      for name in names:
+        ifaceNoteRead(name, k, items, mut found)
+    if more := program.more.get(id):
+      for name in more:
+        ifaceNoteRead(name, k, items, mut found)
+    if name := program.const_uses.get(id): ifaceNoteRead(name, k, items, mut found)
+    now id = id.add(1, saturate)
+  mut by_module = Map<int, List<str>>()
+  for name in found.keys().sorted():
+    item = items.get(name) ?: continue
+    mut listed = by_module.get(item.module) ?: []
+    now listed.push(name)
+    now by_module[item.module] = listed
+  (by_module, called.keys().sorted())
 
 // Notes `text` in `found` where it names an item of a module other than
 // `module`: only a linked name with `::` can, since a module names another
@@ -711,7 +899,18 @@ fn ifacePlainClosure(ifaces: ModuleInterfaces, name: str, mut memo: IfaceMemo) -
 // with M's function of that name, if M has one, so a new one moves it; and
 // the wait bits (`ifaceWaitBits`) of each public function in the closure of
 // each of those. It needs no lowering.
-fn ifaceReadCheck(ifaces: ModuleInterfaces, reader: int, module: int, mut memo: IfaceMemo) -> str:
+// `ifaceReadCheckParts(D, M)`: returns `(full_check, syntax_check)` where
+// `full_check` is module `reader`'s full check part of its read of module
+// `module` (syntactic exported items, template closure, method names, and
+// inferred wait bits) and `syntax_check` is the exact prefix digest before
+// inferred wait bits are appended, so `lsci_sig_stale` isolates syntactic
+// surface / template changes from Release-2a wait-bit inference moves.
+fn ifaceReadCheckParts(
+  ifaces: ModuleInterfaces
+  reader: int
+  module: int
+  mut memo: IfaceMemo
+) -> (str, str):
   prefix = ifaces.prefixes.get(module) ?: ""
   mut out = Bytes.withCapacity(512)
   csText(mut out, ifaceVersion())
@@ -734,6 +933,7 @@ fn ifaceReadCheck(ifaces: ModuleInterfaces, reader: int, module: int, mut memo: 
       csText(mut out, closure)
     else:
       csText(mut out, "-")
+  syntax_check = hash.sha256(out).finish().hex()
   csText(mut out, "waits")
   mut fns = Map<str, bool>()
   for name in read:
@@ -750,7 +950,11 @@ fn ifaceReadCheck(ifaces: ModuleInterfaces, reader: int, module: int, mut memo: 
   for f in fns.keys().sorted():
     csText(mut out, f)
     csText(mut out, ifaceWaitBits(ifaces.waits, f))
-  hash.sha256(out).finish().hex()
+  (hash.sha256(out).finish().hex(), syntax_check)
+
+fn ifaceReadCheck(ifaces: ModuleInterfaces, reader: int, module: int, mut memo: IfaceMemo) -> str:
+  (full_check, _) = ifaceReadCheckParts(ifaces, reader, module, mut memo)
+  full_check
 
 // The check part's row of the waits no read names: the key of its entry in
 // each module's row (`ifaceReadsByPrefix`), which no module prefix can be
@@ -827,13 +1031,16 @@ fn ifaceImports(ifaces: ModuleInterfaces, reader: int) -> List<int>:
 
 // Each module's reads of the modules it imports, by their prefixes, in the
 // two parts a key takes: `checks` (`ifaceReadCheck`) and `inlines`
-// (`ifaceReadInline`), one row a module, the same prefixes in each.
+// (`ifaceReadInline`), plus `syntax_checks` (the wait-free prefix of
+// `ifaceReadCheckParts`), one row a module, the same prefixes in each.
 struct IfaceReadParts:
   checks: List<Map<str, str>>
   inlines: List<Map<str, str>>
+  syntax_checks: List<Map<str, str>> = []
 
 // Each module's reads, by its prefix: for each module it reads, by that
-// module's prefix, its check part and its inline part.
+// module's prefix, its check part, its inline part, and its wait-free syntax
+// check part.
 fn ifaceReadsByPrefix(
   ifaces: ModuleInterfaces
   leaves: Map<str, bool>
@@ -842,21 +1049,27 @@ fn ifaceReadsByPrefix(
   mut memo = prepared
   mut checks: List<Map<str, str>> = []
   mut inlines: List<Map<str, str>> = []
+  mut syntax_checks: List<Map<str, str>> = []
   let k = 0
   while k < ifaces.prefixes.length():
     mut check_row = Map<str, str>()
     mut inline_row = Map<str, str>()
+    mut syntax_row = Map<str, str>()
     for m in ifaceImports(ifaces, k):
       prefix = ifaces.prefixes.get(m) ?: ""
-      now check_row[prefix] = ifaceReadCheck(ifaces, k, m, mut memo)
+      (full_check, syntax_check) = ifaceReadCheckParts(ifaces, k, m, mut memo)
+      now check_row[prefix] = full_check
+      now syntax_row[prefix] = syntax_check
       now inline_row[prefix] = ifaceReadInline(ifaces, k, m, leaves, mut memo)
     now check_row[ifaceDispatchRow()] = ifaceReadDispatch(ifaces, k)
-    // No inline part of it, but a record reads back "" there.
+    // No inline or syntax-check part of `?dispatch`, so a record reads back "" there.
     now inline_row[ifaceDispatchRow()] = ""
+    now syntax_row[ifaceDispatchRow()] = ""
     now checks.push(check_row)
     now inlines.push(inline_row)
+    now syntax_checks.push(syntax_row)
     now k = k.add(1, saturate)
-  IfaceReadParts(checks: checks, inlines: inlines)
+  IfaceReadParts(checks: checks, inlines: inlines, syntax_checks: syntax_checks)
 
 // A row of reads as a part's digest: the version, `label`, and the
 // (prefix, read) pairs in prefix order; "" for a module past the table.
@@ -906,11 +1119,40 @@ fn ifaceKeyPart(reads: IfaceReadParts, module: int) -> str:
 fn ifaceStampInputs() -> List<str>:
   ["link", "text", "base", "structs", "entries", "signatures"]
 
+// Body-free `.lsci` v1 digest summary computed per loaded module under
+// `LSC_MODULE_INTERFACES=verify` (file_header.lsc + lsci_digest.lsc).
+struct IfaceLsciV1:
+  lsci_sig: str = ""
+  header_index: str = ""
+  templates_digest: str = ""
+  b4_interim: str = ""
+  shard_mode: str = ""
+  shard_obj_key: str = ""
+
+// Pre-lowering `.lsci` v1 digests, per-file source digests, and name lists
+// computed in `moduleInterfacesTimed`, holding no AST nodes across lowering
+// while `ifaceFinish` folds in real `b4_owns`, `direct_imports`, `target`, and
+// `prod` to produce `IfaceLsciV1`.
+struct IfaceLsciPrepared:
+  present: bool = false
+  identity: str = ""
+  dir_files: List<str> = []
+  file_sources: List<ShardSourceEntry> = []
+  lsci_sig: str = ""
+  header_index: str = ""
+  templates_digest: str = ""
+  shard_mode: str = ""
+  b4_exported_and_reached_names: List<str> = []
+  b4_private_names: List<str> = []
+  reached_plain_callees: List<str> = []
+
 // One module's record of a build: its prefix, its stamp and each of its
 // inputs' digests (`ifaceStampInputs`' order), its text's digest
-// (its own source alone, `ifaceTextDigestOf`), and its read of each module it
-// imports, by that module's prefix, in two parts: `checks` and `inlines`
-// (`IfaceReadParts`).
+// (its own source alone, `ifaceTextDigestOf`), its read of each module it
+// imports, by that module's prefix, in `checks`, `inlines`, and wait-free
+// `syntax_checks` (`IfaceReadParts`), and its body-free `.lsci` v1 digests
+// (`lsci_sig`, `header_index`, `templates_digest`, `b4_interim`, `shard_mode`,
+// `shard_obj_key`).
 struct IfaceRecord:
   prefix: str
   stamp: str
@@ -918,9 +1160,17 @@ struct IfaceRecord:
   text: str
   checks: Map<str, str>
   inlines: Map<str, str>
+  syntax_checks: Map<str, str> = Map<str, str>()
+  lsci_sig: str = ""
+  header_index: str = ""
+  templates_digest: str = ""
+  b4_interim: str = ""
+  shard_mode: str = ""
+  shard_obj_key: str = ""
 
 // Module `k`'s record from the stamp's link and text digests, the check's
-// stamp parts and its reads (`ifaceReadsByPrefix`'s rows: `checks`, `inlines`).
+// stamp parts and its reads (`ifaceReadsByPrefix`'s rows: `checks`, `inlines`,
+// `syntax_checks`), plus optional body-free `.lsci` v1 digests (`lsci_v1`).
 fn ifaceRecordOf(
   prefix: str
   link: Bytes
@@ -928,6 +1178,8 @@ fn ifaceRecordOf(
   parts: ModuleStampParts
   checks: Map<str, str>
   inlines: Map<str, str>
+  lsci_v1: IfaceLsciV1 = IfaceLsciV1()
+  syntax_checks: Map<str, str> = Map<str, str>()
 ) -> IfaceRecord:
   mut base = Bytes.withCapacity(16)
   putInt(mut base, parts.base)
@@ -942,26 +1194,41 @@ fn ifaceRecordOf(
     text: text.hex()
     checks: checks
     inlines: inlines
+    syntax_checks: syntax_checks
+    lsci_sig: lsci_v1.lsci_sig
+    header_index: lsci_v1.header_index
+    templates_digest: lsci_v1.templates_digest
+    b4_interim: lsci_v1.b4_interim
+    shard_mode: lsci_v1.shard_mode
+    shard_obj_key: lsci_v1.shard_obj_key
   )
 
 // The records' file, a line each: the version, then for each module
-// `m\t<prefix>\t<stamp>\t<text>\t<inputs, comma-separated>` and after it
-// `r\t<import's prefix>\t<check part>\t<inline part>` for each module it
-// reads.
-fn ifaceRecordsText(records: List<IfaceRecord>) -> str:
-  mut lines: List<str> = [ifaceVersion()]
+// `m\t<prefix>\t<stamp>\t<text>\t<inputs, comma-separated>`, an optional
+// `h\t<lsci_sig>\t<header_index>\t<templates_digest>\t<b4_interim>\t<shard_mode>\t<shard_obj_key>`
+// when body-free `.lsci` v1 digests were computed, and after it
+// `r\t<import's prefix>\t<check part>\t<inline part>\t<syntax check part>` for
+// each module it reads.
+fn ifaceRecordsText(records: List<IfaceRecord>, waits_mode: str = "off") -> str:
+  mut lines: List<str> = [ifaceVersionFor(waits_mode)]
   for r in records:
     now lines.push(f'm\t${r.prefix}\t${r.stamp}\t${r.text}\t${joinTexts(r.inputs, ",")}')
+    if r.lsci_sig != "":
+      now lines.push(
+        f'h\t${r.lsci_sig}\t${r.header_index}\t${r.templates_digest}\t${r.b4_interim}\t${r.shard_mode}\t${r.shard_obj_key}'
+      )
     for prefix in r.checks.keys().sorted():
-      now lines.push(f'r\t${prefix}\t${r.checks.get(prefix) ?: ""}\t${r.inlines.get(prefix) ?: ""}')
+      now lines.push(
+        f'r\t${prefix}\t${r.checks.get(prefix) ?: ""}\t${r.inlines.get(prefix) ?: ""}\t${r.syntax_checks.get(prefix) ?: ""}'
+      )
   joinTexts(lines, "\n") + "\n"
 
 // The records in `text`, by prefix; none where its version is not this
 // lsc's, or a line does not read.
-fn ifaceRecordsParse(text: str) -> Map<str, IfaceRecord>:
+fn ifaceRecordsParse(text: str, waits_mode: str = "off") -> Map<str, IfaceRecord>:
   none = Map<str, IfaceRecord>()
   lines = text.split("\n")
-  if (lines.get(0) ?: "") != ifaceVersion(): return none
+  if (lines.get(0) ?: "") != ifaceVersionFor(waits_mode): return none
   mut out = Map<str, IfaceRecord>()
   let current: IfaceRecord | null = null
   let i = 1
@@ -981,13 +1248,32 @@ fn ifaceRecordsParse(text: str) -> Map<str, IfaceRecord>:
         checks: Map<str, str>()
         inlines: Map<str, str>()
       )
-    elif head == "r" and parts.length() == 4:
+    elif head == "h" and parts.length() == 7:
+      was = current ?: return none
+      now current = IfaceRecord(
+        ...was
+        lsci_sig: parts.get(1) ?: ""
+        header_index: parts.get(2) ?: ""
+        templates_digest: parts.get(3) ?: ""
+        b4_interim: parts.get(4) ?: ""
+        shard_mode: parts.get(5) ?: ""
+        shard_obj_key: parts.get(6) ?: ""
+      )
+    elif head == "r" and parts.length() == 5:
       was = current ?: return none
       mut checks = was.checks
       mut inlines = was.inlines
-      now checks[parts.get(1) ?: ""] = parts.get(2) ?: ""
-      now inlines[parts.get(1) ?: ""] = parts.get(3) ?: ""
-      now current = IfaceRecord(...was, checks: checks, inlines: inlines)
+      mut syntax_checks = was.syntax_checks
+      dep = parts.get(1) ?: ""
+      now checks[dep] = parts.get(2) ?: ""
+      now inlines[dep] = parts.get(3) ?: ""
+      now syntax_checks[dep] = parts.get(4) ?: ""
+      now current = IfaceRecord(
+        ...was
+        checks: checks
+        inlines: inlines
+        syntax_checks: syntax_checks
+      )
     else:
       return none
   if was := current: now out[was.prefix] = was
@@ -1003,36 +1289,177 @@ fn ifaceModuleShown(prefix: str) -> str:
 
 // One module's verdict against the last build's record: `agree`,
 // `key-only`, `iface-only`, `text` (its own text moved, which moves both),
-// or `new` (no record of it), with the log line of a disagreement.
+// or `new` (no record of it), with the log line of a disagreement and
+// `changed_reason` classifying why the stamp or reads moved
+// (`IfaceReasonCounts`).
 struct IfaceVerdict:
   kind: str
   line: str
+  changed_reason: str = "unchanged"
+
+// Per-reason counts of why each module's stamp or interface reads changed
+// against the last build's record (`lsc.lsci_changed_reason`), grounded
+// directly in `IfaceRecord`'s actual fields (`text`, `stamp`, `inputs` in
+// `ifaceStampInputs()` order `[link, text, base, structs, entries, signatures]`,
+// `checks`, and `inlines`):
+// - `unchanged`: `text`, `stamp`, and all `checks`/`inlines` stayed equal;
+// - `first_seen`: no prior record for the module (`kind == "new"`);
+// - `struct_decls`: `inputs[3]` (`ModuleStampParts.structs`: all struct
+//   declarations in the module, public and private, check_cache.lsc) moved
+//   under `agree` or `text`;
+// - `stamp_entries`: `inputs[4]` (`ModuleStampParts.entries`: the module's
+//   `rest_lists` and `wait_sites` stamp entries, check_cache.lsc) moved under
+//   `agree` or `text` with `structs` unchanged;
+// - `fn_signatures`: `inputs[5]` (`ModuleStampParts.signatures`: free-function
+//   signatures visible to the module, public and private, check_cache.lsc)
+//   moved under `agree` or `text` with `structs` and `entries` unchanged;
+// - `inline_body`: an imported module's `inlines` (leaf-body) read moved while
+//   `structs`, `entries`, `signatures`, and imported `checks` stayed equal;
+// - `check_dep`: an imported module's `checks` read (leaving out the global
+//   `?dispatch` method-waits row) moved while `structs`, `entries`, and
+//   `signatures` stayed equal;
+// - `private_or_body_leak`: `kind == "key-only"` (`text` and every read stayed
+//   equal yet `stamp` moved), `kind == "iface-only"` where only the global
+//   `?dispatch` method-waits row moved, or `kind == "agree"` where `stamp` and
+//   only `?dispatch` moved while `structs`, `entries`, `signatures`, imported
+//   `checks`, and imported `inlines` stayed equal;
+// - `own_text`: `kind == "text"` where the module's own source `text` moved
+//   while `structs`, `entries`, `signatures`, and all imported reads stayed
+//   equal.
+struct IfaceReasonCounts:
+  unchanged: int = 0
+  first_seen: int = 0
+  struct_decls: int = 0
+  stamp_entries: int = 0
+  fn_signatures: int = 0
+  inline_body: int = 0
+  check_dep: int = 0
+  private_or_body_leak: int = 0
+  own_text: int = 0
+
+// The nine reason buckets of `r` in canonical order: single source of truth
+// for every reason name across summary lines, build measures, timings JSON,
+// and tests.
+fn ifaceReasonEntries(r: IfaceReasonCounts) -> List<(str, int)>:
+  [
+    ("unchanged", r.unchanged),
+    ("first_seen", r.first_seen),
+    ("struct_decls", r.struct_decls),
+    ("stamp_entries", r.stamp_entries),
+    ("fn_signatures", r.fn_signatures),
+    ("inline_body", r.inline_body),
+    ("check_dep", r.check_dep),
+    ("private_or_body_leak", r.private_or_body_leak),
+    ("own_text", r.own_text)
+  ]
+
+// Adds `value` to `reason`'s bucket in `reasons`; unknown or non-positive
+// entries leave `reasons` unchanged.
+fn ifaceAddReasonCount(reasons: IfaceReasonCounts, reason: str, value: int) -> IfaceReasonCounts:
+  if value <= 0: return reasons
+  if reason == "unchanged":
+    return IfaceReasonCounts(...reasons, unchanged: reasons.unchanged.add(value, saturate))
+  if reason == "first_seen":
+    return IfaceReasonCounts(...reasons, first_seen: reasons.first_seen.add(value, saturate))
+  if reason == "struct_decls":
+    return IfaceReasonCounts(...reasons, struct_decls: reasons.struct_decls.add(value, saturate))
+  if reason == "stamp_entries":
+    return IfaceReasonCounts(...reasons, stamp_entries: reasons.stamp_entries.add(value, saturate))
+  if reason == "fn_signatures":
+    return IfaceReasonCounts(...reasons, fn_signatures: reasons.fn_signatures.add(value, saturate))
+  if reason == "inline_body":
+    return IfaceReasonCounts(...reasons, inline_body: reasons.inline_body.add(value, saturate))
+  if reason == "check_dep":
+    return IfaceReasonCounts(...reasons, check_dep: reasons.check_dep.add(value, saturate))
+  if reason == "private_or_body_leak":
+    return IfaceReasonCounts(
+      ...reasons
+      private_or_body_leak: reasons.private_or_body_leak.add(value, saturate)
+    )
+  if reason == "own_text":
+    return IfaceReasonCounts(...reasons, own_text: reasons.own_text.add(value, saturate))
+  reasons
+
+// Whether any bucket of `reasons` is above 0.
+fn ifaceHasReasons(r: IfaceReasonCounts) -> bool:
+  for (_, count) in ifaceReasonEntries(r):
+    if count > 0: return true
+  false
+
+// The non-zero entries of `r` in canonical order as `name=count`, or
+// `"none"` when every bucket is 0.
+fn ifaceReasonSummary(r: IfaceReasonCounts) -> str:
+  mut parts: List<str> = []
+  for (name, count) in ifaceReasonEntries(r):
+    if count > 0: now parts.push(f'${name}=${count}')
+  if parts.length() == 0: return "none"
+  joinTexts(parts, ", ")
+
+// Reason classification for a module whose stamp and reads agreed (or whose
+// own text moved), ordered from the module's own stamp parts to its imported
+// reads (`dep_check_moved` and `dep_inline_moved` leave `?dispatch` out).
+fn ifaceAgreedReason(
+  structs_moved: bool
+  entries_moved: bool
+  signatures_moved: bool
+  dep_check_moved: bool
+  dep_inline_moved: bool
+  fallback: str
+) -> str:
+  if structs_moved: return "struct_decls"
+  if entries_moved: return "stamp_entries"
+  if signatures_moved: return "fn_signatures"
+  if dep_check_moved: return "check_dep"
+  if dep_inline_moved: return "inline_body"
+  fallback
 
 // Module `now_record`'s verdict against `before`, the last build's record
 // of the same module, or null.
 fn ifaceVerdictOf(before: IfaceRecord | null, now_record: IfaceRecord) -> IfaceVerdict:
-  was = before ?: return IfaceVerdict(kind: "new", line: "")
-  if was.text != now_record.text: return IfaceVerdict(kind: "text", line: "")
-  stamp_moved = was.stamp != now_record.stamp
+  was = before ?: return IfaceVerdict(kind: "new", line: "", changed_reason: "first_seen")
+  structs_moved = (was.inputs.get(3) ?: "") != (now_record.inputs.get(3) ?: "")
+  entries_moved = (was.inputs.get(4) ?: "") != (now_record.inputs.get(4) ?: "")
+  signatures_moved = (was.inputs.get(5) ?: "") != (now_record.inputs.get(5) ?: "")
   mut moved: List<str> = []
   // The imports whose reads are unchanged (the method waits are no import).
   mut same: List<str> = []
   mut check_moved: List<str> = []
   mut inline_moved: List<str> = []
+  let dep_check_moved = false
+  let dep_inline_moved = false
   mut prefixes = Map<str, bool>()
   for prefix in was.checks.keys():
     now prefixes[prefix] = true
   for prefix in now_record.checks.keys():
     now prefixes[prefix] = true
+  for prefix in was.inlines.keys():
+    now prefixes[prefix] = true
+  for prefix in now_record.inlines.keys():
+    now prefixes[prefix] = true
   for prefix in prefixes.keys().sorted():
     check_same = was.checks.get(prefix) == now_record.checks.get(prefix)
     inline_same = was.inlines.get(prefix) == now_record.inlines.get(prefix)
-    if not check_same: now check_moved.push(ifaceModuleShown(prefix))
-    if not inline_same: now inline_moved.push(ifaceModuleShown(prefix))
+    if not check_same:
+      now check_moved.push(ifaceModuleShown(prefix))
+      if prefix != ifaceDispatchRow(): now dep_check_moved = true
+    if not inline_same:
+      now inline_moved.push(ifaceModuleShown(prefix))
+      if prefix != ifaceDispatchRow(): now dep_inline_moved = true
     if check_same and inline_same:
       (if prefix != ifaceDispatchRow(): now same.push(ifaceModuleShown(prefix)))
     else:
       now moved.push(ifaceModuleShown(prefix))
+  if was.text != now_record.text:
+    reason = ifaceAgreedReason(
+      structs_moved
+      entries_moved
+      signatures_moved
+      dep_check_moved
+      dep_inline_moved
+      "own_text"
+    )
+    return IfaceVerdict(kind: "text", line: "", changed_reason: reason)
+  stamp_moved = was.stamp != now_record.stamp
   shown = ifaceModuleShown(now_record.prefix)
   if stamp_moved and moved.length() == 0:
     mut inputs: List<str> = []
@@ -1045,44 +1472,225 @@ fn ifaceVerdictOf(before: IfaceRecord | null, now_record: IfaceRecord) -> IfaceV
     return IfaceVerdict(
       kind: "key-only"
       line: f'interfaces: KEY-ONLY ${shown} (stamp: ${said_inputs}; imports unchanged: ${said_same})'
+      changed_reason: "private_or_body_leak"
     )
   if not stamp_moved and moved.length() > 0:
     said_check = if check_moved.length() == 0: "none" else: joinTexts(check_moved, ", ")
     said_inline = if inline_moved.length() == 0: "none" else: joinTexts(inline_moved, ", ")
+    reason = if dep_check_moved:
+      "check_dep"
+    elif dep_inline_moved:
+      "inline_body"
+    else:
+      "private_or_body_leak"
     return IfaceVerdict(
       kind: "iface-only"
       line: f'interfaces: IFACE-ONLY ${shown} (check part moved: ${said_check}; inline part moved: ${said_inline}; stamp unchanged)'
+      changed_reason: reason
     )
-  IfaceVerdict(kind: "agree", line: "")
+  if not stamp_moved and moved.length() == 0:
+    return IfaceVerdict(kind: "agree", line: "", changed_reason: "unchanged")
+  reason = ifaceAgreedReason(
+    structs_moved
+    entries_moved
+    signatures_moved
+    dep_check_moved
+    dep_inline_moved
+    "private_or_body_leak"
+  )
+  IfaceVerdict(kind: "agree", line: "", changed_reason: reason)
 
-// The counts of a build's verdicts.
+// The counts of a build's verdicts, plus boundary-contract telemetry:
+// `contract_leak_count` (`key_only + iface_only`, modules whose module stamp
+// and interface reads disagreed against the last build; a leak through an
+// input neither records, such as a whole-program table, reads as `agree` and
+// is not counted) and `reasons` (per-reason breakdown partitioning all modules
+// in the build).
 struct IfaceCounts:
   agree: int = 0
   key_only: int = 0
   iface_only: int = 0
   text: int = 0
   new: int = 0
+  contract_leak_count: int = 0
+  reasons: IfaceReasonCounts = IfaceReasonCounts()
+  // Live body-free `.lsci` v1 digest telemetry (`file_header.lsc` + `lsci_digest.lsc`):
+  // how many modules computed `.lsci` v1 digests, how many edited modules kept
+  // their `lsci_sig_digest` / `ModuleHeaderIndexDigest` stable vs moved, how
+  // many edited modules under-keyed (`lsci_sig_stale`, bar 0: an unedited
+  // consumer's wait-free `syntax_checks` read of the module moved while
+  // `lsci_sig` and `templates_digest` both stayed equal), how many edited
+  // modules moved only inferred wait bits (`lsci_sig_waits_moved`, tracked
+  // separately from `lsci_sig_stale` until Release 2a explicit `waits`), how
+  // many plain functions lacked a linked `b4_owns` vector (`lsci_b4_missing`,
+  // bar 0), how many unedited modules had spurious `lsci_sig` churn
+  // (`lsci_sig_moved_on_agree`, bar 0), and how many directory modules crossed
+  // the >32-file `per_file` shard threshold.
+  lsci_v1_modules: int = 0
+  lsci_sig_stable_on_edit: int = 0
+  lsci_sig_moved_on_edit: int = 0
+  lsci_header_stable_on_edit: int = 0
+  lsci_sig_stale: int = 0
+  lsci_sig_waits_moved: int = 0
+  lsci_b4_missing: int = 0
+  lsci_sig_moved_on_agree: int = 0
+  lsci_per_file_shards: int = 0
 
 // Each module's verdict, in module order, and their counts.
 fn ifaceVerdicts(
   before: Map<str, IfaceRecord>
   records: List<IfaceRecord>
 ) -> (List<IfaceVerdict>, IfaceCounts):
+  // First pass: collect every imported module prefix whose read changed for at
+  // least one unedited consumer (`was.text == r.text`), separating wait-free
+  // syntactic/template surface changes (`syntax_checks[dep]`) from wait-bit-only
+  // moves (`checks[dep]` moved while `syntax_checks[dep]` stayed identical). A
+  // changed `checks[dep]` shows that `dep`'s exported surface, its template
+  // closure, or the inferred wait bits of a function it exports moved;
+  // `syntax_checks[dep]` isolates the syntactic surface and template closure
+  // without inferred waits.
+  mut dep_syntax_moved = Map<str, bool>()
+  mut dep_waits_only_moved = Map<str, bool>()
+  for r in records:
+    was = before.get(r.prefix) ?: continue
+    if was.text != r.text: continue
+    mut seen_deps = Map<str, bool>()
+    for dep in was.checks.keys():
+      now seen_deps[dep] = true
+    for dep in r.checks.keys():
+      now seen_deps[dep] = true
+    for dep in seen_deps.keys():
+      if dep == ifaceDispatchRow(): continue
+      was_syn = was.syntax_checks.get(dep) ?: ""
+      now_syn = r.syntax_checks.get(dep) ?: ""
+      if was_syn != "" and now_syn != "":
+        if was_syn != now_syn:
+          now dep_syntax_moved[dep] = true
+        elif was.checks.get(dep) != r.checks.get(dep):
+          now dep_waits_only_moved[dep] = true
+      elif was_syn != now_syn:
+        now dep_syntax_moved[dep] = true
   mut verdicts: List<IfaceVerdict> = []
   let counts = IfaceCounts()
   for r in records:
-    v = ifaceVerdictOf(before.get(r.prefix), r)
-    now verdicts.push(v)
+    prior = before.get(r.prefix)
+    v = ifaceVerdictOf(prior, r)
+    next_reasons = ifaceAddReasonCount(counts.reasons, v.changed_reason, 1)
+    let next_lsci_modules = counts.lsci_v1_modules
+    let next_sig_stable = counts.lsci_sig_stable_on_edit
+    let next_sig_moved = counts.lsci_sig_moved_on_edit
+    let next_header_stable = counts.lsci_header_stable_on_edit
+    let next_sig_stale = counts.lsci_sig_stale
+    let next_sig_waits_moved = counts.lsci_sig_waits_moved
+    let next_sig_moved_agree = counts.lsci_sig_moved_on_agree
+    let next_per_file = counts.lsci_per_file_shards
+    let line = v.line
+    if r.lsci_sig != "":
+      now next_lsci_modules = next_lsci_modules.add(1, saturate)
+      if r.shard_mode == "per_file": now next_per_file = next_per_file.add(1, saturate)
+      if was := prior:
+        if was.lsci_sig != "":
+          if was.text != r.text:
+            stale = (
+              dep_syntax_moved.has(r.prefix)
+              and was.lsci_sig == r.lsci_sig
+              and was.templates_digest == r.templates_digest
+            )
+            waits_only = (
+              not stale
+              and dep_waits_only_moved.has(r.prefix)
+              and was.lsci_sig == r.lsci_sig
+              and was.templates_digest == r.templates_digest
+            )
+            if stale:
+              now next_sig_stale = next_sig_stale.add(1, saturate)
+              stale_line = f'interfaces: LSCI-SIG-STALE ${ifaceModuleShown(r.prefix)} (unedited consumer wait-free syntax check read moved while lsci_sig and templates_digest stayed unchanged)'
+              now line = if line == "": stale_line else: line + "\n" + stale_line
+            else:
+              if waits_only: now next_sig_waits_moved = next_sig_waits_moved.add(1, saturate)
+              if was.lsci_sig == r.lsci_sig:
+                now next_sig_stable = next_sig_stable.add(1, saturate)
+              else:
+                now next_sig_moved = next_sig_moved.add(1, saturate)
+            if was.header_index != "" and was.header_index == r.header_index:
+              now next_header_stable = next_header_stable.add(1, saturate)
+          elif was.lsci_sig != r.lsci_sig:
+            now next_sig_moved_agree = next_sig_moved_agree.add(1, saturate)
+            moved_line = f'interfaces: LSCI-SIG-MOVED ${ifaceModuleShown(r.prefix)} (module text unchanged while lsci_sig moved)'
+            now line = if line == "": moved_line else: line + "\n" + moved_line
+    now verdicts.push(IfaceVerdict(...v, line: line))
     if v.kind == "agree":
-      now counts = IfaceCounts(...counts, agree: counts.agree.add(1, saturate))
+      now counts = IfaceCounts(
+        ...counts
+        agree: counts.agree.add(1, saturate)
+        reasons: next_reasons
+        lsci_v1_modules: next_lsci_modules
+        lsci_sig_stable_on_edit: next_sig_stable
+        lsci_sig_moved_on_edit: next_sig_moved
+        lsci_header_stable_on_edit: next_header_stable
+        lsci_sig_stale: next_sig_stale
+        lsci_sig_waits_moved: next_sig_waits_moved
+        lsci_sig_moved_on_agree: next_sig_moved_agree
+        lsci_per_file_shards: next_per_file
+      )
     elif v.kind == "key-only":
-      now counts = IfaceCounts(...counts, key_only: counts.key_only.add(1, saturate))
+      now counts = IfaceCounts(
+        ...counts
+        key_only: counts.key_only.add(1, saturate)
+        contract_leak_count: counts.contract_leak_count.add(1, saturate)
+        reasons: next_reasons
+        lsci_v1_modules: next_lsci_modules
+        lsci_sig_stable_on_edit: next_sig_stable
+        lsci_sig_moved_on_edit: next_sig_moved
+        lsci_header_stable_on_edit: next_header_stable
+        lsci_sig_stale: next_sig_stale
+        lsci_sig_waits_moved: next_sig_waits_moved
+        lsci_sig_moved_on_agree: next_sig_moved_agree
+        lsci_per_file_shards: next_per_file
+      )
     elif v.kind == "iface-only":
-      now counts = IfaceCounts(...counts, iface_only: counts.iface_only.add(1, saturate))
+      now counts = IfaceCounts(
+        ...counts
+        iface_only: counts.iface_only.add(1, saturate)
+        contract_leak_count: counts.contract_leak_count.add(1, saturate)
+        reasons: next_reasons
+        lsci_v1_modules: next_lsci_modules
+        lsci_sig_stable_on_edit: next_sig_stable
+        lsci_sig_moved_on_edit: next_sig_moved
+        lsci_header_stable_on_edit: next_header_stable
+        lsci_sig_stale: next_sig_stale
+        lsci_sig_waits_moved: next_sig_waits_moved
+        lsci_sig_moved_on_agree: next_sig_moved_agree
+        lsci_per_file_shards: next_per_file
+      )
     elif v.kind == "text":
-      now counts = IfaceCounts(...counts, text: counts.text.add(1, saturate))
+      now counts = IfaceCounts(
+        ...counts
+        text: counts.text.add(1, saturate)
+        reasons: next_reasons
+        lsci_v1_modules: next_lsci_modules
+        lsci_sig_stable_on_edit: next_sig_stable
+        lsci_sig_moved_on_edit: next_sig_moved
+        lsci_header_stable_on_edit: next_header_stable
+        lsci_sig_stale: next_sig_stale
+        lsci_sig_waits_moved: next_sig_waits_moved
+        lsci_sig_moved_on_agree: next_sig_moved_agree
+        lsci_per_file_shards: next_per_file
+      )
     else:
-      now counts = IfaceCounts(...counts, new: counts.new.add(1, saturate))
+      now counts = IfaceCounts(
+        ...counts
+        new: counts.new.add(1, saturate)
+        reasons: next_reasons
+        lsci_v1_modules: next_lsci_modules
+        lsci_sig_stable_on_edit: next_sig_stable
+        lsci_sig_moved_on_edit: next_sig_moved
+        lsci_header_stable_on_edit: next_header_stable
+        lsci_sig_stale: next_sig_stale
+        lsci_sig_waits_moved: next_sig_waits_moved
+        lsci_sig_moved_on_agree: next_sig_moved_agree
+        lsci_per_file_shards: next_per_file
+      )
   (verdicts, counts)
 
 // The records' path for a build: in the build cache's folder, under a key
@@ -1097,10 +1705,11 @@ fn ifaceRecordsPath(
   prefixes: List<str>
   target: str
   prod: bool
+  waits_mode: str = "off"
 ) -> str:
   if dir == "": return ""
   mut key = Bytes.withCapacity(512)
-  keyText(mut key, ifaceVersion())
+  keyText(mut key, ifaceVersionFor(waits_mode))
   keyText(mut key, own)
   keyText(mut key, root)
   keyTexts(mut key, named)
@@ -1109,19 +1718,23 @@ fn ifaceRecordsPath(
   keyText(mut key, if prod: "prod" else: "dev")
   f'${dir}/module-interfaces-${hash.sha256(key).finish().hex().takeChars(32)}'
 
-fn ifaceRecordsRead[fs.read](path: str) -> Map<str, IfaceRecord>:
+fn ifaceRecordsRead[fs.read](path: str, waits_mode: str = "off") waits -> Map<str, IfaceRecord>:
   if path == "": return Map<str, IfaceRecord>()
   got <= fs.readTextLossy(path)
   if got is IoError: return Map<str, IfaceRecord>()
-  ifaceRecordsParse(got)
+  ifaceRecordsParse(got, waits_mode: waits_mode)
 
 // Writes the records; a failure leaves the last build's, which the next
 // build compares with: verify never fails a build. `fs.writeAtomic`: a
 // write without its syncs measured the same (17 to 18 ms on a build host's gate
 // folder either way), so the syncs stay.
-fn ifaceRecordsWrite[fs.write](path: str, records: List<IfaceRecord>):
+fn ifaceRecordsWrite[fs.write](
+  path: str
+  records: List<IfaceRecord>
+  waits_mode: str = "off"
+) waits:
   if path == "": return
-  _ <= fs.writeAtomic(path, ifaceRecordsText(records), mode: 0o600)
+  _ <= fs.writeAtomic(path, ifaceRecordsText(records, waits_mode: waits_mode), mode: 0o600)
 
 // `moduleInterfacesOf`, each module's stamp parts worked out of what the
 // check kept (`checkStampPartsKept`; none where it kept nothing), every
@@ -1146,31 +1759,472 @@ struct IfaceTimed:
   // their text (`Loaded.source_digests`), of how many loaded modules.
   texts_kept: int = 0
   texts_loaded: int = 0
+  // Compiler identity (`own`) and pre-lowering body-free `.lsci` v1 digest
+  // inputs per module (`file_header.lsc` + `lsci_digest.lsc`), finished in
+  // `ifaceFinish` once real `b4_owns`, `reads.checks`, `target`, and `prod`
+  // are known.
+  own: str = ""
+  lsci_prepared: List<IfaceLsciPrepared> = []
+  // Of `ns`, each step's nanoseconds (`IfaceLaps`).
+  laps: IfaceLaps = IfaceLaps()
 
-fn moduleInterfacesTimed[clock](
+// The nanoseconds the verify's own task spent at each step, as the summary
+// line shows them. The laps before lowering (`moduleInterfacesTimed`) add
+// up to its time before lowering (`IfaceTimed.ns`): the items and reads
+// (`of`, `moduleInterfacesTasked`), the closure bases (`prepare`), the
+// stamps' link and text digests (`stamps`), then the waits for what ran
+// beside them in tasks of their own: the stamp parts (`parts`), the
+// `.lsci` v1 digests (`lsci_prepare`) and the checker's wait facts
+// (`waits`). `lsci_finish` (`ifaceLsciV1Finish`) runs after lowering, in
+// `ifaceFinish`, as a part of its records' time (`records_ns`), not of
+// `IfaceTimed.ns`.
+struct IfaceLaps:
+  waits: int = 0
+  of: int = 0
+  parts: int = 0
+  prepare: int = 0
+  stamps: int = 0
+  lsci_prepare: int = 0
+  lsci_finish: int = 0
+
+// Checkout-independent per-file `ShardSourceEntry` list for non-test `.lsc`
+// files in module `unit` using `parts` (`Loaded.parts[k]`), sorted by
+// `file_path`. Empty when `parts` does not match `unit.files`.
+fn ifaceFileSourcesOf(
+  identity: str
+  unit: ModuleUnit
+  parts: List<FilePart>
+) -> List<ShardSourceEntry>:
+  if unit.files.length() == 0 or parts.length() != unit.files.length(): return []
+  mut out: List<ShardSourceEntry> = []
+  let i = 0
+  while i < unit.files.length():
+    file = unit.files.get(i) ?: ""
+    part = parts.get(i)
+    now i = i.add(1, saturate)
+    if not file.endsWith(".lsc") or isTestFile(file): continue
+    if p := part:
+      segs = file.split("/")
+      base = segs.get(segs.length().sub(1, saturate)) ?: file
+      rel = if identity != "": identity + "/" + base else: base
+      now out.push(
+        ShardSourceEntry(file_path: rel, source_sha256: hash.sha256(p.text.bytes()).finish().hex())
+      )
+  out.sortedBy(s => s.file_path)
+
+// Prepares body-free `.lsci` v1 digests, per-file source digests, and B4 name
+// lists for each parsed loaded module in `prefixes` (skipping hidden modules
+// and memoized units whose AST was not loaded). Retains no AST nodes across
+// lowering.
+fn ifaceLsciV1Prepare(loaded: Loaded, prefixes: List<str>) -> List<IfaceLsciPrepared>:
+  ifaceLsciV1PrepareBatch(loaded, prefixes.length(), 0, 1)
+
+// `ifaceLsciV1Prepare` in `checkStripesOf` tasks, each a stripe of the
+// modules (`ifaceLsciV1PrepareBatch`), put back in module order: each
+// module's digests are its own alone, so the list is the one a single
+// stripe gives.
+fn ifaceLsciV1PrepareTasked[task](
+  loaded: Loaded
+  prefixes: List<str>
+) waits -> List<IfaceLsciPrepared>:
+  count = prefixes.length()
+  batches = checkStripesOf(count)
+  mut started: List<Task<List<IfaceLsciPrepared>>> = []
+  let b = 0
+  while b < batches:
+    now started.push(task ifaceLsciV1PrepareBatch(loaded, count, b, batches))
+    now b = b.add(1, saturate)
+  got <= started
+  checkUnstripe(got, count, IfaceLsciPrepared())
+
+// The modules `start`, `start + stride`, ... below `count`, each prepared
+// as `ifaceLsciV1Prepare` prepares it (`ifaceLsciV1PreparedAt`).
+fn ifaceLsciV1PrepareBatch(
+  loaded: Loaded
+  count: int
+  start: int
+  stride: int
+) -> List<IfaceLsciPrepared>:
+  mut out: List<IfaceLsciPrepared> = []
+  let k = start
+  while k < count:
+    now out.push(ifaceLsciV1PreparedAt(loaded, k))
+    now k = k.add(stride, saturate)
+  out
+
+// Loaded module `k`'s body-free `.lsci` v1 digests, per-file source digests
+// and B4 name lists; an absent entry for a hidden module or a memoized
+// unit whose tree was not loaded.
+fn ifaceLsciV1PreparedAt(loaded: Loaded, k: int) -> IfaceLsciPrepared:
+  unit = loaded.units.get(k)
+  unit_program = loaded.programs.get(k)
+  if unit is ModuleUnit and unit_program is Program:
+    identity = linkUnitIdentity(unit)
+    digests = computeModuleLsciDigests([ParsedModuleFile(file_path: identity, ast: unit_program)])
+    all_entries = lsciAllBodyEntries(digests)
+    (tpl_digest, _, reached_plain) = computeTemplateClosureDigest(all_entries.keys(), all_entries)
+    dir_files = if unit.files.length() > 0: unit.files else: [identity + ".lsc"]
+    (shard_mode, _) = shardModeForDirFiles(dir_files)
+    unit_parts = loaded.parts.get(k) ?: []
+    file_sources = ifaceFileSourcesOf(identity, unit, unit_parts)
+    return IfaceLsciPrepared(
+      present: true
+      identity: identity
+      dir_files: dir_files
+      file_sources: file_sources
+      lsci_sig: digests.lsci_sig_digest
+      header_index: digests.header_index.digest
+      templates_digest: tpl_digest
+      shard_mode: shard_mode
+      b4_exported_and_reached_names: digests.b4_exported_and_reached_names
+      b4_private_names: digests.b4_private_names
+      reached_plain_callees: reached_plain
+    )
+  IfaceLsciPrepared()
+
+// All top-level function, method, and service-method names in a linked
+// `Program` (used to separate `--reached-only` pruned functions from real
+// `b4_owns` lookup mismatches under `LSC_MODULE_INTERFACES=verify`).
+fn ifaceProgramFnNames(prog: Program) -> Map<str, bool>:
+  mut out = Map<str, bool>()
+  for fid in prog.functions:
+    if n := prog.nodes.get(fid): now out[n.text] = true
+  for svid in prog.services:
+    if sv := prog.nodes.get(svid):
+      for kid_id in sv.kids:
+        if kid := prog.nodes.get(kid_id):
+          if kid.kind == "fn": now out[kid.text] = true
+  out
+
+// Linked function names present in `whole` that `buildCut` (`--reached-only`)
+// pruned before lowering (`live`).
+fn ifacePrunedFns(whole: Program, live: Program) -> Map<str, bool>:
+  kept = ifaceProgramFnNames(live)
+  mut pruned = Map<str, bool>()
+  for name in ifaceProgramFnNames(whole).keys():
+    if not kept.has(name): now pruned[name] = true
+  pruned
+
+// Finishes `.lsci` v1 records after lowering with lowering's own `b4_owns`
+// (`Lowered.owns`), real `direct_imports` (from `checks_by_module`), real
+// `target`, and real `prod` codegen flag. Returns `(records, b4_missing)`
+// where `b4_missing` counts plain module functions (exported, reached, or
+// module-private, not in `pruned_fns`) with no linked entry in `b4_owns`
+// whenever `expect_b4` is true (including when `b4_owns` is unexpectedly
+// empty; no bare-name fallback across modules).
+// In `per_file` mode (>32 non-test `.lsc` files), computes one `ShardObjKey`
+// per non-test file with that file's path and source SHA-256 and folds the
+// sorted per-file keys into `shard_obj_key`.
+fn ifaceLsciV1Finish(
+  prepared: List<IfaceLsciPrepared>
+  prefixes: List<str>
+  own: str
+  texts: List<Bytes>
+  checks_by_module: List<Map<str, str>>
+  b4_owns: Map<str, List<bool>>
+  target: str
+  prod: bool
+  pruned_fns: Map<str, bool> = Map<str, bool>()
+  expect_b4: bool = true
+) -> (List<IfaceLsciV1>, int):
+  first = ifaceLsciV1FirstPass(prepared, prefixes, b4_owns, pruned_fns, expect_b4)
+  made = ifaceLsciV1KeysBatch(
+    first
+    prepared
+    prefixes
+    own
+    texts
+    checks_by_module
+    target
+    prod
+    0
+    1
+  )
+  (made, first.b4_missing)
+
+// `ifaceLsciV1Finish` with the second pass, each module's `B4InterimKey`
+// and `ShardObjKey`, in `checkStripesOf` striped tasks
+// (`ifaceLsciV1KeysBatch`), put back in module order: each module's keys
+// read only the first pass's tables and its own inputs, so the list is the
+// one a single stripe gives.
+fn ifaceLsciV1FinishTasked[task](
+  prepared: List<IfaceLsciPrepared>
+  prefixes: List<str>
+  own: str
+  texts: List<Bytes>
+  checks_by_module: List<Map<str, str>>
+  b4_owns: Map<str, List<bool>>
+  target: str
+  prod: bool
+  pruned_fns: Map<str, bool> = Map<str, bool>()
+  expect_b4: bool = true
+) waits -> (List<IfaceLsciV1>, int):
+  first = ifaceLsciV1FirstPass(prepared, prefixes, b4_owns, pruned_fns, expect_b4)
+  count = prefixes.length()
+  batches = checkStripesOf(count)
+  mut started: List<Task<List<IfaceLsciV1>>> = []
+  let b = 0
+  while b < batches:
+    now started.push(
+      task ifaceLsciV1KeysBatch(
+        first
+        prepared
+        prefixes
+        own
+        texts
+        checks_by_module
+        target
+        prod
+        b
+        batches
+      )
+    )
+    now b = b.add(1, saturate)
+  got <= started
+  (checkUnstripe(got, count, IfaceLsciV1()), first.b4_missing)
+
+// `ifaceLsciV1Finish`'s first pass: each present module's B4 digests from
+// lowering's real `ownedParameters` vectors, by prefix, so a module's key
+// can fold its direct imports' real `b4_interim_digest`s; each module's
+// private and closure B4 digests, in module order; and how many plain
+// module functions had no linked entry in `b4_owns`.
+struct IfaceLsciFirst:
+  sig_by_prefix: Map<str, str>
+  b4_by_prefix: Map<str, str>
+  priv_b4s: List<str>
+  closure_b4s: List<str>
+  b4_missing: int
+
+fn ifaceLsciV1FirstPass(
+  prepared: List<IfaceLsciPrepared>
+  prefixes: List<str>
+  b4_owns: Map<str, List<bool>>
+  pruned_fns: Map<str, bool>
+  expect_b4: bool
+) -> IfaceLsciFirst:
+  mut sig_by_prefix = Map<str, str>()
+  mut b4_by_prefix = Map<str, str>()
+  mut priv_b4s: List<str> = []
+  mut closure_b4s: List<str> = []
+  let total_b4_missing = 0
+  let k = 0
+  while k < prefixes.length():
+    p = prepared.get(k) ?: IfaceLsciPrepared()
+    prefix = prefixes.get(k) ?: ""
+    if p.present:
+      mut mod_owns = Map<str, List<bool>>()
+      for name in p.b4_exported_and_reached_names:
+        linked = if prefix == "" or name.startsWith(prefix): name else: prefix + name
+        if vec := b4_owns.get(linked):
+          now mod_owns[name] = vec
+        elif expect_b4 and not pruned_fns.has(linked):
+          now total_b4_missing = total_b4_missing.add(1, saturate)
+      for name in p.b4_private_names:
+        if mod_owns.has(name): continue
+        linked = if prefix == "" or name.startsWith(prefix): name else: prefix + name
+        if vec := b4_owns.get(linked):
+          now mod_owns[name] = vec
+        elif expect_b4 and not pruned_fns.has(linked):
+          now total_b4_missing = total_b4_missing.add(1, saturate)
+      b4_digest = lsciHashB4Vectors(p.b4_exported_and_reached_names, mod_owns)
+      priv_b4 = lsciHashB4Vectors(p.b4_private_names, mod_owns)
+      closure_b4 = computeClosureB4InterimDigest(p.reached_plain_callees, mod_owns)
+      now sig_by_prefix[prefix] = p.lsci_sig
+      now b4_by_prefix[prefix] = b4_digest
+      now priv_b4s.push(priv_b4)
+      now closure_b4s.push(closure_b4)
+    else:
+      now priv_b4s.push("")
+      now closure_b4s.push("")
+    now k = k.add(1, saturate)
+  IfaceLsciFirst(
+    sig_by_prefix: sig_by_prefix
+    b4_by_prefix: b4_by_prefix
+    priv_b4s: priv_b4s
+    closure_b4s: closure_b4s
+    b4_missing: total_b4_missing
+  )
+
+// `ifaceLsciV1Finish`'s second pass for the modules `start`, `start +
+// stride`, ...: each present module's full `B4InterimKey` and per-shard
+// `ShardObjKey` with real `target`, `codegen_flags`, `direct_imports`, and
+// `b4_interim_key`.
+fn ifaceLsciV1KeysBatch(
+  first: IfaceLsciFirst
+  prepared: List<IfaceLsciPrepared>
+  prefixes: List<str>
+  own: str
+  texts: List<Bytes>
+  checks_by_module: List<Map<str, str>>
+  target: str
+  prod: bool
+  start: int
+  stride: int
+) -> List<IfaceLsciV1>:
+  flags = [if prod: "prod" else: "dev"]
+  mut out: List<IfaceLsciV1> = []
+  let i = start
+  while i < prefixes.length():
+    now out.push(
+      ifaceLsciV1KeysAt(first, prepared, prefixes, own, texts, checks_by_module, target, flags, i)
+    )
+    now i = i.add(stride, saturate)
+  out
+
+// Module `i`'s `IfaceLsciV1` (`ifaceLsciV1KeysBatch`); an empty one for a
+// module with nothing prepared.
+fn ifaceLsciV1KeysAt(
+  first: IfaceLsciFirst
+  prepared: List<IfaceLsciPrepared>
+  prefixes: List<str>
+  own: str
+  texts: List<Bytes>
+  checks_by_module: List<Map<str, str>>
+  target: str
+  flags: List<str>
+  i: int
+) -> IfaceLsciV1:
+  p = prepared.get(i) ?: IfaceLsciPrepared()
+  prefix = prefixes.get(i) ?: ""
+  if not p.present: return IfaceLsciV1()
+  checks = checks_by_module.get(i) ?: Map<str, str>()
+  mut direct_imports: List<DirectImportDigest> = []
+  mut direct_import_b4s: List<DirectImportB4Digest> = []
+  for dep in checks.keys().sorted():
+    if dep == ifaceDispatchRow(): continue
+    dep_sig = first.sig_by_prefix.get(dep) ?: ""
+    if dep_sig == "": continue
+    now direct_imports.push(DirectImportDigest(import_path: dep, lsci_sig_digest: dep_sig))
+    now direct_import_b4s.push(
+      DirectImportB4Digest(import_path: dep, b4_interim_digest: first.b4_by_prefix.get(dep) ?: "")
+    )
+  b4_key = computeB4InterimKey(
+    first.priv_b4s.get(i) ?: ""
+    direct_import_b4s
+    first.closure_b4s.get(i) ?: ""
+  )
+  text_hex = (texts.get(i) ?: Bytes.withCapacity(0)).hex()
+  let shard_mode = p.shard_mode
+  let shard_key = ""
+  if p.shard_mode == "per_file":
+    (
+      if p.file_sources.length() > 0:
+        ordered_files = p.file_sources.sortedBy(s => s.file_path)
+        mut fold = Bytes.withCapacity(256)
+        csText(mut fold, "lsc-per-file-shards-v1")
+        putInt(mut fold, ordered_files.length())
+        // Every file's key shares the module's inputs but its source: the
+        // directory's mode and the sorted imports are worked out once
+        // (`computeShardObjKeyIn`), not once a file.
+        shared = shardObjKeyShared(p.dir_files, direct_imports)
+        for src in ordered_files:
+          one = computeShardObjKeyIn(
+            ShardObjKeyInput(
+              compiler_hash: own
+              target_triple: target
+              codegen_flags: flags
+              dir_file_paths: p.dir_files
+              shard_sources: [src]
+              module_header_index_digest: p.header_index
+              referenced_templates_and_inlines_digest: p.templates_digest
+              direct_imports: direct_imports
+              b4_interim_key: b4_key
+            )
+            shared
+          )
+          now shard_mode = one.shard_mode
+          csText(mut fold, src.file_path)
+          csText(mut fold, one.key)
+        now shard_key = hash.sha256(fold).finish().hex()
+    )
+  else:
+    whole_sources = if p.file_sources.length() > 0:
+      p.file_sources
+    else:
+      [ShardSourceEntry(file_path: p.identity, source_sha256: text_hex)]
+    shard_res = computeShardObjKey(
+      ShardObjKeyInput(
+        compiler_hash: own
+        target_triple: target
+        codegen_flags: flags
+        dir_file_paths: p.dir_files
+        shard_sources: whole_sources
+        module_header_index_digest: p.header_index
+        referenced_templates_and_inlines_digest: p.templates_digest
+        direct_imports: direct_imports
+        b4_interim_key: b4_key
+      )
+    )
+    now shard_mode = shard_res.shard_mode
+    now shard_key = shard_res.key
+  IfaceLsciV1(
+    lsci_sig: p.lsci_sig
+    header_index: p.header_index
+    templates_digest: p.templates_digest
+    b4_interim: first.b4_by_prefix.get(prefix) ?: ""
+    shard_mode: shard_mode
+    shard_obj_key: shard_key
+  )
+
+// The prefixes `moduleInterfacesOf(program)` gives, without its work: the
+// program's module prefixes, or none for a program of no modules.
+fn ifacePrefixesOf(program: Program) -> List<str>:
+  if program.module_bases.length() == 0: return []
+  program.module_prefixes
+
+fn moduleInterfacesTimed[clock, task](
   program: Program
   waiting: Task<IfaceWaits>
   kept: StampInputs | null
   loaded: Loaded
   own: str
   prekeys: Map<str, str>
-) -> IfaceTimed:
+) waits -> IfaceTimed:
   started = clock.monoNs()
-  waits <= waiting
-  ifaces = moduleInterfacesOf(program, waits)
-  parts = if given := kept: checkStampPartsKept(given) else: []
+  // The stamp parts and the `.lsci` v1 digests need neither the reads nor
+  // the checker's waits, so they run in tasks of their own beside the reads
+  // and closure bases; the waits are taken last, as only the reads' check
+  // parts after lowering read them (`ifaceReadCheckParts`,
+  // `ifaceReadDispatch`). Each step's result is the one the steps one
+  // after another gave: every per-module result goes back to its module's
+  // place.
+  let parting: Task<List<ModuleStampParts>> | null = null
+  if given := kept: now parting = task checkStampPartsKeptTasked(given)
+  lsci_preparing = task ifaceLsciV1PrepareTasked(loaded, ifacePrefixesOf(program))
+  unwaited <= moduleInterfacesTasked(program)
+  of_at = clock.monoNs()
   mut memo = ifaceMemo()
-  ifacePrepare(ifaces, mut memo)
-  (links, texts) = ifaceStampTexts(loaded, ifaces.prefixes, own, prekeys)
+  ifacePrepare(unwaited, mut memo)
+  prepared_at = clock.monoNs()
+  (links, texts) = ifaceStampTexts(loaded, unwaited.prefixes, own, prekeys)
+  stamped_at = clock.monoNs()
+  let parts: List<ModuleStampParts> = []
+  if p := parting: now parts <= p
+  parts_at = clock.monoNs()
+  lsci_prepared <= lsci_preparing
+  lsci_at = clock.monoNs()
+  waits <= waiting
+  ended = clock.monoNs()
+  ifaces = ModuleInterfaces(...unwaited, waits: waits)
   IfaceTimed(
     ifaces: ifaces
-    ns: clock.monoNs().sub(started, saturate)
+    ns: ended.sub(started, saturate)
+    laps: IfaceLaps(
+      of: of_at.sub(started, saturate)
+      prepare: prepared_at.sub(of_at, saturate)
+      stamps: stamped_at.sub(prepared_at, saturate)
+      parts: parts_at.sub(stamped_at, saturate)
+      lsci_prepare: lsci_at.sub(parts_at, saturate)
+      waits: ended.sub(lsci_at, saturate)
+    )
     parts: parts
     memo: memo
     links: links
     texts: texts
     texts_kept: loaded.source_digests.length()
     texts_loaded: loaded.units.length()
+    own: own
+    lsci_prepared: lsci_prepared
   )
 
 // What the verify of a build found: its log lines, its counts, how many
@@ -1192,6 +2246,8 @@ struct IfaceOutcome:
   reads_ns: int = 0
   records_ns: int = 0
   write_ns: int = 0
+  // Each step's nanoseconds (`IfaceLaps`), before and after lowering.
+  laps: IfaceLaps = IfaceLaps()
 
 // The stamps' link and text digests of each module of `prefixes`, in the
 // link's module order: the loaded modules first, then the hidden ones the
@@ -1253,12 +2309,18 @@ fn ifaceTextDigestOf(unit: ModuleUnit, text_digest: str = "") -> Bytes:
 // name), its record with the stamp parts (`IfaceTimed.parts`), each verdict
 // against `before`, the last build's records, and the new records written
 // to `path`.
-fn ifaceFinish[clock, fs.write](
+fn ifaceFinish[clock, fs.write, task](
   timed: IfaceTimed
   before: Map<str, IfaceRecord>
   leaves: List<str>
   path: str
-) -> IfaceOutcome:
+  b4_owns: Map<str, List<bool>> = Map<str, List<bool>>()
+  target: str = ""
+  prod: bool = false
+  pruned_fns: Map<str, bool> = Map<str, bool>()
+  expect_b4: bool = true
+  waits_mode: str = "off"
+) waits -> IfaceOutcome:
   started = clock.monoNs()
   ifaces = timed.ifaces
   count = ifaces.prefixes.length()
@@ -1277,6 +2339,21 @@ fn ifaceFinish[clock, fs.write](
   read_at = clock.monoNs()
   links = timed.links
   texts = timed.texts
+  lsci_from = clock.monoNs()
+  finished <= ifaceLsciV1FinishTasked(
+    timed.lsci_prepared
+    ifaces.prefixes
+    timed.own
+    texts
+    reads.checks
+    b4_owns
+    target
+    prod
+    pruned_fns
+    expect_b4
+  )
+  (lsci_v1, b4_missing) = finished
+  lsci_ns = clock.monoNs().sub(lsci_from, saturate)
   mut records: List<IfaceRecord> = []
   let k = 0
   while k < count:
@@ -1296,15 +2373,22 @@ fn ifaceFinish[clock, fs.write](
         )
         reads.checks.get(k) ?: Map<str, str>()
         reads.inlines.get(k) ?: Map<str, str>()
+        lsci_v1.get(k) ?: IfaceLsciV1()
+        reads.syntax_checks.get(k) ?: Map<str, str>()
       )
     )
     now k = k.add(1, saturate)
-  (verdicts, counts) = ifaceVerdicts(before, records)
+  (verdicts, raw_counts) = ifaceVerdicts(before, records)
+  counts = IfaceCounts(...raw_counts, lsci_b4_missing: b4_missing)
   mut lines: List<str> = []
   for v in verdicts:
     if v.line != "": now lines.push(v.line)
+  if b4_missing > 0:
+    now lines.push(
+      f'interfaces: LSCI-B4-MISSING ${b4_missing} plain module function(s) lacked a linked entry in Lowered.owns'
+    )
   recorded_at = clock.monoNs()
-  await ifaceRecordsWrite(path, records)
+  await ifaceRecordsWrite(path, records, waits_mode: waits_mode)
   ended = clock.monoNs()
   IfaceOutcome(
     lines: lines
@@ -1318,10 +2402,18 @@ fn ifaceFinish[clock, fs.write](
     reads_ns: read_at.sub(started, saturate)
     records_ns: recorded_at.sub(read_at, saturate)
     write_ns: ended.sub(recorded_at, saturate)
+    laps: IfaceLaps(...timed.laps, lsci_finish: lsci_ns)
   )
 
 // The verify's summary line.
 fn ifaceSummaryLine(outcome: IfaceOutcome) -> str:
   if outcome.why != "": return f'interfaces: verify: compared none: ${outcome.why}'
   c = outcome.counts
-  f'interfaces: verify: ${outcome.modules} modules: ${c.agree} agree, ${c.key_only} key-only, ${c.iface_only} iface-only, ${c.text} text moved, ${c.new} first seen; ${outcome.ns / 1000000} ms, ${outcome.finish_ns / 1000000} ms of it after lowering, in a task beside the encode and link, which the build waits for before it returns (reads ${outcome.reads_ns / 1000} us, records ${outcome.records_ns / 1000} us, write ${outcome.write_ns / 1000} us); text digests from the tree cache: ${outcome.texts_kept} of ${outcome.texts_loaded} loaded modules'
+  waits_part = if c.lsci_sig_waits_moved > 0: f', ${c.lsci_sig_waits_moved} waits-only' else: ""
+  lsci_part = if c.lsci_v1_modules > 0:
+    f'; lsci_v1: ${c.lsci_v1_modules} modules (${c.lsci_sig_stable_on_edit} sig-stable on edit, ${c.lsci_sig_moved_on_edit} sig-moved on edit, ${c.lsci_header_stable_on_edit} header-stable on edit, ${c.lsci_sig_stale} stale, ${c.lsci_b4_missing} b4-missing, ${c.lsci_sig_moved_on_agree} moved-unchanged${waits_part}, ${c.lsci_per_file_shards} per-file shards)'
+  else:
+    ""
+  l = outcome.laps
+  laps_part = f'; steps: waits ${l.waits / 1000} us, of ${l.of / 1000} us, parts ${l.parts / 1000} us, prepare ${l.prepare / 1000} us, stamps ${l.stamps / 1000} us, lsci_prepare ${l.lsci_prepare / 1000} us, lsci_finish ${l.lsci_finish / 1000} us'
+  f'interfaces: verify: ${outcome.modules} modules: ${c.agree} agree, ${c.key_only} key-only, ${c.iface_only} iface-only, ${c.text} text moved, ${c.new} first seen; ${outcome.ns / 1000000} ms, ${outcome.finish_ns / 1000000} ms of it after lowering, in a task beside the encode and link, which the build waits for before it returns (reads ${outcome.reads_ns / 1000} us, records ${outcome.records_ns / 1000} us, write ${outcome.write_ns / 1000} us${laps_part}); text digests from the tree cache: ${outcome.texts_kept} of ${outcome.texts_loaded} loaded modules${lsci_part}; lsc.contract_leak_count=${c.contract_leak_count}; lsc.lsci_changed_reason={${ifaceReasonSummary(c.reasons)}}'

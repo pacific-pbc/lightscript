@@ -10,6 +10,8 @@
 //! status must match byte for byte. Every run starts with an empty
 //! environment plus the variables that the test sets.
 
+#[path = "support/ci.rs"]
+mod ci;
 mod cpu_limit;
 
 #[path = "support/lsc_test_compiler.rs"]
@@ -19,20 +21,13 @@ mod lsc_test_compiler;
 #[path = "support/kind_of.rs"]
 mod kind_of;
 
+use ci::node_available;
 use std::io::Read;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 /// node's full path: each run clears the environment, `PATH` included.
 fn node() -> PathBuf {
@@ -116,6 +111,7 @@ fn build(name: &str, source: &str) -> Built {
         node.to_str().unwrap(),
     ]);
     assert!(out.status.success(), "{name}: node build: {}", text(&out.stderr));
+    assert!(!text(&out.stderr).contains("warning"), "{name}: node build warns: {}", text(&out.stderr));
     let poisoned = poisoned(&node);
     Built { native, node, poisoned }
 }
@@ -146,6 +142,7 @@ fn build_dir(name: &str, files: &[(&str, &str)]) -> Built {
         node.to_str().unwrap(),
     ]);
     assert!(out.status.success(), "{name}: node build: {}", text(&out.stderr));
+    assert!(!text(&out.stderr).contains("warning"), "{name}: node build warns: {}", text(&out.stderr));
     let poisoned = poisoned(&node);
     Built { native, node, poisoned }
 }
@@ -262,27 +259,27 @@ fn gives_status_output_and_error() {
         "{HELPERS}
 fn main[proc, env, log]():
   a <= proc.output(\"/bin/sh\", args: [\"-c\", \"echo hi; echo oops >&2; exit 3\"], timeout_ms: 10000)
-  await show(\"sh\", a)
+  show(\"sh\", a)
   b <= proc.output(\"/bin/cat\", args: [], input: \"fed in\".bytes(), timeout_ms: 10000)
-  await show(\"cat\", b)
+  show(\"cat\", b)
   c <= proc.output(\"/bin/pwd\", args: [], cwd: \"/\", timeout_ms: 10000)
-  await show(\"pwd\", c)
+  show(\"pwd\", c)
   d <= proc.output(\"/bin/sh\", args: [\"-c\", \"echo home=$HOME probe=$LSC_PROBE\"], env: [\"LSC_PROBE=given\"], timeout_ms: 10000)
-  await show(\"env\", d)
+  show(\"env\", d)
   e <= proc.output(\"/bin/sh\", args: [\"-c\", \"echo probe=$LSC_PROBE\"], inherit: true, timeout_ms: 10000)
-  await show(\"inherit\", e)
+  show(\"inherit\", e)
   f <= proc.output(\"/no/such/program\", args: [], timeout_ms: 10000)
-  await show(\"missing\", f)
+  show(\"missing\", f)
   g <= proc.output(\"/bin/cat\", args: [], timeout_ms: 10000)
-  await show(\"no input\", g)
+  show(\"no input\", g)
   h <= proc.output(\"/bin/sh\", args: [\"-c\", \"echo probe=$LSC_PROBE\"], inherit: true, unset: [\"LSC_PROBE\"], timeout_ms: 10000)
-  await show(\"unset\", h)
+  show(\"unset\", h)
   i <= proc.output(\"/bin/sh\", args: [\"-c\", \"echo probe=$LSC_PROBE\"], inherit: true, unset: [\"LSC_PROBE\"], cwd: \"/\", timeout_ms: 10000)
-  await show(\"unset cwd\", i)
+  show(\"unset cwd\", i)
   j <= proc.output(\"/bin/echo\", args: [], unset: [\"A=B\"], timeout_ms: 10000)
-  await show(\"bad unset\", j)
+  show(\"bad unset\", j)
   k <= proc.output(\"/bin/echo\", args: [], unset: [\"A=B\"], cwd: \"/\", timeout_ms: 10000)
-  await show(\"bad unset cwd\", k)
+  show(\"bad unset cwd\", k)
   l <= proc.start(\"/bin/echo\", args: [], unset: [\"A=B\"])
   if l is IoError: log(\"start bad unset: \" + l.message)
 "
@@ -334,22 +331,22 @@ fn failed[log](label: str, out: ProcessOutput | IoError):
   if out is IoError: log(label + \": \" + kindOf(out) + \" \" + out.message)
 
 fn main[proc, env, log]():
-  a <= proc.output(\"/bin/sh\", timeout_ms: note(\"timeout_ms\", 10000).await, env: words(\"env\", [\"LANG=C\"]).await, args: words(\"args\", [\"-c\", \"echo $LANG\"]).await)
-  await show(\"any order\", a)
+  a <= proc.output(\"/bin/sh\", timeout_ms: note(\"timeout_ms\", 10000), env: words(\"env\", [\"LANG=C\"]), args: words(\"args\", [\"-c\", \"echo $LANG\"]))
+  show(\"any order\", a)
   b <= proc.output(\"/bin/sh\", inherit: [\"HOME\", \"LSC_UNSET_PROBE\"], args: [\"-c\", \"echo home=$HOME probe=$LSC_PROBE lang=$LANG\"], env: [\"LANG=C\"], timeout_ms: 10000)
-  await show(\"allowlist\", b)
+  show(\"allowlist\", b)
   names = [\"LSC_PROBE\"]
   c <= proc.output(\"/bin/sh\", cwd: \"/\", inherit: names, timeout_ms: 10000, args: [\"-c\", \"echo probe=$LSC_PROBE home=$HOME; pwd\"])
-  await show(\"allowlist cwd\", c)
+  show(\"allowlist cwd\", c)
   d <= proc.output(\"/bin/echo\", args: [], inherit: [\"A=B\".slice(0, 3) ?: \"\"], timeout_ms: 10000)
-  await failed(\"bad name\", d)
+  failed(\"bad name\", d)
   e <= proc.output(\"/bin/sleep\", args: [\"5\"], timeout_ms: 200)
-  await failed(\"late\", e)
+  failed(\"late\", e)
   f <= proc.output(\"/bin/sh\", max_bytes: 10, args: [\"-c\", \"echo 0123456789abcdef\"], timeout_ms: 10000)
-  await failed(\"big\", f)
-  zero <= note(\"zero\", 0)
+  failed(\"big\", f)
+  zero = note(\"zero\", 0)
   g <= proc.output(\"/bin/echo\", args: [], timeout_ms: zero)
-  await failed(\"zero\", g)
+  failed(\"zero\", g)
 "
     );
     let native = same(
@@ -475,9 +472,9 @@ fn proc_only_refuses_another_program() {
         "{HELPERS}
 fn lookup[proc, log]():
   a <= proc.output(\"/usr/bin/security\", args: [\"find-generic-password\", \"-w\"], timeout_ms: 10000)
-  await show(\"security\", a)
+  show(\"security\", a)
   b <= proc.output(\"/bin/echo\", args: [\"allowed\"], timeout_ms: 10000)
-  await show(\"echo\", b)
+  show(\"echo\", b)
 
 fn main[proc, log]():
   await lookup[proc.only(\"/bin/echo\"), log]()
@@ -671,10 +668,10 @@ fn a_background_grandchild_on_the_pipes_holds_the_call() {
 fn main[proc, log, clock]():
   t0 = clock.monoNs()
   a <= proc.output(\"/bin/sh\", args: [\"-c\", \"(sleep 6; touch {}) & echo started\"], timeout_ms: 300)
-  await show(\"held\", a)
+  show(\"held\", a)
   log(f'held within 3 s: ${{clock.monoNs().sub(t0, saturate) < 3000000000}}')
   b <= proc.output(\"/bin/sh\", args: [\"-c\", \"sleep 6 >/dev/null 2>&1 & echo started\"], timeout_ms: 5000)
-  await show(\"redirected\", b)
+  show(\"redirected\", b)
 ",
         marker.display()
     );
@@ -713,10 +710,10 @@ fn group_kills_the_grandchild_on_a_timeout() {
 fn main[proc, log, clock]():
   t0 = clock.monoNs()
   a <= proc.output(\"/bin/sh\", args: [\"-c\", \"(sleep 3; touch {}) & echo started\"], timeout_ms: 300, group: true)
-  await show(\"grouped\", a)
+  show(\"grouped\", a)
   log(f'grouped within 3 s: ${{clock.monoNs().sub(t0, saturate) < 3000000000}}')
   b <= proc.output(\"/bin/sh\", group: true, args: [\"-c\", \"echo hi; echo oops >&2; exit 3\"], timeout_ms: 5000)
-  await show(\"done\", b)
+  show(\"done\", b)
 ",
         marker.display()
     );
@@ -773,7 +770,101 @@ fn node_refuses_group() {
             assert!(!stderr.contains("lsc-builtin"), "{name} shows a hidden name:\n{stderr}");
         } else {
             assert!(out.status.success(), "{name}: {stderr}");
+            assert!(!stderr.contains("warning"), "{name}: node build warns:\n{stderr}");
         }
+    }
+}
+
+/// With `carried/proc_output.lsc` linked unchanged across all programs, node
+/// still refuses `proc.output` with non-default `contain:`, `nice:` or
+/// `stop_grace_ms:` at the user call, accepts their literal defaults with zero
+/// warnings, and refuses direct user `proc.start` flags and `killGroup`,
+/// `killTree` and `waitTree` even when the program also calls `proc.output`.
+#[test]
+fn node_refuses_flagged_output_and_direct_user_proc_methods_alongside_proc_output() {
+    let dir = fresh("proc-output-node-guards");
+    let defaults_src = dir.join("defaults.lsc");
+    std::fs::write(
+        &defaults_src,
+        "fn main[proc, log]():\n  o <= proc.output(\"/bin/echo\", args: [\"ok\"], timeout_ms: 1000, group: false, contain: false, nice: null, stop_grace_ms: 0)\n  if o is ProcessOutput: log(f'${o.status}')\n",
+    )
+    .unwrap();
+    let defaults_js = dir.join("defaults.mjs");
+    let out = lsc(&[
+        "build",
+        "--target",
+        "node",
+        "--main",
+        defaults_src.to_str().unwrap(),
+        "-o",
+        defaults_js.to_str().unwrap(),
+    ]);
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "defaults node build failed:\n{stderr}");
+    assert!(!stderr.contains("warning"), "defaults node build warned:\n{stderr}");
+
+    let flagged_cases = [
+        (
+            "output-contain",
+            "fn main[proc]():\n  _ <= proc.output(\"/bin/true\", args: [], timeout_ms: 100, contain: true)\n",
+            "`proc.output` with `contain:` is native only",
+        ),
+        (
+            "output-nice",
+            "fn main[proc]():\n  _ <= proc.output(\"/bin/true\", args: [], timeout_ms: 100, nice: 5)\n",
+            "`nice:` is native only",
+        ),
+        (
+            "output-stop-grace",
+            "fn main[proc]():\n  _ <= proc.output(\"/bin/true\", args: [], timeout_ms: 100, stop_grace_ms: 100)\n",
+            "`stop_grace_ms:` is native only",
+        ),
+        (
+            "start-group",
+            "fn main[proc]():\n  _ <= proc.output(\"/bin/true\", args: [], timeout_ms: 100)\n  _ <= proc.start(\"/bin/true\", args: [], group: true)\n",
+            "`proc.start` with `stdin:`, `stdout:`, `stderr:`, `append:`, `group:` or `session:`",
+        ),
+        (
+            "start-contain",
+            "fn main[proc]():\n  _ <= proc.output(\"/bin/true\", args: [], timeout_ms: 100)\n  _ <= proc.start(\"/bin/true\", args: [], contain: true)\n",
+            "`proc.start` with `contain:` is native only",
+        ),
+        (
+            "start-nice",
+            "fn main[proc]():\n  _ <= proc.output(\"/bin/true\", args: [], timeout_ms: 100)\n  _ <= proc.start(\"/bin/true\", args: [], nice: 5)\n",
+            "`nice:` is native only",
+        ),
+        (
+            "start-stop-grace",
+            "fn main[proc]():\n  _ <= proc.output(\"/bin/true\", args: [], timeout_ms: 100)\n  _ <= proc.start(\"/bin/true\", args: [], stop_grace_ms: 100)\n",
+            "`stop_grace_ms:` is native only",
+        ),
+        (
+            "user-kill-group",
+            "fn main[proc]() -> null | IoError:\n  _ <= proc.output(\"/bin/true\", args: [], timeout_ms: 100)\n  p <= proc.start(\"/bin/true\", args: [])\n  q = p!\n  now q.killGroup(force: true)\n  null\n",
+            "killGroup",
+        ),
+        (
+            "user-kill-tree",
+            "fn main[proc]() -> null | IoError:\n  _ <= proc.output(\"/bin/true\", args: [], timeout_ms: 100)\n  p <= proc.start(\"/bin/true\", args: [])\n  q = p!\n  now q.killTree(force: true)!\n  null\n",
+            "`p.killTree` is native only",
+        ),
+        (
+            "user-wait-tree",
+            "fn main[proc]() -> null | IoError:\n  _ <= proc.output(\"/bin/true\", args: [], timeout_ms: 100)\n  p <= proc.start(\"/bin/true\", args: [])\n  q = p!\n  r <= q.waitTree(timeout_ms: 100)\n  r\n",
+            "`p.waitTree` is native only",
+        ),
+    ];
+    for (name, source, expected) in flagged_cases {
+        let src = dir.join(format!("{name}.lsc"));
+        let js = dir.join(format!("{name}.mjs"));
+        std::fs::write(&src, source).unwrap();
+        let out =
+            lsc(&["build", "--target", "node", "--main", src.to_str().unwrap(), "-o", js.to_str().unwrap()]);
+        let stderr = text(&out.stderr);
+        assert!(!out.status.success(), "{name}: node unexpectedly built:\n{stderr}");
+        assert!(stderr.contains(expected), "{name}: expected `{expected}` in:\n{stderr}");
+        assert!(!stderr.contains("lsc-builtin"), "{name} shows a hidden name:\n{stderr}");
     }
 }
 
@@ -791,11 +882,11 @@ fn a_deadline_or_cap_below_one_starts_nothing() {
 fn main[proc, log]():
   zero = \"\".length()
   a <= proc.output(\"/bin/sh\", args: [\"-c\", \"touch {0}\"], timeout_ms: zero)
-  await show(\"timeout 0\", a)
+  show(\"timeout 0\", a)
   b <= proc.output(\"/bin/sh\", args: [\"-c\", \"touch {0}\"], timeout_ms: zero.sub(5, saturate))
-  await show(\"timeout -5\", b)
+  show(\"timeout -5\", b)
   c <= proc.output(\"/bin/sh\", args: [\"-c\", \"touch {0}\"], timeout_ms: 1000, max_bytes: zero)
-  await show(\"max 0\", c)
+  show(\"max 0\", c)
 ",
         marker.display()
     );
@@ -857,11 +948,11 @@ fn main[proc, log]():
   while big.length() < 1048576:
     now big.push(120)
   a <= proc.output(\"/usr/bin/true\", args: [], input: big, timeout_ms: 10000)
-  await show(\"true\", a)
+  show(\"true\", a)
   b <= proc.output(\"/usr/bin/head\", args: [\"-c\", \"5\"], input: big, timeout_ms: 10000)
-  await show(\"head\", b)
+  show(\"head\", b)
   c <= proc.output(\"/bin/sh\", args: [\"-c\", \"echo early; exit 4\"], input: big, timeout_ms: 10000)
-  await show(\"exit\", c)
+  show(\"exit\", c)
 "
     );
     let native = same(&build("unread", &source), &[], Duration::from_secs(10));
@@ -892,10 +983,10 @@ fn main[proc, log, clock]():
     now big.push(120)
   t0 = clock.monoNs()
   a <= proc.output(\"/bin/sleep\", args: [\"30\"], input: big, timeout_ms: 300)
-  await show(\"sleep\", a)
+  show(\"sleep\", a)
   log(f'sleep within 3 s: ${{clock.monoNs().sub(t0, saturate) < 3000000000}}')
   b <= proc.output(\"/bin/sh\", args: [\"-c\", \"exec >&- 2>&-; sleep 1; touch {}\"], input: big, timeout_ms: 300)
-  await show(\"closed\", b)
+  show(\"closed\", b)
 ",
         marker.display()
     );
@@ -931,10 +1022,10 @@ fn main[proc, log]():
     now i = i + 1
   log(f'timed out: ${{timed}}, too large: ${{large}}')
   c <= proc.output(\"/bin/echo\", args: [\"still\"], timeout_ms: 10000)
-  await show(\"after\", c)
+  show(\"after\", c)
   count = \"/bin/ps -A -o ppid=,stat= | /usr/bin/awk -v p=\\\"$0\\\" '$1 == p && $2 ~ /^Z/ {{n++}} END {{print n + 0}}'\"
   z <= proc.output(\"/bin/sh\", args: [\"-c\", count, f'${{proc.selfPid()}}'], timeout_ms: 10000)
-  await show(\"zombies\", z)
+  show(\"zombies\", z)
 "
     );
     let b = build("leaks", &source);
@@ -973,7 +1064,7 @@ fn noted[log](name: str) -> Bytes:
   name.bytes()
 
 fn main[log]():
-  a = ProcessOutput(stderr: noted(\"err\").await, status: 3, stdout: noted(\"out\").await)
+  a = ProcessOutput(stderr: noted(\"err\"), status: 3, stdout: noted(\"out\"))
   log(f'${{a.status}} ${{said(a.stdout)}} ${{said(a.stderr)}}')
   b = ProcessOutput(stdout: \"o\".bytes(), stderr: \"e\".bytes(), status: 0)
   log(f'${{b == ProcessOutput(status: 0, stdout: \"o\".bytes(), stderr: \"e\".bytes())}}')

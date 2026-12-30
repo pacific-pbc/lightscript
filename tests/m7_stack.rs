@@ -65,6 +65,9 @@ fn spare_segments_fit_a_stack_arena() {
     for (name, expected) in [("tasks-spare-segments", "12000000\n"), ("tasks-spare-size", "300000\n1700\n")] {
         let executable = directory.join(name);
         let source = format!("{}/tests/programs/{name}.lsc", env!("CARGO_MANIFEST_DIR"));
+        // With checked bounds, which `--dev` turns on: a check takes no frame
+        // slot, so tasks-spare-size's 300,000 frames fit the 16 MiB arena as
+        // a plain build's do.
         let output = Command::new(lsc_test_compiler::path())
             .args(["build", "--dev", "--stack", "16_mib", &source, "-o"])
             .arg(&executable)

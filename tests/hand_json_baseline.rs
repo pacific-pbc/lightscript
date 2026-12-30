@@ -168,3 +168,194 @@ fn a_link_within_the_tree_is_not_counted_twice() {
     assert!(!lines.contains("link.lsc"), "no line for the link: {lines}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// `--raise` (the bump that brings the join-wrap rule): a file's line rises
+/// by its join wraps alone, never for another new site, and says by how much;
+/// a file with more sites than its line plus its wraps rises by its wraps
+/// alone (the cap), not to its count; a file whose
+/// only new sites are wraps gets a line; a second run lets that file gain up
+/// to its wraps again, which is why it runs once; and `--raise` is a write, so
+/// `--check` with it is refused.
+#[test]
+fn raise_adds_only_join_wraps() {
+    let base = std::env::temp_dir().join(format!("lsc-baselines-raise-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let key = "fn one(x: str) -> str:\n  \"{\\\"id\\\":\" + x + \"}\"\n";
+    let wrap = "fn obj(m: List<str>) -> str:\n  \"{\" + m.join(\",\") + \"}\"\n";
+    // a.lsc: its key site on its line, plus a wrap. b.lsc: a wrap alone.
+    // c.lsc: a key site no line allows, which --raise leaves.
+    // d.lsc: two key sites and a wrap on a line of 1: the cap stops it at
+    // 1 + 1 wrap, not its count of 3.
+    std::fs::write(base.join("a.lsc"), format!("{key}\n{wrap}")).unwrap();
+    std::fs::write(base.join("b.lsc"), wrap).unwrap();
+    std::fs::write(base.join("c.lsc"), key).unwrap();
+    let key2 = key.replace("fn one", "fn two");
+    std::fs::write(base.join("d.lsc"), format!("{key}\n{key2}\n{wrap}")).unwrap();
+    std::fs::write(base.join("lsc-baselines.txt"), "hand-json a.lsc 1\nhand-json d.lsc 1\n").unwrap();
+    let run = |extra: &[&str]| {
+        let out = Command::new(lsc_test_compiler::path())
+            .current_dir(&base)
+            .args(["fix", "--write-baseline", "hand-json"])
+            .args(extra)
+            .args(["--baselines", "lsc-baselines.txt", "."])
+            .output()
+            .unwrap();
+        let said =
+            format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        (out.status.success(), said)
+    };
+    // Before it, wraps are not counted against a line (step 1 of two):
+    // --check names c.lsc and d.lsc for their key sites, not a.lsc or b.lsc.
+    let (ok, said) = run(&["--check"]);
+    assert!(!ok && said.contains("c.lsc") && said.contains("d.lsc: has 2 sites"), "--check before: {said}");
+    assert!(!said.contains("a.lsc:") && !said.contains("b.lsc:"), "no wrap is over a line: {said}");
+    // c.lsc's key site has no line, so the write names it, as `lsc check`
+    // does, and fails; the raises are still written.
+    let (ok, said) = run(&["--raise"]);
+    assert!(
+        !ok && said.contains("hand-json c.lsc: has 1 sites; lsc-baselines.txt allows 0"),
+        "--raise: {said}"
+    );
+    assert!(!said.contains("hand-json d.lsc: has"), "d.lsc fits its raised line: {said}");
+    let lines = std::fs::read_to_string(base.join("lsc-baselines.txt")).unwrap();
+    assert!(lines.contains("hand-json a.lsc 2"), "a.lsc rises by its one wrap: {lines}{said}");
+    assert!(lines.contains("hand-json b.lsc 1"), "b.lsc gets a line for its wrap: {lines}{said}");
+    assert!(!lines.contains("c.lsc"), "no line for a key site: {lines}{said}");
+    assert!(lines.contains("hand-json d.lsc 2"), "d.lsc: its wrap alone, not its count: {lines}{said}");
+    assert!(said.contains("a.lsc 1 -> 2 (+1 join wraps)"), "says by how much: {said}");
+    assert!(said.contains("d.lsc 1 -> 2 (+1 join wraps)"), "says d.lsc's raise: {said}");
+    assert!(said.contains("raised 3 lines by 3 join wraps"), "says the total: {said}");
+    // After it, c.lsc's key site still has no line. d.lsc's line now holds
+    // its wrap, which step 1 does not count against it, so one key site
+    // fits in that room until step 2 counts the wrap again; the cap above is
+    // what keeps that room to its wraps.
+    let (ok, said) = run(&["--check"]);
+    assert!(!ok && said.contains("c.lsc"), "--check names c.lsc: {said}");
+    assert!(!said.contains("a.lsc:") && !said.contains("b.lsc:"), "--check leaves a.lsc and b.lsc: {said}");
+    // Run again, the cap is the new line plus the wraps: d.lsc's key site
+    // goes through. That is the hazard the docs name: run it once.
+    let (ok, said) = run(&["--raise"]);
+    assert!(
+        !ok && said.contains("d.lsc 2 -> 3 (+1 join wraps)") && said.contains("hand-json c.lsc: has"),
+        "a second --raise lifts d.lsc, and c.lsc is still named: {said}"
+    );
+    assert!(!said.contains("a.lsc 2 ->") && !said.contains("b.lsc 1 ->"), "a.lsc and b.lsc stay: {said}");
+    let (ok, said) = run(&["--raise", "--check"]);
+    assert!(!ok && said.contains("--raise is a write"), "--raise with --check: {said}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A plain write (no `--raise`, no `--check`) agrees with `lsc check`: a
+/// file whose key sites are over its line, or have no line, is named with
+/// `--check`'s message and the write fails; a file over its line only by
+/// join wraps (step 1 of two: wraps are not counted against a line) is not
+/// named, and a write that finds only that passes. No line is raised.
+#[test]
+fn a_plain_write_names_a_file_over_its_line() {
+    let base = std::env::temp_dir().join(format!("lsc-baselines-plain-over-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let key = "fn one(x: str) -> str:\n  \"{\\\"id\\\":\" + x + \"}\"\n";
+    let wrap = "fn obj(m: List<str>) -> str:\n  \"{\" + m.join(\",\") + \"}\"\n";
+    let run = || {
+        let out = Command::new(lsc_test_compiler::path())
+            .current_dir(&base)
+            .args(["fix", "--write-baseline", "hand-json", "--baselines", "lsc-baselines.txt", "."])
+            .output()
+            .unwrap();
+        let said =
+            format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        (out.status.success(), said)
+    };
+    // b.lsc: a wrap alone, no line. a.lsc: its key site on its line.
+    std::fs::write(base.join("a.lsc"), key).unwrap();
+    std::fs::write(base.join("b.lsc"), wrap).unwrap();
+    std::fs::write(base.join("lsc-baselines.txt"), "hand-json a.lsc 1\n").unwrap();
+    let (ok, said) = run();
+    assert!(ok && !said.contains("b.lsc: has"), "over only by a join wrap passes: {said}");
+    assert_eq!(std::fs::read_to_string(base.join("lsc-baselines.txt")).unwrap(), "hand-json a.lsc 1\n");
+    // c.lsc: a key site with no line; d.lsc: two key sites on a line of 1.
+    let key2 = key.replace("fn one", "fn two");
+    std::fs::write(base.join("c.lsc"), key).unwrap();
+    std::fs::write(base.join("d.lsc"), format!("{key}\n{key2}")).unwrap();
+    std::fs::write(base.join("lsc-baselines.txt"), "hand-json a.lsc 1\nhand-json d.lsc 1\n").unwrap();
+    let (ok, said) = run();
+    assert!(!ok, "the write fails: {said}");
+    assert!(
+        said.contains("hand-json c.lsc: has 1 sites; lsc-baselines.txt allows 0")
+            && said.contains("hand-json d.lsc: has 2 sites; lsc-baselines.txt allows 1"),
+        "names each file over its line, as --check does: {said}"
+    );
+    assert!(!said.contains("a.lsc: has") && !said.contains("b.lsc: has"), "and no other: {said}");
+    assert_eq!(
+        std::fs::read_to_string(base.join("lsc-baselines.txt")).unwrap(),
+        "hand-json a.lsc 1\nhand-json d.lsc 1\n",
+        "no line raised or added: {said}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Step 1 of two: join wraps are found and listed, not counted against a
+/// line, so a pinned lsc that does not read them and this one agree on the
+/// same lines. `--sites` lists a wrap with its note; a line may hold a
+/// file's other sites (a.lsc) or those and its wraps (f.lsc), neither over
+/// nor stale; an allow over a wrap is no error (e.lsc); and `lsc check` of a
+/// program whose only site is a wrap passes with no line, while a key site
+/// with no line still fails (the control).
+#[test]
+fn join_wraps_are_listed_not_counted() {
+    let base = std::env::temp_dir().join(format!("lsc-baselines-wraps-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let key = "fn one(x: str) -> str:\n  \"{\\\"id\\\":\" + x + \"}\"\n";
+    let wrap = "fn obj(m: List<str>) -> str:\n  \"{\" + m.join(\",\") + \"}\"\n";
+    let allowed = "fn obj(m: List<str>) -> str:\n  // allow: hand-json: a TOML list, not JSON\n  \"[\" + m.join(\",\") + \"]\"\n";
+    std::fs::write(base.join("a.lsc"), format!("{key}\n{wrap}")).unwrap();
+    std::fs::write(base.join("e.lsc"), format!("{allowed}\nfn main[log]():\n  log(obj([\"1\"]))\n")).unwrap();
+    std::fs::write(base.join("f.lsc"), format!("{key}\n{wrap}")).unwrap();
+    std::fs::write(base.join("lsc-baselines.txt"), "hand-json a.lsc 1\nhand-json f.lsc 2\n").unwrap();
+    let fix = |extra: &[&str]| {
+        let out = Command::new(lsc_test_compiler::path())
+            .current_dir(&base)
+            .args(["fix", "--write-baseline", "hand-json"])
+            .args(extra)
+            .output()
+            .unwrap();
+        let said =
+            format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        (out.status.success(), said)
+    };
+    let (ok, said) = fix(&["--check", "--baselines", "lsc-baselines.txt", "."]);
+    assert!(ok, "a line of the other sites, or of those and the wraps, passes: {said}");
+    let (ok, said) = fix(&["--sites", "--baselines", "lsc-baselines.txt", "a.lsc"]);
+    assert!(
+        ok && said.contains("a.lsc:5:3 (join wrap or computed-key member;"),
+        "--sites lists the wrap, marked: {said}"
+    );
+    assert!(said.contains("a.lsc:2:3\n"), "and the key site, unmarked: {said}");
+    let check = |file: &str| {
+        let out = Command::new(lsc_test_compiler::path())
+            .current_dir(&base)
+            .env("LSC_HAND_JSON", "on")
+            .args(["check", file])
+            .output()
+            .unwrap();
+        let said =
+            format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        (out.status.success(), said)
+    };
+    std::fs::write(base.join("p.lsc"), format!("{wrap}\nfn main[log]():\n  log(obj([\"1\"]))\n")).unwrap();
+    let (ok, said) = check("p.lsc");
+    assert!(ok && !said.contains("hand-json"), "a wrap with no line is no error yet: {said}");
+    // again, warm: the wrap comes back from the facts file still a wrap
+    // (hand_json_facts.lsc, shape 3), so it is still no error
+    let (ok, said) = check("p.lsc");
+    assert!(ok && !said.contains("hand-json"), "a warm check keeps the wrap a wrap: {said}");
+    std::fs::write(base.join("q.lsc"), format!("{key}\nfn main[log]():\n  log(one(\"1\"))\n")).unwrap();
+    let (ok, said) = check("e.lsc");
+    assert!(ok && !said.contains("nothing to allow"), "an allow over a wrap is no error: {said}");
+    let (ok, said) = check("q.lsc");
+    assert!(!ok && said.contains("q.lsc has 1 sites"), "the control: a key site with no line fails: {said}");
+    let _ = std::fs::remove_dir_all(&base);
+}

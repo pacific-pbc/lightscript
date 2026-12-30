@@ -15,23 +15,21 @@
 //! 4. macOS arm64's route, getppid (39), builds; it is cross-built only
 //!    here.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
+#[path = "support/waitid.rs"]
+#[allow(clippy::duplicate_mod)]
+mod waitid;
 
+use ci::node_available;
 use std::os::raw::c_int;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 fn lsc(args: &[&str]) -> Output {
     Command::new(lsc_test_compiler::path()).args(args).output().unwrap()
@@ -101,53 +99,8 @@ impl Group {
     /// Whether the shell has ended, without reaping it: waitid with
     /// WNOWAIT keeps it a zombie, so its pid stays reserved.
     fn ended(&mut self) -> bool {
-        waited_pid(self.child.id()) != 0
+        waitid::waited_pid(self.child.id()) != 0
     }
-}
-
-/// Linux's siginfo_t on 64-bit machines, 128 bytes, as tests/cpu_limit
-/// declares it: the same type in waitid's one declaration across this
-/// test crate, which `clashing_extern_declarations` holds to.
-#[cfg(target_os = "linux")]
-#[repr(C, align(8))]
-#[derive(Default)]
-struct SigInfo {
-    signal: i32,
-    error: i32,
-    code: i32,
-    padding: i32,
-    pid: i32,
-    rest: [i32; 27],
-}
-
-#[cfg(target_os = "linux")]
-const _: () = assert!(std::mem::size_of::<SigInfo>() == 128);
-
-#[cfg(target_os = "linux")]
-unsafe extern "C" {
-    fn waitid(idtype: i32, id: u32, info: *mut SigInfo, options: i32) -> i32;
-}
-
-/// The pid of `pid`'s exit, still unreaped, or 0 while it runs: waitid
-/// with P_PID (1), WEXITED (4), WNOHANG (1) and WNOWAIT.
-#[cfg(target_os = "linux")]
-fn waited_pid(pid: u32) -> i32 {
-    let mut info = SigInfo::default();
-    let r = unsafe { waitid(1, pid, &mut info, 4 | 1 | 0x0100_0000) };
-    if r == 0 { info.pid } else { 0 }
-}
-
-#[cfg(target_os = "macos")]
-unsafe extern "C" {
-    fn waitid(idtype: i32, id: u32, info: *mut u8, options: i32) -> i32;
-}
-
-/// macOS's: the same call, its siginfo's si_pid at byte 12, WNOWAIT 0x20.
-#[cfg(target_os = "macos")]
-fn waited_pid(pid: u32) -> i32 {
-    let mut info = [0u8; 128];
-    let r = unsafe { waitid(1, pid, info.as_mut_ptr(), 4 | 1 | 0x20) };
-    if r == 0 { i32::from_ne_bytes([info[12], info[13], info[14], info[15]]) } else { 0 }
 }
 
 impl Drop for Group {

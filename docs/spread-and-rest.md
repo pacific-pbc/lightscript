@@ -13,7 +13,7 @@ still the old empty statement, which `lsc fix` rewrites to `pass`.
    a collection item does: `[if ready: ...xs]`, `[for row in rows: ...row]`.
 3. The spread value is computed once.
 4. Only a list spreads. Anything else is an error:
-   ``` `...` spreads a list, found `String` ```.
+   ``` `...` spreads a list, found `str` ```.
 
 ## Rest parameters and call spread
 
@@ -68,14 +68,14 @@ still the old empty statement, which `lsc fix` rewrites to `pass`.
    `y` from a `Q`. So may an interface value, whose fields are read
    through it. A missing field is the usual error,
    ``` `Q` has no field `y` ```, and a field of another type names it:
-   ``` `...` copies field `y` into `P`: expected `int`, found `String` ```.
+   ``` `...` copies field `y` into `P`: expected `int`, found `str` ```.
    A field's range carries over: a `Rect`'s `w: int in 0..100` fills
    another `Rect`'s, and an `int` with no range is the usual error, here
    named: ``` `...` copies field `w` into `Rect`: cannot prove that the
    value fits in `int in 0..100` ```.
    For a generic struct the result's type comes from its fields, as in
    TypeScript: with `b` a `Box<int>`, `Box(...b, value: "s")` and
-   `Box(...boxInt(), value: "s")` are `Box<String>`s.
+   `Box(...boxInt(), value: "s")` are `Box<str>`s.
 5. Every field the literal does not name comes from the source, even one
    with a default (friction log, compiler 14), so the source must have
    each of them: `Opts(...small)` with no `tags` in `Small` is an error

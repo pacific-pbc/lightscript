@@ -39,8 +39,13 @@
 //! calls `connect` as any caller does, with the package's own hooks, its
 //! own random values, against a TLS 1.2 server and with an IP address for
 //! a host. tests/l8_tls_live.rs connects to real servers.
+
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
+#[path = "support/tls_harness.rs"]
+mod tls_harness;
 
 #[macro_use]
 #[path = "support/kind_of.rs"]
@@ -51,6 +56,7 @@ mod kind_of;
 #[path = "support/stopped.rs"]
 mod stopped;
 
+use ci::node_available;
 use std::io::Read;
 use std::os::raw::c_long;
 use std::os::unix::process::ExitStatusExt;
@@ -75,14 +81,6 @@ fn succeeded(output: Output) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 /// A raw string constant of tests/golden_node.rs, so that the poisoned
@@ -128,61 +126,13 @@ fn socket(label: &str) -> PathBuf {
     path
 }
 
-/// lib/tls_client's manifest as a program's: named `name`, declaring
-/// `capabilities`, its dependencies' paths made absolute.
-fn manifest(name: &str, capabilities: &str) -> String {
-    let library = root().join("lib/tls_client");
-    let manifest = std::fs::read_to_string(library.join("package.lsc")).unwrap();
-    assert!(
-        manifest.contains("capabilities: [random, clock]"),
-        "lib/tls_client's manifest changed: {manifest}"
-    );
-    let mut manifest = manifest
-        .replace("name: \"lsc/tls_client\"", &format!("name: \"{name}\""))
-        .replace("capabilities: [random, clock]", &format!("capabilities: [{capabilities}]"));
-    while let Some(at) = manifest.find("path: \"../") {
-        let from = at + "path: \"".len();
-        let end = from + manifest[from..].find('"').unwrap();
-        let absolute = library.join(&manifest[from..end]).canonicalize().unwrap();
-        manifest.replace_range(from..end, absolute.to_str().unwrap());
-    }
-    manifest
-}
-
-/// A program of lib/tls_client's sources, `pub` dropped (a program has no
-/// exports), but for `library_skips`, then every file of each harness
-/// directory of `harnesses` but for the ones named beside it, declaring
-/// `capabilities`. Its dependency `tls` is lib/tls, as the package's is.
-fn harness_program(
-    name: &str,
-    capabilities: &str,
-    library_skips: &[&str],
-    harnesses: &[(&str, &[&str])],
-) -> PathBuf {
-    let directory = scratch(name);
-    let library = root().join("lib/tls_client");
-    for entry in std::fs::read_dir(&library).unwrap() {
-        let path = entry.unwrap().path();
-        let file = path.file_name().unwrap().to_str().unwrap().to_string();
-        if !file.ends_with(".lsc") || file == "package.lsc" || library_skips.contains(&file.as_str()) {
-            continue;
-        }
-        let source = std::fs::read_to_string(&path).unwrap();
-        let source = format!("\n{source}").replace("\npub ", "\n");
-        std::fs::write(directory.join(&file), &source[1..]).unwrap();
-    }
-    for (harness, skips) in harnesses {
-        for entry in std::fs::read_dir(library.join("harness").join(harness)).unwrap() {
-            let path = entry.unwrap().path();
-            let file = path.file_name().unwrap().to_str().unwrap().to_string();
-            if file.ends_with(".lsc") && !skips.contains(&file.as_str()) {
-                assert!(!directory.join(&file).exists(), "{file} is in two of the program's sources");
-                std::fs::copy(&path, directory.join(&file)).unwrap();
-            }
-        }
-    }
-    std::fs::write(directory.join("package.lsc"), manifest("lsc/tls_handshake_test", capabilities)).unwrap();
-    succeeded(invoke(&directory, &["pkg", "lock", "."]));
+/// Stages one `lib/tls_client/harness/*` program using the shared recipe in
+/// `tests/support/tls_harness.rs` and locks it with the test compiler.
+fn harness_program(spec: &tls_harness::TlsClientHarnessSpec) -> PathBuf {
+    let directory = scratch(spec.slug);
+    tls_harness::stage_tls_client_program(&root(), &directory, spec, |dir| {
+        succeeded(invoke(dir, &["pkg", "lock", "."]));
+    });
     directory
 }
 
@@ -190,12 +140,7 @@ fn harness_program(
 /// hooks, then every file of lib/tls_client/harness/handshake, whose
 /// servercert.lsc and signature.lsc take the hooks' places.
 fn handshake_program() -> PathBuf {
-    harness_program(
-        "program",
-        "log, net, listen, task, args, random, clock",
-        &["servercert.lsc", "signature.lsc"],
-        &[("handshake", &[])],
-    )
+    harness_program(&tls_harness::TLS_CLIENT_HANDSHAKE)
 }
 
 /// The real hooks' program: all of lib/tls_client's sources, its
@@ -204,12 +149,7 @@ fn handshake_program() -> PathBuf {
 /// not its stubs or its main.lsc, then lib/tls_client/harness/real, whose
 /// main.lsc runs the cases.
 fn real_program() -> PathBuf {
-    harness_program(
-        "real",
-        "log, net, listen, task, args, random, clock",
-        &[],
-        &[("handshake", &["main.lsc", "servercert.lsc", "signature.lsc"]), ("real", &[])],
-    )
+    harness_program(&tls_harness::TLS_CLIENT_REAL)
 }
 
 /// Runs the program in `directory` natively, then on node, plain and
@@ -220,7 +160,7 @@ fn same_on_native_and_node(name: &str, directory: &Path) -> String {
     let native = succeeded(invoke(directory, &["run", "--dev", ".", "--", path.to_str().unwrap()]));
     let _ = std::fs::remove_file(&path);
     if !node_available() {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
         return native;
     }
     let script = directory.join("program.mjs");
@@ -507,12 +447,7 @@ type FeedCommand<'a> = Box<dyn Fn(usize, usize) -> Command + 'a>;
 /// the same; the copies gave 4 times on node and 7 natively).
 #[test]
 fn feed_is_linear_in_a_record_that_comes_a_byte_at_a_time() {
-    let directory = harness_program(
-        "feed",
-        "log, net, listen, task, args, random, clock",
-        &["servercert.lsc", "signature.lsc"],
-        &[("handshake", &["main.lsc"]), ("feed", &[])],
-    );
+    let directory = harness_program(&tls_harness::TLS_CLIENT_FEED);
     let executable = directory.join("feed");
     succeeded(invoke(&directory, &["build", "--dev", ".", "-o", executable.to_str().unwrap()]));
     let mut targets: Vec<(&str, FeedCommand<'_>)> = vec![(
@@ -655,8 +590,8 @@ fn from_hex(hex: &str) -> Vec<u8> {
 /// as /proc/<pid>/maps lists it, read through /proc/<pid>/mem (a parent may
 /// read its child's, under Yama's ptrace_scope 1 too). A range of a
 /// writable mapping that it cannot read fails the test, with every such
-/// range listed, since a copy of a secret there would go uncounted,
-/// as tests/l8_crypto.rs's `found_in_memory` does.
+/// range listed, since a copy of a secret there would go uncounted;
+/// tests/l8_crypto.rs's `found_in_memory` does the same.
 #[cfg(target_os = "linux")]
 fn occurrences(pid: u32, needles: &[Vec<u8>]) -> Vec<usize> {
     use std::io::{Seek, SeekFrom};
@@ -724,9 +659,9 @@ fn occurrences(pid: u32, needles: &[Vec<u8>]) -> Vec<usize> {
 /// there (`connectWith`'s IoError returns, a review follow-up). node keeps its
 /// own copies inside `node:crypto`, and docs/l8-tls.md claims nothing for it.
 ///
-/// Then three connects that end early, each on the trace's offer with RFC 5903's
-/// P-256 key, and none may leave the X25519 key, either handshake write
-/// key or the P-256 key: one whose ClientHello can't be written (its
+/// Then three connects that end early, each on the trace's offer with
+/// RFC 5903's P-256 key, and none may leave the X25519 key, either handshake
+/// write key or the P-256 key: one whose ClientHello can't be written (its
 /// Stream closed first), one whose read times out after the ServerHello,
 /// and one that `within` stops while it waits after the ServerHello, as
 /// lsc/https's stops do, whose secrets the program zeroes through the
@@ -736,15 +671,15 @@ fn occurrences(pid: u32, needles: &[Vec<u8>]) -> Vec<usize> {
 /// Both connects go through `connectWiping`, as `connect` does, and the program
 /// holds each offer through its stops and then checks that its private key
 /// reads as zeros, so the key `connect` zeroes is in a live buffer when the
-/// test reads: found on every run if the zeroing is skipped. (Earlier, a zeroing
-/// of a copy, as when lsc did not move the field out, left the original freed
-/// and whole: docs/l8-tls.md, "Risks", item 11.6; `Bytes.wipe` zeroes the buffer
-/// whoever holds it.) Until a later fix the first connect's offer was dropped unzeroed, and the read
-/// found its key in the freed buffer whenever no allocation had reused it yet:
-/// 75 of 1,400 runs on a build host (Nov 7 2026, 24 at a time beside 24 busy
-/// loops), each a free 32-byte block just after the offer's random. Under the
-/// same load, 0 of 600 runs of this program failed, and 0 of 500 of main's with
-/// its first offer zeroed.
+/// test reads: found on every run if the zeroing is skipped. (Earlier, a
+/// zeroing of a copy, as when lsc did not move the field out, left the original
+/// freed and whole: docs/l8-tls.md, "Risks", item 11.6; `Bytes.wipe` zeroes the
+/// buffer whoever holds it.) Until a later fix the first connect's offer was
+/// dropped unzeroed, and the read found its key in the freed buffer whenever no
+/// allocation had reused it yet: 75 of 1,400 runs on a build host (Nov 7 2026,
+/// 24 at a time beside 24 busy loops), each a free 32-byte block just after the
+/// offer's random. Under the same load, 0 of 600 runs of this program failed,
+/// and 0 of 500 of main's with its first offer zeroed.
 ///
 /// The first client's P-256 key is not a fixed one: the program builds its
 /// offer as `connect` does, the key drawn with `drawP256Key` straight into
@@ -782,12 +717,7 @@ fn occurrences(pid: u32, needles: &[Vec<u8>]) -> Vec<usize> {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_client_wipes_its_secrets_from_memory() {
-    let directory = harness_program(
-        "wipe",
-        "log, net, listen, task, args, random, clock, stdio",
-        &["servercert.lsc", "signature.lsc"],
-        &[("handshake", &["main.lsc"]), ("wipe", &[])],
-    );
+    let directory = harness_program(&tls_harness::TLS_CLIENT_WIPE);
     let executable = directory.join("wipe");
     succeeded(invoke(&directory, &["build", "--dev", ".", "-o", executable.to_str().unwrap()]));
     // A file, not a pipe that nothing drains while the program stops: its
@@ -967,7 +897,8 @@ fn the_client_wipes_its_secrets_from_memory() {
     assert_eq!(wiped, [0; 9], "secrets the client no longer needs are still in its memory");
     let abandoned = [failed[0], failed[1], failed[2], failed[5], failed[6], failed[7]];
     assert_eq!(abandoned, [0; 6], "a connect that gave an IoError left its handshake's secrets in memory");
-    // The three connects that end early: the X25519 key, both handshake keys and RFC 5903's i.
+    // The three connects that end early: the X25519 key, both handshake keys
+    // and RFC 5903's i.
     for (stop, counts) in [("hello unsent", &seen[3]), ("read failed", &seen[4]), ("stopped", &seen[5])] {
         eprintln!(
             "{stop}: the X25519 private key {}, the handshake write keys {} and {}, the P-256 private key {}",
@@ -1130,7 +1061,7 @@ fn the_client_draws_its_p256_key_without_the_generators_freed_copy() {
         }
     }
     let start = stream
-        .find("\nfn drawP256Key[random](keys: Keys | null = null) -> Bytes | TlsError | IoError:\n")
+        .find("\nfn drawP256Key[random](keys: Keys | null = null) waits -> Bytes | TlsError | IoError:\n")
         .expect("no `drawP256Key`");
     let body = &stream[start + 1..];
     let body = &body[..body[1..].find("\n\n").map_or(body.len(), |end| end + 1)];
@@ -1142,7 +1073,7 @@ fn the_client_draws_its_p256_key_without_the_generators_freed_copy() {
     assert_eq!(
         code,
         [
-            "fn drawP256Key[random](keys: Keys | null = null) -> Bytes | TlsError | IoError:",
+            "fn drawP256Key[random](keys: Keys | null = null) waits -> Bytes | TlsError | IoError:",
             "let tries = 0",
             "while tries < 64:",
             "mut key <= random.bytes(32)!",
@@ -1160,13 +1091,13 @@ fn the_client_draws_its_p256_key_without_the_generators_freed_copy() {
     );
 }
 
-/// lsc/https zeroes the secrets of a connection that `within` stopped: a stopped
-/// task runs none of lib/tls_client's own wipes, so lib/https/fetch.lsc's
-/// `connect` and `hop` each give the connect a `Keys` and call `wipeKeys`
-/// on it, `connect` after its stop and `hop` after every exchange.
-/// `the_client_wipes_its_secrets_from_memory` shows `wipeKeys` reaches the
-/// stopped task's keys; no test stops a real fetch at its deadline, so
-/// this one guards the two calls at the source, as
+/// lsc/https zeroes the secrets of a connection that `within` stopped: a
+/// stopped task runs none of lib/tls_client's own wipes, so
+/// lib/https/fetch.lsc's `connect` and `hop` each give the connect a `Keys` and
+/// call `wipeKeys` on it, `connect` after its stop and `hop` after every
+/// exchange. `the_client_wipes_its_secrets_from_memory` shows `wipeKeys`
+/// reaches the stopped task's keys; no test stops a real fetch at its deadline,
+/// so this one guards the two calls at the source, as
 /// `the_client_draws_its_p256_key_without_the_generators_freed_copy`
 /// guards the draw. With either call, or either `keys` passed to the
 /// connect, taken out, it fails.

@@ -1,0 +1,1253 @@
+// Unit tests of the run cache's read layer, `LSC_RUN_CACHE_READ` (cache.lsc,
+// `runCacheReadLayer`, `cacheLayerDirSafe`, `cacheLayerExecSafe`,
+// `cacheLayerExecHitAt`; run.lsc, `runCacheLayerLookWith`, `runHitFor`;
+// tester.lsc, `testLoadPhase`). As in cache_layer.test.lsc, a test has no
+// other user's files, so ownership and mode bits (including setuid/setgid)
+// are checked on `FileInfo` values, while on-disk read-only (`0555`) layer
+// hits, symlink rejection, warning moves, direct execution and vanished-binary
+// handling run through `own_files: true`. `lsc test compiler/lsc` runs them.
+
+// A check of these tests that failed.
+error struct RunLayerCheck:
+  message: str
+
+fn runLayerExpect(holds: bool, what: str) -> null | RunLayerCheck:
+  if holds: return null
+  RunLayerCheck(message: what)
+
+fn runLayerSame(actual: str, expected: str) -> null | RunLayerCheck:
+  if actual == expected: return null
+  RunLayerCheck(message: f'expected ${expected}, got ${actual}')
+
+fn runLayerKey(n: int) -> str:
+  let key = n.text()
+  while key.length() < 64:
+    now key = "0" + key
+  key
+
+fn runLayerFolder[fs.write](prefix: str) waits -> str | RunLayerCheck:
+  made <= fs.makeTempDir(prefix)
+  if made is IoError: return RunLayerCheck(message: f'a temporary folder: ${made.message}')
+  made
+
+fn runLayerInfo(kind: str, mode: int in 0..4095, mine: bool) -> FileInfo:
+  FileInfo(
+    kind: kind
+    mode: mode
+    mine: mine
+    rootOwned: not mine
+    size: 1
+    modified: 0
+    modifiedNs: 0
+    device: 1
+    inode: 2
+    uid: if mine: 1000 else: 0
+    gid: 0
+    links: 1
+    changedNs: 0
+  )
+
+// Recursive snapshot of every entry under `dir` (names, sizes, mtimes) so a
+// test can verify that a lookup leaves a read-only layer untouched.
+fn runLayerTreeState[fs.read](dir: str) waits -> str:
+  names <= fs.list(dir)
+  if names is IoError: return f'(no list: ${names.message})'
+  mut out: List<str> = []
+  for name in names.sorted():
+    at = under(dir, name)
+    info <= fs.info(at)
+    if info is IoError:
+      now out.push(f'${name} gone')
+    elif info.kind == "dir":
+      sub <= runLayerTreeState(at)
+      now out.push(f'${name}/ ${info.modifiedNs} [${sub}]')
+    else:
+      now out.push(f'${name} ${info.kind} ${info.size} ${info.modifiedNs}')
+  out.join("\n")
+
+// Makes a small shell executable in a run-cache layer `layer` under `key` and
+// `name`, returning the executable's path.
+fn runLayerStoreScript[clock, fs.read, fs.write](
+  layer: str
+  key: str
+  name: str
+  script_body: str
+  warnings: List<str>
+  sources: List<str>
+) waits -> str | RunLayerCheck:
+  stored <= runCacheStoreEntry(layer, key, name, script_body.bytes(), warnings, sources)
+  if stored is IoError: return RunLayerCheck(message: f'store: ${stored.message}')
+  stored.program
+
+// Locks down `layer` and `<key>` to read-only (`0555` folders, `0555` binary,
+// `0444` meta) so any write or lock creation fails at the OS level too.
+fn runLayerSeal[fs.write](layer: str, key: str, name: str) waits -> null | RunLayerCheck:
+  p_err <= fs.chmod(runEntryPath(layer, key, name), mode: 0o555)
+  if p_err is IoError: return RunLayerCheck(message: f'chmod program: ${p_err.message}')
+  m_err <= fs.chmod(under(layer, key + "." + name + ".meta"), mode: 0o444)
+  if m_err is IoError: return RunLayerCheck(message: f'chmod meta: ${m_err.message}')
+  k_err <= fs.chmod(under(layer, key), mode: 0o555)
+  if k_err is IoError: return RunLayerCheck(message: f'chmod key dir: ${k_err.message}')
+  d_err <= fs.chmod(layer, mode: 0o555)
+  if d_err is IoError: return RunLayerCheck(message: f'chmod layer: ${d_err.message}')
+  null
+
+// Restores write bits on `layer` and `<key>` before removing the temp tree.
+fn runLayerCleanup[fs.write](layer: str, key: str, name: str = "prog") waits:
+  _ <= fs.chmod(layer, mode: 0o700)
+  _ <= fs.chmod(under(layer, key), mode: 0o700)
+  _ <= fs.chmod(under(layer, key + "." + name + ".meta"), mode: 0o600)
+  _ <= fs.removeTree(layer)
+
+// Minimal `RunPlan` for `runHitFor` and `runKept` unit tests.
+fn runLayerPlan(sources: List<str>) -> RunPlan:
+  RunPlan(
+    dev: true
+    tests: false
+    node: false
+    timings: false
+    memory: 0
+    stack: 0
+    memory_given: false
+    stack_given: false
+    deps: []
+    stamps: []
+    launch_grants: []
+    macos_camera: false
+    os_sandbox: false
+    sources: sources
+    program: []
+    check_jobs: 0
+  )
+
+fn runLayerTestEntry(path: str, shown: str) -> TestEntry:
+  TestEntry(
+    path: path
+    shown: shown
+    targets: []
+    settled: unsettled()
+    build: false
+    cases: []
+    everything: true
+    chosen: []
+  )
+
+// Minimal `TestOptions` for calling `testLoadPhase` and `testRunBuilt` in a
+// unit test.
+fn runLayerTestOptions(layer: str, own_files: bool) -> TestOptions:
+  TestOptions(
+    paths: []
+    deps: []
+    node: false
+    jobs: 1
+    jobs_cpus: 1
+    timeout_text: "30s"
+    timeout_ms: 30000
+    filtered: false
+    filter: ""
+    names: []
+    list: false
+    verbose: false
+    aside_errors: false
+    check_jobs: 1
+    run_read_layer: layer
+    run_read_own_files: own_files
+  )
+
+fn runLayerDrained(ch: Channel<str>) waits -> str:
+  mut lines: List<str> = []
+  while true:
+    v <= ch.tryReceive()
+    if v is str: now lines.push(v) else: break
+  lines.join("\n")
+
+describe "the run cache read layer's admission rules" []:
+  it "accepts another user's non-writable directory and rejects own, writable, sticky-writable or links":
+    ok_755 = cacheLayerDirSafe(runLayerInfo("dir", 0o755, false))
+    ok_555 = cacheLayerDirSafe(runLayerInfo("dir", 0o555, false))
+    own = cacheLayerDirSafe(runLayerInfo("dir", 0o755, true))
+    gw = cacheLayerDirSafe(runLayerInfo("dir", 0o775, false))
+    ow = cacheLayerDirSafe(runLayerInfo("dir", 0o757, false))
+    sticky_w = cacheLayerDirSafe(runLayerInfo("dir", 0o1777, false))
+    link = cacheLayerDirSafe(runLayerInfo("link", 0o755, false))
+    file = cacheLayerDirSafe(runLayerInfo("file", 0o755, false))
+    runLayerSame(
+      f'${ok_755} ${ok_555} ${own} ${gw} ${ow} ${sticky_w} ${link} ${file}'
+      "true true false false false false false false"
+    )!
+  it "accepts another user's non-writable world-executable without setuid/setgid bits":
+    ok_755 = cacheLayerExecSafe(runLayerInfo("file", 0o755, false))
+    ok_555 = cacheLayerExecSafe(runLayerInfo("file", 0o555, false))
+    runLayerSame(f'${ok_755} ${ok_555}', "true true")!
+  it "rejects group-only-exec, setuid, setgid, own, writable, non-executable and non-regular files":
+    g_only_750 = cacheLayerExecSafe(runLayerInfo("file", 0o750, false))
+    g_only_550 = cacheLayerExecSafe(runLayerInfo("file", 0o550, false))
+    suid = cacheLayerExecSafe(runLayerInfo("file", 0o4755, false))
+    sgid = cacheLayerExecSafe(runLayerInfo("file", 0o2755, false))
+    both = cacheLayerExecSafe(runLayerInfo("file", 0o6755, false))
+    own = cacheLayerExecSafe(runLayerInfo("file", 0o755, true))
+    gw = cacheLayerExecSafe(runLayerInfo("file", 0o775, false))
+    ow = cacheLayerExecSafe(runLayerInfo("file", 0o757, false))
+    owner_only_x = cacheLayerExecSafe(runLayerInfo("file", 0o700, false))
+    no_x = cacheLayerExecSafe(runLayerInfo("file", 0o644, false))
+    link = cacheLayerExecSafe(runLayerInfo("link", 0o755, false))
+    dir = cacheLayerExecSafe(runLayerInfo("dir", 0o755, false))
+    runLayerSame(
+      f'${g_only_750} ${g_only_550} ${suid} ${sgid} ${both} ${own} ${gw} ${ow} ${owner_only_x} ${no_x} ${link} ${dir}'
+      "false false false false false false false false false false false false"
+    )!
+  it "reports exact refusal reasons for files, folders and executables":
+    runLayerSame(
+      cacheLayerDirRefusal(runLayerInfo("dir", 0o755, true)) ?: "ok"
+      "owned by this user"
+    )!
+    runLayerSame(
+      cacheLayerDirRefusal(runLayerInfo("dir", 0o775, false)) ?: "ok"
+      "writable by group or others"
+    )!
+    runLayerSame(
+      cacheLayerDirRefusal(runLayerInfo("link", 0o755, false)) ?: "ok"
+      "not a directory (link)"
+    )!
+    runLayerSame(
+      cacheLayerFileRefusal(runLayerInfo("file", 0o755, true)) ?: "ok"
+      "owned by this user"
+    )!
+    runLayerSame(
+      cacheLayerFileRefusal(runLayerInfo("file", 0o757, false)) ?: "ok"
+      "writable by group or others"
+    )!
+    runLayerSame(
+      cacheLayerFileRefusal(runLayerInfo("link", 0o755, false)) ?: "ok"
+      "not a regular file (link)"
+    )!
+    runLayerSame(cacheLayerExecRefusal(runLayerInfo("file", 0o755, false)) ?: "ok", "ok")!
+    runLayerSame(cacheLayerExecRefusal(runLayerInfo("file", 0o555, false)) ?: "ok", "ok")!
+    runLayerSame(
+      cacheLayerExecRefusal(runLayerInfo("file", 0o750, false)) ?: "ok"
+      "not executable by others"
+    )!
+    runLayerSame(
+      cacheLayerExecRefusal(runLayerInfo("file", 0o550, false)) ?: "ok"
+      "not executable by others"
+    )!
+    runLayerSame(
+      cacheLayerExecRefusal(runLayerInfo("file", 0o4755, false)) ?: "ok"
+      "setuid or setgid bit is set"
+    )!
+    runLayerSame(
+      cacheLayerExecRefusal(runLayerInfo("file", 0o2755, false)) ?: "ok"
+      "setuid or setgid bit is set"
+    )!
+    runLayerSame(
+      cacheLayerExecRefusal(runLayerInfo("file", 0o6755, false)) ?: "ok"
+      "setuid or setgid bit is set"
+    )!
+    runLayerSame(
+      cacheLayerExecRefusal(runLayerInfo("file", 0o755, true)) ?: "ok"
+      "owned by this user"
+    )!
+    runLayerSame(
+      cacheLayerExecRefusal(runLayerInfo("file", 0o775, false)) ?: "ok"
+      "writable by group or others"
+    )!
+  it "rejects setuid, setgid, symlinks and non-executable files even with own_files":
+    suid = cacheLayerExecServes(runLayerInfo("file", 0o4755, true), true)
+    sgid = cacheLayerExecServes(runLayerInfo("file", 0o2755, true), true)
+    no_x = cacheLayerExecServes(runLayerInfo("file", 0o644, true), true)
+    link = cacheLayerExecServes(runLayerInfo("link", 0o755, true), true)
+    ok = cacheLayerExecServes(runLayerInfo("file", 0o555, true), true)
+    runLayerSame(f'${suid} ${sgid} ${no_x} ${link} ${ok}', "false false false false true")!
+
+describe "on-disk run cache read layer entries" [clock, env, fs.read, fs.write, log, proc]:
+  it "serves a hit from a chmod 0555 read-only layer without writing anything":
+    made <= runLayerFolder("lsc-run-layer-ro-")
+    layer = made!
+    key = runLayerKey(1)
+    stored <= runLayerStoreScript(layer, key, "prog", "#!/bin/sh\necho hi\n", [], ["prog.lsc"])
+    prog = stored!
+    await runLayerSeal(layer, key, "prog")!
+    before <= runLayerTreeState(layer)
+    looked <= runCacheLayerLookWith(layer, key, "prog", ["prog.lsc"], true)
+    after <= runLayerTreeState(layer)
+    await runLayerCleanup(layer, key)
+    runLayerExpect(looked is CacheHit, "expected CacheHit")!
+    if found := looked:
+      if found is CacheHit:
+        runLayerSame(found.program, prog)!
+        runLayerExpect(found.layer, "expected layer: true")!
+    runLayerSame(after, before)!
+  it "refuses this user's files under the production rule":
+    made <= runLayerFolder("lsc-run-layer-prod-")
+    layer = made!
+    key = runLayerKey(2)
+    await runLayerStoreScript(layer, key, "prog", "#!/bin/sh\necho hi\n", [], ["prog.lsc"])!
+    refused <= runCacheLayerLook(layer, key, "prog", ["prog.lsc"])
+    _ <= fs.removeTree(layer)
+    runLayerExpect(refused is null, "production rule must refuse own files")!
+  it "rejects symlinks on the key folder, the meta file and the executable":
+    made <= runLayerFolder("lsc-run-layer-sym-")
+    root = made!
+    outside = under(root, "outside")
+    layer = under(root, "layer")
+    await fs.makeDirs(outside, mode: 0o700)!
+    await fs.makeDirs(layer, mode: 0o700)!
+    // 1. Key folder is a symlink to another folder.
+    k1 = runLayerKey(11)
+    await runLayerStoreScript(outside, k1, "prog", "#!/bin/sh\necho 1\n", [], ["a.lsc"])!
+    await fs.symlink(under(outside, k1), under(layer, k1))!
+    await fs.copyFile(under(outside, k1 + ".prog.meta"), under(layer, k1 + ".prog.meta"))!
+    sym_dir <= runCacheLayerLookWith(layer, k1, "prog", ["a.lsc"], true)
+    // 2. Meta file is a symlink.
+    k2 = runLayerKey(12)
+    await runLayerStoreScript(layer, k2, "prog", "#!/bin/sh\necho 2\n", [], ["a.lsc"])!
+    meta_copy = under(outside, "k2.meta")
+    await fs.copyFile(under(layer, k2 + ".prog.meta"), meta_copy)!
+    await fs.remove(under(layer, k2 + ".prog.meta"))!
+    await fs.symlink(meta_copy, under(layer, k2 + ".prog.meta"))!
+    sym_meta <= runCacheLayerLookWith(layer, k2, "prog", ["a.lsc"], true)
+    // 3. Executable is a symlink.
+    k3 = runLayerKey(13)
+    await runLayerStoreScript(layer, k3, "prog", "#!/bin/sh\necho 3\n", [], ["a.lsc"])!
+    bin_copy = under(outside, "prog3")
+    await fs.copyFile(runEntryPath(layer, k3, "prog"), bin_copy)!
+    await fs.chmod(bin_copy, mode: 0o755)!
+    await fs.remove(runEntryPath(layer, k3, "prog"))!
+    await fs.symlink(bin_copy, runEntryPath(layer, k3, "prog"))!
+    sym_bin <= runCacheLayerLookWith(layer, k3, "prog", ["a.lsc"], true)
+    _ <= fs.removeTree(root)
+    runLayerSame(f'${sym_dir is null} ${sym_meta is null} ${sym_bin is null}', "true true true")!
+  it "treats bad meta, wrong version, changed size and non-executable binary as misses":
+    made <= runLayerFolder("lsc-run-layer-bad-")
+    layer = made!
+    k1 = runLayerKey(21)
+    k2 = runLayerKey(22)
+    k3 = runLayerKey(23)
+    k4 = runLayerKey(24)
+    await runLayerStoreScript(layer, k1, "prog", "#!/bin/sh\necho 1\n", [], ["a.lsc"])!
+    await runLayerStoreScript(layer, k2, "prog", "#!/bin/sh\necho 2\n", [], ["a.lsc"])!
+    await runLayerStoreScript(layer, k3, "prog", "#!/bin/sh\necho 3\n", [], ["a.lsc"])!
+    await runLayerStoreScript(layer, k4, "prog", "#!/bin/sh\necho 4\n", [], ["a.lsc"])!
+    // k1: corrupt meta (no second line).
+    await fs.writeText(under(layer, k1 + ".prog.meta"), "corrupt")!
+    // k2: wrong version in meta.
+    m2 <= fs.readTextStrict(under(layer, k2 + ".prog.meta"))
+    if m2 is str:
+      nl = m2.indexOf("\n") ?: 0
+      rest = m2.slice(nl, m2.length()) ?: ""
+      await fs.writeText(under(layer, k2 + ".prog.meta"), "wrong-version" + rest)!
+    // k3: binary modified after meta was written.
+    await fs.appendText(runEntryPath(layer, k3, "prog"), "# changed\n")!
+    // k4: non-executable binary (0444).
+    await fs.chmod(runEntryPath(layer, k4, "prog"), mode: 0o444)!
+    r1 <= runCacheLayerLookWith(layer, k1, "prog", ["a.lsc"], true)
+    r2 <= runCacheLayerLookWith(layer, k2, "prog", ["a.lsc"], true)
+    r3 <= runCacheLayerLookWith(layer, k3, "prog", ["a.lsc"], true)
+    r4 <= runCacheLayerLookWith(layer, k4, "prog", ["a.lsc"], true)
+    _ <= fs.removeTree(layer)
+    runLayerSame(f'${r1 is null} ${r2 is null} ${r3 is null} ${r4 is null}', "true true true true")!
+  it "finds a program kept under another name in the same key folder":
+    made <= runLayerFolder("lsc-run-layer-othername-")
+    layer = made!
+    key = runLayerKey(25)
+    stored <= runLayerStoreScript(layer, key, "first", "#!/bin/sh\necho ok\n", [], ["a/main.lsc"])
+    prog = stored!
+    looked <= runCacheLayerLookWith(layer, key, "second", ["b/main.lsc"], true)
+    _ <= fs.removeTree(layer)
+    runLayerExpect(looked is CacheHit, "expected CacheHit under first name")!
+    if found := looked:
+      if found is CacheHit:
+        runLayerSame(found.program, prog)!
+        runLayerExpect(found.layer, "expected layer: true")!
+  it "serves two distinct run names under one key from a 0555 read-only layer":
+    made <= runLayerFolder("lsc-run-layer-twonames-")
+    layer = made!
+    key = runLayerKey(26)
+    first_stored <= runLayerStoreScript(
+      layer
+      key
+      "alpha"
+      "#!/bin/sh\necho alpha\n",
+      [],
+      ["alpha.lsc"]
+    )
+    first = first_stored!
+    second_stored <= runLayerStoreScript(
+      layer
+      key
+      "beta"
+      "#!/bin/sh\necho beta\n",
+      [],
+      ["beta.lsc"]
+    )
+    second = second_stored!
+    await fs.chmod(first, mode: 0o555)!
+    await fs.chmod(second, mode: 0o555)!
+    await fs.chmod(under(layer, key + ".alpha.meta"), mode: 0o444)!
+    await fs.chmod(under(layer, key + ".beta.meta"), mode: 0o444)!
+    await fs.chmod(under(layer, key), mode: 0o555)!
+    await fs.chmod(layer, mode: 0o555)!
+    before <= runLayerTreeState(layer)
+    hit_alpha <= runCacheLayerLookWith(layer, key, "alpha", ["alpha.lsc"], true)
+    hit_beta <= runCacheLayerLookWith(layer, key, "beta", ["beta.lsc"], true)
+    after <= runLayerTreeState(layer)
+    _ <= fs.chmod(layer, mode: 0o700)
+    _ <= fs.chmod(under(layer, key), mode: 0o700)
+    _ <= fs.chmod(under(layer, key + ".alpha.meta"), mode: 0o600)
+    _ <= fs.chmod(under(layer, key + ".beta.meta"), mode: 0o600)
+    _ <= fs.removeTree(layer)
+    runLayerExpect(hit_alpha is CacheHit, "expected CacheHit for alpha")!
+    runLayerExpect(hit_beta is CacheHit, "expected CacheHit for beta")!
+    if a := hit_alpha:
+      if a is CacheHit: runLayerSame(a.program, first)!
+    if b := hit_beta:
+      if b is CacheHit: runLayerSame(b.program, second)!
+    runLayerSame(after, before)!
+  it "logs refused layer entries with path and reason under LSC_RUN_CACHE_LOG=1 and stays quiet by default":
+    made <= runLayerFolder("lsc-run-layer-reflog-")
+    root = made!
+    outside = under(root, "outside")
+    layer = under(root, "layer")
+    await fs.makeDirs(outside, mode: 0o700)!
+    await fs.makeDirs(layer, mode: 0o700)!
+    // k_own: owned by this user (refused under production rule).
+    k_own = runLayerKey(71)
+    await runLayerStoreScript(layer, k_own, "prog", "#!/bin/sh\necho 1\n", [], ["a.lsc"])!
+    // k_sym: symlink key folder.
+    k_sym = runLayerKey(72)
+    await runLayerStoreScript(outside, k_sym, "prog", "#!/bin/sh\necho 2\n", [], ["a.lsc"])!
+    await fs.symlink(under(outside, k_sym), under(layer, k_sym))!
+    await fs.copyFile(under(outside, k_sym + ".prog.meta"), under(layer, k_sym + ".prog.meta"))!
+    // k_nox: non-executable binary (0444).
+    k_nox = runLayerKey(73)
+    await runLayerStoreScript(layer, k_nox, "prog", "#!/bin/sh\necho 3\n", [], ["a.lsc"])!
+    await fs.chmod(runEntryPath(layer, k_nox, "prog"), mode: 0o444)!
+    // k_nometa: missing meta file.
+    k_nometa = runLayerKey(74)
+    await runLayerStoreScript(layer, k_nometa, "prog", "#!/bin/sh\necho 4\n", [], ["a.lsc"])!
+    await fs.remove(under(layer, k_nometa + ".prog.meta"))!
+    // k_badmeta: corrupt meta header.
+    k_badmeta = runLayerKey(75)
+    await runLayerStoreScript(layer, k_badmeta, "prog", "#!/bin/sh\necho 5\n", [], ["a.lsc"])!
+    await fs.writeText(under(layer, k_badmeta + ".prog.meta"), "corrupt")!
+    // k_ver: wrong meta version.
+    k_ver = runLayerKey(76)
+    await runLayerStoreScript(layer, k_ver, "prog", "#!/bin/sh\necho 6\n", [], ["a.lsc"])!
+    m_ver <= fs.readTextStrict(under(layer, k_ver + ".prog.meta"))
+    if m_ver is str:
+      nl = m_ver.indexOf("\n") ?: 0
+      rest = m_ver.slice(nl, m_ver.length()) ?: ""
+      await fs.writeText(under(layer, k_ver + ".prog.meta"), "wrong-ver" + rest)!
+    // k_size: changed binary size.
+    k_size = runLayerKey(77)
+    await runLayerStoreScript(layer, k_size, "prog", "#!/bin/sh\necho 7\n", [], ["a.lsc"])!
+    await fs.appendText(runEntryPath(layer, k_size, "prog"), "# changed\n")!
+    // k_warn: invalid warning sets in meta.
+    k_warn = runLayerKey(78)
+    await runLayerStoreScript(layer, k_warn, "prog", "#!/bin/sh\necho 8\n", [], ["a.lsc"])!
+    id_warn <= programIdentity(runEntryPath(layer, k_warn, "prog"))
+    await fs.writeText(
+      under(layer, k_warn + ".prog.meta")
+      f'${metaVersion()}\n${id_warn ?: ""}\nbad-warning-header\u{0}'
+    )!
+    // k_absent: plain miss (entry does not exist at all).
+    k_absent = runLayerKey(79)
+    // k_symmeta: symlinked meta file under own_files.
+    k_symmeta = runLayerKey(80)
+    await runLayerStoreScript(layer, k_symmeta, "prog", "#!/bin/sh\necho 9\n", [], ["a.lsc"])!
+    sym_meta_target = under(outside, "k_symmeta.meta")
+    await fs.copyFile(under(layer, k_symmeta + ".prog.meta"), sym_meta_target)!
+    await fs.remove(under(layer, k_symmeta + ".prog.meta"))!
+    await fs.symlink(sym_meta_target, under(layer, k_symmeta + ".prog.meta"))!
+    // k_exec_unreadable: key folder at 0600 so stating the executable fails (`cannot read:`).
+    k_exec_unreadable = runLayerKey(81)
+    await runLayerStoreScript(
+      layer
+      k_exec_unreadable
+      "prog"
+      "#!/bin/sh\necho 10\n",
+      [],
+      ["a.lsc"]
+    )!
+    // k_unlistable: key folder at 0300 with named program absent (`cannot list:`).
+    k_unlistable = runLayerKey(82)
+    await runLayerStoreScript(layer, k_unlistable, "first", "#!/bin/sh\necho 11\n", [], ["a.lsc"])!
+    // locked_layer / k_locked: layer folder at 0600 so stating the entry folder fails (`cannot
+    // read:`).
+    locked_layer = under(root, "locked-layer")
+    await fs.makeDirs(locked_layer, mode: 0o700)!
+    k_locked = runLayerKey(83)
+    await runLayerStoreScript(
+      locked_layer
+      k_locked
+      "prog"
+      "#!/bin/sh\necho 12\n",
+      [],
+      ["a.lsc"]
+    )!
+    // k_unreadable_meta: meta file at 0000 so reading it fails (`bad meta: <read error>`).
+    k_unreadable_meta = runLayerKey(84)
+    await runLayerStoreScript(
+      layer
+      k_unreadable_meta
+      "prog"
+      "#!/bin/sh\necho 13\n",
+      [],
+      ["a.lsc"]
+    )!
+    is_root = proc.selfIds().uid == 0
+    // Quiet when LSC_RUN_CACHE_LOG is empty or 0.
+    for quiet_val in ["", "0"]:
+      q_out = Channel<str>(capacity: 32)
+      q_err = Channel<str>(capacity: 32)
+      _ <= runCacheLayerLook[
+        env.with([f'LSC_RUN_CACHE_LOG=${quiet_val}'])
+        fs.read
+        log.into(q_out, q_err)
+      ](layer, k_own, "prog", ["a.lsc"])
+      _ <= runCacheLayerLookWith[
+        env.with([f'LSC_RUN_CACHE_LOG=${quiet_val}'])
+        fs.read
+        log.into(q_out, q_err)
+      ](layer, k_badmeta, "prog", ["a.lsc"], true)
+      _ <= runCacheLayerHitWith[
+        env.with([f'LSC_RUN_CACHE_LOG=${quiet_val}'])
+        fs.read
+        log.into(q_out, q_err)
+      ](layer, k_nox, "prog", ["a.lsc"], true)
+      q_err_text <= runLayerDrained(q_err)
+      q_out_text <= runLayerDrained(q_out)
+      runLayerSame(q_err_text, "")!
+      runLayerSame(q_out_text, "")!
+    // Logged with path and reason when LSC_RUN_CACHE_LOG=1.
+    out = Channel<str>(capacity: 64)
+    err = Channel<str>(capacity: 64)
+    _ <= runCacheLayerLook[
+      env.with(["LSC_RUN_CACHE_LOG=1"])
+      fs.read
+      log.into(out, err)
+    ](layer, k_own, "prog", ["a.lsc"])
+    _ <= runCacheLayerLookWith[
+      env.with(["LSC_RUN_CACHE_LOG=1"])
+      fs.read
+      log.into(out, err)
+    ](layer, k_sym, "prog", ["a.lsc"], true)
+    _ <= runCacheLayerLookWith[
+      env.with(["LSC_RUN_CACHE_LOG=1"])
+      fs.read
+      log.into(out, err)
+    ](layer, k_nox, "prog", ["a.lsc"], true)
+    _ <= runCacheLayerLookWith[
+      env.with(["LSC_RUN_CACHE_LOG=1"])
+      fs.read
+      log.into(out, err)
+    ](layer, k_nometa, "prog", ["a.lsc"], true)
+    _ <= runCacheLayerLookWith[
+      env.with(["LSC_RUN_CACHE_LOG=1"])
+      fs.read
+      log.into(out, err)
+    ](layer, k_badmeta, "prog", ["a.lsc"], true)
+    _ <= runCacheLayerLookWith[
+      env.with(["LSC_RUN_CACHE_LOG=1"])
+      fs.read
+      log.into(out, err)
+    ](layer, k_ver, "prog", ["a.lsc"], true)
+    _ <= runCacheLayerLookWith[
+      env.with(["LSC_RUN_CACHE_LOG=1"])
+      fs.read
+      log.into(out, err)
+    ](layer, k_size, "prog", ["a.lsc"], true)
+    _ <= runCacheLayerLookWith[
+      env.with(["LSC_RUN_CACHE_LOG=1"])
+      fs.read
+      log.into(out, err)
+    ](layer, k_warn, "prog", ["a.lsc"], true)
+    // Plain absent entry stays quiet even with LSC_RUN_CACHE_LOG=1.
+    absent_out = Channel<str>(capacity: 8)
+    absent_err = Channel<str>(capacity: 8)
+    _ <= runCacheLayerLookWith[
+      env.with(["LSC_RUN_CACHE_LOG=1"])
+      fs.read
+      log.into(absent_out, absent_err)
+    ](layer, k_absent, "prog", ["a.lsc"], true)
+    // Symlinked meta file under own_files (`cacheLayerFileRefusal`).
+    symmeta_out = Channel<str>(capacity: 8)
+    symmeta_err = Channel<str>(capacity: 8)
+    _ <= runCacheLayerLookWith[
+      env.with(["LSC_RUN_CACHE_LOG=1"])
+      fs.read
+      log.into(symmeta_out, symmeta_err)
+    ](layer, k_symmeta, "prog", ["a.lsc"], true)
+    // Invalid warning sets on a sibling name (`k_warn` looked up under another name).
+    sibling_warn_out = Channel<str>(capacity: 8)
+    sibling_warn_err = Channel<str>(capacity: 8)
+    _ <= runCacheLayerLookWith[
+      env.with(["LSC_RUN_CACHE_LOG=1"])
+      fs.read
+      log.into(sibling_warn_out, sibling_warn_err)
+    ](layer, k_warn, "other_prog", ["a.lsc"], true)
+    // Permission-error refusal branches (skipped when running as root, which ignores mode bits).
+    let exec_unreadable_logged = ""
+    let exec_unreadable_want = ""
+    let unlistable_logged = ""
+    let unlistable_want = ""
+    let folder_unreadable_logged = ""
+    let folder_unreadable_want = ""
+    let meta_unreadable_logged = ""
+    let meta_unreadable_want = ""
+    if not is_root:
+      // `cannot read:` on the executable (key folder at 0600 under own_files).
+      await fs.chmod(under(layer, k_exec_unreadable), mode: 0o600)!
+      exec_probe <= fs.info(runEntryPath(layer, k_exec_unreadable, "prog"))
+      if exec_probe is IoError:
+        now exec_unreadable_want = f'lsc run: read layer entry refused (${runEntryPath(layer, k_exec_unreadable, "prog")}): cannot read: ${exec_probe.message}'
+      p1_out = Channel<str>(capacity: 8)
+      p1_err = Channel<str>(capacity: 8)
+      _ <= runCacheLayerLookWith[
+        env.with(["LSC_RUN_CACHE_LOG=1"])
+        fs.read
+        log.into(p1_out, p1_err)
+      ](layer, k_exec_unreadable, "prog", ["a.lsc"], true)
+      _ <= fs.chmod(under(layer, k_exec_unreadable), mode: 0o700)
+      p1_got <= runLayerDrained(p1_err)
+      now exec_unreadable_logged = p1_got
+      // `cannot list:` on the key folder (0300 with named program absent).
+      await fs.chmod(under(layer, k_unlistable), mode: 0o300)!
+      list_probe <= fs.listRaw(under(layer, k_unlistable))
+      if list_probe is IoError:
+        now unlistable_want = f'lsc run: read layer entry refused (${under(layer, k_unlistable)}): cannot list: ${list_probe.message}'
+      p2_out = Channel<str>(capacity: 8)
+      p2_err = Channel<str>(capacity: 8)
+      _ <= runCacheLayerLookWith[
+        env.with(["LSC_RUN_CACHE_LOG=1"])
+        fs.read
+        log.into(p2_out, p2_err)
+      ](layer, k_unlistable, "prog", ["a.lsc"], true)
+      _ <= fs.chmod(under(layer, k_unlistable), mode: 0o700)
+      p2_got <= runLayerDrained(p2_err)
+      now unlistable_logged = p2_got
+      // `cannot read:` on the entry folder (layer folder at 0600).
+      await fs.chmod(locked_layer, mode: 0o600)!
+      folder_probe <= fs.info(under(locked_layer, k_locked))
+      if folder_probe is IoError:
+        now folder_unreadable_want = f'lsc run: read layer entry refused (${under(locked_layer, k_locked)}): cannot read: ${folder_probe.message}'
+      p3_out = Channel<str>(capacity: 8)
+      p3_err = Channel<str>(capacity: 8)
+      _ <= runCacheLayerLookWith[
+        env.with(["LSC_RUN_CACHE_LOG=1"])
+        fs.read
+        log.into(p3_out, p3_err)
+      ](locked_layer, k_locked, "prog", ["a.lsc"], true)
+      _ <= fs.chmod(locked_layer, mode: 0o700)
+      p3_got <= runLayerDrained(p3_err)
+      now folder_unreadable_logged = p3_got
+      // `bad meta: <read error>` on the meta file (0000 under own_files).
+      unreadable_meta_path = under(layer, k_unreadable_meta + ".prog.meta")
+      await fs.chmod(unreadable_meta_path, mode: 0o000)!
+      meta_probe <= fs.readTextStrict(unreadable_meta_path)
+      if meta_probe is IoError:
+        now meta_unreadable_want = f'lsc run: read layer entry refused (${unreadable_meta_path}): bad meta: ${meta_probe.message}'
+      p5_out = Channel<str>(capacity: 8)
+      p5_err = Channel<str>(capacity: 8)
+      _ <= runCacheLayerLookWith[
+        env.with(["LSC_RUN_CACHE_LOG=1"])
+        fs.read
+        log.into(p5_out, p5_err)
+      ](layer, k_unreadable_meta, "prog", ["a.lsc"], true)
+      _ <= fs.chmod(unreadable_meta_path, mode: 0o600)
+      p5_got <= runLayerDrained(p5_err)
+      now meta_unreadable_logged = p5_got
+    // `lsc test` prefix through `runCacheLayerHitWith`.
+    test_out = Channel<str>(capacity: 8)
+    test_err = Channel<str>(capacity: 8)
+    _ <= runCacheLayerHitWith[
+      env.with(["LSC_RUN_CACHE_LOG=1"])
+      fs.read
+      log.into(test_out, test_err)
+    ](layer, k_nox, "prog", ["a.lsc"], true, "lsc test")
+    // Direct refusal logging for non-world-exec, setuid/setgid and writable reasons.
+    mode_out = Channel<str>(capacity: 16)
+    mode_err = Channel<str>(capacity: 16)
+    if why := cacheLayerExecRefusal(runLayerInfo("file", 0o750, false)):
+      cacheLayerRefusedLog[
+        env.with(["LSC_RUN_CACHE_LOG=1"])
+        log.into(mode_out, mode_err)
+      ]("lsc run", "/layer/k/p", why)
+    if why := cacheLayerExecRefusal(runLayerInfo("file", 0o4755, false)):
+      cacheLayerRefusedLog[
+        env.with(["LSC_RUN_CACHE_LOG=1"])
+        log.into(mode_out, mode_err)
+      ]("lsc run", "/layer/k/s", why)
+    if why := cacheLayerExecRefusal(runLayerInfo("file", 0o775, false)):
+      cacheLayerRefusedLog[
+        env.with(["LSC_RUN_CACHE_LOG=1"])
+        log.into(mode_out, mode_err)
+      ]("lsc test", "/layer/k/w", why)
+    logged <= runLayerDrained(err)
+    absent_logged <= runLayerDrained(absent_err)
+    symmeta_logged <= runLayerDrained(symmeta_err)
+    sibling_warn_logged <= runLayerDrained(sibling_warn_err)
+    test_logged <= runLayerDrained(test_err)
+    mode_logged <= runLayerDrained(mode_err)
+    _ <= fs.removeTree(root)
+    runLayerSame(absent_logged, "")!
+    runLayerSame(
+      symmeta_logged
+      f'lsc run: read layer entry refused (${under(layer, k_symmeta + ".prog.meta")}): not a regular file (link)'
+    )!
+    runLayerSame(
+      sibling_warn_logged
+      f'lsc run: read layer entry refused (${under(layer, k_warn + ".prog.meta")}): bad meta: invalid warning sets'
+    )!
+    if not is_root:
+      runLayerExpect(exec_unreadable_want != "", "expected IoError probing 0600 key folder")!
+      runLayerSame(exec_unreadable_logged, exec_unreadable_want)!
+      runLayerExpect(unlistable_want != "", "expected IoError listing 0300 key folder")!
+      runLayerSame(unlistable_logged, unlistable_want)!
+      runLayerExpect(folder_unreadable_want != "", "expected IoError probing 0600 layer folder")!
+      runLayerSame(folder_unreadable_logged, folder_unreadable_want)!
+      runLayerExpect(meta_unreadable_want != "", "expected IoError reading 0000 meta file")!
+      runLayerSame(meta_unreadable_logged, meta_unreadable_want)!
+    runLayerExpect(
+      logged.contains(
+        f'lsc run: read layer entry refused (${under(layer, k_own)}): owned by this user'
+      )
+      f'missing own refusal: ${logged}'
+    )!
+    runLayerExpect(
+      logged.contains(
+        f'lsc run: read layer entry refused (${under(layer, k_sym)}): not a directory (link)'
+      )
+      f'missing sym refusal: ${logged}'
+    )!
+    runLayerExpect(
+      logged.contains(
+        f'lsc run: read layer entry refused (${runEntryPath(layer, k_nox, "prog")}): not executable'
+      )
+      f'missing non-exec refusal: ${logged}'
+    )!
+    runLayerExpect(
+      logged.contains(
+        f'lsc run: read layer entry refused (${under(layer, k_nometa + ".prog.meta")}): bad meta: missing'
+      )
+      f'missing nometa refusal: ${logged}'
+    )!
+    runLayerExpect(
+      logged.contains(
+        f'lsc run: read layer entry refused (${under(layer, k_badmeta + ".prog.meta")}): bad meta: malformed header'
+      )
+      f'missing badmeta refusal: ${logged}'
+    )!
+    runLayerExpect(
+      logged.contains(
+        f'lsc run: read layer entry refused (${under(layer, k_ver + ".prog.meta")}): bad meta: wrong version (wrong-ver)'
+      )
+      f'missing version refusal: ${logged}'
+    )!
+    runLayerExpect(
+      logged.contains(
+        f'lsc run: read layer entry refused (${runEntryPath(layer, k_size, "prog")}): bad meta: size or modification time mismatch'
+      )
+      f'missing size refusal: ${logged}'
+    )!
+    runLayerExpect(
+      logged.contains(
+        f'lsc run: read layer entry refused (${under(layer, k_warn + ".prog.meta")}): bad meta: invalid warning sets'
+      )
+      f'missing warn refusal: ${logged}'
+    )!
+    runLayerSame(
+      test_logged
+      f'lsc test: read layer entry refused (${runEntryPath(layer, k_nox, "prog")}): not executable'
+    )!
+    runLayerExpect(
+      mode_logged.contains(
+        "lsc run: read layer entry refused (/layer/k/p): not executable by others"
+      )
+      f'missing 0o750 log: ${mode_logged}'
+    )!
+    runLayerExpect(
+      mode_logged.contains(
+        "lsc run: read layer entry refused (/layer/k/s): setuid or setgid bit is set"
+      )
+      f'missing setuid log: ${mode_logged}'
+    )!
+    runLayerExpect(
+      mode_logged.contains(
+        "lsc test: read layer entry refused (/layer/k/w): writable by group or others"
+      )
+      f'missing writable log: ${mode_logged}'
+    )!
+
+describe "private cache priority and warning moves with runHitFor" [
+  args
+  clock
+  env
+  fs.read
+  fs.write
+  log
+  proc
+  random
+  signals
+  task
+]:
+  it "prefers the private cache when both hold the key, and falls back to the layer on miss":
+    made_priv <= runLayerFolder("lsc-run-layer-priv-")
+    priv = made_priv!
+    made_layer <= runLayerFolder("lsc-run-layer-lay-")
+    layer = made_layer!
+    key = runLayerKey(31)
+    p_prog <= runLayerStoreScript(priv, key, "prog", "#!/bin/sh\necho priv\n", [], ["prog.lsc"])
+    priv_bin = p_prog!
+    l_prog <= runLayerStoreScript(layer, key, "prog", "#!/bin/sh\necho lay\n", [], ["prog.lsc"])
+    lay_bin = l_prog!
+    plan = runLayerPlan(["prog.lsc"])
+    // Both have the key: private wins.
+    both <= runHitFor(priv, key, "prog", plan, layer, true)
+    // Empty private cache: read layer wins with layer: true.
+    made_empty <= runLayerFolder("lsc-run-layer-empty-")
+    empty_priv = made_empty!
+    fallback <= runHitFor(empty_priv, key, "prog", plan, layer, true)
+    // No private cache (dir == ""): read layer still wins.
+    no_priv <= runHitFor("", key, "prog", plan, layer, true)
+    _ <= fs.removeTree(priv)
+    _ <= fs.removeTree(layer)
+    _ <= fs.removeTree(empty_priv)
+    runLayerExpect(both is CacheHit, "both hit")!
+    if b := both:
+      if b is CacheHit:
+        runLayerSame(b.program, priv_bin)!
+        runLayerExpect(not b.layer, "private hit has layer: false")!
+    runLayerExpect(fallback is CacheHit, "fallback hit")!
+    if f := fallback:
+      if f is CacheHit:
+        runLayerSame(f.program, lay_bin)!
+        runLayerExpect(f.layer, "fallback hit has layer: true")!
+    runLayerExpect(no_priv is CacheHit, "no_priv hit")!
+    if n := no_priv:
+      if n is CacheHit:
+        runLayerSame(n.program, lay_bin)!
+        runLayerExpect(n.layer, "no_priv hit has layer: true")!
+  it "moves warnings for another folder on a 0555 read-only layer without writing to it":
+    made <= runLayerFolder("lsc-run-layer-warn-")
+    layer = made!
+    key = runLayerKey(32)
+    await runLayerStoreScript(
+      layer
+      key
+      "warn"
+      "#!/bin/sh\necho ok\n",
+      ["a/warn.lsc:1:1: warning: unused local `x`"],
+      ["a/warn.lsc"]
+    )!
+    await runLayerSeal(layer, key, "warn")!
+    before <= runLayerTreeState(layer)
+    plan = runLayerPlan(["b/warn.lsc"])
+    hit <= runHitFor("", key, "warn", plan, layer, true)
+    after <= runLayerTreeState(layer)
+    await runLayerCleanup(layer, key, "warn")
+    runLayerExpect(hit is CacheHit, "warning move hit")!
+    if found := hit:
+      if found is CacheHit:
+        runLayerExpect(found.layer, "moved hit preserves layer: true")!
+        runLayerExpect(found.moved, "moved hit sets moved: true")!
+        runLayerSame(found.warnings.join("|"), "b/warn.lsc:1:1: warning: unused local `x`")!
+    runLayerSame(after, before)!
+
+describe "lsc test loading and executing from a chmod 0555 read-only run layer" [
+  args
+  clock
+  env
+  fs.read
+  fs.write
+  log
+  proc
+  random
+  task
+]:
+  it "serves and runs passing and failing test binaries directly from a 0555 layer with zero writes":
+    made <= runLayerFolder("lsc-run-layer-test-")
+    root = made!
+    src_dir = under(root, "src")
+    layer = under(root, "layer")
+    await fs.makeDirs(src_dir, mode: 0o700)!
+    await fs.makeDirs(layer, mode: 0o700)!
+    pass_src = under(src_dir, "pass_test.lsc")
+    fail_src = under(src_dir, "fail_test.lsc")
+    await fs.writeText(pass_src, "fn main():\n  pass\n")!
+    await fs.writeText(fail_src, "fn main():\n  pass\n")!
+    opts = runLayerTestOptions(layer, true)
+    pass_entry = runLayerTestEntry(pass_src, "pass_test.lsc")
+    fail_entry = runLayerTestEntry(fail_src, "fail_test.lsc")
+    pass_plan = testPlan(pass_src, opts, false)
+    fail_plan = testPlan(fail_src, opts, false)
+    // Compute the exact run keys `testLoadPhase` computes.
+    pass_loaded <= testSources(pass_entry, pass_src, pass_plan, null)
+    fail_loaded <= testSources(fail_entry, fail_src, fail_plan, null)
+    runLayerExpect(pass_loaded is RunSources and fail_loaded is RunSources, "sources loaded")!
+    if pass_loaded is RunSources and fail_loaded is RunSources:
+      pass_key <= keyFor("", pass_plan, pass_src, pass_loaded, layer)
+      fail_key <= keyFor("", fail_plan, fail_src, fail_loaded, layer)
+      pass_name <= runName([pass_src])
+      fail_name <= runName([fail_src])
+      await runLayerStoreScript(
+        layer
+        pass_key
+        pass_name
+        "#!/bin/sh\necho from-pass-layer\nexit 0\n",
+        [],
+        [pass_src]
+      )!
+      await runLayerStoreScript(
+        layer
+        fail_key
+        fail_name
+        "#!/bin/sh\necho from-fail-layer\nexit 1\n",
+        [],
+        [fail_src]
+      )!
+      // Seal both entries and the layer folder read-only (0555).
+      await fs.chmod(runEntryPath(layer, pass_key, pass_name), mode: 0o555)!
+      await fs.chmod(under(layer, pass_key + "." + pass_name + ".meta"), mode: 0o444)!
+      await fs.chmod(under(layer, pass_key), mode: 0o555)!
+      await fs.chmod(runEntryPath(layer, fail_key, fail_name), mode: 0o555)!
+      await fs.chmod(under(layer, fail_key + "." + fail_name + ".meta"), mode: 0o444)!
+      await fs.chmod(under(layer, fail_key), mode: 0o555)!
+      await fs.chmod(layer, mode: 0o555)!
+      before <= runLayerTreeState(layer)
+      // Load with no private cache (dir == ""): must hit the read layer.
+      p_phase <= testLoadPhase(pass_entry, pass_src, pass_plan, "", opts)
+      f_phase <= testLoadPhase(fail_entry, fail_src, fail_plan, "", opts)
+      stop = Channel<bool>(capacity: 1)
+      let p_ran = Ran(ended: "unstarted", code: 0, message: "", output: "", elapsed_ms: 0)
+      let f_ran = Ran(ended: "unstarted", code: 0, message: "", output: "", elapsed_ms: 0)
+      if p_phase is TestBuilt:
+        runLayerExpect(p_phase.lease is null, "layer test hit holds no private lease")!
+        runLayerExpect(p_phase.layer, "layer test hit sets layer: true")!
+        runLayerExpect(p_phase.compiled_ms == -1, "layer test hit reports cached compile")!
+        runLayerSame(p_phase.program, runEntryPath(layer, pass_key, pass_name))!
+        r <= testRunBuilt(p_phase, opts, [], null, stop)
+        now p_ran = r
+      else:
+        runLayerExpect(false, "pass_entry did not hit read layer")!
+      if f_phase is TestBuilt:
+        runLayerExpect(f_phase.lease is null, "layer fail hit holds no private lease")!
+        runLayerExpect(f_phase.layer, "layer fail hit sets layer: true")!
+        runLayerSame(f_phase.program, runEntryPath(layer, fail_key, fail_name))!
+        r <= testRunBuilt(f_phase, opts, [], null, stop)
+        now f_ran = r
+      else:
+        runLayerExpect(false, "fail_entry did not hit read layer")!
+      after <= runLayerTreeState(layer)
+      // Also test vanished binary -> keptLost triggers rebuild fallback.
+      vanished = TestBuilt(
+        program: under(layer, "gone-program")
+        remove: ""
+        warnings: []
+        compiled_ms: -1
+        key: pass_key
+        lease: null
+      )
+      lost_ran <= testRunBuilt(vanished, opts, [], null, stop)
+      // Restore write bits to clean up.
+      _ <= fs.chmod(layer, mode: 0o700)
+      _ <= fs.chmod(under(layer, pass_key), mode: 0o700)
+      _ <= fs.chmod(under(layer, fail_key), mode: 0o700)
+      _ <= fs.removeTree(root)
+      runLayerSame(p_ran.ended, "exit")!
+      runLayerSame(p_ran.code.text(), "0")!
+      runLayerExpect(p_ran.output.contains("from-pass-layer"), f'pass output: ${p_ran.output}')!
+      runLayerSame(f_ran.ended, "exit")!
+      runLayerSame(f_ran.code.text(), "1")!
+      runLayerExpect(f_ran.output.contains("from-fail-layer"), f'fail output: ${f_ran.output}')!
+      runLayerSame(after, before)!
+      runLayerExpect(
+        keptLost(vanished.program, lost_ran)
+        f'vanished should trigger keptLost: ${lost_ran.ended} ${lost_ran.message}'
+      )!
+
+describe "runKept executing directly from a 0555 read-only run layer" [
+  args
+  clock
+  env
+  fs.read
+  fs.write
+  log
+  proc
+  signals
+  stdio
+]:
+  it "executes a 0555 layer binary with lease: null and returns null when vanished":
+    made <= runLayerFolder("lsc-run-layer-exec-")
+    root = made!
+    layer = under(root, "layer")
+    await fs.makeDirs(layer, mode: 0o700)!
+    key = runLayerKey(41)
+    prog <= runLayerStoreScript(layer, key, "prog", "#!/bin/sh\nexit 0\n", [], ["prog.lsc"])
+    bin = prog!
+    await runLayerSeal(layer, key, "prog")!
+    before <= runLayerTreeState(layer)
+    plan = runLayerPlan(["prog.lsc"])
+    // A read layer's entry: no identity to check again (run.lsc, `hitIdentity`).
+    ran <= runKept(plan, bin, null, null, null, false, null, cache_hit: true)
+    gone <= runKept(plan, under(layer, "gone-bin"), null, null, null, false, null, cache_hit: true)
+    after <= runLayerTreeState(layer)
+    await runLayerCleanup(layer, key)
+    _ <= fs.removeTree(root)
+    runLayerSame(if ran is int: ran.text() else: "null", "0")!
+    runLayerExpect(gone is null, "vanished layer binary returns null from runKept")!
+    runLayerSame(after, before)!
+
+// Whether `key`'s private lock file in `dir` is free (an exclusive lock can be
+// taken right now and let go).
+fn runLayerLeaseFree[fs.read, fs.write](dir: str, key: str) waits -> bool | RunLayerCheck:
+  path = cacheLockFile(dir, key)
+  opened <= cacheLockOpen(path)
+  if opened is IoError: return RunLayerCheck(message: f'open lock ${path}: ${opened.message}')
+  free <= cacheLockHeld(opened, path, false)
+  now opened.close()
+  free
+
+describe "manifest fast path lease handling in runFastHit and runFastRunHit" [
+  args
+  clock
+  env
+  fs.read
+  fs.write
+  log
+  proc
+  random
+  signals
+  stdio
+  task
+]:
+  it "releases the private lease when a private fast-path hit vanishes before start":
+    made <= runLayerFolder("lsc-run-layer-fast-leak-")
+    priv = made!
+    key = runLayerKey(51)
+    taken <= cacheLease(priv, key)
+    lease = leaseHandle(taken)
+    runLayerExpect(lease is FileHandle, "took private lease")!
+    plan = runLayerPlan(["prog.lsc"])
+    hit = CacheHit(program: under(priv, "gone-bin"), warnings: [], layer: false)
+    ran <= runFastRunHit(priv, "m", plan, hit, lease, 0)
+    free <= runLayerLeaseFree(priv, key)
+    _ <= fs.removeTree(priv)
+    runLayerExpect(ran is FastMiss, "vanished private hit returns FastMiss")!
+    if ran is FastMiss: runLayerExpect(ran.lost, "vanished private hit sets lost: true")!
+    runLayerExpect(free!, "private lease must be released when runKept returns null")!
+  it "releases the private lease on a 0555 read-layer hit and on a miss in runFastHit":
+    made <= runLayerFolder("lsc-run-layer-fast-hit-")
+    root = made!
+    priv = under(root, "priv")
+    layer = under(root, "layer")
+    await fs.makeDirs(priv, mode: 0o700)!
+    await fs.makeDirs(layer, mode: 0o700)!
+    k_hit = runLayerKey(52)
+    k_miss = runLayerKey(53)
+    await runLayerStoreScript(layer, k_hit, "prog", "#!/bin/sh\nexit 0\n", [], ["prog.lsc"])!
+    await runLayerSeal(layer, k_hit, "prog")!
+    before <= runLayerTreeState(layer)
+    plan = runLayerPlan(["prog.lsc"])
+    hit_ran <= runFastHit(priv, "m1", k_hit, "prog", plan, layer, 0, true)
+    hit_free <= runLayerLeaseFree(priv, k_hit)
+    miss_ran <= runFastHit(priv, "m2", k_miss, "prog", plan, layer, 0, true)
+    miss_free <= runLayerLeaseFree(priv, k_miss)
+    after <= runLayerTreeState(layer)
+    await runLayerCleanup(layer, k_hit)
+    _ <= fs.removeTree(root)
+    runLayerSame(if hit_ran is int: hit_ran.text() else: "miss", "0")!
+    runLayerExpect(hit_free!, "private lease released on read-layer fast hit")!
+    runLayerExpect(miss_ran is FastMiss, "empty key returns FastMiss")!
+    if miss_ran is FastMiss: runLayerExpect(not miss_ran.lost, "plain miss has lost: false")!
+    runLayerExpect(miss_free!, "private lease released on fast miss")!
+    runLayerSame(after, before)!
+
+describe "vanished read-layer binary detection in --file-times and parallel test runs" [
+  clock
+  env
+  fs.read
+  fs.write
+  proc
+  random
+  task
+]:
+  it "marks FileRuns.lost in testRunFiles and testRunFilesParallel when a layer binary is gone":
+    made <= runLayerFolder("lsc-run-layer-files-lost-")
+    root = made!
+    gone = under(root, "gone-test-bin")
+    built = TestBuilt(
+      program: gone
+      remove: ""
+      warnings: []
+      compiled_ms: -1
+      key: runLayerKey(61)
+      lease: null
+      layer: true
+    )
+    opts = runLayerTestOptions(root, true)
+    runs = [
+      TestFileRun(file: "a.test.lsc", names: ["a"])
+      TestFileRun(file: "b.test.lsc", names: ["b"])
+    ]
+    stop = Channel<bool>(capacity: 1)
+    serial <= testRunFiles(built, opts, runs, null, stop)
+    parallel <= testRunFilesParallel(built, opts, runs, null, stop, 2)
+    _ <= fs.removeTree(root)
+    runLayerExpect(serial.lost, "testRunFiles sets lost: true on vanished layer binary")!
+    runLayerExpect(parallel.lost, "testRunFilesParallel sets lost: true on vanished layer binary")!
+  it "sets FileRuns.lost in foldFileRuns even when an earlier file failed":
+    runs = [
+      TestFileRun(file: "a.test.lsc", names: ["a"])
+      TestFileRun(file: "b.test.lsc", names: ["b"])
+    ]
+    mut rans: Map<int, Ran> = Map<int, Ran>()
+    now rans[0] = Ran(
+      ended: "exit"
+      code: 1
+      message: ""
+      output: "0 passed, 1 failed\n"
+      elapsed_ms: 5
+    )
+    now rans[1] = Ran(
+      ended: "unstarted"
+      code: 0
+      message: keptRemoved("/no/such/layer-bin")
+      output: ""
+      elapsed_ms: 1
+    )
+    folded = foldFileRuns(runs, rans, true, 10, "/no/such/layer-bin")
+    runLayerExpect(folded.lost, "foldFileRuns marks lost even after an earlier file failure")!
+
+describe "testRunFilesOrRebuild rebuild-once fallback for vanished read-layer binaries" [
+  args
+  clock
+  env
+  fs.read
+  fs.write
+  log
+  proc
+  random
+  signals
+  task
+  net
+]:
+  it "rebuilds once when a read-layer binary vanishes mid-run in --file-times mode":
+    made <= runLayerFolder("lsc-run-layer-rebuild-serial-")
+    root = made!
+    // Layer script removes itself on the first file run so the second file run
+    // finds the binary gone and sets `many.lost: true`.
+    vanishing = under(root, "vanishing-bin")
+    await fs.writeText(vanishing, "#!/bin/sh\nrm -f \"$0\"\necho \"1 passed, 0 failed\"\nexit 0\n")!
+    await fs.chmod(vanishing, mode: 0o700)!
+    fresh = under(root, "rebuilt-bin")
+    await fs.writeText(fresh, "#!/bin/sh\necho \"1 passed, 0 failed\"\nexit 0\n")!
+    await fs.chmod(fresh, mode: 0o700)!
+    used = TestBuilt(
+      program: vanishing
+      remove: ""
+      warnings: []
+      compiled_ms: -1
+      key: runLayerKey(62)
+      lease: null
+      layer: true
+    )
+    rebuilt = TestBuilt(
+      program: fresh
+      remove: ""
+      warnings: []
+      compiled_ms: 42
+      key: runLayerKey(62)
+      lease: null
+      layer: false
+    )
+    opts = TestOptions(...runLayerTestOptions(root, true), file_times: true)
+    entry = runLayerTestEntry(under(root, "t"), "t")
+    runs = [
+      TestFileRun(file: "a.test.lsc", names: ["a"])
+      TestFileRun(file: "b.test.lsc", names: ["b"])
+    ]
+    stop = Channel<bool>(capacity: 1)
+    res <= testRunFilesOrRebuild(used, entry, opts, "", runs, null, stop, 1, rebuilt)
+    _ <= fs.removeTree(root)
+    runLayerExpect(res is FileRunOutcome, "expected FileRunOutcome after rebuild")!
+    if res is FileRunOutcome:
+      runLayerSame(res.used.compiled_ms.text(), "42")!
+      runLayerExpect(not res.used.layer, "rebuilt binary is not a layer hit")!
+      runLayerSame(res.many.ran.ended, "exit")!
+      runLayerSame(res.many.ran.code.text(), "0")!
+      runLayerExpect(not res.many.lost, "rerun after rebuild is not lost")!
+  it "rebuilds once when a read-layer binary vanishes in parallel file runs":
+    made <= runLayerFolder("lsc-run-layer-rebuild-par-")
+    root = made!
+    fresh = under(root, "rebuilt-bin")
+    await fs.writeText(fresh, "#!/bin/sh\necho \"1 passed, 0 failed\"\nexit 0\n")!
+    await fs.chmod(fresh, mode: 0o700)!
+    used = TestBuilt(
+      program: under(root, "gone-par-bin")
+      remove: ""
+      warnings: []
+      compiled_ms: -1
+      key: runLayerKey(63)
+      lease: null
+      layer: true
+    )
+    rebuilt = TestBuilt(
+      program: fresh
+      remove: ""
+      warnings: []
+      compiled_ms: 42
+      key: runLayerKey(63)
+      lease: null
+      layer: false
+    )
+    opts = runLayerTestOptions(root, true)
+    entry = runLayerTestEntry(under(root, "t"), "t")
+    runs = [
+      TestFileRun(file: "a.test.lsc", names: ["a"])
+      TestFileRun(file: "b.test.lsc", names: ["b"])
+    ]
+    stop = Channel<bool>(capacity: 1)
+    res <= testRunFilesOrRebuild(used, entry, opts, "", runs, null, stop, 2, rebuilt)
+    _ <= fs.removeTree(root)
+    runLayerExpect(res is FileRunOutcome, "expected FileRunOutcome after parallel rebuild")!
+    if res is FileRunOutcome:
+      runLayerSame(res.used.compiled_ms.text(), "42")!
+      runLayerSame(res.many.ran.ended, "exit")!
+      runLayerSame(res.many.ran.code.text(), "0")!
+      runLayerExpect(not res.many.lost, "parallel rerun after rebuild is not lost")!
+  it "does not rebuild when a private-cache binary (layer: false) vanishes":
+    made <= runLayerFolder("lsc-run-layer-no-rebuild-priv-")
+    root = made!
+    fresh = under(root, "unused-rebuilt-bin")
+    await fs.writeText(fresh, "#!/bin/sh\necho \"1 passed, 0 failed\"\nexit 0\n")!
+    await fs.chmod(fresh, mode: 0o700)!
+    used = TestBuilt(
+      program: under(root, "gone-priv-bin")
+      remove: ""
+      warnings: []
+      compiled_ms: -1
+      key: runLayerKey(64)
+      lease: null
+      layer: false
+    )
+    rebuilt = TestBuilt(
+      program: fresh
+      remove: ""
+      warnings: []
+      compiled_ms: 42
+      key: runLayerKey(64)
+      lease: null
+      layer: false
+    )
+    opts = TestOptions(...runLayerTestOptions(root, true), file_times: true)
+    entry = runLayerTestEntry(under(root, "t"), "t")
+    runs = [TestFileRun(file: "a.test.lsc", names: ["a"])]
+    stop = Channel<bool>(capacity: 1)
+    res <= testRunFilesOrRebuild(used, entry, opts, "", runs, null, stop, 1, rebuilt)
+    _ <= fs.removeTree(root)
+    runLayerExpect(res is FileRunOutcome, "expected FileRunOutcome without rebuild")!
+    if res is FileRunOutcome:
+      runLayerSame(res.used.compiled_ms.text(), "-1")!
+      runLayerSame(res.many.ran.ended, "unstarted")!
+      runLayerExpect(res.many.lost, "private loss stays lost without rebuild")!

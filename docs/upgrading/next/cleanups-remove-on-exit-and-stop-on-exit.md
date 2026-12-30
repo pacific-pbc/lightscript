@@ -28,7 +28,7 @@ From `lsc/errors-cleanups`.
    as before. `Cleanup` is a new built-in type name ("Changes you may
    need to act on", item 3); no consumer declares one. A native macOS
    build of a program that registers a cleanup builds too
-   (cleanups-build-for-macos.md).
+   (docs/upgrading/next/cleanups-build-for-macos.md).
 3. Who it hits. Nobody yet: no consumer calls them (a scan of the
    downstream projects' checkouts, Nov 5).
 4. What to do. Nothing. A program that removes its socket's path or

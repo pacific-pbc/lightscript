@@ -108,6 +108,20 @@ fn lsc_fix_writes_now_before_an_index_or_a_field() {
             "`now counts[name] = ...`",
             "3\n",
         ),
+        (
+            "mixed",
+            "struct Range:\n  mut start: int\n\nfn main():\n  mut ranges = [Range(start: 4)]\n  if 0 < ranges.length():\n    ranges[0].start = ranges[0].start.min(2)\n  print(ranges[0].start)\n",
+            "struct Range:\n  mut start: int\n\nfn main():\n  mut ranges = [Range(start: 4)]\n  if 0 < ranges.length():\n    now ranges[0].start = ranges[0].start.min(2)\n  print(ranges[0].start)\n",
+            "`now ranges[0].start = ...`",
+            "2\n",
+        ),
+        (
+            "nested",
+            "struct Config:\n  mut sections: Map<str, Map<str, str>>\n\nfn main():\n  mut config = Config(sections: Map<str, Map<str, str>>())\n  section_map = Map(\"k\": \"v\")\n  config.sections[\"global\"] = section_map\n  print(config.sections.length())\n",
+            "struct Config:\n  mut sections: Map<str, Map<str, str>>\n\nfn main():\n  mut config = Config(sections: Map<str, Map<str, str>>())\n  section_map = Map(\"k\": \"v\")\n  now config.sections[\"global\"] = section_map\n  print(config.sections.length())\n",
+            "`now config.sections[\"global\"] = ...`",
+            "1\n",
+        ),
     ];
     for (name, before, after, written, printed) in cases {
         let dir = workspace(name, before);
@@ -167,28 +181,14 @@ fn lsc_fix_writes_now_and_the_checker_says_what_is_left() {
 
 /// Where the line still fails with the `now`, the check names `now`, says
 /// what the line then gives (with its help lines), promises no edit, and
-/// `lsc fix` leaves the text: a mixed `a[i].f` (an element cannot change in
-/// place), a nested `a.b[k]` (an indexed write goes through a local) and a
-/// line with a stray token after its value.
+/// `lsc fix` leaves the text, as for a line with a stray token after its value.
 #[test]
 fn lsc_fix_leaves_a_line_that_does_not_parse_with_now() {
-    let cases = [
-        (
-            "mixed",
-            "struct Range:\n  mut start: int\n\nfn main():\n  mut ranges = [Range(start: 4)]\n  for i in 0.until(ranges.length()):\n    ranges[i].start = min(ranges[i].start, 2)\n  print(ranges.length())\n",
-            "with `now`, this line still fails: assignment needs a binding or field",
-        ),
-        (
-            "nested",
-            "struct Config:\n  mut sections: Map<str, Map<str, str>>\n\nfn main():\n  mut config = Config(sections: Map<str, Map<str, str>>())\n  section_map = Map(\"k\": \"v\")\n  config.sections[\"global\"] = section_map\n  print(config.sections.length())\n",
-            "with `now`, this line still fails: an indexed write needs a local binding",
-        ),
-        (
-            "stray",
-            "fn main():\n  mut obj = Map<str, int>()\n  obj[\"a\"] = 1 2\n  print(obj.length())\n",
-            "with `now`, this line still fails: expected a new line",
-        ),
-    ];
+    let cases = [(
+        "stray",
+        "fn main():\n  mut obj = Map<str, int>()\n  obj[\"a\"] = 1 2\n  print(obj.length())\n",
+        "with `now`, this line still fails: expected a new line",
+    )];
     for (name, source, still) in cases {
         let dir = workspace(name, source);
         let said = checked(&dir);

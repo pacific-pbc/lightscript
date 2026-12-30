@@ -1,10 +1,10 @@
-//! `lsc migrate`'s `log-random-waits` (L3.2, src/fix/io_waits.rs): log
-//! writes and random draws wait and give `IoError`.
-//! 1. A `log.out(x)` statement takes its wait and drops the write's error
-//!    on purpose, as the program did: `_ <= log.out(x)`. With
-//!    `--bubble-errors`, `<= log.out(x)!` where the function returns
-//!    `IoError`. A write that is its function's value still gives `null`:
-//!    `if log.out(x).await is IoError: null else: null`.
+//! `lsc migrate`'s `log-random-waits` (L3.2, src/fix/io_waits.rs): random
+//! draws wait and give `IoError`.
+//! 1. A log write is a log line since step B of the
+//!    infallible-log-writes design: it never fails or waits, an old `log.out(x)` or
+//!    `log.err(x)` is refused with what to write, and `lsc fix` writes the
+//!    line plain (`log-lines`; tests/secret.rs and
+//!    compiler/lsc/log_lines_fix.test.lsc test those).
 //! 2. A random draw in a function that returns `IoError` passes a failed
 //!    draw up: `x <= random.int(1, 6)!`, or `random.hex(bytes: n).await!`.
 //!    Any other draw keeps its error, which says what to write.
@@ -79,8 +79,8 @@ fn the_check_says_what_to_write() {
     for line in [
         "error: `random.int` waits for I/O; write `x <= random.int(...)`",
         "help: the function returns `IoError`, so `!` passes a failed draw up, as in `x <= random.int(1, 6)!` or `random.bytes(n).await!`",
-        "error: `log.out` waits for I/O; write `log(...)`, a plain log line",
-        "help: write `log(n)`, a plain log line that never waits, or `await log.out(n)!` to pass a failed write up",
+        "error: `log.out` is gone: write `log(...)`, a log line, which never fails or waits",
+        "help: `lsc fix <file>` makes this edit",
     ] {
         assert!(said.contains(line), "missing {line:?} in:\n{said}");
     }

@@ -10,11 +10,10 @@
 //! (later reviews added `own-group-size`, `own-resize-pty`,
 //! `own-range-methods` and `own-code-point-text`). Two more
 //! counted nowhere: a binding's keyword written (`binding-keyword`) and a
-//! `str` repeat written `.repeat(n)` (`str-repeat`). Five more were recorded with no function, so no
+//! `str` repeat written `.repeat(n)` (`str-repeat`). Four more were recorded with no function, so no
 //! set-aside function counted them: a `json.decode` error passed up
 //! (`json-decode-error`), a port wrapped (`port-wrap`), a generator call's
-//! `mut` taken off (`generator-mut-copy`), a revealed secret written with
-//! `log.outSecret` (`reveal-out-secret`) and a JavaScript or Python method
+//! `mut` taken off (`generator-mut-copy`) and a JavaScript or Python method
 //! name (`foreign-method-names`); each now counts for the function it is
 //! in (`fxRepairFunction`). A `readLine()` loop head written as a `for`
 //! over the Reader's lines (`reader-lines`) counts the same way, and so
@@ -59,7 +58,7 @@ fn text(output: &Output) -> String {
 }
 
 /// The loop that sets `main` aside, after the line each case changes.
-const LOOP: &str = "  let count = 0\n  while chunk <:= child.stdout.read(max: 16384):\n    now count = count.add(1, saturate)\n  _ <= child.wait()\n  now child.close()\n  _ <= log.out(count)\n  null\n";
+const LOOP: &str = "  let count = 0\n  while chunk <:= child.stdout.read(max: 16384):\n    now count = count.add(1, saturate)\n  _ <= child.wait()\n  now child.close()\n  log(count)\n  null\n";
 
 /// One case: its name, the program before the loop, the line `lsc fix`
 /// writes in it, and what the summary says of it, under `lsc fix` and
@@ -78,7 +77,7 @@ const CASES: &[Case] = &[
     // "took out 2 dropped values with no effect").
     Case {
         name: "dropped-value",
-        head: "fn main[proc, log]() -> null | IoError:\n  n = 1\n  3\n  n\n  _ <= log.out(n)\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
+        head: "fn main[proc, log]() -> null | IoError:\n  n = 1\n  3\n  n\n  log(n)\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
         from: "  3\n  n\n",
         to: "",
         says: "but took out 2 dropped values with no effect there",
@@ -94,7 +93,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "needless-bang",
-        head: "fn two() -> int:\n  2\n\nfn main[proc, log]() -> null | IoError:\n  x = two()!\n  _ <= log.out(x)\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
+        head: "fn two() -> int:\n  2\n\nfn main[proc, log]() -> null | IoError:\n  x = two()!\n  log(x)\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
         from: "  x = two()!\n",
         to: "  x = two()\n",
         says: "but took the needless `!` off 1 call there",
@@ -106,7 +105,7 @@ const CASES: &[Case] = &[
     // function set aside; tests/fix_encode_bridge.rs holds that repair.)
     Case {
         name: "needless-catch",
-        head: "fn two() -> int:\n  2\n\nfn main[proc, log]() -> null | IoError:\n  x = two() catch 0\n  _ <= log.out(x)\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
+        head: "fn two() -> int:\n  2\n\nfn main[proc, log]() -> null | IoError:\n  x = two() catch 0\n  log(x)\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
         from: "  x = two() catch 0\n",
         to: "  x = two()\n",
         says: "but took the needless `catch` and its fallback off 1 value there",
@@ -122,7 +121,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "io-error-members",
-        head: "fn main[proc, log]() -> null | IoError:\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  if p is IoError:\n    _ <= log.out(p.kind == \"notFound\")\n    return null\n  child = p\n",
+        head: "fn main[proc, log]() -> null | IoError:\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  if p is IoError:\n    log(p.kind == \"notFound\")\n    return null\n  child = p\n",
         from: "p.kind == \"notFound\"",
         to: "p is NotFoundError",
         says: "but wrote 1 use of `IoError`'s `kind` as its error type there",
@@ -153,8 +152,16 @@ const CASES: &[Case] = &[
         would: "but would write 1 method call as the plain call of your own function there",
     },
     Case {
+        name: "own-push-code-point",
+        head: "fn pushCodePoint(mut b: Bytes, c: int):\n  now b.push(c.to(uint8, wrap))\n\nfn main[proc, log]() -> null | IoError:\n  mut b = Bytes()\n  now b.pushCodePoint(65)\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
+        from: "  now b.pushCodePoint(65)\n",
+        to: "  pushCodePoint(mut b, 65)\n",
+        says: "but wrote 1 method call as the plain call of your own function there",
+        would: "but would write 1 method call as the plain call of your own function there",
+    },
+    Case {
         name: "binding-keyword",
-        head: "fn main[proc, log]() -> null | IoError:\n  x = 3\n  now x = 4\n  _ <= log.out(x)\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
+        head: "fn main[proc, log]() -> null | IoError:\n  x = 3\n  now x = 4\n  log(x)\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
         from: "  x = 3\n",
         to: "  let x = 3\n",
         says: "but declared 1 binding with the keyword its error names there",
@@ -162,7 +169,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "str-repeat",
-        head: "fn main[proc, log]() -> null | IoError:\n  line = \"-\" * 3\n  _ <= log.out(line)\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
+        head: "fn main[proc, log]() -> null | IoError:\n  line = \"-\" * 3\n  log(line)\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
         from: "  line = \"-\" * 3\n",
         to: "  line = \"-\".repeat(3)\n",
         says: "but wrote 1 `str` repeat as `.repeat(n)` there",
@@ -170,7 +177,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "json-decode-error",
-        head: "import lsc/json\n\nfn main[proc, log]() -> null | IoError | json.JsonError:\n  n = json.decode<int>(\"1\")!\n  _ <= log.out(n)\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
+        head: "import lsc/json\n\nfn main[proc, log]() -> null | IoError | json.JsonError:\n  n = json.decode<int>(\"1\")!\n  log(n)\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
         from: "fn main[proc, log]() -> null | IoError | json.JsonError:\n",
         to: "fn main[proc, log]() -> null | IoError | json.JsonError | json.DecodeError:\n",
         says: "but wrote 1 `json.decode` error as `json.DecodeError` there",
@@ -186,23 +193,15 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "generator-mut-copy",
-        head: "fn sizes(xs: List<int>) -> Seq<int>:\n  yield xs.length()\n\nfn main[proc, log]() -> null | IoError:\n  mut ys: List<int> = [1]\n  now ys.push(2)\n  for n in sizes(mut ys):\n    _ <= log.out(n)\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
+        head: "fn sizes(xs: List<int>) -> Seq<int>:\n  yield xs.length()\n\nfn main[proc, log]() -> null | IoError:\n  mut ys: List<int> = [1]\n  now ys.push(2)\n  for n in sizes(mut ys):\n    log(n)\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
         from: "sizes(mut ys)",
         to: "sizes(ys)",
         says: "but took the `mut` or `now` off 1 generator call there",
         would: "but would take the `mut` or `now` off 1 generator call there",
     },
     Case {
-        name: "reveal-out-secret",
-        head: "fn main[proc, log]() -> null | IoError:\n  s = Secret(\"hunter2\")\n  _ <= log.out(s.reveal())\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
-        from: "log.out(s.reveal())",
-        to: "log.outSecret(s)",
-        says: "but wrote 1 revealed secret as `log.outSecret` there",
-        would: "but would write 1 revealed secret as `log.outSecret` there",
-    },
-    Case {
         name: "foreign-method-names",
-        head: "fn main[proc, log]() -> null | IoError:\n  n = 5\n  _ <= log.out(n.toString())\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
+        head: "fn main[proc, log]() -> null | IoError:\n  n = 5\n  log(n.toString())\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
         from: "n.toString()",
         to: "n.text()",
         says: "but wrote 1 JavaScript or Python method name as LightScript's there",
@@ -210,7 +209,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "reader-lines",
-        head: "fn main[proc, log, stdio]() -> null | IoError:\n  r = stdio.input.reader()\n  while line <:= r.readLine():\n    _ <= log.out(line!)\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
+        head: "fn main[proc, log, stdio]() -> null | IoError:\n  r = stdio.input.reader()\n  while line <:= r.readLine():\n    log(line!)\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
         from: "  while line <:= r.readLine():\n",
         to: "  for line in r.lines():\n",
         says: "but wrote 1 `readLine()` loop as a `for` over the Reader's lines there",
@@ -226,15 +225,15 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "missing-bang",
-        head: "fn main[proc, log, stdio]() -> null | IoError:\n  for line in stdio.input.reader().lines():\n    _ <= log.out(line.trim())\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
-        from: "log.out(line.trim())",
-        to: "log.out(line!.trim())",
+        head: "fn main[proc, log, stdio]() -> null | IoError:\n  for line in stdio.input.reader().lines():\n    log(line.trim())\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
+        from: "log(line.trim())",
+        to: "log(line!.trim())",
         says: "but wrote `!` on 1 value whose error the function passes up there",
         would: "but would write `!` on 1 value whose error the function passes up there",
     },
     Case {
         name: "reassign-now",
-        head: "fn main[proc, log]() -> null | IoError:\n  let n = 0\n  for v in [1, 2]:\n    n = v\n  _ <= log.out(n)\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
+        head: "fn main[proc, log]() -> null | IoError:\n  let n = 0\n  for v in [1, 2]:\n    n = v\n  log(n)\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
         from: "    n = v\n",
         to: "    now n = v\n",
         says: "but wrote `now` on 1 reassignment of a `let` binding there",
@@ -242,7 +241,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "now-receiver",
-        head: "fn main[proc, log]() -> null | IoError:\n  mut xs: List<int> = []\n  xs.push(1)\n  _ <= log.out(xs.length())\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
+        head: "fn main[proc, log]() -> null | IoError:\n  mut xs: List<int> = []\n  xs.push(1)\n  log(xs.length())\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
         from: "  xs.push(1)\n",
         to: "  now xs.push(1)\n",
         says: "but wrote `now` before the receiver of 1 changing call there",
@@ -250,7 +249,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "now-receiver-two",
-        head: "fn main[proc, log]() -> null | IoError:\n  mut xs: List<int> = []\n  xs.push(1)\n  xs.push(2)\n  _ <= log.out(xs.length())\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
+        head: "fn main[proc, log]() -> null | IoError:\n  mut xs: List<int> = []\n  xs.push(1)\n  xs.push(2)\n  log(xs.length())\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
         from: "  xs.push(1)\n  xs.push(2)\n",
         to: "  now xs.push(1)\n  now xs.push(2)\n",
         says: "but wrote `now` before the receiver of 2 changing calls there",
@@ -258,7 +257,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "position-null",
-        head: "fn main[proc, log]() -> null | IoError:\n  s = \"abc\"\n  i = s.indexOf(\":\")\n  if i == -1: _ <= log.out(\"none\")\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
+        head: "fn main[proc, log]() -> null | IoError:\n  s = \"abc\"\n  i = s.indexOf(\":\")\n  if i == -1: log(\"none\")\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
         from: "  if i == -1:",
         to: "  if i is null:",
         says: "but wrote the `null` test in place of 1 comparison of a position with -1 there",
@@ -266,9 +265,9 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "position-null-two",
-        head: "fn main[proc, log]() -> null | IoError:\n  s = \"abc\"\n  i = s.indexOf(\":\")\n  if i == -1: _ <= log.out(\"none\")\n  if s.indexOf(\"b\") != -1: _ <= log.out(\"b\")\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
-        from: "  if i == -1: _ <= log.out(\"none\")\n  if s.indexOf(\"b\") != -1:",
-        to: "  if i is null: _ <= log.out(\"none\")\n  if s.contains(\"b\"):",
+        head: "fn main[proc, log]() -> null | IoError:\n  s = \"abc\"\n  i = s.indexOf(\":\")\n  if i == -1: log(\"none\")\n  if s.indexOf(\"b\") != -1: log(\"b\")\n  p <= proc.start(\"/bin/echo\", args: [\"hi\"])\n  child = p!\n",
+        from: "  if i == -1: log(\"none\")\n  if s.indexOf(\"b\") != -1:",
+        to: "  if i is null: log(\"none\")\n  if s.contains(\"b\"):",
         says: "but wrote the `null` test in place of 2 comparisons of a position with -1 there",
         would: "but would write the `null` test in place of 2 comparisons of a position with -1 there",
     },

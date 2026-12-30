@@ -1,0 +1,272 @@
+// lsc/web's reply to a read that fails (`Connection.read_failed`). A
+// client sends part of a request head and stalls past lsc/http's
+// `read_timeout_ms`: with a `ReadFailed` that answers 408
+// `{"error":"timeout"}`, the client reads exactly that, then a clean end;
+// with none, or one that gives null, it reads nothing, as before. A
+// client that resets mid-head gets the builder's other answer (no
+// timeout), seen in `ended`, since a reset client reads nothing. A
+// client that sends nothing shows `ReadFailure.started` false; one with
+// no `request_timeout_ms`, read by lsc/web itself all the same, shows it
+// true, and gets the 408. A
+// client that never reads, sent a 64 MiB reply with a 200 ms
+// `write_timeout_ms`, shows `ended` saying the answer was not written.
+// The seven cases run as tasks beside each other, about 1 s in all (the
+// unread client's wait).
+//
+// lsc test lib/web/deadline/test_read_failed.lsc
+// targets: native
+
+import http
+import web
+
+error struct ReadFailedFailure:
+  message: str
+
+fn readCheck(ok: bool, what: str) -> null | ReadFailedFailure:
+  if ok: null else: ReadFailedFailure(message: what)
+
+// A JSON API's answer: 408 `{"error":"timeout"}` to a request that began and
+// timed out; 400 `other` to any other read error; a 500 naming the
+// failure for anything else, `{"timed_out":<bool>,"started":"<true or
+// false>"}`, so a `ReadFailure` shows in the bytes.
+struct ApiTimeout impl web.ReadFailed:
+  fn reply(self, failure: web.ReadFailure) -> http.Refusal | null:
+    json = [http.Header(name: "Content-Type", value: "application/json")]
+    if failure.timed_out and failure.started:
+      return http.Refusal(status: 408, headers: json, body: "{\"error\":\"timeout\"}".bytes())
+    if not failure.timed_out:
+      return http.Refusal(status: 400, headers: json, body: "{\"error\":\"other\"}".bytes())
+    started = if failure.started: "true" else: "false"
+    http.Refusal(
+      status: 500
+      headers: json
+      body: f'{"timed_out":${failure.timed_out},"started":"${started}"}'.bytes()
+    )
+
+// A 408 with a 64 MiB body: more than loopback's buffers hold, so a
+// client that never reads makes its write time out.
+struct Huge impl web.ReadFailed:
+  fn reply(self, failure: web.ReadFailure) -> http.Refusal | null:
+    http.Refusal(status: 408, body: "x".repeat(64 * 1024 * 1024).bytes())
+
+// Writes nothing: as no `read_failed`.
+struct Silent impl web.ReadFailed:
+  fn reply(self, failure: web.ReadFailure) -> http.Refusal | null:
+    null
+
+fn partialHead() -> Bytes:
+  "GET / HTTP/1.1\r\nHost: a\r\nX-Sl".bytes()
+
+// What the client read back, and whether the stream then ended cleanly
+// (end of stream, not a read error).
+struct Answer:
+  bytes: Bytes
+  clean: bool
+
+// Writes `sent` (the partial head, or nothing) and stalls; reads until
+// the server closes or 5 s pass with nothing.
+fn stallClient(s: Stream, sent: Bytes) waits -> Answer:
+  if sent.length() > 0:
+    wrote <= s.write(sent, timeout_ms: 5000)
+    if wrote is IoError: return Answer(bytes: Bytes(), clean: false)
+  mut answer = Bytes()
+  while true:
+    got <= s.read(max: 65536, timeout_ms: 5000)
+    if got is Bytes: now answer.append(got) else: return Answer(bytes: answer, clean: got == null)
+  Answer(bytes: answer, clean: false)
+
+// Writes the partial head, waits for the server's byte to arrive unread,
+// then closes: closing with unread bytes resets the connection.
+fn resetClient[clock](s: Stream) waits -> Answer:
+  _ <= s.write(partialHead(), timeout_ms: 5000)
+  await clock.sleepMs(200)
+  let t = s
+  now t.close()
+  Answer(bytes: Bytes(), clean: false)
+
+// Writes the partial head, then waits 1 s without reading, past the
+// server's read and write timeouts, and closes.
+fn unreadClient[clock](s: Stream) waits -> Answer:
+  _ <= s.write(partialHead(), timeout_ms: 5000)
+  await clock.sleepMs(1000)
+  let t = s
+  now t.close()
+  Answer(bytes: Bytes(), clean: false)
+
+struct Pair:
+  server: Stream
+  client: Stream
+
+fn loopbackPair[net, listen]() waits -> Pair | IoError:
+  listener <= listen.tcp(Port(0))
+  l = listener!
+  connected <= net.connect("127.0.0.1", l.port(), timeout_ms: 5000)
+  if connected is IoError:
+    now l.close()
+    return connected
+  accepted <= l.accept(timeout_ms: 5000)
+  now l.close()
+  if accepted is IoError:
+    now connected.close()
+    return accepted
+  Pair(server: accepted, client: connected)
+
+// One case's outcome: whether `next` gave a request, its `ended`, and
+// what the client read.
+struct Outcome:
+  request: bool
+  ended: str
+  answer: Answer
+
+// `next` from a function that holds `clock`, so it reads with the
+// default 10 s deadline and a per-read timeout of `read_ms`.
+fn nextHoldingClock[clock](mut conn: web.Connection) waits -> bool:
+  got <= now conn.next()
+  got is web.Request
+
+// A client against a connection with `builder` as its `read_failed`:
+// `kind` "stall" sends the partial head and stalls, "idle" sends nothing,
+// "reset" resets mid-head, and "plain" stalls as "stall" on a connection
+// with `request_timeout_ms: null` (read before the two-phase read by
+// lsc/http, which could not tell `started`), and
+// "unread" sends the partial head and never reads, on a connection with
+// a 200 ms `write_timeout_ms`.
+fn stallCase[net, listen, clock, task](
+  builder: web.ReadFailed | null
+  read_ms: int in 1..60000
+  kind: str
+) waits -> Outcome | IoError:
+  reset = kind == "reset"
+  pair <= loopbackPair()!
+  if reset: _ <= pair.server.write("x".bytes(), timeout_ms: 5000)
+  limits = http.RequestLimits(...http.requestLimits(), read_timeout_ms: read_ms)
+  deadline: int in 1..86400000 | null = if kind == "plain": null else: 10000
+  write_ms: int | null = if kind == "unread": 200 else: null
+  mut conn = web.connectionWith(
+    pair.server
+    limits
+    write_timeout_ms: write_ms
+    request_timeout_ms: deadline
+    read_failed: builder
+  )
+  sent = if kind == "idle": Bytes() else: partialHead()
+  client = if reset:
+    task resetClient(pair.client)
+  elif kind == "unread":
+    task unreadClient(pair.client)
+  else:
+    task stallClient(pair.client, sent)
+  request <= nextHoldingClock(mut conn)
+  now conn.close()
+  answer <= client
+  now pair.client.close()
+  Outcome(request: request, ended: conn.ended, answer: answer)
+
+fn shown(answer: Bytes) -> str:
+  answer.textLossy().takeChars(200)
+
+fn main[net, listen, clock, task]() waits -> null | IoError | ReadFailedFailure:
+  api = ApiTimeout() as web.ReadFailed
+  answered = task stallCase(api, 300, "stall")
+  absent = task stallCase(null, 300, "stall")
+  silent = task stallCase(Silent() as web.ReadFailed, 300, "stall")
+  reset = task stallCase(api, 3000, "reset")
+  idle = task stallCase(api, 300, "idle")
+  plain = task stallCase(api, 300, "plain")
+  unread = task stallCase(Huge() as web.ReadFailed, 300, "unread")
+
+  one <= answered
+  two <= absent
+  three <= silent
+  four <= reset
+  five <= idle
+  six <= plain
+  seven <= unread
+
+  // (1) The builder's 408 goes out, exactly, then a clean end.
+  a = one!
+  readCheck(not a.request, "the stalled request was served")!
+  want = "HTTP/1.1 408 Request Timeout\r\n"
+  text = a.answer.bytes.textLossy()
+  readCheck(text.startsWith(want), f'the 408 case got "${shown(a.answer.bytes)}"')!
+  readCheck(
+    text.endsWith("\r\n\r\n{\"error\":\"timeout\"}")
+    f'the 408 body is not {"error":"timeout"}: "${shown(a.answer.bytes)}"'
+  )!
+  readCheck(
+    text.lower().contains("\r\nconnection: close\r\n")
+    f'the 408 does not say Connection: close: "${shown(a.answer.bytes)}"'
+  )!
+  readCheck(
+    text.lower().contains("\r\ncontent-type: application/json\r\n")
+    f'the 408 lost its Content-Type: "${shown(a.answer.bytes)}"'
+  )!
+  readCheck(a.answer.clean, "the 408 case did not end cleanly")!
+  readCheck(a.ended.endsWith("; answered 408"), f'the 408 case ended "${a.ended}"')!
+
+  // (2) No `read_failed`: closed with no bytes, as before.
+  b = two!
+  readCheck(
+    b.answer.bytes.length() == 0
+    f'with no read_failed the client got "${shown(b.answer.bytes)}"'
+  )!
+  readCheck(b.answer.clean, "with no read_failed the close was not clean")!
+  readCheck(
+    b.ended.startsWith("read: ") and not b.ended.contains("answered")
+    f'with no read_failed it ended "${b.ended}"'
+  )!
+
+  // (3) A builder that gives null: the same.
+  c = three!
+  readCheck(
+    c.answer.bytes.length() == 0
+    f'with a null reply the client got "${shown(c.answer.bytes)}"'
+  )!
+  readCheck(c.answer.clean, "with a null reply the close was not clean")!
+  readCheck(
+    c.ended.startsWith("read: ") and not c.ended.contains("answered")
+    f'with a null reply it ended "${c.ended}"'
+  )!
+
+  // (4) A reset mid-head is a read error, not a timeout: the builder's
+  // 400, well inside the 3 s read timeout. Whether its write to the
+  // reset socket fails is the kernel's to say, so either form of
+  // `ended` passes: each shows the builder saw `timed_out` false. Case 7
+  // pins the not-written form.
+  d = four!
+  readCheck(not d.request, "the reset request was served")!
+  readCheck(
+    d.ended.contains("; answer 400 not written: ") or d.ended.endsWith("; answered 400")
+    f'the reset case ended "${d.ended}"'
+  )!
+
+  // (5) A client that sends nothing: a timeout with no request begun.
+  e = five!
+  readCheck(
+    e.answer.bytes.textLossy().endsWith("\r\n\r\n{\"timed_out\":true,\"started\":\"false\"}")
+    f'the idle case got "${shown(e.answer.bytes)}"'
+  )!
+  readCheck(e.ended.endsWith("; answered 500"), f'the idle case ended "${e.ended}"')!
+
+  // (6) With no `request_timeout_ms`, lsc/web still reads the head
+  // itself (`nextHead`), so it knows bytes had arrived: the builder's 408.
+  f = six!
+  readCheck(not f.request, "the stalled request with no deadline was served")!
+  readCheck(
+    f.answer.bytes.textLossy().endsWith("\r\n\r\n{\"error\":\"timeout\"}")
+    f'the case with no deadline got "${shown(f.answer.bytes)}"'
+  )!
+
+  // (7) A reply whose write times out: `ended` says it was not written,
+  // with the write's error, and never claims it was answered.
+  g = seven!
+  readCheck(not g.request, "the unread client's request was served")!
+  readCheck(
+    (
+      g.ended.contains("; answer 408 not written: ")
+      and not g.ended.endsWith("not written: ")
+      and not g.ended.contains("answered")
+    )
+    f'the unread case ended "${g.ended}"'
+  )!
+  null

@@ -12,11 +12,15 @@
 //!    1600, 1900 and 2100, every 97th day of the years -1000 to 11000,
 //!    and pseudo-random days, month steps and timestamps at any offset;
 //! 3. the errors of the likely misuses, which name `lsc doc time`.
+
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -35,14 +39,6 @@ fn succeeded(output: Output) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -75,7 +71,7 @@ fn poisoned(script: &Path) -> PathBuf {
 fn same_on_native_and_node(directory: &Path) -> String {
     let native = succeeded(invoke(directory, &["run", "--dev", "main.lsc"]));
     if !node_available() {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
         return native;
     }
     let script = directory.join("program.mjs");

@@ -40,7 +40,7 @@ From `lsc/errors-traces` (L3.3).
    module that takes the error, keep the name: the built-in gives way to
    them. A `trace` function imported by name that takes the error does
    not: `e.trace()` beside it is a compile error, which says to
-   write `trace(e)` (builtin-methods-win.md).
+   write `trace(e)` (docs/upgrading/next/builtin-methods-win.md).
 7. An `[irq]` function can no longer hold an error value, since making
    one allocates its trace: it is the compile error "a `Bad` value
    allocates". No consumer's `[irq]` function holds one.

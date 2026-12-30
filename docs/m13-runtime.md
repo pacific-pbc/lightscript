@@ -1,7 +1,7 @@
 # M13 runtime
 
 The compiler recognizes `signals` as a root capability. `signals.next()`
-returns `String | null` and requires `<=`, including through helpers that hold
+returns `str | null` and requires `<=`, including through helpers that hold
 the capability. Main initializes signal capture before heap reservation,
 stack reservation, argument copies, and scheduler workers. Programs without
 the capability omit that initialization.

@@ -24,6 +24,9 @@
 //!    docs/lightscript-complete.md, the complete one loaded whole into a
 //!    model's context, within 62,000 bytes (about 21,900 tokens).
 //! 7. The `lightscript` skill's examples run too.
+//! 8. A `ts` highlighter may precede any LightScript kind, for example
+//!    ```` ```ts lsc ````. Verification uses the second word; GitHub uses
+//!    the first word for syntax highlighting.
 //!
 //! The check that docs/reference.md names every capability operation and
 //! handle method, which read them from the Rust lsc's checker, went with
@@ -94,9 +97,9 @@ const COMPLETE_BYTES: usize = 62_000;
 /// no tokenizer on the build host the task ran on, the task set this byte limit in its place.
 const ONE_PAGE_BYTES: usize = 34_000;
 
-/// The README's tour. Its other blocks are fragments.
+/// The README's runnable tour and compile-time error example.
 const README: Doc =
-    Doc { path: "README.md", text: include_str!("../README.md"), runs: 1, errors: 0, shards: 1 };
+    Doc { path: "README.md", text: include_str!("../README.md"), runs: 3, errors: 1, shards: 1 };
 
 /// The `lightscript` skill that a consumer-update script copies into each consumer
 /// and every agent machine loads (the Rust lsc's src/skill_tests.rs
@@ -109,6 +112,75 @@ const SKILL: Doc = Doc {
     errors: 0,
     shards: 1,
 };
+
+/// The skill's complete owned-name list must include every core name the
+/// checker reserves, including bounds that are not value types.
+#[test]
+fn skill_lists_the_checkers_core_builtin_names() {
+    let modules = include_str!("../compiler/lsc/modules.lsc");
+    let (_, names) = modules.split_once("fn builtinNames() -> List<str>:").expect("builtinNames");
+    let (_, names) = names.split_once("mut names = [\n").expect("builtin name list");
+    let (names, _) = names.split_once("\n  ]").expect("end of builtin name list");
+    let names: Vec<_> = names
+        .lines()
+        .map(|line| {
+            line.trim()
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .expect("one quoted builtin per line")
+        })
+        .collect();
+    assert!(names.len() > 100, "the builtin name list was not read whole");
+    let (_, owned_names) = SKILL
+        .text
+        .split_once("3. No top-level type or function, in any module, may reuse one of")
+        .expect("owned-name list item");
+    let (owned_names, _) = owned_names.split_once("\n4. ").expect("end of owned-name list item");
+    let missing: Vec<_> =
+        names.into_iter().filter(|name| !owned_names.contains(&format!("`{name}`"))).collect();
+    assert!(missing.is_empty(), "{} omits builtin names: {missing:?}", SKILL.path);
+}
+
+/// A builtin spelling can also be a keyword: the shadowing advice must
+/// preserve the keyword and print/debugText exceptions for bindings.
+#[test]
+fn skill_keeps_keyword_exceptions_to_builtin_shadowing() {
+    let (_, names) = SKILL
+        .text
+        .split_once("3. No top-level type or function, in any module, may reuse one of")
+        .expect("owned-name list item");
+    let (names, _) = names.split_once("\n4. ").expect("end of owned-name list item");
+    let names = names.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        names.contains("A local or parameter may take one, except item 1's keywords and item 4's names."),
+        "{} must preserve binding-name exceptions in its builtin shadowing advice",
+        SKILL.path
+    );
+    assert!(names.contains("A method may take one except `End`."), "End stays reserved for methods");
+    assert!(!names.contains("A local, parameter or method may take one"));
+}
+
+/// Automatic fixing changes sources and exit statuses differently by
+/// command; agents must not mistake a repaired build for unchanged code.
+#[test]
+fn skill_distinguishes_automatic_fix_commands() {
+    let (_, fix) = SKILL.text.split_once("## lsc fix\n").expect("lsc fix section");
+    let fix = fix.split("\n## ").next().expect("lsc fix body");
+    let fix = fix.split_whitespace().collect::<Vec<_>>().join(" ");
+    for claim in [
+        "`lsc build` and `lsc check` fix in place",
+        "exits 3, not 0",
+        "the next run of the edited source exits 0",
+        "`lsc run` fixes a scratch copy",
+        "keeps the program's exit status",
+        "no fix log, lock or one-time note in the checkout",
+        "`LSC_FIX_RUN_WRITES=on` makes `lsc run` fix in place",
+        "`lsc test` never fixes",
+    ] {
+        assert!(fix.contains(claim), "{} must explain: {claim}", SKILL.path);
+    }
+    assert!(!fix.contains("the command exits as the second run does"));
+}
 
 /// CPU time for one check, as tests/golden.rs allows.
 const LIMIT: Duration = Duration::from_secs(20);
@@ -141,6 +213,28 @@ const WORKERS: usize = 4;
 /// The fence kinds that start with `lsc`.
 const KINDS: [&str; 4] = ["lsc", "lsc-check", "lsc-error", "lsc-fragment"];
 
+/// Markdown highlighters supported before a verified LightScript kind.
+const HIGHLIGHTERS: [&str; 1] = ["ts"];
+
+/// Extracts the verification kind without letting a misspelled or misplaced
+/// LightScript token silently turn a checked example into an ignored fence.
+fn fence_kind(info: &str, doc: &str, line: usize) -> String {
+    let words: Vec<&str> = info.split_whitespace().collect();
+    match words.as_slice() {
+        [kind] if KINDS.contains(kind) => return (*kind).to_string(),
+        [highlight, kind] if HIGHLIGHTERS.contains(highlight) && KINDS.contains(kind) => {
+            return (*kind).to_string();
+        }
+        _ => {}
+    }
+    assert!(
+        !words.iter().any(|word| word.to_ascii_lowercase().starts_with("lsc")),
+        "{doc}:{line}: invalid LightScript fence info `{info}`: expected a bare kind from {KINDS:?} \
+         or an allowed highlighter from {HIGHLIGHTERS:?} followed by one kind"
+    );
+    info.trim().to_string()
+}
+
 struct Block {
     doc: &'static str,
     kind: String,
@@ -149,7 +243,8 @@ struct Block {
 }
 
 /// The fenced blocks of the doc, with the line each body starts on. A
-/// fence kind that starts with `lsc` but is not in `KINDS` is an error: the
+/// LightScript kind may be bare or follow an allowed highlighter. Any other
+/// placement or spelling of a token starting with `lsc` is an error: the
 /// tests would skip such a block. An indented fence, as in a list item,
 /// loses its indentation from each line.
 fn blocks(doc: &Doc) -> Vec<Block> {
@@ -162,13 +257,7 @@ fn blocks(doc: &Doc) -> Vec<Block> {
             None => {
                 let text = line.trim_start();
                 if let Some(info) = text.strip_prefix("```") {
-                    let kind = info.trim().to_string();
-                    assert!(
-                        !kind.to_ascii_lowercase().starts_with("lsc") || KINDS.contains(&kind.as_str()),
-                        "{}:{}: unknown fence kind `{kind}`",
-                        doc.path,
-                        index + 1
-                    );
+                    let kind = fence_kind(info, doc.path, index + 1);
                     open = Some((kind, index + 2, &line[..line.len() - text.len()], Vec::new()));
                 }
             }
@@ -188,6 +277,61 @@ fn blocks(doc: &Doc) -> Vec<Block> {
     }
     assert!(open.is_none(), "{}: a fence is not closed", doc.path);
     out
+}
+
+#[test]
+fn bare_and_highlighted_fences_keep_the_verification_kind() {
+    for kind in KINDS {
+        assert_eq!(fence_kind(kind, "example.md", 1), kind);
+        assert_eq!(fence_kind(&format!("ts {kind}"), "example.md", 1), kind);
+        assert_eq!(fence_kind(&format!("  ts\t{kind}  "), "example.md", 1), kind);
+    }
+    for info in ["", "output", "sh", "ts", "text other"] {
+        assert_eq!(fence_kind(info, "example.md", 1), info);
+    }
+}
+
+#[test]
+fn highlighted_fences_preserve_indentation_body_and_output() {
+    let doc = Doc {
+        path: "example.md",
+        text: "intro\n  ```ts lsc\n  fn main[log]():\n    log(42)\n  ```\n  ```output\n  42\n  ```\n",
+        runs: 1,
+        errors: 0,
+        shards: 1,
+    };
+    let all = blocks(&doc);
+    let (runs, checks) = examples(&doc, &all);
+    assert_eq!(runs.len(), 1);
+    assert!(checks.is_empty());
+    assert_eq!(runs[0].0.line, 3);
+    assert_eq!(runs[0].0.body, "fn main[log]():\n  log(42)\n");
+    assert_eq!(runs[0].1.body, "42\n");
+}
+
+#[test]
+fn invalid_light_script_fence_tokens_fail_closed() {
+    for info in [
+        "lsc-typo",
+        "LSC",
+        "ts LSC",
+        "ts lsc-typo",
+        "lsc ts",
+        "lsc extra",
+        "python lsc",
+        "output lsc",
+        "ts extra lsc",
+        "ts lsc extra",
+        "ts lsc lsc-check",
+        "ts extra LsC-typo",
+        "lsc-check lsc",
+        "lscfoo",
+    ] {
+        let panic = std::panic::catch_unwind(|| fence_kind(info, "example.md", 7)).expect_err(info);
+        let message = panic.downcast_ref::<String>().expect("a formatted panic message");
+        assert!(message.contains("example.md:7: invalid LightScript fence info"), "{message}");
+        assert!(message.contains(info), "{message}");
+    }
 }
 
 fn directive<'a>(body: &'a str, key: &str) -> Option<&'a str> {
@@ -337,6 +481,11 @@ examples_print_shards!(
 #[test]
 fn readme_examples_print_their_output() {
     examples_print(&README, 0);
+}
+
+#[test]
+fn readme_error_examples_fail_with_their_message() {
+    errors_fail(&README);
 }
 
 #[test]
@@ -492,10 +641,6 @@ fn share<T: Copy>(items: &[T], shard: usize, shards: usize) -> Vec<T> {
     items.iter().copied().skip(shard).step_by(shards).collect()
 }
 
-/// The `shard`th of the doc's `doc.shards` shares of its examples
-/// (`share`): each runnable one prints its `output` block and exits as its
-/// `// exit:` line says, and each checked-only one passes `lsc check`. The
-/// doc's whole list, with its count, is checked in every shard.
 /// Whether lsc's output warns of a capability a function holds and never
 /// uses: "and never uses it", or "them" for two or more
 /// (compiler/lsc/typer_sites.lsc).
@@ -503,6 +648,10 @@ fn holds_unused(stderr: &str) -> bool {
     stderr.contains("and never uses it") || stderr.contains("and never uses them")
 }
 
+/// The `shard`th of the doc's `doc.shards` shares of its examples
+/// (`share`): each runnable one prints its `output` block and exits as its
+/// `// exit:` line says, and each checked-only one passes `lsc check`. The
+/// doc's whole list, with its count, is checked in every shard.
 fn examples_print(doc: &Doc, shard: usize) {
     assert!(shard < doc.shards, "{}: shard {shard} of {}", doc.path, doc.shards);
     pin_umask();
@@ -519,6 +668,12 @@ fn examples_print(doc: &Doc, shard: usize) {
         let expected: Vec<&str> = output.body.lines().collect();
         let status: i32 = directive(&block.body, "exit").map_or(0, |s| s.parse().unwrap());
         let stderr = String::from_utf8_lossy(&run.stderr);
+        if (doc.path == README.path || doc.path == ONE_PAGE.path) && stderr.contains("warning:") {
+            return Some(format!(
+                "{}:{}: the example must run without warnings:\n{stderr}",
+                block.doc, block.line
+            ));
+        }
         if doc.path == COMPLETE.path && holds_unused(&stderr) {
             return Some(format!(
                 "{}:{}: the example holds a capability it never uses, which teaches a model to add it: drop it\n{stderr}",
@@ -544,6 +699,12 @@ fn examples_print(doc: &Doc, shard: usize) {
         let args = ["check".to_string(), source_arg(block).to_string()];
         let check = limited(&mut lsc_in(&src, &args), block);
         let stderr = String::from_utf8_lossy(&check.stderr);
+        if (doc.path == README.path || doc.path == ONE_PAGE.path) && stderr.contains("warning:") {
+            return Some(format!(
+                "{}:{}: the example must check without warnings:\n{stderr}",
+                block.doc, block.line
+            ));
+        }
         if doc.path == COMPLETE.path && holds_unused(&stderr) {
             return Some(format!(
                 "{}:{}: the example holds a capability it never uses, which teaches a model to add it: drop it\n{stderr}",

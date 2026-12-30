@@ -72,7 +72,7 @@ pub fn create[fs.write](input: CreateOrder) -> Order | OutOfStock:
 | `@log` | a field | none |
 | `@open` | a union type, `type Reply = Sent \| Queued` | none |
 | `@sensitive` | a field | none |
-| `@verbatim` | a `String` or `String \| null` field of a `sensitive` operation's result | none |
+| `@verbatim` | a `str` or `str \| null` field of a `sensitive` operation's result | none |
 | `@route(post: "/v1/ack", reply: T, name: "n", auth: "any", max_limit: 200, paged: web.Page<T>)` | a struct, its route's request; it may repeat | one of `get`, `post`, `put` and `delete` with a path pattern; `reply`, a type; `name`, required on a struct with more than one; `auth`, the route's auth word (lowercase letters, digits, `_`, `-`), required once `web.routeTable<U>()` reads it; `max_limit`, 1 to 10000, required on a route that pages and refused on one that doesn't; `paged`, a `web.Page<T>` beside a `reply` that is not one |
 
 `@op` takes only labeled arguments:
@@ -163,7 +163,18 @@ pub fn create[fs.write](input: CreateOrder) -> Order | OutOfStock:
       `types:` maps the field's type to (written as lsc writes types,
       `str` and `List<str>`; `T | null` maps as `T`). A field nothing
       declares, or declares with another kind, is an error at the call,
-      and so is a field of a type the map lacks. Each kind in the map
+      and so is a field of a type the map lacks. A field of a type of
+      cases only (`type Level = .info | .debug`), or a union of such
+      types, reads as the map's `str` entry, and a `List` of one as its
+      `List<str>`: the hook assumes the reader decodes a case from its
+      name, as lsc/json does, so a library whose reader can't leaves
+      `str` out of its map. A type that mixes cases with another type
+      is an error that names that type. The hook knows no reader, so it
+      says why a default doesn't help such a field only when the
+      annotation gives a reason as `mixed_cases: "<reason>"`, an optional
+      third argument. When that type parameter is a
+      union of structs, as `type Cmd = Open | Close`, each struct member's fields
+      are read the same way, and a message names the member. Each kind in the map
       needs a `@declares` of it in the same module, as `kinds:` does. A
       map, `{key: value, ...}`, is an annotation argument for this: each
       key is a word, a string or a type, and each value a string.
@@ -219,8 +230,8 @@ scopes:
        range of at most 16 values; on a `Secret<T>`; on a `@sensitive`
        field; and on any field of a struct parameter of a `sensitive`
        operation;
-   13. `@verbatim` on a field whose type is not `String` or
-       `String | null`, and on any field of an error struct. An error
+   13. `@verbatim` on a field whose type is not `str` or
+       `str | null`, and on any field of an error struct. An error
        struct that reaches a `@verbatim` field through another struct is
        refused when the dispatch is generated ("Serve", item 5.9).
 5. An enum is a union whose members are all structs with no fields, as a
@@ -333,13 +344,14 @@ field keeps its name, place and value.
 | integer | `{"int": {"type": "int"}}` | `int`, also `int8` to `int128`, `uint8` to `uint128` |
 | integer range | `{"int": {"type": "int", "min": 1, "max": 1000}}` | `int in 1..1000` (bounds inclusive) |
 | float | `{"float": {"type": "float64"}}` | `float32`, `float64` |
-| string | `{"string": {}}` | `String` |
-| string length | `{"string": {"min_bytes": 1, "max_bytes": 80}}` | `String in 1..80` |
+| string | `{"string": {}}` | `str` |
+| string length | `{"string": {"min_bytes": 1, "max_bytes": 80}}` | `str in 1..80` |
+| open range | `{"int": {"type": "int", "min": 0}}`, `{"string": {"min_bytes": 1}}` | `int in 0..`, `str in 1..` (no upper bound of its own) |
 | bool | `{"bool": {}}` | `bool` |
 | null | `{"null": {}}` | `null` |
 | optional | `{"optional": <shape>}` | `T \| null` |
 | union | `{"union": [<shape>, ...]}` | `A \| B` |
-| list | `{"list": <shape>}` | `List<T>` |
+| list | `{"list": <shape>}` | `List<T>`, and `List<T> in 1..3`, whose length range is in its type text alone |
 | map | `{"map": {"key": <shape>, "value": <shape>}}` | `Map<K, V>` |
 | tuple | `{"tuple": [<shape>, ...]}` | `(A, B)` |
 | declared type | `{"ref": "orders.Line"}` | a struct, error struct, interface or alias |
@@ -403,7 +415,7 @@ lsc catalog --serve tests/catalog/diagnostics-api/dispatch --data tests/catalog/
       adds one more argument, `program`: `dispatch(server, call, data,
       program)`, and `callX` of that operation takes it too.
 2. Arguments:
-   1. A parameter `data: String` is not an argument: it gets the host's
+   1. A parameter `data: str` is not an argument: it gets the host's
       `data` string, such as a log path.
    2. If the one other parameter is a struct of the package, its fields
       are the arguments; otherwise each parameter is one.
@@ -412,7 +424,7 @@ lsc catalog --serve tests/catalog/diagnostics-api/dispatch --data tests/catalog/
       as "an integer from 1 to 50" or "a string, or null".
    4. An optional (`T | null`) argument may be left out; every other
       argument is required.
-   5. The served types are `int` (with a range or not), `String`, `bool`,
+   5. The served types are `int` (with a range or not), `str`, `bool`,
       an enum of unit structs, a struct of the package, `List<T>` and
       `T | null`. A struct may hold itself, as `Node` with `children:
       List<Node>` does; its schema is `{"type":"object"}` where it repeats.
@@ -430,7 +442,7 @@ lsc catalog --serve tests/catalog/diagnostics-api/dispatch --data tests/catalog/
          or null on the first page; `size` is the caller's `page_size`.
       2. The operation returns at most `size` items, and in `Page.after`
          the position the next page starts after, or null at the end.
-      3. A position is an `int` or a `String`, such as the last item's
+      3. A position is an `int` or a `str`, such as the last item's
          row id `msg_9f8e7d6c5b4a3921_3`. It is a surrogate, never a sort
          key that holds personal data. The cursor is signed, not
          encrypted, and A2's redaction does not apply to it (standard,
@@ -440,14 +452,14 @@ lsc catalog --serve tests/catalog/diagnostics-api/dispatch --data tests/catalog/
          is `invalid_cursor`, and the operation does not run.
       5. More items than `page_size` is an `InternalError`. A position
          whose cursor would be over 1,024 characters is `CursorRefused`:
-         for a `String`, that is over 679 bytes less the operation
+         for a `str`, that is over 679 bytes less the operation
          path's length in bytes.
 4. Results: an error struct in the result is an error member, listed in
    the operation's `errors` after `invalid_request` (and the cursor errors
    on a paged operation). Every string goes through `jq`, so it is
    redacted, except a `@verbatim` field. A null optional field is left
    out.
-   1. `@verbatim` sends one `String` or `String | null` field with
+   1. `@verbatim` sends one `str` or `str | null` field with
       `jqRaw`, as stored: A2's redaction does not apply. It is allowed only
       in a `sensitive` operation's result, which goes only through
       `call_sensitive`, which a host gates (decided Oct 8 2026).
@@ -480,7 +492,7 @@ lsc catalog --serve tests/catalog/diagnostics-api/dispatch --data tests/catalog/
       capability, the generator also refuses a `print` call
       in any function the operation can reach, as item 4 follows
       `proc.start`: "it calls `print` in `f`, which writes to standard
-      output, the protocol's channel; write with `log.err`". A printed
+      output, the protocol's channel; write with `log.error`". A printed
       value would also reach the client without the redaction a result
       gets;
    4. bare `proc`: an operation that holds `proc` must name its program

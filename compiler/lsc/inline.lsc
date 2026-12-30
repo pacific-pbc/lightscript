@@ -1,3 +1,5 @@
+import codegen
+
 // Block calls, inlined after the check.
 //
 // Each call of a block function becomes an `inlined` node, at the call's
@@ -183,6 +185,7 @@ struct Inliner:
   // own (`Program.appended_sections`).
   mut section_module: int
   mut section_start: int
+  section_pass: int
   mut sections: List<AppendedSection>
   // The block functions whose copies enclose the code being expanded,
   // outermost first, and that list outside each region: a block's code is
@@ -226,7 +229,12 @@ struct Inliner:
     now self.nodes = nodes
     if end > self.section_start:
       now self.sections.push(
-        AppendedSection(start: self.section_start, end: end, module: self.section_module)
+        AppendedSection(
+          start: self.section_start
+          end: end
+          module: self.section_module
+          pass: self.section_pass
+        )
       )
     now self.section_module = -2
 
@@ -307,7 +315,11 @@ struct Inliner:
     if method := self.methods.get(old):
       mut methods = self.methods
       now self.methods = Map<int, str>()
-      now methods[at] = method
+      if typed := typedCallResolved(method):
+        (head, cty) = typed
+        now methods[at] = f'${head}${now env.substitute(cty, subst)}'
+      else:
+        now methods[at] = method
       now self.methods = methods
     if trap := self.traps.get(old):
       mut traps = self.traps
@@ -422,7 +434,7 @@ struct Inliner:
       now names[at] = short
       now self.builtin_names = names
     if bound := self.inline_args.get(old): now self.setArgs(at, bound)
-    if self.rest_lists.has(old):
+    if inlinerCopyRefusesNode(self.rest_lists, old):
       now self.refused = "a call with rest arguments in a block function's body"
 
   // A copy of node `id` and the nodes under it,
@@ -886,16 +898,11 @@ struct Inliner:
         walked!
     null
 
-  // The `for` loop `id` over a direct call of a generator, `for x in
-  // g(a)`, as a region of `g`'s body in place, as a block call's is
-  // (`inline`), each of whose `yield v`s runs a copy of the loop's body
-  // with `x` bound to `v` (`copy`): true when it did, and false, with
-  // nothing changed, for a loop it leaves to `next` (`fuseGenerators`).
-  fn fuse(mut self, mut env: Env, id: int) -> bool:
-    // The tests that don't depend on the walk's state, which
-    // `fuseGenerators` makes of every loop before its walk
-    // (`fuseMayAny`); then those that do.
-    found = fuseCandidate(
+  // Look up whether `id` is a `fuseCandidate` in its own frame so the
+  // temporary `FuseTables` drops before `fuse` mutates `self.nodes` and
+  // `self`'s maps (keeping RC == 1 for in-place mutation).
+  fn fuseFindCandidate(self, env: Env, id: int) -> FuseCandidate | null:
+    fuseCandidate(
       FuseTables(
         nodes: self.nodes
         labeled: self.labeled
@@ -909,6 +916,17 @@ struct Inliner:
       env
       id
     )
+
+  // The `for` loop `id` over a direct call of a generator, `for x in
+  // g(a)`, as a region of `g`'s body in place, as a block call's is
+  // (`inline`), each of whose `yield v`s runs a copy of the loop's body
+  // with `x` bound to `v` (`copy`): true when it did, and false, with
+  // nothing changed, for a loop it leaves to `next` (`fuseGenerators`).
+  fn fuse(mut self, mut env: Env, id: int) -> bool:
+    // The tests that don't depend on the walk's state (`fuseFindCandidate`),
+    // which `fuseGenerators` and `fusePlanTasked` make of each function's
+    // loops before the walk (`fuseCandidatesOf`); then those that do.
+    found = self.fuseFindCandidate(env, id)
     candidate = found ?: return false
     loop = candidate.loop
     call_id = candidate.call_id
@@ -1163,9 +1181,10 @@ fn subtreeIds(nodes: List<Node>, id: int, mut out: List<int>):
 
 // The `block` kid of function node `fid`, or -1.
 fn functionBody(nodes: List<Node>, fid: int) -> int:
-  f = nodes.get(fid) ?: return -1
-  for k in f.kids:
-    if (nodes.get(k) ?: noNode()).kind == "block": return k
+  count = nodes.length()
+  if fid < 0 or fid >= count: return -1
+  for k in nodes[fid].kids:
+    if k >= 0 and k < count and nodes[k].kind == "block": return k
   -1
 
 // Each name the nodes under `id` bind, but `_`.
@@ -1215,14 +1234,16 @@ struct InlineWalk:
   functions: Map<int, bool>
   all: Map<int, bool>
 
-fn inlineWalk(program: Program, methods: Map<int, str>) -> InlineWalk:
-  mut marks: List<int> = []
-  let id = 0
-  for n in program.nodes:
-    if n.kind == "trailing-block": now marks.push(id)
+fn inlineTrailingChunk(nodes: List<Node>, from: int, to: int) -> List<int>:
+  mut out: List<int> = []
+  end = if to < nodes.length(): to else: nodes.length()
+  let id = if from < 0: 0 else: from
+  while id < end and id < nodes.length():
+    if nodes[id].kind == "trailing-block": now out.push(id)
     now id = id.add(1, saturate)
-  for at, m in methods:
-    if m == "Each" or m == "Times": now marks.push(at)
+  out
+
+fn inlineWalkFromMarks(program: Program, marks: List<int>) -> InlineWalk:
   mut functions = Map<int, bool>()
   mut all = Map<int, bool>()
   if marks.length() == 0: return InlineWalk(functions: functions, all: all)
@@ -1261,6 +1282,30 @@ fn inlineWalk(program: Program, methods: Map<int, str>) -> InlineWalk:
       now all[module] = true
   InlineWalk(functions: functions, all: all)
 
+fn inlineWalk(program: Program, methods: Map<int, str>) -> InlineWalk:
+  mut marks = inlineTrailingChunk(program.nodes, 0, program.nodes.length())
+  for at, m in methods:
+    if m == "Each" or m == "Times": now marks.push(at)
+  inlineWalkFromMarks(program, marks)
+
+fn inlineWalkInTasks[task](program: Program, each_marks: List<int>) waits -> InlineWalk:
+  total = program.nodes.length()
+  ranges = nodeChunkRanges(total)
+  let mut marks: List<int> = []
+  if ranges.length() <= 1:
+    now marks = inlineTrailingChunk(program.nodes, 0, total)
+  else:
+    mut handles: List<Task<List<int>>> = []
+    for (from, to) in ranges:
+      now handles.push(task inlineTrailingChunk(program.nodes, from, to))
+    parts <= handles
+    for part in parts:
+      for id in part:
+        now marks.push(id)
+  for at in each_marks:
+    now marks.push(at)
+  inlineWalkFromMarks(program, marks)
+
 // The span of node ids `inlineWalkKey` keeps a module's functions in.
 fn inlineWalkUnit() -> int:
   8589934592
@@ -1277,8 +1322,8 @@ fn nodeReaches(nodes: List<Node>, from: int, to: int) -> bool:
     popped = now stack.pop()
     id = popped ?: break
     if id == to: return true
-    n = nodes.get(id) ?: continue
-    for k in n.kids:
+    if id < 0 or id >= nodes.length(): continue
+    for k in nodes[id].kids:
       now stack.push(k)
   false
 
@@ -1286,35 +1331,104 @@ fn nodeReaches(nodes: List<Node>, from: int, to: int) -> bool:
 // functions, which are never built on their own, left out of
 // its program, `env.program`; `typed` itself when it has none.
 fn inlineBlocks(typed: Typed) -> Typed | Diagnostic:
-  // Each accessor is the closure the typer made of it
-  // (cases.lsc, `accessorProgram`): a copy renames its
-  // parameter as a closure's and copies its body's facts.
-  let program = accessorClosures(typed.env.program, typed)
+  mut owned = typed
+  inlineBlocksMut(mut owned)
+
+fn inlineCollectBlocks(program: Program) -> Map<str, int>:
+  nodes = program.nodes
+  count = nodes.length()
   mut blocks = Map<str, int>()
   for fid in program.functions:
     if blockParamNode(program, fid) >= 0:
-      now blocks[(program.nodes.get(fid) ?: noNode()).text] = fid
-  // A `.each` statement or `n.times():` is a loop to
-  // write as `for` (`eachLoop`, `timesLoop`).
-  eaches = [for _, m in typed.methods: if m == "Each" or m == "Times": true]
-  if blocks.length() == 0 and eaches.length() == 0: return typed
-  // Only the functions that hold a block call or a `.each` or `n.times()`
-  // statement are walked (`inlineWalk`). Any other has nothing the walk
-  // changes, and walking them all was most of the pass: on a large program
-  // (Nov 2026) 780 ms over 25,000 functions, to copy 4,608 nodes into 20 of them.
-  walk = inlineWalk(program, typed.methods)
-  // What the loops below read of the program's own nodes, as they stood
-  // before the walk changed any: each function's name, and each service
-  // and its members.
-  names_before = [for fid in program.functions: (program.nodes.get(fid) ?: noNode()).text]
-  mut services_before = Map<int, Node>()
-  for sid in program.services:
-    s = program.nodes.get(sid) ?: continue
-    now services_before[sid] = s
+      text = if fid >= 0 and fid < count: nodes[fid].text else: ""
+      now blocks[text] = fid
+  blocks
+
+fn inlineEachMarks(methods: Map<int, str>) -> List<int>:
+  mut out: List<int> = []
+  for at, m in methods:
+    if m == "Each" or m == "Times": now out.push(at)
+  out
+
+fn inlineNamesBefore(nodes: List<Node>, functions: List<int>) -> List<str>:
+  mut out: List<str> = []
+  count = nodes.length()
+  for fid in functions:
+    now out.push(if fid >= 0 and fid < count: nodes[fid].text else: "")
+  out
+
+fn inlineServicesBefore(nodes: List<Node>, services: List<int>) -> Map<int, Node>:
+  mut out = Map<int, Node>()
+  for sid in services:
+    s = nodes.get(sid) ?: continue
+    now out[sid] = s
     for k in s.kids:
-      if m := program.nodes.get(k): now services_before[k] = m
-  mut env = typed.env
-  mut x = Inliner(
+      if m := nodes.get(k): now out[k] = m
+  out
+
+struct InlinePlan:
+  blocks: Map<str, int>
+  each_marks: List<int>
+
+fn inlinePlanOf(typed: Typed) -> InlinePlan:
+  InlinePlan(
+    blocks: inlineCollectBlocks(typed.env.program)
+    each_marks: inlineEachMarks(typed.methods)
+  )
+
+fn inlinePlanEmpty(plan: InlinePlan) -> bool:
+  plan.blocks.length() == 0 and plan.each_marks.length() == 0
+
+fn inlinePrepare(mut typed: Typed) -> Program:
+  let mut env = typed.env
+  mut program = env.program
+  now env.program = Program(
+    ...program
+    nodes: []
+    names: Map<int, List<str>>()
+    more: Map<int, List<str>>()
+  )
+  now typed.env = env
+  accessorClosuresIn(mut program, typed)
+  program
+
+fn inlineBlocksMut(mut typed: Typed) -> Typed | Diagnostic:
+  plan = inlinePlanOf(typed)
+  if inlinePlanEmpty(plan): return typed
+  mut program = inlinePrepare(mut typed)
+  mut marks = inlineTrailingChunk(program.nodes, 0, program.nodes.length())
+  for at in plan.each_marks:
+    now marks.push(at)
+  walk = inlineWalkFromMarks(program, marks)
+  inlineBlocksWith(mut typed, mut program, plan.blocks, walk)
+
+fn inlineBlocksMutWithPlanTasked[task](
+  mut typed: Typed
+  plan: InlinePlan
+) waits -> Typed | Diagnostic:
+  if inlinePlanEmpty(plan): return typed
+  mut program = inlinePrepare(mut typed)
+  walk <= inlineWalkInTasks(program, plan.each_marks)
+  inlineBlocksWith(mut typed, mut program, plan.blocks, walk)
+
+fn inlineBlocksMutTasked[task](mut typed: Typed) waits -> Typed | Diagnostic:
+  plan = inlinePlanOf(typed)
+  await inlineBlocksMutWithPlanTasked(mut typed, plan)
+
+// Single-source constructor for `Inliner` from `typed` and `program`: shared
+// by `inlineBlocksWith`, `fuseGeneratorsWalk`, `fuseGeneratorsInPlace`,
+// `unswitchLoopsIn`, and `unswitchLoopsInPlace` so any new per-node map is
+// wired in one place.
+fn inlinerFromTyped(
+  typed: Typed
+  program: Program
+  blocks: Map<str, int>
+  gens: Map<str, int>
+  labeled: Map<int, bool>
+  keep_inline: bool
+  section_pass: int
+) -> Inliner:
+  Inliner(
     blocks: blocks
     sigs: typed.sigs
     rest_lists: typed.rest_lists
@@ -1341,12 +1455,13 @@ fn inlineBlocks(typed: Typed) -> Typed | Diagnostic:
     bubbles: typed.await_bubbles
     narrowings: typed.narrowing_ids
     builtin_names: typed.builtin_names
-    inline_types: Map<str, Declared>()
-    inline_args: Map<int, int>()
+    inline_types: if keep_inline: typed.inline_types else: Map<str, Declared>()
+    inline_args: if keep_inline: typed.inline_args else: Map<int, int>()
     next_region: 0
     region_base: 0
     section_module: -2
     section_start: 0
+    section_pass: section_pass
     sections: []
     chain: []
     chains: Map<int, List<str>>()
@@ -1354,15 +1469,78 @@ fn inlineBlocks(typed: Typed) -> Typed | Diagnostic:
     blocks_copied: 0
     function: ""
     refused: ""
-    gens: Map<str, int>()
-    labeled: Map<int, bool>()
+    gens: gens
+    labeled: labeled
+  )
+
+// Single-source rebuild of `Typed` from `Inliner`'s mutated tables, `env`,
+// and `expanded` program: shared by `inlineBlocksWith`, `fuseGeneratorsWalk`,
+// `fuseGeneratorsInPlace`, `unswitchLoopsIn`, and `unswitchLoopsInPlace`.
+fn typedFromInliner(typed: Typed, env: Env, expanded: Program, x: Inliner, mutated: bool) -> Typed:
+  Typed(
+    ...typed
+    env: Env(...env, program: expanded)
+    types: x.types
+    ranges: x.ranges
+    methods: x.methods
+    overflow_traps: x.traps
+    case_types: x.case_types
+    optional_results: x.optional
+    assignment_roots: x.roots
+    place_receivers: x.place_receivers
+    case_values: x.case_values
+    calls: x.calls
+    capability_passes: x.passes
+    capability_masks: x.masks
+    capability_checks: x.checks
+    capability_sources: x.sources
+    closures: x.closures
+    block_params: x.block_params
+    wait_handles: x.waits
+    await_bubbles: x.bubbles
+    narrowing_ids: x.narrowings
+    builtin_names: x.builtin_names
+    inline_types: x.inline_types
+    inline_args: x.inline_args
+    stop_build_checked: if mutated: false else: typed.stop_build_checked
+    stop_build_error: if mutated: null else: typed.stop_build_error
+  )
+
+fn inlineBlocksWith(
+  mut typed: Typed
+  mut program: Program
+  blocks: Map<str, int>
+  walk: InlineWalk
+) -> Typed | Diagnostic:
+  // What the loops below read of the program's own nodes, as they stood
+  // before the walk changed any: each function's name, and each service
+  // and its members. Read in helpers so no local holds `program.nodes`
+  // past the handoff into `x.nodes`.
+  names_before = inlineNamesBefore(program.nodes, program.functions)
+  services_before = inlineServicesBefore(program.nodes, program.services)
+  let mut env = typed.env
+  mut x = inlinerFromTyped(
+    typed
+    program
+    blocks
+    Map<str, int>()
+    Map<int, bool>()
+    false
+    section_pass: sectionPassInline()
   )
   // Where `accessorClosures` wrote a new list, the nodes are the walk's
   // alone from here (`x.nodes`), so its first write does not copy them
   // (with no accessor, `typed` still shares them): with `program` still
   // holding them, it copied
   // every node of the program, 1.96 M on a large tool's check (Nov 26).
-  now program = Program(...program, nodes: [])
+  // Also release `typed`'s and `env`'s handles to the tables moved into
+  // `x`, so the first write to `x.types`, `x.ranges`, `x.calls`, etc.
+  // mutates them in place rather than COW-cloning millions of entries.
+  now program.nodes = []
+  now program.names = Map<int, List<str>>()
+  now program.more = Map<int, List<str>>()
+  now env.program = program
+  inlinerMapsTaken(mut typed)
   mut functions: List<int> = []
   let fi = 0
   for fid in program.functions:
@@ -1411,31 +1589,274 @@ fn inlineBlocks(typed: Typed) -> Typed | Diagnostic:
     functions: functions
     funcs: funcs
   )
-  Typed(
-    ...typed
-    env: Env(...env, program: expanded)
-    types: x.types
-    ranges: x.ranges
-    methods: x.methods
-    overflow_traps: x.traps
-    case_types: x.case_types
-    optional_results: x.optional
-    assignment_roots: x.roots
-    place_receivers: x.place_receivers
-    case_values: x.case_values
-    calls: x.calls
-    capability_passes: x.passes
-    capability_masks: x.masks
-    capability_checks: x.checks
-    capability_sources: x.sources
-    closures: x.closures
-    block_params: x.block_params
-    wait_handles: x.waits
-    await_bubbles: x.bubbles
-    narrowing_ids: x.narrowings
-    builtin_names: x.builtin_names
-    inline_types: x.inline_types
-    inline_args: x.inline_args
+  typedFromInliner(typed, env, expanded, x, true)
+
+// Clear every field of `typed` that `Inliner` mutates (`env.program`'s
+// nodes/names/more, `env`'s growing type tables, and the 22 per-node
+// maps) so any extra holder lets go of them before an in-place pass
+// (`fuseGeneratorsInPlace` / `unswitchLoopsInPlace`) runs.
+fn inlinerMapsTaken(mut typed: Typed):
+  let mut env = typed.env
+  mut prog = env.program
+  now prog.nodes = []
+  now prog.names = Map<int, List<str>>()
+  now prog.more = Map<int, List<str>>()
+  now env = Env(
+    ...env
+    program: prog
+    types: []
+    kinds: []
+    closure_ids: []
+    interned: Map<str, int>()
+    field_cache: Map<int, List<FieldInfo>>()
+    stored_types: Map<int, bool>()
+    key_types: Map<int, List<int>>()
+    fitting_keys: Map<int, bool>()
+    seq_types: Map<int, bool>()
+    task_types: Map<int, bool>()
+    storage_types: Map<int, bool>()
+    plain_types: Map<int, bool>()
+  )
+  now typed.env = env
+  now typed.types = Map<int, int>()
+  now typed.ranges = Map<int, RangeSet>()
+  now typed.methods = Map<int, str>()
+  now typed.overflow_traps = Map<int, str>()
+  now typed.case_types = Map<int, int>()
+  now typed.optional_results = Map<int, int>()
+  now typed.assignment_roots = Map<int, int>()
+  now typed.place_receivers = Map<int, int>()
+  now typed.case_values = Map<int, int>()
+  now typed.calls = Map<int, CallInstance>()
+  now typed.capability_passes = Map<int, List<int>>()
+  now typed.capability_masks = Map<int, List<int>>()
+  now typed.capability_checks = Map<int, List<int>>()
+  now typed.capability_sources = Map<int, List<int>>()
+  now typed.closures = Map<int, ClosureInfo>()
+  now typed.block_params = Map<int, List<Declared>>()
+  now typed.wait_handles = Map<int, bool>()
+  now typed.await_bubbles = Map<int, bool>()
+  now typed.narrowing_ids = Map<int, bool>()
+  now typed.builtin_names = Map<int, str>()
+  now typed.inline_types = Map<str, Declared>()
+  now typed.inline_args = Map<int, int>()
+
+// Whether any accessor root in `typed.accessors` is not yet written as a
+// `"closure"` node in `program.nodes` and would be rewritten by
+// `accessorProgramIn` (`dotRoot >= 0`). False whenever `inlineBlocks` ran.
+fn hasUnclosedAccessors(program: Program, typed: Typed) -> bool:
+  nodes = program.nodes
+  count = nodes.length()
+  for id in typed.accessors.keys():
+    if id >= 0 and id < count and nodes[id].kind != "closure" and dotRoot(nodes, id) >= 0:
+      return true
+  false
+
+// Single-source predicate shared by `Inliner.fresh` and `fuseSubtreeHasRest`:
+// whether copying node `id` sets `Inliner.refused`.
+fn inlinerCopyRefusesNode(rest_lists: Map<int, int>, id: int) -> bool:
+  rest_lists.has(id)
+
+// Whether any node under `id` would cause `Inliner.fresh` to set `refused`.
+fn fuseSubtreeHasRest(nodes: List<Node>, rest_lists: Map<int, int>, id: int) -> bool:
+  count = nodes.length()
+  if id < 0 or id >= count: return false
+  if inlinerCopyRefusesNode(rest_lists, id): return true
+  for k in nodes[id].kids:
+    if fuseSubtreeHasRest(nodes, rest_lists, k): return true
+  false
+
+// Whether fusing any reachable `fuseCandidate` under `id` (including nested
+// fusion inside a fused generator's body) could copy a node in
+// `t.rest_lists`, which causes `Inliner.fresh` to set `refused != ""`.
+fn fuseWalkHasRest(t: FuseTables, env: Env, id: int, mut visited_gens: Map<int, bool>) -> bool:
+  nodes = t.nodes
+  if id < 0 or id >= nodes.length(): return false
+  k = nodes[id].kind
+  if k == "closure" or (k == "inlined" and nodes[id].data.length() == 0): return false
+  if k == "for":
+    if c := fuseCandidate(t, env, id):
+      if fuseSubtreeHasRest(nodes, t.rest_lists, c.body_id): return true
+      if not visited_gens.has(c.fid):
+        now visited_gens[c.fid] = true
+        for p in c.params:
+          if p >= 0 and p < nodes.length():
+            if fuseSubtreeHasRest(nodes, t.rest_lists, nodes[p].kids.get(0) ?: -1): return true
+        if fuseSubtreeHasRest(nodes, t.rest_lists, c.body): return true
+        nested_rest = fuseWalkHasRest(t, env, c.body, mut visited_gens)
+        if nested_rest: return true
+  for kid in nodes[id].kids:
+    kid_rest = fuseWalkHasRest(t, env, kid, mut visited_gens)
+    if kid_rest: return true
+  false
+
+// Whether any reachable `fuseCandidate` in `candidates` (its loop body,
+// called generator body, param types, or nested fusable generator) holds a
+// `rest_lists` node, in which case `Inliner.copy` could set `x.refused != ""`
+// and ask to discard the walk's mutations.
+fn fuseAnyRestList(
+  program: Program
+  typed: Typed
+  gens: Map<str, int>
+  labeled: Map<int, bool>
+  candidates: List<int>
+) -> bool:
+  if typed.rest_lists.length() == 0: return false
+  t = FuseTables(
+    nodes: program.nodes
+    labeled: labeled
+    rest_lists: typed.rest_lists
+    sources: typed.capability_sources
+    calls: typed.calls
+    gens: gens
+    sigs: typed.sigs
+    types: typed.types
+  )
+  mut visited_gens = Map<int, bool>()
+  for fid in candidates:
+    body = functionBody(program.nodes, fid)
+    if body >= 0:
+      found_rest = fuseWalkHasRest(t, typed.env, body, mut visited_gens)
+      if found_rest: return true
+  false
+
+// What `fusePlanTasked` found: the generators, labeled calls, the exact
+// functions in `program.functions` order that reach a `fuseCandidate`, the
+// max existing region per declaration base (`last`), and whether
+// `fuseGeneratorsInPlace` can safely mutate `typed` in place.
+struct FusePlan:
+  gens: Map<str, int>
+  labeled: Map<int, bool>
+  candidates: List<int>
+  last: Map<int, int>
+  can_in_place: bool
+
+fn emptyFusePlan() -> FusePlan:
+  FusePlan(
+    gens: Map<str, int>()
+    labeled: Map<int, bool>()
+    candidates: []
+    last: Map<int, int>()
+    can_in_place: false
+  )
+
+// How many batches `fuseCandidatesTasked` cuts `program.functions` into.
+fn fuseBatches() -> int in 1..64:
+  16
+
+// Whether node `id` reaches a `for` loop that `fuseCandidate` admits,
+// following the exact skip rules of `Inliner.fuseWalk` (skipping closures
+// and non-fused `inlined` regions).
+fn fuseReachesCandidate(t: FuseTables, env: Env, id: int) -> bool:
+  nodes = t.nodes
+  if id < 0 or id >= nodes.length(): return false
+  k = nodes[id].kind
+  if k == "closure" or (k == "inlined" and nodes[id].data.length() == 0): return false
+  if k == "for" and fuseCandidate(t, env, id) is FuseCandidate: return true
+  for kid in nodes[id].kids:
+    if fuseReachesCandidate(t, env, kid): return true
+  false
+
+// The non-generator functions in `fids` whose body reaches a `fuseCandidate`.
+fn fuseCandidatesOf(t: FuseTables, env: Env, fids: List<int>) -> List<int>:
+  nodes = t.nodes
+  count = nodes.length()
+  mut out: List<int> = []
+  for fid in fids:
+    if fid < 0 or fid >= count: continue
+    if t.gens.has(nodes[fid].text): continue
+    body = functionBody(nodes, fid)
+    if body >= 0 and fuseReachesCandidate(t, env, body): now out.push(fid)
+  out
+
+// The non-generator functions of `program` that reach a `fuseCandidate`, in
+// `program.functions` order, found in parallel batches.
+fn fuseCandidatesTasked[task](
+  program: Program
+  typed: Typed
+  gens: Map<str, int>
+  labeled: Map<int, bool>
+) waits -> List<int>:
+  fids = program.functions
+  batches = fuseBatches()
+  let per = fids.length() / batches
+  if fids.length() % batches > 0: now per = per.add(1, saturate)
+  if per < 1: return []
+  t = FuseTables(
+    nodes: program.nodes
+    labeled: labeled
+    rest_lists: typed.rest_lists
+    sources: typed.capability_sources
+    calls: typed.calls
+    gens: gens
+    sigs: typed.sigs
+    types: typed.types
+  )
+  mut finding: List<Task<List<int>>> = []
+  let from = 0
+  while from < fids.length():
+    let to = from.add(per, saturate)
+    if to > fids.length(): now to = fids.length()
+    batch = fids.slice(from, to) ?: []
+    now finding.push(task fuseCandidatesOf(t, typed.env, batch))
+    now from = to
+  found <= finding
+  mut out: List<int> = []
+  for each in found:
+    for fid in each:
+      now out.push(fid)
+  out
+
+// Largest `"inlined"` region number per declaration base in `nodes[from..to]`.
+fn fuseLastRegionsRange(nodes: List<Node>, from: int, to: int) -> Map<int, int>:
+  per = regionsPerDeclaration()
+  count = nodes.length()
+  end = if to < count: to else: count
+  mut last = Map<int, int>()
+  let nid = if from < 0: 0 else: from
+  while nid < end and nid < count:
+    if nodes[nid].kind == "inlined":
+      val = nodes[nid].value
+      base = (val.sub(1, saturate) / per).mul(per, saturate)
+      before = last.get(base) ?: 0
+      if val > before: now last[base] = val
+    now nid = nid.add(1, saturate)
+  last
+
+// Largest `"inlined"` region number per declaration base across all `nodes`,
+// scanned in parallel chunks (`nodeChunkRanges`).
+fn fuseLastRegionsTasked[task](nodes: List<Node>) waits -> Map<int, int>:
+  ranges = nodeChunkRanges(nodes.length())
+  if ranges.length() <= 1: return fuseLastRegionsRange(nodes, 0, nodes.length())
+  mut handles: List<Task<Map<int, int>>> = []
+  for (from, to) in ranges:
+    now handles.push(task fuseLastRegionsRange(nodes, from, to))
+  parts <= handles
+  mut last = Map<int, int>()
+  for part in parts:
+    for base, val in part:
+      before = last.get(base) ?: 0
+      if val > before: now last[base] = val
+  last
+
+// Read-only plan for `fuseGenerators` / `fuseGeneratorsInPlace`: runs in
+// parallel with other `prepare` scans before releasing `typed`'s handles.
+fn fusePlanTasked[task](typed: Typed) waits -> FusePlan:
+  unclosed = hasUnclosedAccessors(typed.env.program, typed)
+  program = if unclosed: accessorClosures(typed.env.program, typed) else: typed.env.program
+  gens = fuseGens(program, typed)
+  if gens.length() == 0: return emptyFusePlan()
+  labeled = fuseLabels(program)
+  candidates <= fuseCandidatesTasked(program, typed, gens, labeled)
+  if candidates.length() == 0: return emptyFusePlan()
+  last <= fuseLastRegionsTasked(program.nodes)
+  can_in_place = not unclosed and not fuseAnyRestList(program, typed, gens, labeled, candidates)
+  FusePlan(
+    gens: gens
+    labeled: labeled
+    candidates: candidates
+    last: last
+    can_in_place: can_in_place
   )
 
 // Measured Nov 13 2026: `typed` with each `for` loop over a direct
@@ -1452,71 +1873,118 @@ fn fuseGenerators(typed: Typed) -> Typed:
   // returned `typed` as it was, for a program with no block call, the
   // program still holds them as written, and `nativeProgram`'s
   // `withRegions` lines the two programs up with them as closures.
-  // `accessorProgram` leaves a closure as it is.
+  // `accessorProgramIn` leaves a closure as it is.
   program = accessorClosures(typed.env.program, typed)
   gens = fuseGens(program, typed)
   if gens.length() == 0: return typed
-  // Each declaration's fused regions count on from its block calls'
-  // (`inlineBlocks`): the largest region number each base holds.
-  per = regionsPerDeclaration()
-  mut last = Map<int, int>()
-  for n in program.nodes:
-    if n.kind == "inlined":
-      base = (n.value.sub(1, saturate) / per).mul(per, saturate)
-      before = last.get(base) ?: 0
-      if n.value > before: now last[base] = n.value
   labeled = fuseLabels(program)
-  // With no loop `Inliner.fuse` could fuse, the walk below makes no node
-  // and returns `typed`: on a large program it walked every function for
-  // about 170-190 ms to fuse nothing. `fuseMayAny` costs one pass over
-  // the nodes.
-  if not fuseMayAny(program, typed, gens, labeled):
-    return typed
-  mut env = typed.env
-  mut x = Inliner(
-    blocks: Map<str, int>()
-    sigs: typed.sigs
-    rest_lists: typed.rest_lists
+  t = FuseTables(
     nodes: program.nodes
-    names: program.names
-    more: program.more
-    types: typed.types
-    ranges: typed.ranges
-    methods: typed.methods
-    traps: typed.overflow_traps
-    case_types: typed.case_types
-    optional: typed.optional_results
-    roots: typed.assignment_roots
-    place_receivers: typed.place_receivers
-    case_values: typed.case_values
-    calls: typed.calls
-    passes: typed.capability_passes
-    masks: typed.capability_masks
-    checks: typed.capability_checks
-    sources: typed.capability_sources
-    closures: typed.closures
-    block_params: typed.block_params
-    waits: typed.wait_handles
-    bubbles: typed.await_bubbles
-    narrowings: typed.narrowing_ids
-    builtin_names: typed.builtin_names
-    inline_types: typed.inline_types
-    inline_args: typed.inline_args
-    next_region: 0
-    region_base: 0
-    section_module: -2
-    section_start: 0
-    sections: []
-    chain: []
-    chains: Map<int, List<str>>()
-    copies: 0
-    blocks_copied: 0
-    function: ""
-    refused: ""
-    gens: gens
     labeled: labeled
+    rest_lists: typed.rest_lists
+    sources: typed.capability_sources
+    calls: typed.calls
+    gens: gens
+    sigs: typed.sigs
+    types: typed.types
   )
-  for fid in program.functions:
+  candidates = fuseCandidatesOf(t, typed.env, program.functions)
+  if candidates.length() == 0: return typed
+  last = fuseLastRegionsRange(program.nodes, 0, program.nodes.length())
+  fuseGeneratorsWalk(typed, program, gens, labeled, candidates, last)
+
+// `fuseGenerators` using a precomputed `FusePlan`, leaving `typed` intact.
+fn fuseGeneratorsFromPlan(typed: Typed, plan: FusePlan) -> Typed:
+  if plan.candidates.length() == 0: return typed
+  program = accessorClosures(typed.env.program, typed)
+  fuseGeneratorsWalk(typed, program, plan.gens, plan.labeled, plan.candidates, plan.last)
+
+// `fuseGenerators` with parallel candidate and region scans.
+fn fuseGeneratorsTasked[task](typed: Typed) waits -> Typed:
+  plan <= fusePlanTasked(typed)
+  fuseGeneratorsFromPlan(typed, plan)
+
+// `fuseGenerators` mutating `typed` in place when `plan.can_in_place` holds
+// and the caller has released all other references to `typed`'s maps and
+// node list (`inlinerMapsTaken`), avoiding COW clones of millions of nodes
+// and map entries. Falls back to `fuseGeneratorsFromPlan` when accessors
+// are unclosed or a candidate/generator could trigger `Inliner.refused`.
+// If `x.refused` fires anyway on an in-place walk, returns a loud
+// `CodegenError` rather than shipping a partially mutated program.
+fn fuseGeneratorsInPlace(mut typed: Typed, plan: FusePlan) -> Typed | codegen.CodegenError:
+  if plan.candidates.length() == 0: return typed
+  if not plan.can_in_place: return fuseGeneratorsFromPlan(typed, plan)
+  let mut env = typed.env
+  mut program = env.program
+  start_len = program.nodes.length()
+  mut x = inlinerFromTyped(
+    typed
+    program
+    Map<str, int>()
+    plan.gens
+    plan.labeled
+    true
+    section_pass: sectionPassFuse()
+  )
+  // Release `program`, `env`, and `typed`'s handles to the tables moved into
+  // `x` and `env` so `Inliner.push`/`put`/`fresh` and `env` mutate in place
+  // with RC == 1.
+  now program.nodes = []
+  now program.names = Map<int, List<str>>()
+  now program.more = Map<int, List<str>>()
+  now env.program = program
+  inlinerMapsTaken(mut typed)
+  for fid in plan.candidates:
+    name = (x.nodes.get(fid) ?: noNode()).text
+    if plan.gens.has(name): continue
+    now x.function = name
+    now x.copies = 0
+    now x.chain = []
+    now x.startDeclaration(fid)
+    now x.next_region = plan.last.get(x.region_base) ?: x.region_base
+    now x.enterSection(slotModuleOf(program, fid))
+    body = functionBody(x.nodes, fid)
+    now x.fuseWalk(mut env, body)
+  now x.closeSection()
+  if x.refused != "":
+    return codegen.CodegenError(
+      message: f'fuseGeneratorsInPlace: refused in-place rewrite: ${x.refused}'
+    )
+  // If nothing fused, nothing in `x.nodes` or `x`'s maps was mutated; put
+  // them back into `typed` with `stop_build_checked` preserved.
+  mutated = x.nodes.length() > start_len
+  restored = Program(
+    ...program
+    nodes: x.nodes
+    appended_sections: if mutated:
+      program.appended_sections.concat(x.sections)
+    else:
+      program.appended_sections
+    names: x.names
+    more: x.more
+  )
+  typedFromInliner(typed, env, restored, x, mutated)
+
+// The body of `fuseGenerators`, once `candidates` is non-empty.
+fn fuseGeneratorsWalk(
+  typed: Typed
+  program: Program
+  gens: Map<str, int>
+  labeled: Map<int, bool>
+  candidates: List<int>
+  last: Map<int, int>
+) -> Typed:
+  mut env = typed.env
+  mut x = inlinerFromTyped(
+    typed
+    program
+    Map<str, int>()
+    gens
+    labeled
+    true
+    section_pass: sectionPassFuse()
+  )
+  for fid in candidates:
     name = (program.nodes.get(fid) ?: noNode()).text
     if gens.has(name): continue
     now x.function = name
@@ -1538,49 +2006,31 @@ fn fuseGenerators(typed: Typed) -> Typed:
     names: x.names
     more: x.more
   )
-  Typed(
-    ...typed
-    env: Env(...env, program: fused)
-    types: x.types
-    ranges: x.ranges
-    methods: x.methods
-    overflow_traps: x.traps
-    case_types: x.case_types
-    optional_results: x.optional
-    assignment_roots: x.roots
-    place_receivers: x.place_receivers
-    case_values: x.case_values
-    calls: x.calls
-    capability_passes: x.passes
-    capability_masks: x.masks
-    capability_checks: x.checks
-    capability_sources: x.sources
-    closures: x.closures
-    block_params: x.block_params
-    wait_handles: x.waits
-    await_bubbles: x.bubbles
-    narrowing_ids: x.narrowings
-    builtin_names: x.builtin_names
-    inline_types: x.inline_types
-    inline_args: x.inline_args
-  )
+  typedFromInliner(typed, env, fused, x, true)
 
 // The generators of `program` that `fuseGenerators` fuses calls of, by
 // name: the functions, not a struct's or a service's methods (which a
 // plain call never names), that return a `Seq` and hold a `yield`.
 fn fuseGens(program: Program, typed: Typed) -> Map<str, int>:
+  nodes = program.nodes
+  count = nodes.length()
   mut methods = Map<int, bool>()
-  for n in program.nodes:
-    if n.kind == "struct" or n.kind == "service":
-      for k in n.kids:
+  for sid in program.structs:
+    if sid >= 0 and sid < count:
+      for k in nodes[sid].kids:
+        now methods[k] = true
+  for sid in program.services:
+    if sid >= 0 and sid < count:
+      for k in nodes[sid].kids:
         now methods[k] = true
   mut gens = Map<str, int>()
   for fid in program.functions:
     if methods.has(fid): continue
-    f = program.nodes.get(fid) ?: continue
-    sig = typed.sigs.get(f.text) ?: continue
+    if fid < 0 or fid >= count: continue
+    name = nodes[fid].text
+    sig = typed.sigs.get(name) ?: continue
     if typed.env.info(sig.ret.ty).kind != "Seq": continue
-    if yieldCount(program.nodes, functionBody(program.nodes, fid)) > 0: now gens[f.text] = fid
+    if yieldCount(nodes, functionBody(nodes, fid)) > 0: now gens[name] = fid
   gens
 
 // The calls `program` labels, which `fuse` leaves as they are.
@@ -1619,8 +2069,8 @@ struct FuseCandidate:
 // Node `id` as a loop `fuse` may fuse, by every test it makes that
 // doesn't depend on its walk's state (the loop's names, the chain the
 // walk is in, the item type, its copy budget, its regions); null where
-// one fails. `fuse` and `fuseMayAny` both make them here, so they can't
-// drift apart.
+// one fails. `fuse` and `fuseCandidatesOf` both make them here, so they
+// can't drift apart.
 fn fuseCandidate(t: FuseTables, env: Env, id: int) -> FuseCandidate | null:
   loop = t.nodes.get(id) ?: return null
   if loop.kind != "for": return null
@@ -1660,37 +2110,20 @@ fn fuseCandidate(t: FuseTables, env: Env, id: int) -> FuseCandidate | null:
     yields: yields
   )
 
-// Whether some `for` loop of `program` is a `fuseCandidate`, read from
-// `typed`'s tables, which the walk's Inliner starts from. The tests it
-// leaves to `fuse` only turn more loops down, and the walk changes the
-// program only by fusing a loop, so where this is false the walk fuses
-// nothing. It looks at every `for` node, more than the walk visits.
-fn fuseMayAny(program: Program, typed: Typed, gens: Map<str, int>, labeled: Map<int, bool>) -> bool:
-  t = FuseTables(
-    nodes: program.nodes
-    labeled: labeled
-    rest_lists: typed.rest_lists
-    sources: typed.capability_sources
-    calls: typed.calls
-    gens: gens
-    sigs: typed.sigs
-    types: typed.types
-  )
-  let id = 0
-  for n in program.nodes:
-    if n.kind == "for" and fuseCandidate(t, typed.env, id) is FuseCandidate: return true
-    now id = id.add(1, saturate)
-  false
-
 // Whether `typed`'s program holds a block call's region, an `.each`
 // statement written as its loop, whose block `eachLoop` empties, or a
 // `while` loop unswitched (unswitch.lsc), which the native target takes
 // from it (lower_regions.lsc, `nativeProgram`).
 fn holdsRegions(typed: Typed) -> bool:
-  for n in typed.env.program.nodes:
-    if n.kind == "inlined": return true
-    if n.kind == "trailing-block" and n.kids.length() == 0: return true
+  nodes = typed.env.program.nodes
+  count = nodes.length()
+  let id = 0
+  while id < count:
+    k = nodes[id].kind
+    if k == "inlined": return true
+    if k == "trailing-block" and nodes[id].kids.length() == 0: return true
     // A `while` loop unswitched (unswitch.lsc).
-    if isUnswitched(n):
+    if unswitchedNode(k, nodes[id].data):
       return true
+    now id = id.add(1, saturate)
   false

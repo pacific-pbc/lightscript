@@ -26,16 +26,45 @@ use std::process::{Command, Stdio};
 /// main 0dbed639.
 const SIDEBAR_BUDGET: usize = 7_000;
 
-/// composer's view, in gzipped bytes: 2% over the 2,044 it has on main
-/// 2286ff164c once each void tag takes a block that holds nothing, as its
+/// composer's view, in gzipped bytes. Its budget was first 2% over the 2,044 it
+/// had on main 2286ff164c once each void tag takes a block that holds nothing, as its
 /// `textarea` and `radio` do (a CI host, Nov 9): 3,510 there before. On main
 /// e12bbd4cab it was 1,245 in the attribute-list form, 6,751 with U6's builders
 /// and 3,578 with the folds and the builders' own pushes, and 3,590 on main
 /// 0dbed639. Measured against the page that draws one text node instead, as the
 /// sidebar is, composer went from 11,381 to 12,679 bytes when a change grew
 /// lsc/page's loop by 1,285 bytes, with no change to its view; hence its own
-/// baseline.
-const COMPOSER_BUDGET: usize = 2_085;
+/// baseline. The `consume` change raised it to 2,110: composer measured 2,101 with `consume: true`
+/// in the carried membrane and builders, against 2,034 at merge base 0555552e.
+/// +66 B to 2,176 (main measured 2,086): lib/ui refuses Consume+ in ui.onKey keys.
+/// +14 B to 2,190 (measured 2,179): the onVisible re-land adds its builder to
+/// the carried membrane, at the language lead's order to land it; the lead can reverse it.
+/// +70 B to 2,260 (main ca8d8155eaa measured 2,177, the change 2,241): named frames
+/// (`ui.framed(n, "name")`, `ui.lift("name")`) add their check and diff code to
+/// the view's reach; the language lead approved the raise on Dec 4.
+/// +20 B to 2,280 (Dec 7, language lead approval): shaking dead interface
+/// helpers shrank both pages. At premerge caf703bfbcd6, composer was 750,219 raw /
+/// 151,393 gzipped and composer-text 738,621 / 149,136 (own 2,257); after merge
+/// 3412ad7213f3, composer was 590,687 / 129,462 and composer-text 579,089 /
+/// 127,195 (own 2,267). Both pages lost 159,532 raw bytes, but the baseline
+/// saved 10 more gzip bytes: the approximate difference rose 10 B as both shrank.
+/// +580 B to 2,860 (Dec 18, the caret design's read half): composer's view
+/// listens for input, so its page now carries the lazy caret runtime (the
+/// selection reads and the UTF-16 to UTF-8 conversion), which its one-text
+/// baseline, with no input listener, leaves out. At base 5142a3d2b66 composer
+/// was 640,899 raw / 139,585 gzipped and composer-text 629,320 / 137,318 (own
+/// 2,267); with the change, composer 644,495 / 140,631 and composer-text
+/// 631,205 / 137,799 (own 2,832, +565). Leaner plain-page code then took 70 off
+/// composer-text and 53 off composer: 644,281 / 140,578 and 630,927 / 137,729
+/// (own 2,849). It needed the language lead's OK, and has it (Dec 18, 2026,
+/// 4:25 PM ET); the lead can reverse it.
+/// +1,050 B to 3,910 (Dec 18, the caret design's write half): the lazy caret
+/// runtime composer's page carries gains the write side (the range's
+/// conversion and apply, Q4's closing record, Q6's mapping, and the
+/// membrane hooks that run them, which ride there so that plain pages pay
+/// nothing): own 3,898, +1,049. It has the language lead's OK (Dec 18,
+/// 2026, 6:15 PM ET); the lead can reverse it.
+const COMPOSER_BUDGET: usize = 3_910;
 
 /// composer's call of its view, which its baseline replaces with one text.
 const COMPOSER_VIEW: &str = "page.render(s, shown, view(m))";

@@ -18,7 +18,7 @@ pr: 30807
 2. What they see.
 
    ```
-   main.lsc:23:10: error: `.cancel` leaves out `reason`, whose default this call cannot get; write `reason:`
+   main.lsc:23:10: error: `.cancel` leaves out `reason`, whose default this call cannot get: a built-in method is named `cancel` too; write `reason:`
    ```
 
 3. What to write. A program's own method of one of these names, called

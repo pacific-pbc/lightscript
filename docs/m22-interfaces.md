@@ -143,25 +143,41 @@ door", Sep 28 2026), so a later answer may change the surface.
     not a `Store<int>`, either way, since a method both takes and gives
     them. A struct implements it with its own parameters, `struct Cell<T>
     impl Store<T>:`, and implements one interface once: `impl Store<int>,
-    Store<String>` is an error that names both. An `error interface`
+    Store<str>` is an error that names both. An `error interface`
     takes none. A struct parameter that reaches a generic interface's
-    arguments through a field is invariant, and a generic interface
-    instance whose arguments hold an `int` or a `String` counts as shared
-    for a downcast to a struct that holds it, as a channel does:
-    its marker names it without ranges.
+    arguments through a field is invariant, as one that reaches a
+    channel's is, and a downcast's marker names that argument with its
+    ranges: a `Wrap<int in 0..5>` with `sink: Sink<T>` is no
+    `Wrap<int>` to `s is Wrap<int>` (item 12).
 12. In a generic body, `x as Box<T>`, whose target holds the body's type
     parameters, narrows an interface value (F4b);
-    `is` with a parameter keeps its meaning. The interface must be
+    `is` with a parameter keeps its meaning, and its refusals: it
+    compares markers, so a range a call gives the parameter that the
+    marker leaves out is not told apart, as before. The interface must be
     one the struct conforms to with its parameters open. At run time each
     instance compares the held value's marker with its own target's.
-    The marker drops ranges, so each instance whose target it cannot tell
-    from another is a compile error at the `as`: one with a range among
-    its type arguments, or one that holds a channel, closure, GPU buffer
-    or generic interface instance whose arguments hold an `int` or a
-    `String` (item 11). A shared type whose arguments hold neither, as
-    `Channel<bool>` or `Instance<Msg>` with `Msg` a struct of no type
-    arguments, is exact, and a field whose declared type holds no
-    parameter is the same in every instance. The error names the instance
+    The marker names each type argument the struct holds exactly with
+    its ranges, and the others without: an
+    argument is held exactly where its parameter reaches a channel, a
+    closure, a GPU buffer or a generic interface instance through the
+    struct's fields, as `fits` reads it, so a `Pipe<int in 0..5>` with
+    `ch: Channel<T>` is `Pipe[int@0:5;]` and no `Pipe<int>` to a test
+    or an `as` (`false` or `null`), and a `Box<int in 0..200>` with
+    `value: T` is still `Box[int]`, a `Box<int>`. The parts of a
+    channel, closure, GPU buffer or generic interface written as a type
+    argument are exact too: `Box<Channel<int in 0..5>>` is no
+    `Box<Channel<int>>`. So a test or `as` that names a range the
+    marker leaves out, as `Box<int in 0..5>`, is a compile error at the
+    `as`, naming the instance, while `s is Pipe<int in 0..5>` is true
+    for a `Pipe<int in 0..5>`. An `as`, but not `is`, may still accept
+    a target whose left-out range is on a parameter an exact
+    nonreceiver method parameter fixes: where each capable interface
+    member supplies an exact nonreceiver method parameter of its own
+    interface type, and the target's same parameter writes the relevant
+    constructor parameter directly as an interface argument, that
+    constructor parameter is fixed exactly, ranges included. The method has no type parameters of its own. Native
+    builds make one instance of a generic that makes a marker for each
+    range of its arguments, as JavaScript builds do. The error names the instance
     and what gives it its arguments: a call (`a call of ui.component from
     main`), or a call that no call expression shows, which the checker
     records too: each method a `x as I` puts in a method table, a method

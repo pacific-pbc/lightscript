@@ -6,20 +6,15 @@
 //! `tests/golden_node.rs`'s poisoned prelude, where node runs no timer
 //! callback, so that run holds only calls that never sleep.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 fn lsc() -> Command {
     Command::new(lsc_test_compiler::path())
@@ -88,10 +83,10 @@ pub fn token[random]() -> bool:
   t is str and h is str and t.length() == 22 and h.length() == 8
 
 pub fn say[log.stdout](s: str):
-  _ <= log.out(s)
+  log(s)
 
 pub fn warn[log](s: str):
-  _ <= log.err(s)
+  log.error(s)
 
 pub fn nap[clock](ms: int in 0..1000) -> bool:
   start = clock.monoMs()
@@ -317,7 +312,7 @@ fn run_host(dir: &std::path::Path, js: &str, mode: &str) -> (std::process::Outpu
 #[test]
 fn exports_take_clock_random_and_log_from_a_capability_object() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = scratch("exports");

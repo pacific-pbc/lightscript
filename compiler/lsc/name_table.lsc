@@ -1,0 +1,217 @@
+// `NameTable`: the dense interned identifier table of the flat-arena checker
+// (the first layer of the planned per-file checker and resident daemon).
+//
+// It follows the Sorbet type checker's `NameTable`:
+// - Name bytes live in 4 KiB byte pages (`StableStringStorage<4096>`): a
+//   name is appended to the open page, a full page is sealed and never
+//   moves again, and a name longer than a page gets a page of its own.
+// - Lookup is an open-addressed, power-of-two table of one 64-bit word per
+//   bucket, `(hash32 << 32) | nameId32` (Sorbet's 8-byte `NameHash::Bucket`),
+//   probed triangularly, so a miss compares cached hashes and reads no name
+//   bytes; no `Map<str, int>` sits on the lookup path.
+// - A `NameRef` is a 32-bit dense id. Id 0 is `nameNone()`, which no text
+//   interns to; the empty string is an ordinary name with an id of its own.
+//
+// Interning is deterministic: the same texts interned in the same order get
+// the same ids, whatever the table's growth history.
+//
+// Ids fit 32 bits by construction: a `List` stops growing at 2^31 - 1
+// items (docs/n3-byte-buffers.md, "Implemented behavior and choices",
+// item 5), so `lens`, which holds one entry per id, ends the process as an
+// allocation failure long before an id could pass 2^32 - 1.
+
+// A name's dense id in its `NameTable`. `NameRef(id: 0)` is `nameNone()`.
+struct NameRef:
+  id: int
+
+// The invalid name, `NAME_NONE`: id 0, which `intern` never returns.
+fn nameNone() -> NameRef:
+  NameRef(id: 0)
+
+// The size of a byte page (Sorbet's `StableStringStorage<4096>`).
+fn ntPageBytes() -> int:
+  4096
+
+// The buckets a new table starts with: a power of two.
+fn ntInitialSlots() -> int:
+  64
+
+// The low 32 bits of a word.
+fn ntLow32() -> int:
+  0xFFFFFFFF
+
+// 32-bit FNV-1a over `key`'s bytes.
+fn ntHash32(key: Bytes) -> int:
+  let h = 2166136261
+  let i = 0
+  while i < key.length():
+    now h = h.bitXor(int(key[i])).mul(16777619, wrap).bitAnd(ntLow32())
+    now i = i + 1
+  h
+
+// A bucket word: the name's 32-bit hash above its 32-bit id. Never 0, since
+// ids start at 1.
+fn ntBucket(hash32: int, id: int) -> int:
+  hash32.bitAnd(ntLow32()).shiftLeft(32, wrap).bitOr(id.bitAnd(ntLow32()))
+
+fn ntBucketHash(bucket: int) -> int:
+  bucket.shiftRight(32).bitAnd(ntLow32())
+
+fn ntBucketId(bucket: int) -> int:
+  bucket.bitAnd(ntLow32())
+
+// `n` empty buckets.
+fn ntEmptySlots(n: int) -> List<int>:
+  mut slots: List<int> = []
+  now slots.reserve(n)
+  let i = 0
+  while i < n:
+    now slots.push(0)
+    now i = i + 1
+  slots
+
+// Puts `bucket` (whose hash is `hash32`) in the first empty bucket of its
+// probe sequence in `slots`, whose length is a power of two. `slots` keeps
+// at least half its buckets empty, so one is always found.
+//
+// A struct's bucket list is passed here by taking it out of the struct
+// (`mut slots = self.slots`, then `now self.slots = []`) and putting it
+// back after: while the struct still held it, the list would be shared and
+// the first write would copy all of it (copy on write), once per insert.
+fn ntPlace(mut slots: List<int>, hash32: int, bucket: int):
+  mask = slots.length().sub(1, saturate)
+  let at = hash32.bitAnd(mask)
+  let step = 0
+  while step <= mask:
+    if at >= 0 and at < slots.length():
+      if slots[at] == 0:
+        now slots[at] = bucket
+        return
+    now step = step.add(1, saturate)
+    now at = at.add(step, saturate).bitAnd(mask)
+
+struct NameTable:
+  // Sealed byte pages. Page `pages.length()` is `page`, the open one.
+  pages: List<Bytes>
+  page: Bytes
+  // By id (entry 0 is `nameNone()`'s and unused): where the name's bytes
+  // start, `(page << 32) | offset`, and how many there are.
+  locs: List<int>
+  lens: List<int>
+  // The open-addressed buckets: 0 for empty, else `ntBucket(hash, id)`.
+  // A power of two long, at most half full.
+  slots: List<int>
+
+  fn new() -> NameTable:
+    Self(
+      pages: []
+      page: Bytes.withCapacity(ntPageBytes())
+      locs: [0]
+      lens: [0]
+      slots: ntEmptySlots(ntInitialSlots())
+    )
+
+  // How many names the table holds (`nameNone()` is not one).
+  fn count(self) -> int:
+    self.lens.length().sub(1, saturate)
+
+  // How many buckets the lookup table has: a power of two.
+  fn capacity(self) -> int:
+    self.slots.length()
+
+  // Whether `ref` is a name this table gave out.
+  fn holds(self, ref: NameRef) -> bool:
+    ref.id > 0 and ref.id < self.lens.length()
+
+  // The id of `text`, interning it first when the table lacks it.
+  fn intern(mut self, text: str) -> NameRef:
+    key = text.bytes()
+    hash32 = ntHash32(key)
+    found = self.find(key, hash32)
+    if found > 0: return NameRef(id: found)
+    // Grow before the insert so the table stays at most half full.
+    if self.lens.length().mul(2, saturate) > self.slots.length():
+      now self.grow()
+    id = self.lens.length()
+    now self.store(key)
+    mut slots = self.slots
+    now self.slots = []
+    ntPlace(mut slots, hash32, ntBucket(hash32, id))
+    now self.slots = slots
+    NameRef(id: id)
+
+  // The id of `text`, or null when it was never interned. Never adds.
+  fn lookup(self, text: str) -> NameRef | null:
+    key = text.bytes()
+    found = self.find(key, ntHash32(key))
+    if found > 0: NameRef(id: found) else: null
+
+  // The text of `ref`, or null for `nameNone()` and any ref this table did
+  // not give out.
+  fn resolve(self, ref: NameRef) -> str | null:
+    if not self.holds(ref): return null
+    loc = self.locs.get(ref.id) ?: 0
+    len = self.lens.get(ref.id) ?: 0
+    start = loc.bitAnd(ntLow32())
+    bytes = self.pageAt(loc.shiftRight(32)).slice(start, start.add(len, saturate)) ?: Bytes()
+    bytes.textLossy()
+
+  // The page at `index`: a sealed one, or the open one.
+  fn pageAt(self, index: int) -> Bytes:
+    if index == self.pages.length(): return self.page
+    self.pages.get(index) ?: Bytes()
+
+  // The id whose bytes equal `key` (whose hash is `hash32`), or 0.
+  fn find(self, key: Bytes, hash32: int) -> int:
+    mask = self.slots.length().sub(1, saturate)
+    let at = hash32.bitAnd(mask)
+    let step = 0
+    while step <= mask:
+      bucket = self.slots.get(at) ?: 0
+      if bucket == 0: return 0
+      if ntBucketHash(bucket) == hash32:
+        id = ntBucketId(bucket)
+        if self.sameBytes(id, key): return id
+      now step = step.add(1, saturate)
+      now at = at.add(step, saturate).bitAnd(mask)
+    0
+
+  // Whether name `id`'s bytes are `key`'s.
+  fn sameBytes(self, id: int, key: Bytes) -> bool:
+    len = self.lens.get(id) ?: -1
+    if len != key.length(): return false
+    loc = self.locs.get(id) ?: 0
+    page = self.pageAt(loc.shiftRight(32))
+    start = loc.bitAnd(ntLow32())
+    let i = 0
+    while i < key.length():
+      if page.get(start.add(i, saturate)) != key.get(i): return false
+      now i = i + 1
+    true
+
+  // Appends `key`'s bytes for the next id: to the open page when they fit,
+  // after sealing it when they don't, or to a page of their own when they
+  // are longer than a page.
+  fn store(mut self, key: Bytes):
+    len = key.length()
+    if len > ntPageBytes():
+      if self.page.length() > 0:
+        now self.pages.push(self.page)
+        now self.page = Bytes.withCapacity(ntPageBytes())
+      now self.locs.push(self.pages.length().shiftLeft(32, wrap))
+      now self.pages.push(key)
+    else:
+      if self.page.length().add(len, saturate) > ntPageBytes():
+        now self.pages.push(self.page)
+        now self.page = Bytes.withCapacity(ntPageBytes())
+      now self.locs.push(self.pages.length().shiftLeft(32, wrap).bitOr(self.page.length()))
+      now self.page.append(key)
+    now self.lens.push(len)
+
+  // Doubles the buckets and places every name again, from the hashes the
+  // buckets cache (no name bytes are read).
+  fn grow(mut self):
+    mut fresh = ntEmptySlots(self.slots.length().mul(2, saturate))
+    for bucket in self.slots:
+      if bucket != 0: ntPlace(mut fresh, ntBucketHash(bucket), bucket)
+    now self.slots = fresh

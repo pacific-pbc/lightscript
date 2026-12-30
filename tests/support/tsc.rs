@@ -20,6 +20,9 @@
 #[path = "sha256.rs"]
 mod sha256;
 
+// support/ci.rs, loaded once at each test binary's crate root.
+use crate::ci;
+
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -110,7 +113,7 @@ impl Env {
     pub fn current() -> Env {
         Env {
             lsc_tsc: std::env::var_os("LSC_TSC").filter(|v| !v.is_empty()).map(absolute),
-            ci_home: std::env::var_os("LSC_CI_HOME").filter(|v| !v.is_empty()).map(PathBuf::from),
+            ci_home: ci::ci_home().map(PathBuf::from),
             require_tsc: std::env::var_os("LSC_REQUIRE_TSC").is_some_and(|v| v == "1"),
         }
     }

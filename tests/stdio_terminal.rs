@@ -18,6 +18,8 @@
 //! while it reads, and every setting is as it was after, also when ^C or ^\
 //! ends the program.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
@@ -33,6 +35,7 @@ mod shared_lsc;
 #[cfg(target_os = "linux")]
 mod signal_thread;
 
+use ci::node_available;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -197,14 +200,6 @@ fn fill_terminal(name: &Path) -> File {
 /// Whether the terminal `slave` writes to takes no byte now: it is full.
 fn terminal_full(slave: &mut File) -> bool {
     matches!(slave.write(b"f"), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 fn lsc(args: &[&str]) -> Output {

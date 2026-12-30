@@ -142,7 +142,7 @@ Historical pseudocode for an unimplemented alternative: capacity types,
 
 ```text
 struct Line:
-  text: String<max: 1000>
+  text: str<max: 1000>
 
 fn errors(file: File) -> List<Line, max: 10000>:
   let mut out: List<Line, max: 10000> = []

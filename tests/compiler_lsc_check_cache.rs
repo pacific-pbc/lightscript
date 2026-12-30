@@ -69,7 +69,15 @@
 //!     moves; checked again where a codec changes; the spread helpers stay
 //!     in the one unkept run of the functions past the modules; and
 //!     `LSC_CHECK_CODEC_UNIT=off` puts the codecs back in it.
+//! 18. A build leaves the check's start for its front end to free (`check
+//!     start: kept for the front end`); a build with
+//!     `LSC_FREE_OFF_PATH=off` and `lsc check` free it where they did
+//!     (`freed here`).
 
+#[path = "support/base64.rs"]
+mod base64;
+#[path = "support/cache_seal.rs"]
+mod cache_seal;
 #[path = "support/docstrings.rs"]
 mod docstrings;
 #[path = "support/sha256.rs"]
@@ -93,10 +101,57 @@ const CHECK_CPU_WORKERS: &str = "16";
 /// An lsc command with its CPU workers pinned (`CHECK_CPU_WORKERS`): every
 /// lsc run in this file starts from it, so none takes the test process's
 /// count, which is unset under our CI and 2 under a host reservation.
+/// Its timings log is off (`LSC_TIMINGS_LOG=off`), whatever the test
+/// process has: .cargo/config.toml turns it off only under cargo, and our
+/// CI's runner of a test binary names its own account's log, so a test
+/// binary run on its own or by that runner wrote the forced closure
+/// mismatches here to the host's log, which the fleet's nightly counts
+/// (alert 3a0404ff, Dec 10 2026: 24 false rows). A test that reads a record sets its own path
+/// after (`cutoff_command`, `check_with_env`'s callers).
 fn lsc_command() -> Command {
     let mut command = Command::new(lsc_bound());
     command.env("LSC_CPU_WORKERS", CHECK_CPU_WORKERS);
+    command.env("LSC_TIMINGS_LOG", "off");
+    // Kill switches that keep a build's executables out of the build
+    // cache, so a runner with one set still gets the hits these tests
+    // assert; a test that wants one sets it after.
     command
+        .env_remove("LSC_CHECK_MERGE_DECODE")
+        .env_remove("LSC_CHECK_CLOSURE_SAMPLE")
+        .env_remove("LSC_CHECK_PLACE_TYPES");
+    command
+}
+
+/// Every lsc run here starts with its timings log off (`lsc_command`), so a
+/// test that forces a mismatch writes no record to the host's log however
+/// the test binary is run: by cargo, by pr-run or on its own.
+#[test]
+fn every_lsc_run_here_starts_with_its_timings_log_off() {
+    let command = lsc_command();
+    let timings =
+        command.get_envs().find(|(name, _)| *name == "LSC_TIMINGS_LOG").and_then(|(_, value)| value);
+    assert_eq!(timings, Some(std::ffi::OsStr::new("off")), "lsc_command's LSC_TIMINGS_LOG");
+}
+
+/// The timings logs (`timings.jsonl` or a rotated one) under `dirs`, at
+/// any depth: a forced mismatch run given a home and state folder of the
+/// test's own must leave none there, as it would in the host's.
+fn timings_logs_under(dirs: &[&Path]) -> Vec<PathBuf> {
+    let mut logged = Vec::new();
+    let mut stack: Vec<PathBuf> = dirs.iter().map(|dir| dir.to_path_buf()).collect();
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let named = path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("timings"));
+            if path.is_dir() {
+                stack.push(path);
+            } else if named {
+                logged.push(path);
+            }
+        }
+    }
+    logged
 }
 
 /// A fresh directory for one test's files.
@@ -248,11 +303,13 @@ fn build_at(directory: &Path, way: &str, extra: &[&str], source: &str) -> Output
         .env_remove("LSC_TEST_CHECK_DRAW")
         .env_remove("LSC_CHECK_JOBS")
         .env_remove("LSC_CHECK_ACROSS")
+        .env_remove("LSC_CHECK_REUSE_REASONS")
         // Pinned (`CHECK_CPU_WORKERS`), so the jobs run on real threads
         // whatever the host: under a host reservation the test
         // process holds two (tests/support/pick_jobs.rs).
         .env("LSC_CPU_WORKERS", CHECK_CPU_WORKERS)
         .env_remove("LSC_LOWER_CACHE")
+        .env_remove("LSC_LOWER_TAINTED_KEYS")
         .env_remove("LSC_FREE_OFF_PATH")
         .arg("build")
         .args(extra)
@@ -284,6 +341,17 @@ fn build_at(directory: &Path, way: &str, extra: &[&str], source: &str) -> Output
         "kept" => {
             command.env("LSC_CHECK_JOBS", "4");
         }
+        // `kept` / `jobs` / `acrossoff` with `LSC_MODULE_KEYS=off`, for tests
+        // whose premise requires `body_waits` and `wait_sites` in `D(first)`.
+        "kept-mkoff" => {
+            command.env("LSC_CHECK_JOBS", "4").env("LSC_MODULE_KEYS", "off");
+        }
+        "jobs-mkoff" => {
+            command.env("LSC_CHECK_CACHE", "verify").env("LSC_CHECK_JOBS", "4").env("LSC_MODULE_KEYS", "off");
+        }
+        "acrossoff-mkoff" => {
+            command.env("LSC_CHECK_JOBS", "4").env("LSC_CHECK_ACROSS", "off").env("LSC_MODULE_KEYS", "off");
+        }
         // `kept` under the module keys (`LSC_MODULE_KEYS=on`).
         "keyson" => {
             command.env("LSC_CHECK_JOBS", "4").env("LSC_MODULE_KEYS", "on");
@@ -298,6 +366,25 @@ fn build_at(directory: &Path, way: &str, extra: &[&str], source: &str) -> Output
         // of their merges across programs.
         "acrossoff" => {
             command.env("LSC_CHECK_JOBS", "4").env("LSC_CHECK_ACROSS", "off");
+        }
+        // `kept` with the rest lists reused and each group's and module's
+        // reason for its reuse logged (check_reuse_reasons.lsc).
+        "reasons" => {
+            command
+                .env("LSC_CHECK_JOBS", "4")
+                .env("LSC_REST_REUSE", "on")
+                .env("LSC_CHECK_REUSE_REASONS", "items");
+        }
+        // `reasons` with the counts alone (`count`), no item lines.
+        "reasonscount" => {
+            command
+                .env("LSC_CHECK_JOBS", "4")
+                .env("LSC_REST_REUSE", "on")
+                .env("LSC_CHECK_REUSE_REASONS", "count");
+        }
+        // `reasons` with the reasons log off, as unset.
+        "reasonsoff" => {
+            command.env("LSC_CHECK_JOBS", "4").env("LSC_REST_REUSE", "on");
         }
         // Without jobs, under `verify`, which builds no executable from the
         // cache, so a build of sources a build before kept checks again.
@@ -403,6 +490,9 @@ fn build_at(directory: &Path, way: &str, extra: &[&str], source: &str) -> Output
         "codecmk" => {
             command.env("LSC_CHECK_CACHE", "verify").env("LSC_MODULE_KEYS", "verify");
         }
+        "codecmkon" => {
+            command.env("LSC_CHECK_CACHE", "verify").env("LSC_MODULE_KEYS", "on");
+        }
         // The codec unit under `verify` with the module keys as lsc's own
         // default leaves them: the tripwire of the codec unit's stand-aside
         // (`the_codec_unit_is_on_under_the_default_module_keys`).
@@ -443,8 +533,8 @@ const SCRUBBED_CARD: &str = "(secret: card)";
 /// `line` with each scrubbed run (`SCRUBBED_CARD`, which holds a space) as
 /// one word, `<card>`, so a parser that splits on spaces or reads a part up
 /// to the next space finds the words it counts on. A scrubbed digest is
-/// then a word like `adc<card>` that differs from another digest's and
-/// equals the same digest's.
+/// then one word like `adc<card>` that equals the same digest's; two
+/// digests that differ only inside their scrubbed runs read the same.
 fn one_word_per_digest(line: &str) -> String {
     line.replace(SCRUBBED_CARD, "<card>")
 }
@@ -484,6 +574,8 @@ fn a_d_line_with_a_scrubbed_digest_or_part_still_parses() {
 /// and the one without any cache agreed with it.
 struct Step {
     on: Output,
+    // The build under `verify`.
+    verify: Output,
     hits: Vec<String>,
     misses: Vec<String>,
 }
@@ -517,7 +609,7 @@ fn step_ways(directory: &Path, on_way: &str, verify_way: &str, extra: &[&str]) -
     }
     let hits = logged(&on, "hit");
     let misses = logged(&on, "miss");
-    Step { on, hits, misses }
+    Step { on, verify, hits, misses }
 }
 
 fn names(list: &[&str]) -> Vec<String> {
@@ -1380,6 +1472,115 @@ fn a_function_changing_its_package_mark_misses_its_callers() {
     assert!(on.status.success() && off.status.success(), "{}\n{}", text(&on.stderr), text(&off.stderr));
 }
 
+// End-to-end compatibility test for toggling `waits` on a task factory in a
+// warm check cache. Note: this is NOT an isolated reproduction of the 3 digest
+// gates (`csPutSig`, `canonicalTypeArgDigest`, `signatureText`), because editing
+// `fac/fac.lsc` also changes `FileHeader` / codec surfaces that already hash
+// `waits` unconditionally; direct unit-level digest tests live in
+// `compiler/lsc/waits_declared.test.lsc`.
+fn build_at_waits_mode(
+    directory: &Path,
+    way: &str,
+    waits_mode: &str,
+    extra: &[&str],
+    source: &str,
+) -> Output {
+    let (switches, cache) = way.split_once('@').unwrap_or((way, way));
+    std::fs::create_dir_all(directory.join(format!("out-{way}"))).unwrap();
+    let mut command = lsc_command();
+    command.env("LSC_CHECK_RELOCATE", "on");
+    command.env("LSC_WAITS_DECLARED_ONLY", waits_mode);
+    command
+        .current_dir(directory)
+        .env("XDG_CACHE_HOME", directory.join(format!("cache-{cache}")))
+        .env("LSC_BUILD_CACHE_LOG", "1")
+        .env("LSC_DIAGNOSTICS_LOG", "off")
+        .env_remove("LSC_BUILD_CACHE")
+        .env_remove("LSC_LINK_CODECS")
+        .env_remove("LSC_CHECK_CACHE")
+        .env_remove("LSC_CHECK_END_KEPT")
+        .env_remove("LSC_CHECK_DECL_KEYS")
+        .env_remove("LSC_CHECK_FILE_GROUPS")
+        .env_remove("LSC_CHECK_CODEC_UNIT")
+        .env_remove("LSC_CHECK_RUN_MAX")
+        .env_remove("LSC_TEST_CHECK_GROUP_FLOOR")
+        .env_remove("LSC_TEST_CHECK_VERIFY")
+        .env_remove("LSC_CHECK_DIGEST_REUSE")
+        .env_remove("LSC_CHECK_REPLAY")
+        .env_remove("LSC_TEST_CHECK_DRAW")
+        .env_remove("LSC_CHECK_JOBS")
+        .env_remove("LSC_CHECK_ACROSS")
+        .env_remove("LSC_CHECK_REUSE_REASONS")
+        .env("LSC_CPU_WORKERS", CHECK_CPU_WORKERS)
+        .env_remove("LSC_LOWER_CACHE")
+        .env_remove("LSC_LOWER_TAINTED_KEYS")
+        .env_remove("LSC_FREE_OFF_PATH")
+        .arg("build")
+        .args(extra)
+        .args([source, "-o", &format!("out-{way}/out")]);
+    match switches {
+        "verify" => {
+            command.env("LSC_CHECK_CACHE", "verify");
+        }
+        "on" => {
+            command.env("LSC_CHECK_CACHE", "on");
+        }
+        "off" => {
+            command.env("LSC_CHECK_CACHE", "off");
+        }
+        other => panic!("unexpected way in build_at_waits_mode: {other}"),
+    }
+    output_of(&mut command)
+}
+
+#[test]
+fn a_task_factory_toggling_waits_rechecks_its_callers_under_off() {
+    let directory = scratch("task-factory-waits-off");
+    for (file, source) in [
+        (
+            "main.lsc",
+            "import fac\n\nfn main[task, log]() waits:\n  h <= fac.startLater()\n  v <= h\n  log(v)\n",
+        ),
+        (
+            "fac/fac.lsc",
+            "fn work[task]() -> int:\n  42\n\npub fn startLater[task]() -> Task<int>:\n  task work()\n",
+        ),
+    ] {
+        std::fs::create_dir_all(directory.join(file).parent().unwrap()).unwrap();
+        std::fs::write(directory.join(file), source).unwrap();
+    }
+    let built = |way: &str| build_at_waits_mode(&directory, way, "off", &[], "main.lsc");
+    // Without `waits`, `h <= fac.startLater()` joins to `int`, so `v <= h` fails.
+    let (on, off) = (built("on"), built("off"));
+    assert!(!off.status.success(), "cold without waits should fail");
+    assert_eq!(on.status.code(), off.status.code(), "on: {}\noff: {}", text(&on.stderr), text(&off.stderr));
+    // Adding `waits` to `fac.startLater` changes `<=` to return `Task<int>`:
+    // a warm cache check MUST recheck `main.lsc` and match a cold build.
+    edit(
+        &directory,
+        "fac/fac.lsc",
+        "pub fn startLater[task]() -> Task<int>:",
+        "pub fn startLater[task]() waits -> Task<int>:",
+    );
+    let on = built("on");
+    let verify = built("verify");
+    let off = built("off");
+    assert!(off.status.success(), "cold with waits should succeed: {}", text(&off.stderr));
+    assert!(on.status.success(), "warm with waits should succeed: {}", text(&on.stderr));
+    assert!(verify.status.success(), "verify with waits should succeed: {}", text(&verify.stderr));
+    // Removing `waits` again MUST also recheck `main.lsc` and fail like cold.
+    edit(
+        &directory,
+        "fac/fac.lsc",
+        "pub fn startLater[task]() waits -> Task<int>:",
+        "pub fn startLater[task]() -> Task<int>:",
+    );
+    let on = built("on");
+    let off = built("off");
+    assert!(!off.status.success(), "cold without waits again should fail");
+    assert!(!on.status.success(), "warm without waits again must recheck and fail: {}", text(&on.stderr));
+}
+
 /// `pub` narrowed to `pub(package)`: a caller in another package, whose
 /// check was kept, fails as it does without the cache.
 #[test]
@@ -1768,14 +1969,18 @@ fn a_damaged_entry_is_a_miss() {
             let kept = std::fs::read_to_string(&meta).unwrap();
             let info = std::fs::metadata(entry).unwrap();
             let named = format!(
-                "{} {} {}",
+                "{} {} {} {}",
                 info.size(),
                 info.ino(),
-                info.mtime() * 1_000_000_000 + info.mtime_nsec()
+                info.mtime() * 1_000_000_000 + info.mtime_nsec(),
+                info.ctime() * 1_000_000_000 + info.ctime_nsec()
             );
             let mut lines: Vec<&str> = kept.split('\n').collect();
             lines[1] = &named;
             std::fs::write(&meta, lines.join("\n")).unwrap();
+            // Sealed again, as lsc seals what it writes (cache.lsc,
+            // `cacheSealedWrite`), so the meta file's seal does not tell.
+            cache_seal::reseal_meta(&meta);
         }
         edit(&directory, "main.lsc", "\"shown", &format!("\"shown {i}"));
         let built = step(&directory);
@@ -1893,8 +2098,11 @@ fn another_stamp_checks_every_module_again() {
 /// A struct test whose subject or target holds a type parameter is checked
 /// against each call's types once every function is checked (typer.lsc,
 /// `genericDowncastChanges`), from the tests each run noted
-/// (`generic_tests`): a call that another module adds and that the test
-/// refuses fails the build, though the test's module is replayed.
+/// (`generic_tests`), though the test's module is replayed. A call that
+/// another module adds and that makes the test look inside a `Shape` for a
+/// `Box<Channel<int>>` was refused before downcast markers kept a channel's
+/// ranges; it now builds, and the test tells a `Box<Channel<int>>` from a
+/// `Box<Channel<int in 0..5>>` at run time (`Env.downcastMarker`).
 #[test]
 fn a_replayed_generic_test_still_meets_each_call() {
     let directory = scratch("generic-tests");
@@ -1939,14 +2147,26 @@ pub fn later() -> str:
     let first = step(&directory);
     assert!(first.on.status.success(), "{}", text(&first.on.stderr));
     assert!(first.misses.contains(&"a".to_string()), "{:?}", first.misses);
-    // `via` now makes `x` a `Shape` that may hold a `Box<Channel<int>>`,
-    // which the test cannot look inside: a's check is kept, and the
-    // build fails as it does without the cache.
+    // `via` now makes `x` a `Shape` that holds a `Box<Channel<int>>`: a's
+    // check is kept, the test meets the call, and it is true.
     edit(&directory, "b/b.lsc", "a.via(shape.area(), ch)", "a.via(shape, ch)");
-    let refused = step(&directory);
-    assert!(refused.hits.contains(&"a".to_string()), "a checked again: {:?}", refused.misses);
-    assert!(!refused.on.status.success(), "the call was not refused: {}", text(&refused.on.stderr));
-    assert!(printed(&refused.on).contains("cannot look inside"), "{}", printed(&refused.on));
+    let looked = step(&directory);
+    assert!(looked.hits.contains(&"a".to_string()), "a checked again: {:?}", looked.misses);
+    assert!(looked.on.status.success(), "{}", text(&looked.on.stderr));
+    let out = ran(&directory);
+    assert!(out.starts_with("true\n"), "{out}");
+    // A `Box<Channel<int in 0..5>>` is no `Box<Channel<int>>` to it.
+    edit(
+        &directory,
+        "b/b.lsc",
+        "  shape = a.Box(value: ch) as a.Shape\n",
+        "  smalls = Channel<int in 0..5>(capacity: 4)\n  shape = a.Box(value: smalls) as a.Shape\n",
+    );
+    let other = step(&directory);
+    assert!(other.hits.contains(&"a".to_string()), "a checked again: {:?}", other.misses);
+    assert!(other.on.status.success(), "{}", text(&other.on.stderr));
+    let out = ran(&directory);
+    assert!(out.starts_with("false\n"), "{out}");
 }
 
 /// An `as` whose target holds a type parameter narrows in each
@@ -2286,6 +2506,7 @@ fn check_with_env(directory: &Path, way: &str, extra: &[&str], env: &[(&str, &st
         .env_remove("LSC_TEST_CHECK_DRAW")
         .env_remove("LSC_CHECK_JOBS")
         .env_remove("LSC_CHECK_ACROSS")
+        .env_remove("LSC_CHECK_REUSE_REASONS")
         // Pinned (`CHECK_CPU_WORKERS`), so the jobs run on real threads
         // whatever the host: under a host reservation the test
         // process holds two (tests/support/pick_jobs.rs).
@@ -2297,6 +2518,7 @@ fn check_with_env(directory: &Path, way: &str, extra: &[&str], env: &[(&str, &st
         .env_remove("LSC_SOURCES_CACHE")
         .env_remove("LSC_CODEC_TREE")
         .env_remove("LSC_LINK_CODECS")
+        .env_remove("LSC_CODEC_PER_MODULE")
         .envs(env.iter().copied())
         .arg("check")
         .args(extra)
@@ -2463,7 +2685,50 @@ fn check_step(directory: &Path, extra: &[&str]) -> Step {
     );
     let hits = check_logged(&on, "hit");
     let misses = check_logged(&on, "miss");
-    Step { on, hits, misses }
+    Step { on, verify, hits, misses }
+}
+
+/// Fresh and kept-loop checks retain the whole-program diagnostic and
+/// expected-type inference in unrelated functions. A real import forces
+/// the kept loop; its failure log proves that route ran. Failures and
+/// repaired checks each run twice; with the import, the repeated repaired check must replay.
+#[test]
+fn a_whole_program_error_keeps_expected_type_inference() {
+    for imported in [false, true] {
+        let directory = scratch(if imported { "whole-diagnostic-imported" } else { "whole-diagnostic" });
+        let source = include_str!("errors/expected-type-args-whole-downcast.lsc");
+        assert_eq!(source.matches("  log(g(b, xs))").count(), 1, "the import insertion target changed");
+        let source = if imported {
+            std::fs::create_dir_all(directory.join("a")).unwrap();
+            std::fs::write(directory.join("a/a.lsc"), "pub fn value() -> str:\n  \"control\"\n").unwrap();
+            format!("import a\n\n{}", source.replace("  log(g(b, xs))", "  log(a.value())\n  log(g(b, xs))"))
+        } else {
+            source.to_string()
+        };
+        std::fs::write(directory.join("main.lsc"), source).unwrap();
+        for _ in 0..2 {
+            let failed = check_step(&directory, &["--dev", "--no-fix"]);
+            assert_eq!(failed.on.status.code(), Some(1));
+            let error = check_printed(&failed.on);
+            assert!(error.contains("`x as Box<U>` cannot tell"), "{error}");
+            assert!(!error.contains("expected `Node<"), "{error}");
+            if imported {
+                assert!(
+                    text(&failed.on.stderr).contains("check failed after the loop:"),
+                    "{}",
+                    text(&failed.on.stderr)
+                );
+            }
+        }
+        edit(&directory, "main.lsc", "  (x as Box<U>) is not null\n", "  false\n");
+        for warm in [false, true] {
+            let repaired = check_step(&directory, &["--dev", "--no-fix"]);
+            assert!(repaired.on.status.success(), "{}", check_printed(&repaired.on));
+            if imported && warm {
+                assert!(!repaired.hits.is_empty(), "no module was replayed");
+            }
+        }
+    }
 }
 
 /// `lsc check` keeps each module's check as `lsc build` does: a check
@@ -2812,7 +3077,6 @@ const TYPER_FIELDS: &[&str] = &[
     "layers",
     "type_scope",
     "dead_narrowed",
-    "looks_inside",
     "generic_tests",
     "marked_method",
     "waiting",
@@ -2874,8 +3138,9 @@ const TYPER_FIELDS: &[&str] = &[
     // never `lsc fix`'s checks, so a cached check's is always empty.
     "dropped",
     // Filled only by `checkLibraryAsDependency`, `lsc fix`'s
-    // check of a library, through `checkStartAs(..., true)`; the cache's
-    // `checkStart` leaves it empty, so no key, entry or delta needs it.
+    // check of a library, through `checkStartAs` with dependency true;
+    // the cache's `checkStart` leaves it empty, so no key, entry or delta
+    // needs it.
     "type_methods",
     "task_call",
     "task_scopes",
@@ -2899,10 +3164,8 @@ const TYPER_FIELDS: &[&str] = &[
     // Scratch for the value being checked: each entry lives only
     // while its value's check runs, and `refusing_tail` only until the
     // function body's block starts. `fallback_off` is set only on a
-    // probe's copy, or for a whole check run again, which keeps nothing
-    // (`checkLinkedRun`). `whole_failed` is set only while `checkEnd` runs
-    // its passes over the whole program, after the body loop. So a
-    // function's check leaves all four empty or false, and no key, entry
+    // probe's copy (`tupleLiteral`, `ownFunctionTakes`). So a
+    // function's check leaves all three empty or false, and no key, entry
     // or delta needs them. `iteration_first_bound` is set only on
     // a tuple literal's probe copy, beside `fallback_off`, so it is false
     // in every check the cache sees, and nothing needs it either.
@@ -2910,7 +3173,6 @@ const TYPER_FIELDS: &[&str] = &[
     "refusing_tail",
     "fallback_off",
     "iteration_first_bound",
-    "whole_failed",
     // `stdio_write_receiver` is set by `methodCall` for one call's check and
     // restored when it returns (typer_receivers.lsc), so every function's
     // check starts and ends with -1, and no key, entry or delta needs it.
@@ -2918,7 +3180,7 @@ const TYPER_FIELDS: &[&str] = &[
     // The `uses_` fields are set by the cached check just before `checkEnd`,
     // or by `checkEnd` around its uses walk, and read there or once it
     // returns (check_stops.lsc, `checkUsesKept`; typer.lsc, `checkEnd`),
-    // after the body loop, as `whole_failed` is: no function's check reads
+    // after the body loop: no function's check reads
     // or writes them, so no key, entry or delta holds them.
     "uses_modules",
     "uses_pack",
@@ -3014,6 +3276,17 @@ const TYPER_FIELDS: &[&str] = &[
     // the start, which the merge reads and drops, so the loop's state, its
     // keys and its deltas never hold any.
     "notes",
+    // Per-worker and probe accessor-node overlay (typer.lsc, `accessorTyperProgram`;
+    // check_cache.lsc, `checkJob`; typer_scope.lsc, `probeCopy`): when `overlay_nodes`
+    // is true, accessor rewrites go into `node_overlay`, `name_overlay` and
+    // `chain_site_overlay` instead of COW-cloning `Program.nodes` / `Program.names`
+    // / `Program.chain_sites`. `checkMerge` replays each job's accessor rewrites onto
+    // the main typer's `program` via `CheckJob.accessors`, so the loop's state, its
+    // keys and its deltas never hold overlay entries.
+    "overlay_nodes",
+    "node_overlay",
+    "name_overlay",
+    "chain_site_overlay",
     // `dispatches` is the function's own, reset as each
     // function starts, as `key_requirements` is; `dispatch_sites` keeps
     // every function's for `implicitCalls`, in each run's delta.
@@ -3023,6 +3296,16 @@ const TYPER_FIELDS: &[&str] = &[
     // holds a type parameter, narrowed by a test, which
     // `genericDowncastChanges` refuses per instance; in each run's delta.
     "generic_changes",
+    // Maps each synthetic place-receiver binding id (`placeReceiver`) to its
+    // root binding and field path (`FieldPathKey`), for `growAt`,
+    // `invalidateAt` and `invalidate` in the check that made it; never read
+    // from a cached module entry.
+    "place_roots",
+    // Lazily built memos populated only when a `Task`-returning `<=` call
+    // queries them; callers invalidate through `sig.waits` in `csPutSig`
+    // under all modes.
+    "declared_waits_built",
+    "declared_waits_map",
 ];
 const ENV_FIELDS: &[&str] = &[
     "program",
@@ -3040,7 +3323,6 @@ const ENV_FIELDS: &[&str] = &[
     "interface_nodes",
     "implementations",
     "implemented",
-    "generic_interfaces",
     "invariant_params",
     "struct_bounds",
     "iterator_items",
@@ -3058,10 +3340,19 @@ const ENV_FIELDS: &[&str] = &[
     "plain_types",
     "measures",
     "cases",
-    "casts",
     // A body-check job's notes of members and cache misses, as the
     // typer's `notes` above.
     "notes",
+    // The resident check's log of the types a redone run uses
+    // (check_resident.lsc, `Env.residentHit`): on only while a splice
+    // checks a run again, off in every run the cache keys or replays.
+    "resident_from",
+    "resident_next",
+    "resident_bad",
+    // Program-wide `LSC_WAITS_DECLARED_ONLY` mode flag; digested via
+    // `waitsDeclaredOnlyKeyWords(start.env.waits_mode)` in `checkFirstPart`
+    // and `checkClosureFacts`.
+    "waits_mode",
 ];
 const PROGRAM_FIELDS: &[&str] = &[
     "funcs",
@@ -3136,6 +3427,13 @@ const PROGRAM_FIELDS: &[&str] = &[
     // compares; no run's key or delta holds them.
     "link_keys",
     "link_after",
+    // The link's closure keys and the ids its cross-slot writes reached:
+    // the check cache reads them only to key a group's slot parts across
+    // programs (check_digest_reuse.lsc, `checkDigestAcrossGroupKey`), and
+    // the parts are what the check would work out, which the sample, the
+    // count mode and `verify` compare; no run's key or delta holds them.
+    "link_across",
+    "link_cross_ids",
     // Read only by the JS source map (js_map.lsc), never by the check, so
     // the check cache needs nothing for it.
     "codec_functions",
@@ -3155,6 +3453,12 @@ const PROGRAM_FIELDS: &[&str] = &[
     // line; the digest's flags hold them where there are any
     // (`checkFirstPart`, "prod test files").
     "prod_test_files",
+    // The test-only `--plant-prover-bug` (checked_bounds.lsc), whose
+    // checker takes what it cannot prove as proven; the digest's flags
+    // hold it where it is set (`checkFirstPart`, "plant proofs"), and so do
+    // a closure job's program facts (check_closure.lsc, `checkClosureFacts`),
+    // so a planted check never stands for a plain one.
+    "plant_proofs",
     // Read only by `validateBounds`, which `checkStart` runs
     // on every build before the cache is consulted, so the check cache
     // needs nothing for it.
@@ -3222,7 +3526,7 @@ fn struct_fields(source: &str, name: &str) -> Vec<String> {
     let error_head = format!("error {head}");
     let mut out = Vec::new();
     let mut inside = false;
-    // A docstring's bare lines are prose, never fields (a design decision).
+    // A docstring's bare lines are prose, never fields.
     let source = docstrings::blank_docstrings(source);
     for line in source.lines() {
         if line == head || line == error_head {
@@ -3308,6 +3612,7 @@ const NESTED: &[(&str, &str, &[&str])] = &[
             "bounds",
             "ended",
             "lengths",
+            "field_lengths",
             "detached",
             "fields",
             "relations",
@@ -3328,7 +3633,12 @@ const NESTED: &[(&str, &str, &[&str])] = &[
     ),
     ("compiler/lsc/runtime_check.lsc", "GlobalFirst", &["used", "line", "col"]),
     ("compiler/lsc/typer_sites.lsc", "HeldCaps", &["fid", "held", "used", "via"]),
-    ("compiler/lsc/typer_data.lsc", "IndexFact", &["list", "local", "constant", "inclusive"]),
+    (
+        "compiler/lsc/typer_data.lsc",
+        "IndexFact",
+        &["list", "list_path", "list_indices", "local", "constant", "inclusive"],
+    ),
+    ("compiler/lsc/typer_data.lsc", "ListTarget", &["root", "path", "indices"]),
     ("compiler/lsc/typer_data.lsc", "KeyRequirement", &["ty", "line", "col"]),
     ("compiler/lsc/typer_data.lsc", "LocalInfo", &["name", "node", "declared"]),
     ("compiler/lsc/range.lsc", "RangeSet", &["pieces"]),
@@ -3350,6 +3660,8 @@ const NESTED: &[(&str, &str, &[&str])] = &[
             "defaults",
             "bounds",
             "withheld",
+            // Serialized by `csPutSig` in all modes (including `"off"`, where `waitExpr` reads `sig.waits` on `Task`-returning callees).
+            "waits",
         ],
     ),
     (
@@ -3370,7 +3682,8 @@ const NESTED: &[(&str, &str, &[&str])] = &[
 /// The checker's fields that the check cache leaves out because each
 /// check sets them up afresh (see `TYPER_FIELDS`), and that a cached
 /// module therefore never carries.
-const UNCACHED_TYPER_FIELDS: &[&str] = &["receivers", "empty_watch", "empty_confirm", "empty_uses"];
+const UNCACHED_TYPER_FIELDS: &[&str] =
+    &["receivers", "empty_watch", "empty_confirm", "empty_uses", "place_roots"];
 
 /// The check cache (compiler/lsc/check_state.lsc and
 /// check_cache.lsc) reads and writes none of `UNCACHED_TYPER_FIELDS`, so
@@ -3540,6 +3853,11 @@ fn stops_program(directory: &Path) {
 /// in the cache of the `on` way, and `test_verify` as
 /// `LSC_TEST_CHECK_VERIFY` where it is not "".
 fn stops_build(directory: &Path, mode: &str, test_verify: &str) -> Output {
+    stops_build_with(directory, mode, test_verify, &[])
+}
+
+/// `stops_build`, with `env` on top.
+fn stops_build_with(directory: &Path, mode: &str, test_verify: &str, env: &[(&str, &str)]) -> Output {
     std::fs::create_dir_all(directory.join("out-mode")).unwrap();
     let mut command = lsc_command();
     // Relocation on, as these tests check it, whatever lsc's default.
@@ -3559,8 +3877,15 @@ fn stops_build(directory: &Path, mode: &str, test_verify: &str) -> Output {
         .env_remove("LSC_TEST_CHECK_VERIFY")
         .env_remove("LSC_TEST_CHECK_DRAW")
         .args(["build", "main.lsc", "-o", "out-mode/out"]);
+    command.env_remove("LSC_CHECK_MERGE_DECODE");
+    command.env_remove("LSC_CHECK_CLOSURE_SAMPLE");
+    command.env_remove("LSC_TEST_CHECK_FRESH_MS");
+    command.env_remove("LSC_TEST_CHECK_CUTOFF_MS");
     if !test_verify.is_empty() {
         command.env("LSC_TEST_CHECK_VERIFY", test_verify);
+    }
+    for (name, value) in env {
+        command.env(name, value);
     }
     output_of(&mut command)
 }
@@ -3839,6 +4164,66 @@ fn the_check_ends_switch_keeps_executables_out_of_the_build_cache() {
         assert!(!executable_hit(&on), "{mode} stored an executable: {}", text(&on.stderr));
         edit(&directory, "main.lsc", &format!("Inner(n: {value})"), "Inner(n: 0)");
     }
+}
+
+/// `LSC_CHECK_MERGE_DECODE=twice`, the kill switch of a merge's one
+/// decode, keeps a build's executables out of the build cache, as
+/// `LSC_CHECK_END_KEPT` does: one kept by a build under `once` is not
+/// served, and a build under `twice` stores none, so the switch reaches a
+/// build of unchanged sources. Both give the same bytes.
+#[test]
+fn the_merge_decode_switch_keeps_executables_out_of_the_build_cache() {
+    let directory = scratch("merge-decode-executables");
+    stops_program(&directory);
+    let first = stops_build(&directory, "on", "");
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let want = std::fs::read(directory.join("out-mode/out")).unwrap();
+    let again = stops_build(&directory, "on", "");
+    assert!(executable_hit(&again), "the same sources were not served: {}", text(&again.stderr));
+    let twice = [("LSC_CHECK_MERGE_DECODE", "twice")];
+    let kept = stops_build_with(&directory, "on", "", &twice);
+    let err = text(&kept.stderr);
+    assert!(kept.status.success(), "{err}");
+    assert!(err.contains("executables not used: LSC_CHECK_MERGE_DECODE=twice"), "{err}");
+    assert!(!executable_hit(&kept), "twice served a kept executable: {err}");
+    assert!(std::fs::read(directory.join("out-mode/out")).unwrap() == want, "twice gave other bytes: {err}");
+    // New sources built under `twice`: an `once` build of them after it
+    // finds no executable, so `twice` stored none.
+    edit(&directory, "main.lsc", "Inner(n: 0)", "Inner(n: 3)");
+    let built = stops_build_with(&directory, "on", "", &twice);
+    assert!(built.status.success(), "{}", text(&built.stderr));
+    let once = stops_build(&directory, "on", "");
+    assert!(once.status.success(), "{}", text(&once.stderr));
+    assert!(!executable_hit(&once), "twice stored an executable: {}", text(&once.stderr));
+}
+
+/// `LSC_CHECK_CLOSURE_SAMPLE=all`, the kill switch of the closure sample's
+/// budget and cap, keeps kept executables out of the build, as they were
+/// built under `bounded`, and stores none: the same bytes either way.
+#[test]
+fn the_closure_sample_switch_keeps_executables_out_of_the_build_cache() {
+    let directory = scratch("closure-sample-executables");
+    stops_program(&directory);
+    let first = stops_build(&directory, "on", "");
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let want = std::fs::read(directory.join("out-mode/out")).unwrap();
+    let again = stops_build(&directory, "on", "");
+    assert!(executable_hit(&again), "the same sources were not served: {}", text(&again.stderr));
+    let all = [("LSC_CHECK_CLOSURE_SAMPLE", "all")];
+    let kept = stops_build_with(&directory, "on", "", &all);
+    let err = text(&kept.stderr);
+    assert!(kept.status.success(), "{err}");
+    assert!(err.contains("executables not used: LSC_CHECK_CLOSURE_SAMPLE=all"), "{err}");
+    assert!(!executable_hit(&kept), "all served a kept executable: {err}");
+    assert!(std::fs::read(directory.join("out-mode/out")).unwrap() == want, "all gave other bytes: {err}");
+    // New sources built under `all`: a `bounded` build of them after it
+    // finds no executable, so `all` stored none.
+    edit(&directory, "main.lsc", "Inner(n: 0)", "Inner(n: 3)");
+    let built = stops_build_with(&directory, "on", "", &all);
+    assert!(built.status.success(), "{}", text(&built.stderr));
+    let bounded = stops_build(&directory, "on", "");
+    assert!(bounded.status.success(), "{}", text(&bounded.stderr));
+    assert!(!executable_hit(&bounded), "all stored an executable: {}", text(&bounded.stderr));
 }
 
 /// The check's own log lines that say where its start went (`check start:
@@ -4562,7 +4947,7 @@ fn an_edit_to_one_file_keeps_its_modules_other_groups() {
     assert!(warm.misses.is_empty(), "a warm build checked {:?}", warm.misses);
     // A body edit in c.lsc, the last file, with a word no file of the
     // module held: each group's reach holds its own nodes' texts and start
-    // facts (`checkTypeReach`'s units), so only c.lsc's group moves.
+    // facts (`checkTypeReachUnits`' units), so only c.lsc's group moves.
     edit(&directory, "m/c.lsc", "word() + \"40\"", "word() + \"fresh\"");
     let body = step_ways(&directory, "groups", "groupsv", &[]);
     assert_eq!(body.misses, names(&["m group 2"]), "{}", text(&body.on.stderr));
@@ -5000,8 +5385,8 @@ fn the_grow_with_relocation_off_misses_the_later_module_and_builds_alike() {
     assert_eq!(printed(&grown), printed(&cold), "relocation off printed otherwise");
 }
 
-/// A module added or removed. D held the module
-/// count, so before that every run missed, the root's included. Under
+/// A module added or removed. Before relocation, D held the module
+/// count, so every run missed, the root's included. Under
 /// `LSC_CHECK_RELOCATE` D holds no count, so D stays and the runs checked
 /// before the edited module keep their checks (the root here), and the
 /// program builds alike once the new one is removed again. Runs after the edited
@@ -5171,18 +5556,230 @@ fn a_kept_check_read_in_a_program_whose_earlier_sections_differ_moves_its_ids_by
         "a kept check of m differs: {}",
         text(&second.stderr)
     );
-    // m's outcome at this head: a miss. Its read is refused (an id past the
-    // slots that its section's move cannot place), never merged with a
-    // stale id; keying such ids by their section, so the read hits, is
-    // the follow-up the relocation turn-on PR measures.
+    // m's outcome: a hit. Its content writes an id in a section appended
+    // past the slots by the section and its place there (check_state.lsc,
+    // `csPutNode`'s tag 4), so the second program's lower rest list keys
+    // as the first's, and the merge moves the id by that section. This
+    // build is under `verify` with jobs, which checks every function again
+    // and compares the whole state after the loop, so the hit is the
+    // checked state, and its bytes are a build's without the cache.
     assert!(
-        text(&second.stderr).lines().any(|line| line == "lsc build: check miss m"),
-        "m was not a miss: {}",
+        text(&second.stderr).lines().any(|line| line == "lsc build: check hit m"),
+        "m did not hit: {}",
         text(&second.stderr)
     );
     assert_eq!(printed(&second), printed(&off), "the second program printed otherwise");
     let bytes = std::fs::read(directory.join("out-jobs@x/out")).unwrap();
     assert!(bytes == off_bytes, "the check cache gave other bytes: {}", text(&second.stderr));
+}
+
+/// The start's, the contents' and the end's parts, by name in their order,
+/// as the `check cache:` line (`checkPartsSaid`) and `--timings` give them
+/// (check_cache.lsc, `checkLinkedKept`).
+const CHECK_START_PARTS: [&str; 15] = [
+    "rest keys",
+    "refusals",
+    "spreads",
+    "rest lists",
+    "rest verify",
+    "expansion",
+    "expanded",
+    "env",
+    "types",
+    "computed",
+    "typer",
+    "catalog",
+    "return",
+    "rest store",
+    "reasons",
+];
+const CHECK_CONTENTS_PARTS: [&str; 12] = [
+    "runs",
+    "groups",
+    "digest keys",
+    "digests",
+    "digest store",
+    "reasons",
+    "names",
+    "reach",
+    "join",
+    "module keys",
+    "run contents",
+    "other",
+];
+const CHECK_END_PARTS: [&str; 11] = [
+    "state",
+    "caches joined",
+    "pack",
+    "uses keys",
+    "waits",
+    "call rules",
+    "uses walk",
+    "end rest",
+    "module uses",
+    "end facts",
+    "other",
+];
+
+/// A phase of the check's pool, its milliseconds and its parts with theirs.
+type CheckPhaseParts = (String, u64, Vec<(String, u64)>);
+
+/// The parts of a `check cache:` line's `start`, `contents` and `end`
+/// (check_cache.lsc, `checkPartsSaid`), each list by name in its order and
+/// summing to its part's milliseconds.
+fn check_cache_parts(stderr: &str) -> Vec<CheckPhaseParts> {
+    let line = stderr
+        .lines()
+        .find(|line| line.starts_with("lsc build: check cache: ") && line.contains(" hits, "))
+        .unwrap_or_else(|| panic!("no check cache line: {stderr}"));
+    let pair = |item: &str| -> (String, u64) {
+        let item = item.strip_suffix(" ms").unwrap_or_else(|| panic!("no ms in {item:?}: {line}"));
+        let (name, ms) = item.rsplit_once(' ').unwrap_or_else(|| panic!("no number in {item:?}: {line}"));
+        (name.to_string(), ms.parse().unwrap_or_else(|_| panic!("{item:?}: {line}")))
+    };
+    let segments: Vec<&str> = line.split("; ").collect();
+    let top = segments
+        .iter()
+        .find(|s| s.starts_with("start ") && s.contains(", layout "))
+        .unwrap_or_else(|| panic!("no phases: {line}"));
+    let phases: Vec<(String, u64)> =
+        top.split(", ").filter(|s| s.ends_with(" ms") && !s.contains(" of ")).map(pair).collect();
+    let mut out = Vec::new();
+    for part in ["start", "contents", "end"] {
+        let ms = phases.iter().find(|(n, _)| n == part).unwrap_or_else(|| panic!("no {part}: {line}")).1;
+        let label = format!("{part} parts: ");
+        let list = segments
+            .iter()
+            .find_map(|s| s.strip_prefix(label.as_str()))
+            .unwrap_or_else(|| panic!("no {part} parts: {line}"));
+        out.push((part.to_string(), ms, list.split(", ").map(pair).collect()));
+    }
+    out
+}
+
+/// The check's fixed pool (its start, contents
+/// and end) split into parts on the `check cache:` line, and, under
+/// `LSC_CHECK_REUSE_REASONS=items`, why the check digest reuse and the rest
+/// list reuse find nothing for a module that another program over the same
+/// cache holds. The two programs of the Nov 26 test above share m; the
+/// second's packs are keyed by its own lsc and module list
+/// (check_digest_reuse.lsc, `checkDigestPackKey`; rest_reuse.lsc,
+/// `restPackKey`), so m's group and lists say "no pack for this program",
+/// and a second build of the same program reuses both. Neither the parts
+/// nor the reasons change the bytes.
+#[test]
+fn the_check_cache_line_splits_its_pool_and_a_second_program_says_why_nothing_is_reused() {
+    let directory = scratch("reuse-reasons");
+    std::fs::create_dir_all(directory.join("m")).unwrap();
+    std::fs::write(
+        directory.join("m/m.lsc"),
+        "pub fn listed(...xs: List<int>) -> int:\n  xs.length()\n\npub fn f() -> int:\n  listed(1, 2, 3)\n\npub fn s() -> int:\n  3\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("seam.lsc"),
+        "import m\n\nfn main[log]():\n  log(m.f().add(m.s(), saturate).add(m.listed(4, 5), saturate))\n",
+    )
+    .unwrap();
+    // The second program with `n` in its root: an edit of the root alone,
+    // so a build again misses the whole-build cache and checks, while m's
+    // link, and so its reuse keys, stay as they were. Its bytes as a build
+    // without the check cache gives them.
+    let deployer = |n: u32| -> (Output, Vec<u8>) {
+        std::fs::write(
+            directory.join("deployer.lsc"),
+            format!("import m\n\nfn main[log]():\n  log(m.f().add(m.s(), saturate).add({n}, saturate))\n"),
+        )
+        .unwrap();
+        let off = build_at(&directory, "off", &[], "deployer.lsc");
+        assert!(off.status.success(), "{}", text(&off.stderr));
+        let bytes = std::fs::read(directory.join("out-off/out")).unwrap();
+        (off, bytes)
+    };
+    let (off, off_bytes) = deployer(2);
+    let parts_hold = |o: &Output, what: &str| {
+        let err = text(&o.stderr);
+        for (part, ms, list) in check_cache_parts(&err) {
+            let names: Vec<&str> = list.iter().map(|(n, _)| n.as_str()).collect();
+            let wanted: &[&str] = match part.as_str() {
+                "start" => &CHECK_START_PARTS,
+                "contents" => &CHECK_CONTENTS_PARTS,
+                _ => &CHECK_END_PARTS,
+            };
+            assert_eq!(names, wanted, "{what}: the {part} parts' names: {err}");
+            let sum: u64 = list.iter().map(|(_, ms)| ms).sum();
+            assert_eq!(sum, ms, "{what}: the {part} parts do not sum to {part}: {err}");
+        }
+    };
+    let reason_of = |o: &Output, item: &str| -> String {
+        let prefix = format!("lsc build: check reuse reason: {item}: ");
+        let err = text(&o.stderr);
+        err.lines()
+            .find_map(|line| line.strip_prefix(prefix.as_str()))
+            .unwrap_or_else(|| panic!("no reason for {item}: {err}"))
+            .to_string()
+    };
+    let counts_line = |o: &Output, which: &str| -> String {
+        let prefix = format!("lsc build: check reuse reasons: {which} reuse ");
+        let err = text(&o.stderr);
+        err.lines()
+            .find(|line| line.starts_with(prefix.as_str()))
+            .unwrap_or_else(|| panic!("no {which} reasons line: {err}"))
+            .to_string()
+    };
+    let first = build_at(&directory, "reasons@x", &[], "seam.lsc");
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    parts_hold(&first, "the first program");
+    // The second program over the same cache: m is the first's, but its
+    // packs are the first's program's.
+    let second = build_at(&directory, "reasons@x", &[], "deployer.lsc");
+    assert!(second.status.success(), "{}", text(&second.stderr));
+    parts_hold(&second, "the second program");
+    assert_eq!(reason_of(&second, "digest m group 0"), "no pack for this program");
+    assert_eq!(reason_of(&second, "rest m"), "no pack for this program");
+    let digest_counts = counts_line(&second, "digest");
+    assert!(digest_counts.contains(" no pack for this program"), "{digest_counts}");
+    assert!(!digest_counts.contains(" reused"), "{digest_counts}");
+    let rest_counts = counts_line(&second, "rest");
+    assert!(rest_counts.starts_with("lsc build: check reuse reasons: rest reuse on, "), "{rest_counts}");
+    assert!(rest_counts.contains(" no pack for this program"), "{rest_counts}");
+    assert_eq!(printed(&second), printed(&off), "the second program printed otherwise");
+    let bytes = std::fs::read(directory.join("out-reasons@x/out")).unwrap();
+    assert!(bytes == off_bytes, "the reasons log gave other bytes: {}", text(&second.stderr));
+    // The same program again, its root edited: its own packs, so m's group
+    // and lists are reused.
+    let (_, off_bytes) = deployer(7);
+    let again = build_at(&directory, "reasons@x", &[], "deployer.lsc");
+    assert!(again.status.success(), "{}", text(&again.stderr));
+    parts_hold(&again, "the second program again");
+    assert_eq!(reason_of(&again, "digest m group 0"), "reused");
+    assert_eq!(reason_of(&again, "rest m"), "kept");
+    let bytes = std::fs::read(directory.join("out-reasons@x/out")).unwrap();
+    assert!(bytes == off_bytes, "the reasons log gave other bytes: {}", text(&again.stderr));
+    // `count`: each reuse's counts line, and no item's line.
+    let (_, off_bytes) = deployer(8);
+    let counted = build_at(&directory, "reasonscount@x", &[], "deployer.lsc");
+    assert!(counted.status.success(), "{}", text(&counted.stderr));
+    let digest_counts = counts_line(&counted, "digest");
+    assert!(digest_counts.contains(" reused"), "{digest_counts}");
+    let rest_counts = counts_line(&counted, "rest");
+    assert!(rest_counts.contains(" kept"), "{rest_counts}");
+    assert!(
+        !text(&counted.stderr).contains("lsc build: check reuse reason: "),
+        "count gave item lines: {}",
+        text(&counted.stderr)
+    );
+    parts_hold(&counted, "the reasons counted");
+    let bytes = std::fs::read(directory.join("out-reasonscount@x/out")).unwrap();
+    assert!(bytes == off_bytes, "the reasons counts gave other bytes: {}", text(&counted.stderr));
+    // Unset, no reason is said, and the line still has its parts.
+    let (_, off_bytes) = deployer(9);
+    let quiet = build_at(&directory, "reasonsoff@x", &[], "deployer.lsc");
+    assert!(quiet.status.success(), "{}", text(&quiet.stderr));
+    assert!(!text(&quiet.stderr).contains("check reuse reason"), "{}", text(&quiet.stderr));
+    parts_hold(&quiet, "the reasons off");
+    let bytes = std::fs::read(directory.join("out-reasonsoff@x/out")).unwrap();
+    assert!(bytes == off_bytes, "the parts gave other bytes: {}", text(&quiet.stderr));
 }
 
 /// Two programs that hold the same module m and differ only in their roots,
@@ -5208,20 +5805,21 @@ fn a_kept_job_of_one_program_merges_in_another_that_holds_its_module() {
     .unwrap();
     std::fs::write(
         directory.join("other.lsc"),
-        "import m\n\nfn shout[log]() -> int:\n  log(\"other\")\n  1\n\nfn main[log]():\n  log(m.f().add(m.s(), saturate))\n  k <= shout()\n  log(k)\n",
+        "import m\n\nfn shout[log, fs]() -> int:\n  log(\"other\")\n  _ <= fs.exists(\".\")\n  1\n\nfn main[log, fs]():\n  log(m.f().add(m.s(), saturate))\n  k <= shout()\n  log(k)\n",
     )
     .unwrap();
     let off = build_at(&directory, "off", &[], "other.lsc");
     assert!(off.status.success(), "{}", text(&off.stderr));
     let off_bytes = std::fs::read(directory.join("out-off/out")).unwrap();
-    for (cache, other_way) in [("x", "kept@x"), ("y", "jobs@y"), ("z", "acrossoff@z")] {
-        let first_way = if cache == "z" { "acrossoff@z".to_string() } else { format!("kept@{cache}") };
+    for (cache, other_way) in [("x", "kept-mkoff@x"), ("y", "jobs-mkoff@y"), ("z", "acrossoff-mkoff@z")] {
+        let first_way =
+            if cache == "z" { "acrossoff-mkoff@z".to_string() } else { format!("kept-mkoff@{cache}") };
         let first = build_at(&directory, &first_way, &[], "main.lsc");
         assert!(first.status.success(), "{}", text(&first.stderr));
         let other = build_at(&directory, other_way, &[], "other.lsc");
         assert!(other.status.success(), "{other_way}: {}", text(&other.stderr));
-        // The premise: the two programs' D(first) differ in the typer's
-        // part, which holds `body_waits` and `wait_sites`.
+        // The premise (under `LSC_MODULE_KEYS=off`): the two programs' D(first)
+        // differ in the typer's part, which holds `body_waits` and `wait_sites`.
         let typer_part = |o: &Output| typer_word(&first_digest(o));
         assert_ne!(
             typer_part(&first),
@@ -5231,7 +5829,7 @@ fn a_kept_job_of_one_program_merges_in_another_that_holds_its_module() {
         assert_eq!(printed(&other), printed(&off), "{other_way} printed otherwise");
         let bytes = std::fs::read(directory.join(format!("out-{other_way}/out"))).unwrap();
         assert!(bytes == off_bytes, "{other_way}: the check cache gave other bytes: {}", text(&other.stderr));
-        if other_way == "acrossoff@z" {
+        if other_way == "acrossoff-mkoff@z" {
             assert!(
                 !text(&other.stderr).contains("its kept job merged"),
                 "LSC_CHECK_ACROSS=off merged another program's kept job: {}",
@@ -5243,7 +5841,7 @@ fn a_kept_job_of_one_program_merges_in_another_that_holds_its_module() {
                 text(&other.stderr)
             );
         }
-        if other_way == "kept@x" {
+        if other_way == "kept-mkoff@x" {
             assert!(
                 text(&other.stderr).contains("lsc build: check hit m: its kept job merged"),
                 "m's kept job from main.lsc did not merge in other.lsc: {}",
@@ -5347,20 +5945,37 @@ fn a_kept_job_whose_callee_now_waits_is_refused() {
         "import m\n\nfn main[log]():\n  log(m.f().add(m.s(), saturate))\n",
     )
     .unwrap();
-    let cold = step_ways(&directory, "kept", "jobs", &[]);
+    let cold = step_ways(&directory, "kept-mkoff", "jobs-mkoff", &[]);
     assert!(cold.on.status.success(), "{}", text(&cold.on.stderr));
+    let cold_on = build_at(&directory, "keyson", &[], "main.lsc");
+    assert!(cold_on.status.success(), "{}", text(&cold_on.stderr));
     // A log line never waits, so g waits on a channel.
     std::fs::write(
         directory.join("n/n.lsc"),
         "pub fn g[log]() -> int:\n  log(\"g\")\n  ch = Channel<int>(capacity: 1)\n  _ <= ch.send(1)\n  _ <= ch.receive()\n  1\n",
     )
     .unwrap();
-    let waits = step_ways(&directory, "kept", "jobs", &[]);
+    // Under `LSC_MODULE_KEYS=off`, m's kept job key omits n.g's wait bit, so
+    // the merge is refused via C3 and m is checked again.
+    let waits = step_ways(&directory, "kept-mkoff", "jobs-mkoff", &[]);
     assert!(!waits.on.status.success(), "a plain call of a waiting g built: {}", text(&waits.on.stderr));
     assert!(
         text(&waits.on.stderr).contains("a read of a start table that differs (C3)"),
         "m's kept job was not refused for g's wait bit: {}",
         text(&waits.on.stderr)
+    );
+    // Under `LSC_MODULE_KEYS=on`, m's module key already folds n.g's wait bit,
+    // so m misses cleanly and reports the same wait error.
+    let waits_on = build_at(&directory, "keyson", &[], "main.lsc");
+    assert!(
+        !waits_on.status.success(),
+        "a plain call of a waiting g built under LSC_MODULE_KEYS=on: {}",
+        text(&waits_on.stderr)
+    );
+    assert!(
+        text(&waits_on.stderr).contains("lsc build: check miss m"),
+        "m did not miss under LSC_MODULE_KEYS=on: {}",
+        text(&waits_on.stderr)
     );
 }
 
@@ -5958,8 +6573,9 @@ fn a_union_tested_by_is_arms_with_no_task_keeps_the_uses_walks_clean() {
 }
 
 /// A module whose uses walks are never clean, as the CI service's core's
-/// are (one of its functions, `cicore::sharedHostsTsc`, interns
-/// `TscOwn | TscWait` in every walk), made so here by the test hook
+/// were before the uses walk stopped making a union for an `is` arm of a
+/// value that holds no task (one of its functions, `cicore::sharedHostsTsc`,
+/// interned `TscOwn | TscWait` in every walk), made so here by the test hook
 /// `LSC_TEST_CHECK_VERIFY=uses-unclean:mid`: the other modules' walks are
 /// clean, so their verdicts are kept and not walked again, and only the
 /// batches that were not clean, `mid`'s, are walked one after another
@@ -6468,10 +7084,28 @@ fn lsc_check_timings_prints_each_phase() {
     {
         assert!(has(&err, phase), "no {phase} line: {err}");
     }
-    // The start's parts, as `checkStartAs` marks them (check_cache.lsc,
-    // `checkStartMarks`).
-    for part in ["expansion", "expanded", "env", "types", "computed", "typer", "catalog"] {
-        assert!(has(&err, &format!("check start {part}")), "no check start {part} line: {err}");
+    // The start's parts, as `checkStartAs` marks them (check_reuse_reasons.lsc, `checkMarkTimes`),
+    // and the contents' and the end's: each part's line, in its order, and
+    // each list summing to its phase's line.
+    let line_of = |phase: &str| -> (usize, u64) {
+        let prefix = format!("lsc timing: {phase} ");
+        err.lines()
+            .enumerate()
+            .find_map(|(at, line)| {
+                let ms = line.strip_prefix(prefix.as_str())?.strip_suffix(" ms")?;
+                Some((at, ms.parse().ok()?))
+            })
+            .unwrap_or_else(|| panic!("no {phase} line: {err}"))
+    };
+    for (phase, names) in [
+        ("check start", &CHECK_START_PARTS[..]),
+        ("check contents", &CHECK_CONTENTS_PARTS[..]),
+        ("check end", &CHECK_END_PARTS[..]),
+    ] {
+        let parts: Vec<(usize, u64)> = names.iter().map(|name| line_of(&format!("{phase} {name}"))).collect();
+        let sum: u64 = parts.iter().map(|(_, ms)| ms).sum();
+        assert_eq!(sum, line_of(phase).1, "the {phase} parts do not sum to {phase}: {err}");
+        assert!(parts.windows(2).all(|w| w[0].0 < w[1].0), "the {phase} parts out of order: {err}");
     }
     assert!(err.lines().any(|line| line.starts_with("lsc timing: link kept ")), "{err}");
     assert!(err.lines().any(|line| line.starts_with("lsc timing: check kept ")), "{err}");
@@ -6623,7 +7257,10 @@ fn a_check_passes_over_a_memo_it_did_not_write() {
     let parsed_all = "2 of 2 modules, the root aside";
     let parsed_none = "0 of 2 modules, the root aside";
     // A damaged memo: every module parses, and the memo is written again.
+    // Each memo written here is sealed again (cache.lsc, `cacheRecordText`),
+    // so its lines' own checks are what pass it over.
     std::fs::write(&memo, "not a memo\n\t\nzz\t1,2,a\n").unwrap();
+    cache_seal::reseal_record(&memo);
     let damaged = check_with(&directory, "on", &[]);
     assert!(damaged.status.success(), "{}", text(&damaged.stderr));
     assert_eq!(logged(&damaged, "lsc check: loader parsed "), parsed_all);
@@ -6637,6 +7274,7 @@ fn a_check_passes_over_a_memo_it_did_not_write() {
         .unwrap_or_else(|| panic!("no line naming a: {kept}"));
     let key = b_line.split('\t').next().unwrap();
     std::fs::write(&memo, format!("{key}\t")).unwrap();
+    cache_seal::reseal_record(&memo);
     let cut = check_with(&directory, "on", &[]);
     assert!(cut.status.success(), "{}", text(&cut.stderr));
     assert_eq!(logged(&cut, "lsc check: loader parsed "), parsed_all);
@@ -6653,6 +7291,7 @@ fn a_check_passes_over_a_memo_it_did_not_write() {
     let body = format!("{key}\t");
     let forged = format!("{body}\t{}\n", sha256::hex(&sha256::digest(body.as_bytes())));
     std::fs::write(&memo, &forged).unwrap();
+    cache_seal::reseal_record(&memo);
     let forged_check = check_with(&directory, "on", &[]);
     assert!(forged_check.status.success(), "{}", text(&forged_check.stderr));
     assert!(
@@ -6674,6 +7313,7 @@ fn a_check_passes_over_a_memo_it_did_not_write() {
     let body = format!("{key}\t1,1,zz");
     let missing = format!("{body}\t{}\n", sha256::hex(&sha256::digest(body.as_bytes())));
     std::fs::write(&memo, &missing).unwrap();
+    cache_seal::reseal_record(&memo);
     let failed_load = check_with(&directory, "on", &[]);
     assert!(failed_load.status.success(), "{}", text(&failed_load.stderr));
     assert!(
@@ -6718,6 +7358,10 @@ fn cutoff_command(directory: &Path, cache: &Path, hook: &str, ci: bool, timings:
     let mut command = lsc_command();
     // Relocation on, as these tests check it, whatever lsc's default.
     command.env("LSC_CHECK_RELOCATE", "on");
+    // Pin one module-keys mode across ci=false warm and ci=true check on the
+    // same cache directory (unset defaults to `on` off CI and `verify` in CI,
+    // which use different key families).
+    command.env("LSC_MODULE_KEYS", "on");
     command
         .current_dir(directory)
         .env("XDG_CACHE_HOME", cache)
@@ -6847,20 +7491,7 @@ fn a_forced_check_cutoff_mismatch_logs_no_timings_of_the_host() {
     let strict = run("cutoff:b");
     assert!(!strict.status.success(), "a mismatch in CI passed:\n{}", printed(&strict));
     assert!(text(&strict.stderr).contains("CHECK-CUTOFF-MISMATCH"), "{}", printed(&strict));
-    let mut logged = Vec::new();
-    let mut stack = vec![home.clone(), state.clone()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let named = path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("timings"));
-            if path.is_dir() {
-                stack.push(path);
-            } else if named {
-                logged.push(path);
-            }
-        }
-    }
+    let logged = timings_logs_under(&[&home, &state]);
     assert!(logged.is_empty(), "a run given no timings path logged to the host's timings: {logged:?}");
 }
 
@@ -7243,8 +7874,8 @@ fn a_check_cutoff_mismatch_at_a_merged_kept_job_fails_in_ci() {
 /// keys: the two programs of
 /// `a_kept_check_read_in_a_program_whose_earlier_sections_differ_moves_its_ids_by_section`,
 /// over one cache, with relocation on, `LSC_CHECK_CUTOFF=verify` and
-/// `LSC_CHECK_JOBS=4`. Before that fix the second build read m's kept check
-/// with ids relocation had moved by the wrong amount, and the cutoff found
+/// `LSC_CHECK_JOBS=4`. Before ids past the slots moved by their own section, the second build read
+/// m's kept check with ids relocation had moved by the wrong amount, and the cutoff found
 /// it differ (`CHECK-CUTOFF-MISMATCH`, "its delta differs"; the trip files of
 /// Nov 26 on two build hosts). Keyed by the cutoff's identity in place
 /// of lsc's own, m's read must still be refused (a miss), and nothing the
@@ -7283,16 +7914,21 @@ fn the_incidents_two_programs_under_the_check_cutoff_miss_m_and_trip_nothing() {
     assert!(second.status.success(), "the second program's build failed:\n{}", printed(&second));
     assert!(!err.contains("CHECK-CUTOFF-MISMATCH"), "the cutoff found a kept run differ:\n{err}");
     assert!(cutoff_trip_in(&cache).is_none(), "the second build wrote the cutoff's file:\n{err}");
-    // As in the test without the cutoff: m's read is refused, never merged
-    // with a stale id.
-    assert!(err.lines().any(|line| line == "lsc build: check miss m"), "m was not a miss:\n{err}");
+    // As in the test without the cutoff: m hits, its ids past the slots
+    // keyed and moved by their section (`csPutNode`'s tag 4).
+    assert!(err.lines().any(|line| line == "lsc build: check hit m"), "m did not hit:\n{err}");
     let record = std::fs::read_to_string(&timings).unwrap();
-    // With m a miss, the cutoff compares no kept run in either build. Once
-    // a follow-up keys these ids by their section, so m
-    // hits, this becomes `> 0`: the cutoff then compares m's relocated
-    // kept check.
-    assert_eq!(cutoff_field(&record, "check_cutoff_compared"), 0, "a build compared a kept run: {record}");
-    assert!(!record.contains("check_cutoff_mismatch"), "a build counted a mismatch: {record}");
+    // Under `LSC_CHECK_CUTOFF=verify`, the cutoff checks m's relocated
+    // kept check again and compares it, and it does not differ.
+    assert!(
+        record.lines().any(|line| cutoff_field(line, "check_cutoff_compared") > 0),
+        "no build compared a kept run: {record}"
+    );
+    assert!(
+        record.lines().all(|line| !line.contains("check_cutoff_mismatch")
+            || cutoff_field(line, "check_cutoff_mismatch") == 0),
+        "a build counted a mismatch: {record}"
+    );
 }
 
 /// A module grown past its slot moves b's base, so b's kept
@@ -7404,9 +8040,13 @@ fn a_link_write_from_another_module_moves_an_untouched_modules_content() {
 ///     (`appendedSection`), so b's copies move past the slots, while b's
 ///     file, its link and its typer entries stay as they were, and the
 ///     link's keys and `link_after` do not see it (`expandSpreads` runs
-///     after the link). Only b's outer references (check_digest_reuse.lsc,
-///     `checkGroupOuterDigest`) move, so only they make b's slot be worked
-///     out again; without them `verify` finds b's reused digest stale.
+///     after the link). Once only b's outer references (check_digest_reuse.lsc,
+///     `checkGroupOuterDigest`) moved, and they made b's slot be worked
+///     out again; without them `verify` found b's reused digest stale. Now
+///     an id in an appended section is written by its section and its
+///     place there (check_state.lsc, `csPutNode`'s tag 4), so b's digest
+///     does not move, b's group is reused, and `verify` works it out again
+///     and finds it the same.
 #[test]
 fn a_default_copy_moved_by_an_earlier_module_moves_an_untouched_modules_content() {
     let dir = scratch("check-digest-reuse-outer");
@@ -7446,9 +8086,18 @@ fn a_default_copy_moved_by_an_earlier_module_moves_an_untouched_modules_content(
     assert!(grown_err.contains("lsc build: link cache miss a"), "a's link is linked again: {grown_err}");
     let (reused, _, _, differ) = digest_reuse(&grown.on);
     assert_eq!(differ, 0, "{}", text(&grown.on.stderr));
-    // a's group is worked out again (its file changed), and b's (its
-    // copies moved past the slots); main's is reused.
-    assert_eq!(reused, 1, "only main's group is reused: {}", text(&grown.on.stderr));
+    // a's group is worked out again (its file changed); main's and b's are
+    // reused. b's copies moved past the slots, but its content writes an
+    // id in an appended section by that section and its place there
+    // (check_state.lsc, `csPutNode`'s tag 4), as a replay moves it, so
+    // only an outer reference that names another place moves b's slot.
+    assert_eq!(reused, 2, "main's and b's groups are reused: {}", text(&grown.on.stderr));
+    // The step's `verify` build reused them too, and worked each reused
+    // group out again and compared it: none differs, and `step` found its
+    // bytes a build's without the cache.
+    let (v_reused, _, v_compared, v_differ) = digest_reuse(&grown.verify);
+    assert_eq!(v_reused, 2, "verify reused main's and b's groups: {}", text(&grown.verify.stderr));
+    assert_eq!((v_compared, v_differ), (v_reused, 0), "{}", text(&grown.verify.stderr));
     // Under `verify`, every reused group is worked out again and compared.
     let verified = build_with(&dir, "verify", &[]);
     assert!(verified.status.success(), "{}", text(&verified.stderr));
@@ -8035,7 +8684,14 @@ fn closure_program(name: &str, main: &str) -> PathBuf {
 /// The rest of module `module`'s closure line (`modules=… fallback=… env=…`)
 /// and its digest, under `LSC_CHECK_ACROSS=count`.
 fn closure_of(directory: &Path, module: &str) -> (String, String) {
-    let output = check_with_env(directory, "on", &[], &[("LSC_CHECK_ACROSS", "count")]);
+    closure_of_with(directory, module, &[])
+}
+
+/// `closure_of`, with `env` set on the check too.
+fn closure_of_with(directory: &Path, module: &str, env: &[(&str, &str)]) -> (String, String) {
+    let mut all = vec![("LSC_CHECK_ACROSS", "count")];
+    all.extend_from_slice(env);
+    let output = check_with_env(directory, "on", &[], &all);
     assert!(output.status.success(), "{}", text(&output.stderr));
     let lines = closure_lines(&output);
     let (_, digest, rest) =
@@ -8049,7 +8705,10 @@ fn closure_of(directory: &Path, module: &str) -> (String, String) {
 #[test]
 fn count_names_each_detector_and_an_order_free_digest() {
     // `early` requests a codec. With no other request outside its
-    // closure, no `codec`; with the root's own, `codec`.
+    // closure, no `codec`; with the root's own, no `codec` either, since
+    // each module's calls name entries of its own (`LSC_CODEC_PER_MODULE`),
+    // and `codec` under the kill switch, which numbers them across the
+    // program.
     let quiet = closure_program("closure-quiet", "import early\n\nfn main[log]():\n  log(early.greet())\n");
     let (_, rest) = closure_of(&quiet, "early");
     assert!(rest.contains(" fallback=none "), "{rest}");
@@ -8059,11 +8718,17 @@ fn count_names_each_detector_and_an_order_free_digest() {
         "import lsc/json\nimport early\nimport shapes\n\nfn main[log]():\n  r = json.encode<shapes.Point>(shapes.Point(x: 9))\n  if r is str: log(r)\n  log(early.greet())\n",
     );
     let (_, rest) = closure_of(&coded, "early");
+    assert!(!rest.contains("codec"), "early's calls name its own entries: {rest}");
+    let numbered = closure_program(
+        "closure-coded-numbered",
+        "import lsc/json\nimport early\nimport shapes\n\nfn main[log]():\n  r = json.encode<shapes.Point>(shapes.Point(x: 9))\n  if r is str: log(r)\n  log(early.greet())\n",
+    );
+    let (_, rest) = closure_of_with(&numbered, "early", &[("LSC_CODEC_PER_MODULE", "off")]);
     assert!(rest.contains("codec"), "the root's request outside early's closure: {rest}");
     // `env.with` in the root sets env's bit 1 on every line.
     let env = closure_program(
         "closure-env",
-        "import early\n\nfn show[env, log]():\n  log(early.greet())\n\nfn main[env, log]():\n  await show[env.with([\"A=b\"]), log]()\n",
+        "import early\n\nfn show[env, log]():\n  log(early.greet())\n\nfn main[env, log]():\n  show[env.with([\"A=b\"]), log]()\n",
     );
     let (_, rest) = closure_of(&env, "early");
     assert!(rest.ends_with(" env=1"), "{rest}");
@@ -8098,6 +8763,149 @@ fn count_names_each_detector_and_an_order_free_digest() {
     assert_eq!(a, b, "mid's closure digest followed the loader's order");
 }
 
+const CODEC_ROOTS_SHAPES: &str = "pub struct Point:
+  x: int
+  y: int = 2
+
+pub struct Tag:
+  name: str
+";
+
+/// The library both roots hold: two encodes and a decode, of types the
+/// roots request too.
+const CODEC_ROOTS_LIB: &str = "import lsc/json
+import shapes
+
+pub fn trip() -> str:
+  a = json.encode<shapes.Point>(shapes.Point(x: 1))
+  t = json.encode<shapes.Tag>(shapes.Tag(name: \"t\"))
+  b = json.decode<shapes.Point>(\"{\\\"x\\\": 4}\")
+  if a is str:
+    if t is str:
+      if b is shapes.Point:
+        return a + t + b.x.text()
+  \"failed\"
+";
+
+/// A program whose root is `main` over `shapes` and `lib`.
+fn codec_roots_program(name: &str, main: &str) -> PathBuf {
+    let directory = scratch(name);
+    for (module, body) in [("shapes", CODEC_ROOTS_SHAPES), ("lib", CODEC_ROOTS_LIB)] {
+        std::fs::create_dir_all(directory.join(module)).unwrap();
+        std::fs::write(directory.join(format!("{module}/{module}.lsc")), body).unwrap();
+    }
+    std::fs::write(directory.join("main.lsc"), main).unwrap();
+    directory
+}
+
+/// Module `module`'s group contents (`check group content <module> group
+/// <n> <hex>`, `LSC_TEST_CHECK_VERIFY=group-contents`), in order.
+fn group_contents(output: &Output, module: &str) -> Vec<String> {
+    let marker = format!("check group content {module} group ");
+    text(&output.stderr)
+        .lines()
+        .filter_map(|line| line.split_once(&marker).map(|(_, rest)| rest.to_string()))
+        .collect()
+}
+
+/// The codec entries `lsc expand` prints whose names hold a module tag
+/// other than the root's (`typed<Kind>TextM<tag>n<n>`; the root's tag is
+/// the sha256 of the empty import path, e3b0c442), sorted.
+fn library_codec_entries(directory: &Path) -> Vec<String> {
+    let output = output_of(
+        lsc_command()
+            .current_dir(directory)
+            .env_remove("LSC_CODEC_PER_MODULE")
+            .args(["expand", "main.lsc", "--target", "wire"]),
+    );
+    assert!(output.status.success(), "lsc expand: {}", text(&output.stderr));
+    let mut out: Vec<String> = text(&output.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("fn typed"))
+        .map(|rest| format!("typed{}", rest.split('(').next().unwrap_or("")))
+        .filter(|name| entry_tag(name).is_some_and(|tag| tag != "e3b0c442"))
+        .collect();
+    out.sort();
+    out
+}
+
+/// The module tag in a codec entry named per module, `typed<Stem>M<tag>n<n>`
+/// (json_codec.lsc, `codecEntryTaggedName`), as `e3b0c442` of
+/// `typedEncodeTextMe3b0c442n0`; none for any other name.
+fn entry_tag(name: &str) -> Option<&str> {
+    let head = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    if head.len() == name.len() {
+        return None;
+    }
+    let head = head.strip_suffix('n')?;
+    let (stem, tag) = head.split_at(head.len().checked_sub(8)?);
+    let stem = stem.strip_suffix('M')?;
+    let hex = tag.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    (stem.starts_with("typed") && hex).then_some(tag)
+}
+
+/// Codecs per module: a library's codec calls name entries of its own
+/// (`typed<Kind>TextM<tag>n<n>`, modules.lsc, `codecRequest`), so under two
+/// roots that request the same codec types in other orders, before the
+/// library and beside it, its checked content (each group's, as linked) and
+/// its entries' names are the same bytes, and `LSC_CHECK_ACROSS=count`
+/// reports no `codec` channel for it. Under `LSC_CODEC_PER_MODULE=off`,
+/// the kill switch, the program-wide numbering comes back: the library's
+/// calls name entries numbered after the root's, so its content differs
+/// between the two, and `count` says `codec`.
+#[test]
+fn a_librarys_codec_calls_name_the_same_entries_under_two_roots() {
+    let first = codec_roots_program(
+        "codec-roots-a",
+        "import lsc/json\nimport lib\nimport shapes\n\nfn main[log]():\n  t = json.encode<shapes.Tag>(shapes.Tag(name: \"a\"))\n  if t is str: log(t)\n  p = json.encode<shapes.Point>(shapes.Point(x: 2))\n  if p is str: log(p)\n  log(lib.trip())\n",
+    );
+    let second = codec_roots_program(
+        "codec-roots-b",
+        "import lsc/json\nimport lib\nimport shapes\n\nfn main[log]():\n  p = json.encode<shapes.Point>(shapes.Point(x: 3))\n  if p is str: log(p)\n  d = json.decode<shapes.Point>(\"{\\\"x\\\": 5}\")\n  if d is shapes.Point: log(d.x)\n  t = json.encode<shapes.Tag>(shapes.Tag(name: \"b\"))\n  if t is str: log(t)\n  log(lib.trip())\n",
+    );
+    let run = |directory: &Path, per_module: Option<&str>| -> Output {
+        let mut env = vec![("LSC_TEST_CHECK_VERIFY", "group-contents"), ("LSC_CHECK_ACROSS", "count")];
+        if let Some(mode) = per_module {
+            env.push(("LSC_CODEC_PER_MODULE", mode));
+        }
+        let output = check_with_env(directory, "on", &[], &env);
+        assert!(output.status.success(), "{per_module:?}: {}", text(&output.stderr));
+        output
+    };
+    let lib_rest = |output: &Output| -> String {
+        let lines = closure_lines(output);
+        lines
+            .iter()
+            .find(|(m, _, _)| m == "lib")
+            .map(|(_, _, r)| r.clone())
+            .unwrap_or_else(|| panic!("no lib line: {lines:?}"))
+    };
+    // The default: per-module entries.
+    let a = run(&first, None);
+    let b = run(&second, None);
+    let a_lib = group_contents(&a, "lib");
+    assert!(!a_lib.is_empty(), "no group content of lib: {}", text(&a.stderr));
+    assert_eq!(a_lib, group_contents(&b, "lib"), "lib's checked content differs between the roots");
+    assert!(!lib_rest(&a).contains("codec"), "{}", lib_rest(&a));
+    assert!(!lib_rest(&b).contains("codec"), "{}", lib_rest(&b));
+    let a_entries = library_codec_entries(&first);
+    assert_eq!(a_entries.len(), 3, "lib's own entries: {a_entries:?}");
+    assert_eq!(a_entries, library_codec_entries(&second), "lib's entries' names differ between the roots");
+    // The kill switch: the program-wide numbering, in fresh caches.
+    let first_off =
+        codec_roots_program("codec-roots-a-off", &std::fs::read_to_string(first.join("main.lsc")).unwrap());
+    let second_off =
+        codec_roots_program("codec-roots-b-off", &std::fs::read_to_string(second.join("main.lsc")).unwrap());
+    let a_off = run(&first_off, Some("off"));
+    let b_off = run(&second_off, Some("off"));
+    assert_ne!(
+        group_contents(&a_off, "lib"),
+        group_contents(&b_off, "lib"),
+        "under LSC_CODEC_PER_MODULE=off lib's content is the same: the test no longer sees the channel"
+    );
+    assert!(lib_rest(&a_off).contains("codec"), "{}", lib_rest(&a_off));
+}
+
 /// Module `a` of the codec unit's program: a struct, a function that
 /// builds one from a call with a spread (`expandSpreads` makes it a spread
 /// helper past the slots, which stays in the unkept run of the functions
@@ -8117,12 +8925,19 @@ pub fn small() -> int:
 ";
 
 /// The root module of the codec unit's program: a struct its one
-/// `json.encode` call writes codecs for, after `a`'s slot.
+/// `json.encode` call writes codecs for, after `a`'s slot. `tags` keeps
+/// `Hen` off the flat entry (json_codec.lsc, `codecFlatDepth`: a list
+/// member is not flat), so its entry calls its sure encoder and the
+/// codecs' section holds more than one function: the check loop checks
+/// its last function on its own (check_cache.lsc, `checkRuns`), and with
+/// the entry alone in the section the unit would hold nothing. The flat
+/// entry's own cache tests are `flat_codec_program`'s.
 const CODEC_MAIN: &str = "import lsc/json
 import a
 
 struct Hen:
   name: str
+  tags: List<int> = []
   eggs: int = 0
 
 fn main[log]():
@@ -8303,6 +9118,124 @@ fn a_codec_edit_misses_the_json_codecs() {
     assert_same_executable(&directory, "codecv");
 }
 
+/// The flat entry's program (json_codec.lsc, `codecFlatEntry`): `CODEC_A`,
+/// and a root module whose `json.encode` calls are each of a flat struct,
+/// so each entry is one interpolation with no sure encoder: `Hen` alone, or
+/// `Hen` and `Pen`.
+fn flat_codec_program(directory: &Path, pen: bool) {
+    std::fs::create_dir_all(directory.join("a")).unwrap();
+    std::fs::write(directory.join("a/a.lsc"), CODEC_A).unwrap();
+    let (pen_type, pen_call) = if pen {
+        (
+            "struct Pen:\n  label: str\n  open: bool = true\n\n",
+            "  p = json.encode<Pen>(Pen(label: \"coop\"))\n  if p is str: log(p)\n",
+        )
+    } else {
+        ("", "")
+    };
+    std::fs::write(
+        directory.join("main.lsc"),
+        format!(
+            "import lsc/json\nimport a\n\nstruct Hen:\n  name: str\n  eggs: int = 0\n\n{pen_type}fn main[log]():\n  r = json.encode<Hen>(Hen(name: \"ada\"))\n  if r is str: log(r)\n{pen_call}  log(a.moved().x)\n  log(a.small())\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// A flat entry alone in the codecs' section is the check loop's last
+/// function, which the loop checks on its own each build
+/// (check_cache.lsc, `checkRuns`), so the program keeps no codec unit; its
+/// builds still pass `verify` and make a build without the cache's
+/// executable: cold, warm, after a field added to the flat struct (whose
+/// module misses), after a body edit of `a`, and where `a` outgrows its
+/// slot and the codecs' section moves.
+#[test]
+fn a_flat_encode_entry_alone_builds_as_without_the_cache() {
+    let directory = scratch("codec-flat-alone");
+    flat_codec_program(&directory, false);
+    let cold = build_with(&directory, "codecv", &[]);
+    assert!(cold.status.success(), "{}", text(&cold.stderr));
+    assert!(codec_unit_line(&cold).is_none(), "a lone flat entry made a codec unit: {}", text(&cold.stderr));
+    assert_same_executable(&directory, "codecv");
+    let warm = build_with(&directory, "codecv", &[]);
+    assert!(warm.status.success(), "{}", text(&warm.stderr));
+    assert!(!text(&warm.stderr).contains("lsc build: check end-miss"), "{}", text(&warm.stderr));
+    assert_same_executable(&directory, "codecv");
+    edit(&directory, "main.lsc", "  eggs: int = 0\n", "  eggs: int = 0\n  legs: int = 2\n");
+    let field = build_with(&directory, "codecv", &[]);
+    assert!(field.status.success(), "{}", text(&field.stderr));
+    assert!(logged(&field, "miss").iter().any(|m| m == "main.lsc"), "{}", text(&field.stderr));
+    assert_same_executable(&directory, "codecv");
+    edit(&directory, "a/a.lsc", "  1\n", "  2\n");
+    let body = build_with(&directory, "codecv", &[]);
+    assert!(body.status.success(), "{}", text(&body.stderr));
+    assert_same_executable(&directory, "codecv");
+    let ones = vec!["1"; 3000].join(", ");
+    edit(
+        &directory,
+        "a/a.lsc",
+        "pub fn small",
+        &format!("pub fn big() -> int:\n  xs = [{ones}]\n  xs.length()\n\npub fn small"),
+    );
+    let grown = build_with(&directory, "codecv", &[]);
+    assert!(grown.status.success(), "{}", text(&grown.stderr));
+    assert_same_executable(&directory, "codecv");
+}
+
+/// Flat entries in the codec unit: with two flat structs' entries in the
+/// codecs' section, the unit holds the one the loop does not check last.
+/// It misses cold and hits warm with its end facts read back; it hits
+/// after a body edit of `a`; it hits where `a` outgrows its slot and its
+/// start moves, its end facts too; and a field added to each flat struct
+/// misses it. Every build passes `verify` and makes a build without the
+/// cache's executable.
+#[test]
+fn flat_encode_entries_in_the_codec_unit_miss_on_a_field_and_hit_where_moved() {
+    let directory = scratch("codec-flat-unit");
+    flat_codec_program(&directory, true);
+    let cold = build_with(&directory, "codecv", &[]);
+    assert!(cold.status.success(), "{}", text(&cold.stderr));
+    let (functions, from, to) =
+        codec_unit_line(&cold).unwrap_or_else(|| panic!("no codec unit line: {}", text(&cold.stderr)));
+    assert!(functions > 0 && to > from, "{}", text(&cold.stderr));
+    assert!(codecs_checked(&cold), "{}", text(&cold.stderr));
+    assert_same_executable(&directory, "codecv");
+    let warm = build_with(&directory, "codecv", &[]);
+    assert!(warm.status.success(), "{}", text(&warm.stderr));
+    assert!(codecs_hit(&warm), "{}", text(&warm.stderr));
+    assert!(!text(&warm.stderr).contains("lsc build: check end-miss"), "{}", text(&warm.stderr));
+    assert_same_executable(&directory, "codecv");
+    edit(&directory, "a/a.lsc", "  1\n", "  2\n");
+    let body = build_with(&directory, "codecv", &[]);
+    assert!(body.status.success(), "{}", text(&body.stderr));
+    assert!(codecs_hit(&body), "{}", text(&body.stderr));
+    assert_same_executable(&directory, "codecv");
+    let ones = vec!["1"; 3000].join(", ");
+    edit(
+        &directory,
+        "a/a.lsc",
+        "pub fn small",
+        &format!("pub fn big() -> int:\n  xs = [{ones}]\n  xs.length()\n\npub fn small"),
+    );
+    let grown = build_with(&directory, "codecv", &[]);
+    assert!(grown.status.success(), "{}", text(&grown.stderr));
+    let (_, moved, _) = codec_unit_line(&grown).unwrap_or_else(|| panic!("{}", text(&grown.stderr)));
+    assert!(moved > from, "the codecs did not move ({from} then, {moved} now): {}", text(&grown.stderr));
+    assert!(codecs_hit(&grown), "{}", text(&grown.stderr));
+    assert!(
+        !text(&grown.stderr).contains("check end-miss the json codecs"),
+        "the codec unit's end facts missed where its start moved: {}",
+        text(&grown.stderr)
+    );
+    assert_same_executable(&directory, "codecv");
+    edit(&directory, "main.lsc", "  eggs: int = 0\n", "  eggs: int = 0\n  legs: int = 2\n");
+    edit(&directory, "main.lsc", "  open: bool = true\n", "  open: bool = true\n  size: int = 1\n");
+    let field = build_with(&directory, "codecv", &[]);
+    assert!(field.status.success(), "{}", text(&field.stderr));
+    assert!(codecs_checked(&field) && !codecs_hit(&field), "{}", text(&field.stderr));
+    assert_same_executable(&directory, "codecv");
+}
+
 /// The codec unit's kill switch and a program with no codecs: `off` checks the
 /// functions past the modules in one unkept run, as before, and passes
 /// `verify`; a program with no codecs has no codec unit, no key and no
@@ -8344,22 +9277,36 @@ fn the_codec_unit_is_on_under_the_default_module_keys() {
     );
 }
 
-/// Under `LSC_MODULE_KEYS` other than `off`, the codec unit stands aside:
-/// the module keys hold the free functions' waiting bits beside a group's
-/// content, which the codec unit's content does not hold, so the codecs are
-/// checked in the unkept run of the functions past the modules, as before,
-/// and the build passes `verify`.
+/// Under `LSC_MODULE_KEYS` other than `off` (`verify` and `on`), the codec unit
+/// stays on: `checkCodecParts` folds the codecs' own methods digest and waiting
+/// bits into its module-key content, so the codec unit hits on warm builds and
+/// passes both `LSC_CHECK_CACHE=verify` and `LSC_MODULE_KEYS=verify`.
 #[test]
-fn the_codec_unit_stands_aside_under_module_keys() {
+fn the_codec_unit_is_on_under_module_keys() {
     let directory = scratch("codec-unit-module-keys");
     codec_program(&directory);
     let cold = build_with(&directory, "codecmk", &[]);
     assert!(cold.status.success(), "{}", text(&cold.stderr));
-    assert!(codec_unit_line(&cold).is_none(), "{}", text(&cold.stderr));
-    assert!(!text(&cold.stderr).contains("the json codecs"), "{}", text(&cold.stderr));
+    assert!(codec_unit_line(&cold).is_some(), "{}", text(&cold.stderr));
+    assert!(codecs_checked(&cold), "{}", text(&cold.stderr));
+    edit(&directory, "a/a.lsc", "pub fn small() -> int:\n  1", "pub fn small() -> int:\n  2");
     let warm = build_with(&directory, "codecmk", &[]);
     assert!(warm.status.success(), "{}", text(&warm.stderr));
-    assert!(codec_unit_line(&warm).is_none(), "{}", text(&warm.stderr));
+    assert!(codec_unit_line(&warm).is_some(), "{}", text(&warm.stderr));
+    assert!(codecs_hit(&warm), "{}", text(&warm.stderr));
+    assert_same_executable(&directory, "codecmk");
+
+    // Also verify explicit `LSC_MODULE_KEYS=on` hits the codec unit and matches cold bytes.
+    let dir_on = scratch("codec-unit-module-keys-on");
+    codec_program(&dir_on);
+    let cold_on = build_with(&dir_on, "codecmkon", &[]);
+    assert!(cold_on.status.success(), "{}", text(&cold_on.stderr));
+    assert!(codec_unit_line(&cold_on).is_some(), "{}", text(&cold_on.stderr));
+    edit(&dir_on, "a/a.lsc", "pub fn small() -> int:\n  1", "pub fn small() -> int:\n  2");
+    let warm_on = build_with(&dir_on, "codecmkon", &[]);
+    assert!(warm_on.status.success(), "{}", text(&warm_on.stderr));
+    assert!(codecs_hit(&warm_on), "{}", text(&warm_on.stderr));
+    assert_same_executable(&dir_on, "codecmkon");
 }
 
 // The check's module keys (check_module_keys.lsc; `LSC_MODULE_KEYS`, the
@@ -8858,7 +9805,6 @@ const KEY_INPUTS: &[KeyFunction] = &[
         &[
             ("facts.env", Flag),
             ("facts.kernels", Flag),
-            ("facts.looks_inside", Flag),
             ("facts.sigs", Interface),
             ("l.budgets", Flag),
             ("l.carried", Flag),
@@ -8995,7 +9941,7 @@ const KEY_INPUTS: &[KeyFunction] = &[
     // a lowering run's module key: its wait reads by name.
     ("lower_cache.lsc", "fn digWaitReads(", &[("l.waiting", Callee)]),
     // a lowering run's head: the built-in names it reaches.
-    ("lower_cache.lsc", "fn digBuiltNames(", &[("l.functions", Interface)]),
+    ("lower_cache.lsc", "fn digBuiltNames(", &[("facts.env", Interface), ("l.functions", Interface)]),
     // a lowering run's head: the closures it reaches.
     (
         "lower_cache.lsc",
@@ -9158,7 +10104,6 @@ const KEY_INPUTS: &[KeyFunction] = &[
             ("t.lint_capabilities", Flag),
             ("t.live_tests", Flag),
             ("t.locals", Flag),
-            ("t.looks_inside", Flag),
             ("t.loop_tests", Flag),
             ("t.loops", Flag),
             ("t.main_tail", Flag),
@@ -9229,14 +10174,12 @@ const KEY_INPUTS: &[KeyFunction] = &[
             ("env.aliases", Flag),
             ("env.builtin_errors", Flag),
             ("env.cases", Flag),
-            ("env.casts", Flag),
             ("env.definition_at", Flag),
             ("env.definitions", Flag),
             ("env.derived", Flag),
             ("env.errors", Flag),
             ("env.field_cache", Flag),
             ("env.fitting_keys", Flag),
-            ("env.generic_interfaces", Flag),
             ("env.implementations", Flag),
             ("env.implemented", Flag),
             ("env.interface_nodes", Flag),
@@ -9284,11 +10227,41 @@ const KEY_INPUTS: &[KeyFunction] = &[
     ("check_cache.lsc", "fn checkSlotDigest(", &[("layout.bases", Own)]),
     // fn checkOwnedDigest(: reads no field of its parameters.
     ("check_cache.lsc", "fn checkOwnedDigest(", &[]),
-    // a check group's content: each node.
+    // a check group's content: each node (single writer shared by `csPutOwnNode`
+    // and `csPutSlotNodes`).
     (
         "check_cache.lsc",
-        "fn csPutOwnNode(",
+        "fn csPutOwnNodeIn(",
         &[
+            ("c.layout", Own),
+            ("c.relative", Flag),
+            ("cur.expr_file_i", Own),
+            ("cur.fast", Own),
+            ("cur.has_call_labels", Own),
+            ("cur.has_const_uses", Own),
+            ("cur.has_defaults", Own),
+            ("cur.has_expr_files", Own),
+            ("cur.has_filled_left_out", Own),
+            ("cur.has_filled_owners", Own),
+            ("cur.has_more", Own),
+            ("cur.has_names", Own),
+            ("cur.has_prefixes", Own),
+            ("cur.has_reordered", Own),
+            ("cur.has_rest_lists", Own),
+            ("cur.has_takers", Own),
+            ("cur.has_wait_sites", Own),
+            ("cur.item_has_start", Own),
+            ("cur.item_hi", Own),
+            ("cur.item_i", Own),
+            ("cur.item_lo", Own),
+            ("cur.item_name", Own),
+            ("cur.item_start", Own),
+            ("cur.k", Own),
+            ("cur.mod_base", Own),
+            ("cur.mod_files", Own),
+            ("cur.mod_ids", Own),
+            ("cur.mod_prefix", Own),
+            ("cur.own_lines", Own),
             ("program.call_labels", Own),
             ("program.const_uses", Own),
             ("program.defaults", Own),
@@ -9311,18 +10284,13 @@ const KEY_INPUTS: &[KeyFunction] = &[
         "fn checkNameDigests[",
         &[("start.program", Interface), ("start.typer", Interface), ("units.bases", Own)],
     ),
-    // a check group's content: the structs it can reach.
+    // a check group's content: the structs it can reach (overlapped prep + per-unit pass).
     (
         "check_cache.lsc",
-        "fn checkTypeReach[",
-        &[
-            ("start.env", Interface),
-            ("start.program", Interface),
-            ("start.typer", Interface),
-            ("unit_owners.lists", Own),
-            ("units.bases", Own),
-        ],
+        "fn checkTypeReachPrep[",
+        &[("start.env", Interface), ("start.program", Interface), ("start.typer", Interface)],
     ),
+    ("check_cache.lsc", "fn checkTypeReachUnits[", &[("prep.deep", Interface), ("prep.methods", Interface)]),
     // a module's end facts' key; the codec unit's from the codecs' start,
     // this build's own section.
     (
@@ -9364,7 +10332,7 @@ const KEY_INPUTS: &[KeyFunction] = &[
     // a check group's content under the module keys: its names' waiting bits.
     (
         "check_module_keys.lsc",
-        "fn checkModuleContents[",
+        "fn checkModuleContents(",
         &[("names.all_waits", Callee), ("names.waits", Callee)],
     ),
     // the function-value fallback.
@@ -9387,7 +10355,6 @@ const KEY_INPUTS: &[KeyFunction] = &[
             ("t.closure_definitions", Own),
             ("t.closures", Own),
             ("t.detached_starts", Own),
-            ("t.looks_inside", Own),
             ("t.runtime_globals", Own),
             ("t.started_task", Own),
             ("t.test_returns", Own),
@@ -10216,4 +11183,5111 @@ fn the_verify_sample_switch_refuses_another_value_and_says_its_mode() {
             text(&output.stderr)
         );
     }
+}
+
+// The per-run closure store (`LSC_CHECK_CLOSURE_STORE`): a test runner's
+// private folder that the builds of one run share closure-keyed check
+// entries through.
+
+/// Field 22 of `/proc/<pid>/stat`: the process's start time, in clock
+/// ticks since boot, read past the command, which may hold spaces.
+#[cfg(target_os = "linux")]
+fn start_time_of(pid: u32) -> u64 {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let rest = &stat[stat.rfind(')').unwrap() + 2..];
+    rest.split(' ').nth(19).unwrap().parse().unwrap()
+}
+
+/// This test process as a store's owner: the parent of every lsc it starts.
+#[cfg(target_os = "linux")]
+fn this_owner() -> (u32, u64) {
+    let pid = std::process::id();
+    (pid, start_time_of(pid))
+}
+
+/// The folder a test's closure stores are made in, as the test runner
+/// makes its store with `mkdtemp`: a private folder in the system's
+/// temporary folder (sticky, as /tmp is), by its real path, as lsc
+/// refuses a store with a folder above it that its group or others may
+/// write to and that is not sticky, and one not named by its real path.
+/// (The test's own scratch folder may be group-writable under umask 002.)
+#[cfg(target_os = "linux")]
+fn closure_holder(directory: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let name = directory.file_name().unwrap().to_str().unwrap();
+    let holder = std::env::temp_dir().join(format!("lsc-closure-test-{name}"));
+    std::fs::create_dir_all(&holder).unwrap();
+    std::fs::set_permissions(&holder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::canonicalize(&holder).unwrap()
+}
+
+/// The holder `closure_holder` makes for one test, removed with all its
+/// stores (their entries, executables and units) when the test ends, so
+/// the system's temporary folder does not grow with each run; a holder
+/// left by an earlier process with the same pid, such as one whose test
+/// failed, is removed when the test starts, so no stale store, owner
+/// record or `closure-off` reaches its builds. A failed test's holder is
+/// kept for its reader; a later run with another pid leaves it, so remove
+/// it by hand once read.
+#[cfg(target_os = "linux")]
+struct ClosureHolder(PathBuf);
+
+#[cfg(target_os = "linux")]
+impl ClosureHolder {
+    fn of(directory: &Path) -> ClosureHolder {
+        let name = directory.file_name().unwrap().to_str().unwrap();
+        let holder = std::env::temp_dir().join(format!("lsc-closure-test-{name}"));
+        remove_closure_holder(&holder);
+        ClosureHolder(holder)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ClosureHolder {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            remove_closure_holder(&self.0);
+        }
+    }
+}
+
+/// Remove `holder` and all in it, first giving each folder in it (not a
+/// symlink's target) owner rights again, as a test may leave a folder
+/// open to others (0777) or closed to its owner.
+#[cfg(target_os = "linux")]
+fn remove_closure_holder(holder: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fn open_folders(folder: &Path) {
+        let _ = std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700));
+        if let Ok(entries) = std::fs::read_dir(folder) {
+            for entry in entries.flatten() {
+                if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                    open_folders(&entry.path());
+                }
+            }
+        }
+    }
+    match std::fs::symlink_metadata(holder) {
+        Ok(meta) if meta.is_dir() => {
+            open_folders(holder);
+            std::fs::remove_dir_all(holder).unwrap();
+        }
+        _ => {}
+    }
+}
+
+/// A closure store as the test runner makes one: a 0700 folder in
+/// `closure_holder`'s folder, with an owner record naming `owner` (pid,
+/// start time) where given.
+#[cfg(target_os = "linux")]
+fn closure_store(directory: &Path, name: &str, owner: Option<(u32, u64)>) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let store = closure_holder(directory).join(name);
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if let Some((pid, start)) = owner {
+        std::fs::write(store.join("owner"), format!("{pid} {start}\n")).unwrap();
+    }
+    store
+}
+
+/// `lsc build` of `source` in cache home `cache-<cache>`, to
+/// `out-<cache>/out`, with checker jobs, `store` as its closure store where
+/// given and `env` on top. The resident server is off: it is detached, so
+/// no store's owner is its ancestor.
+#[cfg(target_os = "linux")]
+fn store_build_of(
+    directory: &Path,
+    source: &str,
+    cache: &str,
+    store: Option<&Path>,
+    env: &[(&str, &str)],
+) -> Output {
+    store_build_args(directory, source, cache, store, env, &[])
+}
+
+/// `store_build_of`, with `args` after `build`.
+#[cfg(target_os = "linux")]
+fn store_build_args(
+    directory: &Path,
+    source: &str,
+    cache: &str,
+    store: Option<&Path>,
+    env: &[(&str, &str)],
+    args: &[&str],
+) -> Output {
+    std::fs::create_dir_all(directory.join(format!("out-{cache}"))).unwrap();
+    let out = format!("out-{cache}/out");
+    let mut words = vec!["build"];
+    words.extend_from_slice(args);
+    words.extend_from_slice(&[source, "-o", &out]);
+    store_lsc(directory, &words, cache, store, env)
+}
+
+/// lsc with `words` in cache home `cache-<cache>`, with checker jobs,
+/// `store` as its closure store where given and `env` on top, as
+/// `store_build_args` builds.
+#[cfg(target_os = "linux")]
+fn store_lsc(
+    directory: &Path,
+    words: &[&str],
+    cache: &str,
+    store: Option<&Path>,
+    env: &[(&str, &str)],
+) -> Output {
+    let mut command = lsc_command();
+    command
+        .current_dir(directory)
+        .env("XDG_CACHE_HOME", directory.join(format!("cache-{cache}")))
+        .env("LSC_BUILD_CACHE_LOG", "1")
+        .env("LSC_DIAGNOSTICS_LOG", "off")
+        .env("LSC_CHECK_DIGEST_RECORD", "off")
+        .env("LSC_CHECK_RELOCATE", "on")
+        .env("LSC_CHECK_JOBS", "4")
+        .env("LSC_SERVER", "off")
+        .env_remove("LSC_BUILD_CACHE")
+        .env_remove("LSC_LINK_CODECS")
+        .env_remove("LSC_CHECK_CACHE")
+        .env_remove("LSC_CHECK_END_KEPT")
+        .env_remove("LSC_CHECK_DECL_KEYS")
+        .env_remove("LSC_CHECK_FILE_GROUPS")
+        .env_remove("LSC_CHECK_CODEC_UNIT")
+        .env_remove("LSC_CHECK_RUN_MAX")
+        .env_remove("LSC_TEST_CHECK_GROUP_FLOOR")
+        .env_remove("LSC_TEST_CHECK_VERIFY")
+        .env_remove("LSC_CHECK_DIGEST_REUSE")
+        .env_remove("LSC_CHECK_DIGEST_ACROSS")
+        .env_remove("LSC_CHECK_REPLAY")
+        .env_remove("LSC_TEST_CHECK_DRAW")
+        .env_remove("LSC_CHECK_ACROSS")
+        .env_remove("LSC_CHECK_CLOSURE_STORE")
+        .env_remove("LSC_CHECK_CLOSURE_LEAN")
+        .env_remove("LSC_CHECK_MERGE_DECODE")
+        .env_remove("LSC_CHECK_CLOSURE_SAMPLE")
+        .env_remove("LSC_TEST_CHECK_FRESH_MS")
+        .env_remove("LSC_TEST_CHECK_CUTOFF_MS")
+        .env_remove("LSC_MODULE_KEYS")
+        .env_remove("LSC_TEST_CLOSURE_HOST_OFF")
+        .env_remove("LSC_LOWER_CACHE")
+        .env_remove("LSC_LOWER_TAINTED_KEYS")
+        .env_remove("LSC_FREE_OFF_PATH")
+        .env_remove("LSC_LINK_CACHE")
+        .env_remove("LSC_LINK_ACROSS")
+        .env_remove("LSC_CODEC_WALK_ACROSS")
+        .env("LSC_CPU_WORKERS", CHECK_CPU_WORKERS);
+    if let Some(store) = store {
+        command.env("LSC_CHECK_CLOSURE_STORE", store);
+    }
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    command.args(words);
+    output_of(&mut command)
+}
+
+#[cfg(target_os = "linux")]
+fn store_build(directory: &Path, cache: &str, store: Option<&Path>, env: &[(&str, &str)]) -> Output {
+    store_build_of(directory, "main.lsc", cache, store, env)
+}
+
+/// The `closure store not used` lines a build printed.
+#[cfg(target_os = "linux")]
+fn closure_refusals(output: &Output) -> Vec<String> {
+    text(&output.stderr)
+        .lines()
+        .filter(|line| line.starts_with("lsc build: closure store not used: "))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The cache entries in folder `dir` whose meta file's first line is
+/// `version` ("lsc2-build-cache 1" for executables, "lsc2-units-cache 2"
+/// for the runtime units).
+#[cfg(target_os = "linux")]
+fn entries_of_version(dir: &Path, version: &str) -> Vec<PathBuf> {
+    let Ok(listed) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut out: Vec<PathBuf> = listed
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .filter(|path| {
+            let meta = std::fs::read(path.with_extension("meta")).unwrap_or_default();
+            text(&meta).lines().next() == Some(version)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// A store is used only while the process its owner record names, at
+/// its start time, is alive and one of the lsc's own ancestors, in a
+/// private real folder of this account. A symlinked store, one open to
+/// its group (0750), one with no owner record, one whose owner has ended
+/// (a start time that is not the pid's) and one whose owner is alive but
+/// no ancestor (a sibling process, as a seat shell naming another run's
+/// store) are each refused with one stderr line, and the build is byte for
+/// byte a build without the variable. (Another account's folder, which a
+/// test can't make, is check_closure.test.lsc's.)
+#[cfg(target_os = "linux")]
+#[test]
+fn a_closure_store_is_used_only_while_a_live_ancestor_owns_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = scratch("closure-tie");
+    let _holder = ClosureHolder::of(&directory);
+    program(&directory);
+    let plain = store_build(&directory, "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    assert!(!text(&plain.stderr).contains("closure store"), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let me = this_owner();
+    let good = closure_store(&directory, "store-good", Some(me));
+    std::os::unix::fs::symlink(&good, directory.join("store-link")).unwrap();
+    let open = closure_store(&directory, "store-open", Some(me));
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o750)).unwrap();
+    // A live process that is no ancestor of the lsc: this test's other child.
+    let mut sibling = Command::new("sleep").arg("120").spawn().unwrap();
+    let sibling_owner = (sibling.id(), start_time_of(sibling.id()));
+    let cases: Vec<(&str, PathBuf, &str)> = vec![
+        ("a symlink", directory.join("store-link"), "is a symlink"),
+        ("mode 0750", open, "is not private (mode 0750"),
+        ("no owner record", closure_store(&directory, "store-none", None), "/owner cannot be read"),
+        (
+            "an owner that has ended",
+            closure_store(&directory, "store-ended", Some((me.0, me.1 + 1))),
+            "has ended",
+        ),
+        (
+            "an owner that is no ancestor",
+            closure_store(&directory, "store-sibling", Some(sibling_owner)),
+            "is alive but is not an ancestor of this lsc",
+        ),
+        ("a relative path", PathBuf::from("store-good"), "is not an absolute path"),
+    ];
+    let mut failed: Vec<String> = Vec::new();
+    for (i, (what, store, why)) in cases.iter().enumerate() {
+        let cache = format!("refused-{i}");
+        let built = store_build(&directory, &cache, Some(store), &[]);
+        let err = text(&built.stderr);
+        let said = closure_refusals(&built);
+        if !built.status.success() {
+            failed.push(format!("{what}: failed: {err}"));
+        } else if said.len() != 1 || !said[0].contains(why) {
+            failed.push(format!("{what}: not one line with {why:?}: {said:?}"));
+        } else if std::fs::read(directory.join(format!("out-{cache}/out"))).unwrap() != want {
+            failed.push(format!("{what}: another binary than without the variable"));
+        }
+    }
+    let _ = sibling.kill();
+    let _ = sibling.wait();
+    assert!(failed.is_empty(), "{failed:#?}");
+    let tied = store_build(&directory, "tied", Some(&good), &[]);
+    assert!(tied.status.success(), "{}", text(&tied.stderr));
+    assert!(closure_refusals(&tied).is_empty(), "{}", text(&tied.stderr));
+    assert_eq!(std::fs::read(directory.join("out-tied/out")).unwrap(), want, "the tied store's binary");
+}
+
+/// A build with a store keeps its executable and its units
+/// entry in the store's `build` folder alone, never in the cache home,
+/// under a key that names the store. So the same store serves it again; a
+/// build without a store, in the same cache home, misses it; and a later
+/// run's store, with the same owner, misses it too.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_with_a_store_keeps_its_executable_and_units_in_the_store_alone() {
+    let directory = scratch("closure-exe");
+    let _holder = ClosureHolder::of(&directory);
+    program(&directory);
+    let me = this_owner();
+    let first = closure_store(&directory, "store-1", Some(me));
+    let home = directory.join("cache-c/lsc/build");
+    let says = |output: &Output, line: &str| text(&output.stderr).lines().any(|l| l == line);
+    let built = store_build(&directory, "c", Some(&first), &[]);
+    assert!(built.status.success(), "{}", text(&built.stderr));
+    assert!(says(&built, "lsc build: cache miss"), "{}", text(&built.stderr));
+    assert!(
+        entries_of_version(&home, "lsc2-build-cache 1").is_empty(),
+        "the cache home holds its executable"
+    );
+    assert!(entries_of_version(&home, "lsc2-units-cache 2").is_empty(), "the cache home holds its units");
+    assert_eq!(
+        entries_of_version(&first.join("build"), "lsc2-build-cache 1").len(),
+        1,
+        "the store's executable"
+    );
+    assert!(!entries_of_version(&first.join("build"), "lsc2-units-cache 2").is_empty(), "the store's units");
+    let again = store_build(&directory, "c", Some(&first), &[]);
+    assert!(says(&again, "lsc build: cache hit"), "the same store: {}", text(&again.stderr));
+    let storeless = store_build(&directory, "c", None, &[]);
+    assert!(says(&storeless, "lsc build: cache miss"), "without a store: {}", text(&storeless.stderr));
+    assert_eq!(entries_of_version(&home, "lsc2-build-cache 1").len(), 1, "the storeless build's executable");
+    let second = closure_store(&directory, "store-2", Some(me));
+    let later = store_build(&directory, "c", Some(&second), &[]);
+    assert!(says(&later, "lsc build: cache miss"), "a later run's store: {}", text(&later.stderr));
+    let plain = store_build(&directory, "c", None, &[]);
+    assert!(says(&plain, "lsc build: cache hit"), "without a store again: {}", text(&plain.stderr));
+    assert_eq!(
+        entries_of_version(&home, "lsc2-build-cache 1").len(),
+        1,
+        "a store build reached the cache home"
+    );
+}
+
+/// Two programs over one library module m, each root with a function of
+/// its own, for the closure store's tests: m's import closure (m alone) is
+/// the same in both, and so are the roots' flags.
+#[cfg(target_os = "linux")]
+fn closure_programs(directory: &Path) {
+    std::fs::create_dir_all(directory.join("m")).unwrap();
+    std::fs::write(
+        directory.join("m/m.lsc"),
+        "pub fn f() -> int:\n  1\n\npub fn s() -> int:\n  [2].map(x => x.add(1, saturate)).length()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("main.lsc"),
+        "import m\n\nfn mine() -> int:\n  5\n\nfn main[log]():\n  log(m.f().add(m.s(), saturate).add(mine(), saturate))\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("other.lsc"),
+        "import m\n\nfn theirs() -> str:\n  \"other\"\n\nfn main[log]():\n  log(theirs())\n  log(m.s().add(m.f(), saturate))\n",
+    )
+    .unwrap();
+}
+
+/// Whether a build said `line` on standard error.
+#[cfg(target_os = "linux")]
+fn said(output: &Output, line: &str) -> bool {
+    text(&output.stderr).lines().any(|l| l == line)
+}
+
+/// Two programs of one run, each in a cache home of its own, share m's
+/// check through the run's closure store: the first keeps m's job there
+/// under its closure key, and the second, whose own cache holds nothing,
+/// merges it, with its recorded reads checked, and builds the bytes a
+/// build without any cache builds. A build without the store, in the
+/// second's cache home, then reads nothing the closure hit made: m misses
+/// there, as nothing kept in a cache home is keyed by a closure hit.
+#[cfg(target_os = "linux")]
+#[test]
+fn two_programs_of_one_run_share_a_module_check_through_the_closure_store() {
+    let directory = scratch("closure-two-programs");
+    let _holder = ClosureHolder::of(&directory);
+    closure_programs(&directory);
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    assert!(closure_refusals(&first).is_empty(), "{}", text(&first.stderr));
+    assert!(
+        text(&first.stderr).contains("lsc build: check closure: 0 hits"),
+        "the first program's closure line: {}",
+        text(&first.stderr)
+    );
+    let second = store_build_of(&directory, "other.lsc", "two", Some(&store), &[]);
+    assert!(second.status.success(), "{}", text(&second.stderr));
+    assert!(
+        said(&second, "lsc build: check hit m: its closure job merged"),
+        "m's job from main.lsc did not merge in other.lsc: {}",
+        text(&second.stderr)
+    );
+    assert!(
+        std::fs::read(directory.join("out-two/out")).unwrap() == want,
+        "the closure hit gave other bytes: {}",
+        text(&second.stderr)
+    );
+    let storeless = store_build_of(&directory, "other.lsc", "two", None, &[]);
+    assert!(storeless.status.success(), "{}", text(&storeless.stderr));
+    assert!(
+        !text(&storeless.stderr).contains("check hit m"),
+        "a build without the store hit what the closure hit made: {}",
+        text(&storeless.stderr)
+    );
+    assert!(
+        std::fs::read(directory.join("out-two/out")).unwrap() == want,
+        "the storeless build gave other bytes: {}",
+        text(&storeless.stderr)
+    );
+    // Under `verify`, every closure hit is checked again and compared, and
+    // none differs.
+    let verified =
+        store_build_of(&directory, "other.lsc", "three", Some(&store), &[("LSC_CHECK_CACHE", "verify")]);
+    assert!(verified.status.success(), "under verify: {}", text(&verified.stderr));
+    assert!(!text(&verified.stderr).contains("LSC_CLOSURE_MISMATCH"), "{}", text(&verified.stderr));
+}
+
+/// The lines of a build that start with `prefix`.
+#[cfg(target_os = "linux")]
+fn lines_starting(output: &Output, prefix: &str) -> Vec<String> {
+    text(&output.stderr).lines().filter(|line| line.starts_with(prefix)).map(str::to_string).collect()
+}
+
+/// A build whose check took a closure hit keeps nothing in its cache home
+/// and its lowering keys read no memo; where its cache home holds no run
+/// under its G (no G marker), it works out no run's lowering key
+/// (lower_cache.lsc, `taintedKeysSkip`): it says so on one line, with its
+/// runs and G, looks up and keeps no run (no `lowering cache start`, `G` or
+/// `store` line, no key memo line) and builds the bytes of a build with no
+/// store. `LSC_LOWER_TAINTED_KEYS=on`, the kill switch, works the keys out
+/// as before, and so does `LSC_LOWER_CACHE=verify`, which compares the
+/// entries they name; each builds the same bytes. The first program of
+/// each run, with no closure hit, works them out too. Each leg is a run of
+/// its own, a store and two cache homes, as a later build in a store would
+/// take the executable the second program kept there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_after_a_closure_hit_skips_the_lowering_keys() {
+    let directory = scratch("closure-tainted-lower-keys");
+    let _holder = ClosureHolder::of(&directory);
+    closure_programs(&directory);
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[("LSC_BUILD_CACHE", "off")]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let skipped = "lsc build: lowering cache keys skipped: ";
+    let keyed = "lsc build: lowering cache start ";
+    let stored = "lsc build: lowering cache store of ";
+    // One run under `env`: main.lsc, then other.lsc, which merges m's
+    // closure job; other.lsc's build, its bytes checked.
+    let run = |leg: &str, env: &[(&str, &str)]| -> Output {
+        let store = closure_store(&directory, &format!("store-{leg}"), Some(this_owner()));
+        let first = store_build_of(&directory, "main.lsc", &format!("{leg}-1"), Some(&store), env);
+        let err = text(&first.stderr);
+        assert!(first.status.success(), "{leg}: {err}");
+        assert!(
+            lines_starting(&first, skipped).is_empty(),
+            "{leg}: the first build has no closure hit: {err}"
+        );
+        assert_eq!(lines_starting(&first, keyed).len(), 1, "{leg}: {err}");
+        let second = store_build_of(&directory, "other.lsc", &format!("{leg}-2"), Some(&store), env);
+        let err = text(&second.stderr);
+        assert!(second.status.success(), "{leg}: {err}");
+        assert!(
+            said(&second, "lsc build: check hit m: its closure job merged"),
+            "{leg}: no closure hit: {err}"
+        );
+        assert!(
+            std::fs::read(directory.join(format!("out-{leg}-2/out"))).unwrap() == want,
+            "{leg}: other bytes than a build with no store: {err}"
+        );
+        second
+    };
+    // Under both `LSC_MODULE_KEYS=on` (the non-CI default, using `module_g_mark`)
+    // and `LSC_MODULE_KEYS=off` (using `g_mark`), a closure-tainted build whose
+    // cache home holds no runs under its G skips the lowering keys.
+    for (leg, mk) in [("skip", "on"), ("skip-mkoff", "off")] {
+        let second = run(leg, &[("LSC_MODULE_KEYS", mk)]);
+        let err = text(&second.stderr);
+        let lines = lines_starting(&second, skipped);
+        assert_eq!(lines.len(), 1, "{leg}: the skip line: {err}");
+        let runs: usize = lines[0][skipped.len()..].split(' ').next().unwrap().parse().unwrap();
+        assert!(runs > 0, "{leg}: {err}");
+        assert!(
+            lines[0].contains(
+                " runs lowered afresh, none read or kept, as the build took a closure hit and the cache home holds no run under its G "
+            ),
+            "{leg}: {err}"
+        );
+        assert!(lines[0].ends_with(" ms; LSC_LOWER_TAINTED_KEYS=on works the keys out)"), "{leg}: {err}");
+        for work in [keyed, stored, "lsc build: lowering key memo ", "lsc build: lowering cache G: "] {
+            assert!(
+                lines_starting(&second, work).is_empty(),
+                "{leg}: the keys were worked out ({work}): {err}"
+            );
+        }
+    }
+    for (leg, env) in [("on", ("LSC_LOWER_TAINTED_KEYS", "on")), ("verify", ("LSC_LOWER_CACHE", "verify"))] {
+        let second = run(leg, &[env]);
+        let err = text(&second.stderr);
+        assert!(lines_starting(&second, skipped).is_empty(), "{leg} skipped: {err}");
+        assert_eq!(lines_starting(&second, keyed).len(), 1, "{leg} worked out no keys: {err}");
+        assert_eq!(lines_starting(&second, stored).len(), 1, "{leg}: {err}");
+    }
+    // `LSC_MODULE_KEYS=verify` reads by the keys under G and compares the
+    // module keys' entries, so it works the keys out too.
+    let second = run("module-verify", &[("LSC_MODULE_KEYS", "verify")]);
+    let err = text(&second.stderr);
+    assert!(lines_starting(&second, skipped).is_empty(), "module-verify skipped: {err}");
+    assert_eq!(lines_starting(&second, keyed).len(), 1, "module-verify worked out no keys: {err}");
+    let refused =
+        store_build_of(&directory, "other.lsc", "refused", None, &[("LSC_LOWER_TAINTED_KEYS", "off")]);
+    assert!(!refused.status.success());
+    assert!(
+        text(&refused.stderr).contains("LSC_LOWER_TAINTED_KEYS=off is not a mode"),
+        "{}",
+        text(&refused.stderr)
+    );
+}
+
+/// How many runs a build's lowering cache kept, from its `lowering cache
+/// start` line (`<kept> of <runs> runs kept`), or None without one.
+#[cfg(target_os = "linux")]
+fn lowering_kept(output: &Output) -> Option<usize> {
+    let line = lines_starting(output, "lsc build: lowering cache start ").into_iter().next()?;
+    let before = &line[..line.find(" runs kept (")?];
+    let words: Vec<&str> = before.rsplit(' ').take(3).collect();
+    words.get(2)?.parse().ok()
+}
+
+/// The edit sequence of the tests below, in a scratch folder `name` of its
+/// own: other.lsc built with no store, under `first` and `env`, keeps its
+/// runs in its home; m is edited (f's body alone); main.lsc, in a home of
+/// its own, keeps m's new check in the run's store; other.lsc again in its
+/// home, under `env`, merges m's closure job, so it is tainted, and builds
+/// the bytes of a build with no cache. Gives the first build and the last.
+#[cfg(target_os = "linux")]
+fn tainted_edit_sequence(name: &str, first: &[(&str, &str)], env: &[(&str, &str)]) -> (Output, Output) {
+    let directory = scratch(name);
+    let _holder = ClosureHolder::of(&directory);
+    closure_programs(&directory);
+    let first_env: Vec<(&str, &str)> = env.iter().chain(first.iter()).copied().collect();
+    let before = store_build_of(&directory, "other.lsc", "edit-2", None, &first_env);
+    assert!(before.status.success(), "{name}: {}", text(&before.stderr));
+    // m's edit: f's body alone.
+    std::fs::write(
+        directory.join("m/m.lsc"),
+        "pub fn f() -> int:\n  3\n\npub fn s() -> int:\n  [2].map(x => x.add(1, saturate)).length()\n",
+    )
+    .unwrap();
+    let plain_env: Vec<(&str, &str)> = env.iter().copied().chain([("LSC_BUILD_CACHE", "off")]).collect();
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &plain_env);
+    assert!(plain.status.success(), "{name}: {}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store-edit", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "edit-1", Some(&store), env);
+    assert!(first.status.success(), "{name}: {}", text(&first.stderr));
+    let second = store_build_of(&directory, "other.lsc", "edit-2", Some(&store), env);
+    let err = text(&second.stderr);
+    assert!(second.status.success(), "{name}: {err}");
+    assert!(said(&second, "lsc build: check hit m: its closure job merged"), "{name}: no closure hit: {err}");
+    assert!(
+        std::fs::read(directory.join("out-edit-2/out")).unwrap() == want,
+        "{name}: other bytes than a build with no cache: {err}"
+    );
+    (before, second)
+}
+
+/// A closure-tainted build whose cache home holds runs under its G still
+/// works out its keys and takes those runs (lower_cache.lsc,
+/// `taintedKeysSkip`, `lowerGMarkKeep`), as an edit does
+/// (`tainted_edit_sequence`): the last build finds G's marker, keys every
+/// run and keeps the runs m's edit left as they were, as many as the same
+/// sequence keeps under `LSC_LOWER_TAINTED_KEYS=on`, which works every key
+/// out: the skip loses no hit.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_after_a_closure_hit_with_runs_under_its_g_keys_them() {
+    let skipped = "lsc build: lowering cache keys skipped: ";
+    let marked = "lsc build: lowering cache keys after a closure hit: the cache home holds runs under G ";
+    let (before, second) =
+        tainted_edit_sequence("closure-tainted-lower-keys-kept", &[], &[("LSC_MODULE_KEYS", "on")]);
+    let err = text(&before.stderr);
+    assert!(lines_starting(&before, skipped).is_empty(), "{err}");
+    assert!(lines_starting(&before, marked).is_empty(), "{err}");
+    assert!(lowering_kept(&before).is_some(), "the first build keyed no run: {err}");
+    let err = text(&second.stderr);
+    assert!(lines_starting(&second, skipped).is_empty(), "the keys were skipped: {err}");
+    assert_eq!(lines_starting(&second, marked).len(), 1, "G's marker: {err}");
+    let kept = lowering_kept(&second).expect("no lowering cache start line");
+    assert!(kept > 0, "no run kept: {err}");
+    let (_, on) = tainted_edit_sequence(
+        "closure-tainted-lower-keys-kept-on",
+        &[],
+        &[("LSC_MODULE_KEYS", "on"), ("LSC_LOWER_TAINTED_KEYS", "on")],
+    );
+    let on_err = text(&on.stderr);
+    assert!(lines_starting(&on, skipped).is_empty(), "on skipped: {on_err}");
+    assert!(lines_starting(&on, marked).is_empty(), "on looked G's marker up: {on_err}");
+    assert_eq!(
+        lowering_kept(&on),
+        Some(kept),
+        "the skip's build kept other runs than on's: {err}\n----\n{on_err}"
+    );
+}
+
+/// Under `LSC_MODULE_KEYS=on`, a run with no module key of its own (here
+/// every run, under `LSC_LOWER_RELOCATE=off`) is read and stored by its key
+/// under G (lower_cache.lsc, `RunKeys.module_fallbacks`), so such a build
+/// keeps G's marker too: a later closure-tainted build with module keys
+/// off finds it, keys its runs and keeps them, where with no marker it
+/// would skip them all.
+///
+/// `LSC_LOWER_FORMS` is off here: under `LSC_LOWER_RELOCATE=off` a build
+/// that merges a lowering hit can't place the hit's kept form facts, so
+/// the default in LightScript's CI (`verify`, lower_forms.lsc,
+/// `lowerFormsModeOf`) fails it ("merged functions had no kept facts the
+/// merge could place"), with or without a closure hit or module keys.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_module_keyed_build_keeps_g_marker_for_its_runs_on_g_keys() {
+    let skipped = "lsc build: lowering cache keys skipped: ";
+    let marked = "lsc build: lowering cache keys after a closure hit: the cache home holds runs under G ";
+    let (before, second) = tainted_edit_sequence(
+        "closure-tainted-lower-keys-module",
+        &[("LSC_MODULE_KEYS", "on")],
+        &[("LSC_MODULE_KEYS", "off"), ("LSC_LOWER_RELOCATE", "off"), ("LSC_LOWER_FORMS", "off")],
+    );
+    let err = text(&before.stderr);
+    let modes = lines_starting(&before, "lsc build: lowering module keys mode on: ");
+    assert_eq!(modes.len(), 1, "{err}");
+    assert!(modes[0].ends_with(" runs on today's key"), "{err}");
+    assert!(!modes[0].contains(", 0 runs on today's key"), "no run fell back to its key under G: {err}");
+    let err = text(&second.stderr);
+    assert!(lines_starting(&second, skipped).is_empty(), "the keys were skipped: {err}");
+    assert_eq!(lines_starting(&second, marked).len(), 1, "G's marker: {err}");
+    let kept = lowering_kept(&second).expect("no lowering cache start line");
+    assert!(kept > 0, "no run kept: {err}");
+}
+
+/// Meta files, each with its modification time.
+#[cfg(target_os = "linux")]
+type MetaTimes = Vec<(PathBuf, std::time::SystemTime)>;
+
+/// The lowering entries in cache home `dir` (`entries_under`): G's markers'
+/// meta files and the runs', each with its modification time.
+#[cfg(target_os = "linux")]
+fn lowering_metas(dir: &Path) -> (MetaTimes, MetaTimes) {
+    let mut marks = Vec::new();
+    let mut runs = Vec::new();
+    for (path, version) in entries_under(dir) {
+        let meta = path.with_extension("meta");
+        let time = std::fs::metadata(&meta).unwrap().modified().unwrap();
+        match version.as_str() {
+            "lsc2-lower-g-marker 1" => marks.push((meta, time)),
+            "lsc2-lower-cache 1" => runs.push((meta, time)),
+            _ => {}
+        }
+    }
+    (marks, runs)
+}
+
+/// What the "no marker, no run under G" half of the skip's soundness rests
+/// on (lower_cache.lsc, `lowerGMarkKeep`; units_cache.lsc, the prune's keep
+/// list): G's marker is renewed no earlier than any run under it is
+/// stored or renewed, so the prune, which removes the entries renewed
+/// least lately first, never removes it while it keeps such a run; and
+/// the prune keeps the marker with the build's runs.
+/// 1. A build that stores runs renews the marker after its last store.
+/// 2. A build that reads runs renews the marker whatever the renew window
+///    (`LSC_CACHE_RENEW_AFTER`, 600 s): with the marker 5 minutes old and
+///    the runs 15, so a hit renews the runs and the window would leave the
+///    marker, it is still no older than any run.
+/// 3. A build under `LSC_BUILD_CACHE_MAX_BYTES=1` with every hit renewed
+///    (`LSC_CACHE_RENEW_AFTER=0`, so the window keeps nothing) prunes all
+///    but what it names, and keeps its runs and the marker.
+///
+/// Each build is of other.lsc, with no store and m edited before it, so
+/// it lowers.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_g_marker_is_renewed_after_its_runs_and_the_prune_keeps_it() {
+    let directory = scratch("lower-g-marker-times");
+    closure_programs(&directory);
+    let home = directory.join("cache-mark");
+    let edit_m = |value: &str| {
+        std::fs::write(
+            directory.join("m/m.lsc"),
+            format!(
+                "pub fn f() -> int:\n  {value}\n\npub fn s() -> int:\n  [2].map(x => x.add(1, saturate)).length()\n"
+            ),
+        )
+        .unwrap();
+    };
+    let latest = |runs: &[(PathBuf, std::time::SystemTime)]| runs.iter().map(|(_, t)| *t).max().unwrap();
+    // 1.
+    let stored = store_build_of(&directory, "other.lsc", "mark", None, &[("LSC_CACHE_RENEW_AFTER", "600")]);
+    let err = text(&stored.stderr);
+    assert!(stored.status.success(), "{err}");
+    let (marks, runs) = lowering_metas(&home);
+    assert_eq!(marks.len(), 1, "G's markers: {err}");
+    assert!(!runs.is_empty(), "no run stored: {err}");
+    assert!(
+        marks[0].1 >= latest(&runs),
+        "the marker is older than a run the build stored after it: {:?} < {:?}",
+        marks[0].1,
+        latest(&runs)
+    );
+    // 2.
+    let now = std::time::SystemTime::now();
+    let set_time = |path: &Path, ago: u64| {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(now - std::time::Duration::from_secs(ago))
+            .unwrap();
+    };
+    set_time(&marks[0].0, 300);
+    for (meta, _) in &runs {
+        set_time(meta, 900);
+    }
+    edit_m("3");
+    let read = store_build_of(&directory, "other.lsc", "mark", None, &[("LSC_CACHE_RENEW_AFTER", "600")]);
+    let err = text(&read.stderr);
+    assert!(read.status.success(), "{err}");
+    assert!(lowering_kept(&read).unwrap_or(0) > 0, "the build read no run: {err}");
+    let (marks, runs) = lowering_metas(&home);
+    assert_eq!(marks.len(), 1, "G's markers: {err}");
+    assert!(
+        marks[0].1 >= latest(&runs),
+        "a build that read runs left the marker older than them: {:?} < {:?}: {err}",
+        marks[0].1,
+        latest(&runs)
+    );
+    // 3.
+    edit_m("4");
+    let pruned = store_build_of(
+        &directory,
+        "other.lsc",
+        "mark",
+        None,
+        &[("LSC_CACHE_RENEW_AFTER", "0"), ("LSC_BUILD_CACHE_MAX_BYTES", "1")],
+    );
+    let err = text(&pruned.stderr);
+    assert!(pruned.status.success(), "{err}");
+    assert!(lowering_kept(&pruned).unwrap_or(0) > 0, "the build read no run: {err}");
+    let (marks, runs) = lowering_metas(&home);
+    assert!(!runs.is_empty(), "the prune kept no run: {err}");
+    assert_eq!(marks.len(), 1, "the prune kept runs under G but not its marker: {err}");
+}
+
+/// Three programs over m, whose check narrows a value with an `or` of two
+/// `is` tests to `IoError | http.HttpError`, a type its job holds nowhere
+/// once made. main.lsc's and again.lsc's roots each take that union in a
+/// signature, so their loop's start holds it, and m's job there finds it
+/// (`Env.intern`) and makes no type; other.lsc's start lacks it, so m's
+/// check there makes it. m's job that main.lsc kept is no job for
+/// other.lsc: its entry names the type it found (check_closure.lsc,
+/// `checkClosureStartOf`), which other.lsc's start lacks, so it is not
+/// read there and m is checked afresh, and under `verify` nothing differs
+/// (before, it merged and differed: LSC_CLOSURE_MISMATCH). again.lsc,
+/// whose start holds the type, merges
+/// it. Each builds the bytes a build without the store builds.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_type_one_start_held_is_no_closure_hit_where_another_start_lacks_it() {
+    let directory = scratch("closure-found-type");
+    let _holder = ClosureHolder::of(&directory);
+    std::fs::create_dir_all(directory.join("m")).unwrap();
+    std::fs::write(
+        directory.join("m/m.lsc"),
+        "import lsc/http\n\npub fn s(conn: http.Conn, req: http.Request) -> int:\n  written <= http.writeRequest(conn, req)\n  if written is http.HttpError or written is IoError: return 1\n  0\n",
+    )
+    .unwrap();
+    let held = "import lsc/http\nimport m\n\nfn shown(failed: IoError | http.HttpError) -> int:\n  if failed is IoError: return 1\n  2\n\nfn main[log]():\n  log(1)\n";
+    std::fs::write(directory.join("main.lsc"), held).unwrap();
+    std::fs::write(directory.join("again.lsc"), held.replace("log(1)", "log(3)")).unwrap();
+    std::fs::write(directory.join("other.lsc"), "import m\n\nfn main[log]():\n  log(2)\n").unwrap();
+    let groups = ("LSC_CHECK_FILE_GROUPS", "on");
+    let verify = ("LSC_CHECK_CACHE", "verify");
+    let mut want = Vec::new();
+    for source in ["other.lsc", "again.lsc"] {
+        let plain = store_build_of(&directory, source, &format!("plain-{source}"), None, &[groups]);
+        assert!(plain.status.success(), "{source}: {}", text(&plain.stderr));
+        want.push(std::fs::read(directory.join(format!("out-plain-{source}/out"))).unwrap());
+    }
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[groups]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    assert!(closure_refusals(&first).is_empty(), "{}", text(&first.stderr));
+    let second = store_build_of(&directory, "other.lsc", "two", Some(&store), &[groups, verify]);
+    let err = text(&second.stderr);
+    assert!(
+        !err.contains("LSC_CLOSURE_MISMATCH"),
+        "m's job merged where its start lacked a type it found: {err}"
+    );
+    assert!(second.status.success(), "{err}");
+    assert!(err.contains("lsc build: check closure job of m not read here: no start type"), "{err}");
+    assert!(err.contains(", a type it found"), "the refusal names the type m's job found: {err}");
+    assert!(!err.contains("check hit m"), "{err}");
+    assert!(std::fs::read(directory.join("out-two/out")).unwrap() == want[0], "other bytes: {err}");
+    let third = store_build_of(&directory, "again.lsc", "three", Some(&store), &[groups, verify]);
+    let err = text(&third.stderr);
+    assert!(third.status.success(), "{err}");
+    assert!(!err.contains("LSC_CLOSURE_MISMATCH"), "{err}");
+    assert!(said(&third, "lsc build: check hit m: its closure job merged"), "{err}");
+    assert!(std::fs::read(directory.join("out-three/out")).unwrap() == want[1], "other bytes: {err}");
+}
+
+/// The programs of
+/// `a_type_one_start_held_is_no_closure_hit_where_another_start_lacks_it`
+/// the other way round: m's job that other.lsc kept made the union, as its
+/// start lacked it, and main.lsc's start holds it, so a check of m there
+/// finds it and makes no type. The merge reads the job's new types by
+/// their keys (check_state.lsc, `csTakeTypes`): the union's key is the
+/// start's, so it maps to the start's type and adds none, as the check
+/// there would. So m's job merges, under `verify` it compares equal (no
+/// LSC_CLOSURE_MISMATCH), and main.lsc builds the bytes a build without
+/// the store builds.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_type_one_job_made_is_no_closure_mismatch_where_another_start_holds_it() {
+    let directory = scratch("closure-made-type");
+    let _holder = ClosureHolder::of(&directory);
+    std::fs::create_dir_all(directory.join("m")).unwrap();
+    std::fs::write(
+        directory.join("m/m.lsc"),
+        "import lsc/http\n\npub fn s(conn: http.Conn, req: http.Request) -> int:\n  written <= http.writeRequest(conn, req)\n  if written is http.HttpError or written is IoError: return 1\n  0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("main.lsc"),
+        "import lsc/http\nimport m\n\nfn shown(failed: IoError | http.HttpError) -> int:\n  if failed is IoError: return 1\n  2\n\nfn main[log]():\n  log(1)\n",
+    )
+    .unwrap();
+    std::fs::write(directory.join("other.lsc"), "import m\n\nfn main[log]():\n  log(2)\n").unwrap();
+    let groups = ("LSC_CHECK_FILE_GROUPS", "on");
+    let verify = ("LSC_CHECK_CACHE", "verify");
+    let plain = store_build_of(&directory, "main.lsc", "plain", None, &[groups]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "other.lsc", "one", Some(&store), &[groups]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    assert!(closure_refusals(&first).is_empty(), "{}", text(&first.stderr));
+    let second = store_build_of(&directory, "main.lsc", "two", Some(&store), &[groups, verify]);
+    let err = text(&second.stderr);
+    assert!(
+        !err.contains("LSC_CLOSURE_MISMATCH"),
+        "m's job merged where its start held a type the job made: {err}"
+    );
+    assert!(second.status.success(), "{err}");
+    assert!(said(&second, "lsc build: check hit m: its closure job merged"), "{err}");
+    assert!(std::fs::read(directory.join("out-two/out")).unwrap() == want, "other bytes: {err}");
+}
+
+/// Every interface table unconditionally carries its two concrete-type marker
+/// entries (lower_interfaces.lsc, `entryCount`), so `x is Sq` on a type
+/// parameter does not depend on any whole-program `looks_inside` or
+/// `Env.casts` flag. other.lsc writes no `as` and declares no interface, while
+/// main.lsc writes `as Text` outside m: m's closure job from other.lsc still
+/// hits and merges for main.lsc under `verify` with no LSC_CLOSURE_MISMATCH,
+/// `x is Sq` looks inside the `Text`, and main.lsc builds the same bytes a
+/// build without the store builds.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_job_with_a_generic_type_test_is_a_closure_hit_where_the_program_holds_interface_values() {
+    let directory = scratch("closure-looks-inside");
+    let _holder = ClosureHolder::of(&directory);
+    std::fs::create_dir_all(directory.join("m")).unwrap();
+    std::fs::write(
+        directory.join("m/m.lsc"),
+        "pub struct Sq:\n  n: int\n\n  fn text(self) -> str:\n    \"sq\"\n\npub fn isSq<T>(x: T) -> bool:\n  x is Sq\n",
+    )
+    .unwrap();
+    std::fs::write(directory.join("other.lsc"), "import m\n\nfn main[log]():\n  log(m.isSq(3))\n").unwrap();
+    std::fs::write(
+        directory.join("main.lsc"),
+        "import m\n\nfn main[log]():\n  log(m.isSq(m.Sq(n: 1) as Text))\n  log(m.isSq(3))\n",
+    )
+    .unwrap();
+    let groups = ("LSC_CHECK_FILE_GROUPS", "on");
+    let verify = ("LSC_CHECK_CACHE", "verify");
+    let plain = store_build_of(&directory, "main.lsc", "plain", None, &[groups]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "other.lsc", "one", Some(&store), &[groups]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let second = store_build_of(&directory, "main.lsc", "two", Some(&store), &[groups, verify]);
+    let err = text(&second.stderr);
+    assert!(
+        !err.contains("LSC_CLOSURE_MISMATCH"),
+        "m's job mismatched where the program holds interface values: {err}"
+    );
+    assert!(second.status.success(), "{err}");
+    let ran = output_of(&mut Command::new(directory.join("out-two/out")));
+    assert!(ran.status.success(), "{}", text(&ran.stderr));
+    assert_eq!(text(&ran.stdout), "true\nfalse\n", "`x is Sq` did not look inside the `Text`: {err}");
+    assert!(std::fs::read(directory.join("out-two/out")).unwrap() == want, "other bytes: {err}");
+    assert!(said(&second, "lsc build: check hit m: its closure job merged"), "{err}");
+}
+
+/// A unit's declaration holds in the whole program, and a product's type
+/// shows the one unit that names it (docs/m27-units.md, items 4 and 10).
+/// m's closure is the same in both programs, but `a / b` is an
+/// `int<MibPerS>` in main.lsc, which declares `unit MibPerS = mib / s`,
+/// and an `int<Rate>` in other.lsc, which declares `unit Rate = mib / s`,
+/// so m's check differs between them and its text says `2 MibPerS` or
+/// `2 Rate`. m has two such functions, as the loop's last function is
+/// checked on its own, outside any run the store keeps (check_cache.lsc,
+/// `checkRuns`). m's job from main.lsc is no job for other.lsc: its closure
+/// key holds the program's units (check_closure.lsc, `checkClosureFacts`),
+/// so other.lsc looks m up, misses and checks it afresh, under `verify`
+/// with no LSC_CLOSURE_MISMATCH, and builds the bytes a build without the
+/// store builds. A second main.lsc, in a cache home of its own, merges
+/// the job, so it was kept and only the units keep other.lsc off it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_job_whose_product_one_unit_names_is_no_closure_hit_where_another_unit_names_it() {
+    let directory = scratch("closure-units");
+    let _holder = ClosureHolder::of(&directory);
+    std::fs::create_dir_all(directory.join("m")).unwrap();
+    std::fs::write(
+        directory.join("m/m.lsc"),
+        "pub fn rate(a: int<mib> in 0..1000, b: int<s> in 1..100) -> str:\n  f'${a / b}'\n\npub fn twice(a: int<mib> in 0..1000, b: int<s> in 1..100) -> str:\n  f'${a / b} ${a / b}'\n",
+    )
+    .unwrap();
+    let calls = "  log(m.rate(4_mib, 2_s))\n  log(m.twice(4_mib, 2_s))\n";
+    let program = |unit: &str| format!("import m\n\nunit {unit} = mib / s\n\nfn main[log]():\n{calls}");
+    std::fs::write(directory.join("main.lsc"), program("MibPerS")).unwrap();
+    std::fs::write(directory.join("other.lsc"), program("Rate")).unwrap();
+    let groups = ("LSC_CHECK_FILE_GROUPS", "on");
+    let verify = ("LSC_CHECK_CACHE", "verify");
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[groups]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[groups]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let ran = output_of(&mut Command::new(directory.join("out-one/out")));
+    assert_eq!(text(&ran.stdout), "2 MibPerS\n2 MibPerS 2 MibPerS\n", "{}", text(&ran.stderr));
+    let second = store_build_of(&directory, "other.lsc", "two", Some(&store), &[groups, verify]);
+    let err = text(&second.stderr);
+    assert!(
+        !err.contains("LSC_CLOSURE_MISMATCH"),
+        "m's job merged where another unit names its product: {err}"
+    );
+    assert!(second.status.success(), "{err}");
+    let ran = output_of(&mut Command::new(directory.join("out-two/out")));
+    assert_eq!(
+        text(&ran.stdout),
+        "2 Rate\n2 Rate 2 Rate\n",
+        "m's job from main.lsc stood for other.lsc's: {err}"
+    );
+    assert!(std::fs::read(directory.join("out-two/out")).unwrap() == want, "other bytes: {err}");
+    assert!(said(&second, "lsc build: check closure miss m"), "other.lsc did not look m up: {err}");
+    assert!(!said(&second, "lsc build: check hit m: its closure job merged"), "{err}");
+    let third = store_build_of(&directory, "main.lsc", "three", Some(&store), &[groups, verify]);
+    let again = text(&third.stderr);
+    assert!(third.status.success(), "{again}");
+    assert!(
+        said(&third, "lsc build: check hit m: its closure job merged"),
+        "main.lsc's job for m was not kept: {again}"
+    );
+}
+
+/// The top-level function `name` of `source`, its lines after `fn name(`
+/// up to the next top-level line, each without its `//` comment.
+fn lsc_function_body(source: &str, name: &str) -> String {
+    let head = format!("fn {name}(");
+    let mut lines = source.lines().skip_while(|line| !line.starts_with(&head));
+    assert!(lines.next().is_some(), "no fn {name}");
+    let mut out = String::new();
+    for line in lines {
+        if !line.is_empty() && !line.starts_with(' ') && !line.starts_with(')') {
+            break;
+        }
+        out.push_str(line.split("//").next().unwrap_or(""));
+        out.push('\n');
+    }
+    out
+}
+
+/// Each `env.x`, `program.x` and `start.x` that `text` reads, as written,
+/// and `envValues(program)` as `program.env_values`, the field it works out.
+fn start_fields_read(text: &str) -> std::collections::BTreeSet<String> {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = std::collections::BTreeSet::new();
+    for owner in ["env.", "program.", "start."] {
+        for (at, _) in text.match_indices(owner) {
+            if text[..at].chars().next_back().is_some_and(ident) {
+                continue;
+            }
+            let field: String = text[at + owner.len()..].chars().take_while(|&c| ident(c)).collect();
+            if !field.is_empty() {
+                out.insert(format!("{owner}{field}"));
+            }
+        }
+    }
+    if text.contains("envValues(program)") {
+        out.insert("program.env_values".to_string());
+    }
+    out
+}
+
+/// A closure hit stands for a fresh check only where every part of the
+/// start a job may read is either in its closure key or checked when the
+/// entry is read. D(first) holds the whole start; the closure key holds
+/// the program's facts (check_closure.lsc, `checkClosureFacts`), and
+/// check_closure.lsc's exemption list says, for each other field D(first)
+/// holds, what stands for it. A field that D(first)'s builders (`csPutEnv`,
+/// `csPutTyperWith`, `csFixed`, `checkFirstPart`) read directly, or through
+/// `envValues(program)`, and that is neither a fact nor an exemption fails
+/// here, as the interface bit and the units once were missing. Reads inside
+/// other helpers or through a local alias are not seen, and the typer's
+/// tables are one exemption, `start.typer`.
+#[test]
+fn every_start_part_d_first_holds_is_a_closure_fact_or_exempt() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("compiler/lsc");
+    let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap();
+    let state = read("check_state.lsc");
+    let cache = read("check_cache.lsc");
+    let closure = read("check_closure.lsc");
+    let mut held = start_fields_read(&lsc_function_body(&state, "csPutEnv"));
+    held.extend(start_fields_read(&lsc_function_body(&state, "csPutTyperWith")));
+    held.extend(start_fields_read(&lsc_function_body(&cache, "csFixed")));
+    held.extend(start_fields_read(&lsc_function_body(&cache, "checkFirstPart")));
+    let facts = start_fields_read(&lsc_function_body(&closure, "checkClosureFacts"));
+    let list = closure
+        .split("// closure exemptions begin\n")
+        .nth(1)
+        .and_then(|rest| rest.split("// closure exemptions end").next())
+        .expect("check_closure.lsc's closure exemptions");
+    let mut exempt = std::collections::BTreeSet::new();
+    for line in list.lines() {
+        let line = line.trim_start_matches("//").trim();
+        let (name, why) = line.split_once(':').unwrap_or((line, ""));
+        assert!(!why.trim().is_empty(), "exemption {name} says not why");
+        assert!(exempt.insert(name.trim().to_string()), "exemption {name} twice");
+    }
+    let missing: Vec<_> = held.iter().filter(|f| !facts.contains(*f) && !exempt.contains(*f)).collect();
+    assert!(
+        missing.is_empty(),
+        "D(first) holds {missing:?}, which is neither a closure fact (`checkClosureFacts`) nor in check_closure.lsc's closure exemptions"
+    );
+    let stale: Vec<_> = exempt.iter().filter(|f| !held.contains(*f)).collect();
+    assert!(stale.is_empty(), "exemptions D(first) no longer holds: {stale:?}");
+    let both: Vec<_> = exempt.iter().filter(|f| facts.contains(*f)).collect();
+    assert!(both.is_empty(), "exemptions that are closure facts too: {both:?}");
+    assert!(facts.contains("env.measures"), "the closure facts lost env.measures");
+}
+
+/// Two test programs (`test_*.lsc` roots) of one run share m's check
+/// through the closure store, as two programs do: a prod build lists its
+/// root's test files (`prod_test_files`), whose names differ between the
+/// two, and only the root's own runs may key by them, never m's.
+#[cfg(target_os = "linux")]
+#[test]
+fn two_test_programs_of_one_run_share_a_module_check_through_the_closure_store() {
+    let directory = scratch("closure-two-test-programs");
+    let _holder = ClosureHolder::of(&directory);
+    closure_programs(&directory);
+    std::fs::rename(directory.join("main.lsc"), directory.join("test_main.lsc")).unwrap();
+    std::fs::rename(directory.join("other.lsc"), directory.join("test_other.lsc")).unwrap();
+    let plain = store_build_of(&directory, "test_other.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "test_main.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let second = store_build_of(&directory, "test_other.lsc", "two", Some(&store), &[]);
+    assert!(second.status.success(), "{}", text(&second.stderr));
+    assert!(
+        said(&second, "lsc build: check hit m: its closure job merged"),
+        "m's job from test_main.lsc did not merge in test_other.lsc: {}",
+        text(&second.stderr)
+    );
+    assert!(
+        std::fs::read(directory.join("out-two/out")).unwrap() == want,
+        "the closure hit gave other bytes: {}",
+        text(&second.stderr)
+    );
+}
+
+/// A library's closure job that changes a field of a binding in place
+/// (`now b.items.push(...)`, which notes the binding's type by the
+/// receiver's node) merges in a second program whose root is of another
+/// size. The entry holds that type as a type; were it also taken for a node
+/// of another module's, its small id would fall among the first program's
+/// root nodes, which the second program has at another size, and the job
+/// would not be read there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_library_job_that_changes_a_field_in_place_merges_under_a_root_of_another_size() {
+    let directory = scratch("closure-place-receiver");
+    let _holder = ClosureHolder::of(&directory);
+    std::fs::create_dir_all(directory.join("m")).unwrap();
+    // `one` comes after `grow`: the program's last function in the check's
+    // order is checked on its own, in no job, so `grow` would be in none.
+    std::fs::write(
+        directory.join("m/m.lsc"),
+        "struct Bag:\n  items: List<int>\n\npub fn grow(n: int) -> int:\n  mut b = Bag(items: [])\n  \
+         now b.items.push(n)\n  now b.items.push(n.add(1, saturate))\n  b.items.length()\n\npub fn one() -> int:\n  \
+         1\n",
+    )
+    .unwrap();
+    // A root with far more nodes than the program has types, so that every
+    // type id is the id of one of its nodes.
+    let numbers: Vec<String> = (0..4000).map(|i| i.to_string()).collect();
+    std::fs::write(
+        directory.join("main.lsc"),
+        format!(
+            "import m\n\nfn many() -> List<int>:\n  [{}]\n\nfn main[log]():\n  \
+             log(m.grow(many().length()))\n",
+            numbers.join(", ")
+        ),
+    )
+    .unwrap();
+    std::fs::write(directory.join("other.lsc"), "import m\n\nfn main[log]():\n  log(m.grow(2))\n").unwrap();
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    assert!(closure_refusals(&first).is_empty(), "{}", text(&first.stderr));
+    let second = store_build_of(&directory, "other.lsc", "two", Some(&store), &[]);
+    assert!(second.status.success(), "{}", text(&second.stderr));
+    assert!(
+        said(&second, "lsc build: check hit m: its closure job merged"),
+        "m's job from main.lsc did not merge in other.lsc: {}",
+        text(&second.stderr)
+    );
+    assert!(
+        std::fs::read(directory.join("out-two/out")).unwrap() == want,
+        "the closure hit gave other bytes: {}",
+        text(&second.stderr)
+    );
+    let verified =
+        store_build_of(&directory, "other.lsc", "three", Some(&store), &[("LSC_CHECK_CACHE", "verify")]);
+    assert!(verified.status.success(), "under verify: {}", text(&verified.stderr));
+    assert!(!text(&verified.stderr).contains("LSC_CLOSURE_MISMATCH"), "{}", text(&verified.stderr));
+    // The kill switch counts those types as nodes again: m's job is kept,
+    // and not read under the other root.
+    let off = [("LSC_CHECK_PLACE_TYPES", "off")];
+    let off_store = closure_store(&directory, "store-off", Some(this_owner()));
+    let first_off = store_build_of(&directory, "main.lsc", "off-one", Some(&off_store), &off);
+    assert!(first_off.status.success(), "{}", text(&first_off.stderr));
+    let second_off = store_build_of(&directory, "other.lsc", "off-two", Some(&off_store), &off);
+    assert!(second_off.status.success(), "{}", text(&second_off.stderr));
+    assert!(
+        !said(&second_off, "lsc build: check hit m: its closure job merged"),
+        "m's job merged under LSC_CHECK_PLACE_TYPES=off: {}",
+        text(&second_off.stderr)
+    );
+    assert!(
+        text(&second_off.stderr).contains("lsc build: check closure job of m not read here"),
+        "m's job under LSC_CHECK_PLACE_TYPES=off: {}",
+        text(&second_off.stderr)
+    );
+    assert!(
+        std::fs::read(directory.join("out-off-two/out")).unwrap() == want,
+        "LSC_CHECK_PLACE_TYPES=off gave other bytes: {}",
+        text(&second_off.stderr)
+    );
+    // Nor does an off build read the store the on builds filled: it takes
+    // no executable kept there, which on's check hits could have built,
+    // and the switch is in every closure key (`checkKeyIdentity`).
+    let off_on = store_build_of(&directory, "other.lsc", "off-on-store", Some(&store), &off);
+    assert!(off_on.status.success(), "{}", text(&off_on.stderr));
+    assert!(
+        said(&off_on, "lsc build: executables not used: LSC_CHECK_PLACE_TYPES=off"),
+        "an off build looked kept executables up: {}",
+        text(&off_on.stderr)
+    );
+    assert!(
+        !said(&off_on, "lsc build: cache hit"),
+        "an off build took an executable kept under on: {}",
+        text(&off_on.stderr)
+    );
+    assert!(
+        text(&off_on.stderr).lines().any(|line| line.starts_with("lsc build: check closure: 0 hits,")),
+        "an off build took a hit from a store kept under on: {}",
+        text(&off_on.stderr)
+    );
+    assert!(
+        std::fs::read(directory.join("out-off-on-store/out")).unwrap() == want,
+        "LSC_CHECK_PLACE_TYPES=off on the on store gave other bytes: {}",
+        text(&off_on.stderr)
+    );
+}
+
+/// The same library in one program with no closure store: its root is
+/// edited so that the root's slot changes size, and the build after it, in
+/// the same cache home, reads m's kept check there (`check hit m`). The
+/// types it notes at a field changed in place are the same types in both
+/// builds, as the kept check's key holds the program's types; under
+/// `LSC_CHECK_CACHE=verify` the build finds no difference, and the bytes
+/// are a fresh build's. Under `LSC_CHECK_PLACE_TYPES=off` those types count
+/// as nodes in the root's slot again, so m's kept check is not read after
+/// the root changes size, and the bytes are still a fresh build's. An off
+/// build in the home on builds filled reads none of their kept checks
+/// (the switch is in every check key, `checkKeyIdentity`) and takes no
+/// kept executable.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_library_kept_job_that_changes_a_field_in_place_is_read_after_the_root_changes_size() {
+    let directory = scratch("place-receiver-home");
+    std::fs::create_dir_all(directory.join("m")).unwrap();
+    std::fs::write(
+        directory.join("m/m.lsc"),
+        "struct Bag:\n  items: List<int>\n\npub fn grow(n: int) -> int:\n  mut b = Bag(items: [])\n  \
+         now b.items.push(n)\n  now b.items.push(n.add(1, saturate))\n  b.items.length()\n\npub fn one() -> int:\n  \
+         1\n",
+    )
+    .unwrap();
+    let root = |count: usize| {
+        let numbers: Vec<String> = (0..count).map(|i| i.to_string()).collect();
+        format!(
+            "import m\n\nfn many() -> List<int>:\n  [{}]\n\nfn main[log]():\n  log(m.grow(many().length()))\n",
+            numbers.join(", ")
+        )
+    };
+    let verify = ("LSC_CHECK_CACHE", "verify");
+    let off = ("LSC_CHECK_PLACE_TYPES", "off");
+    let ways = [
+        ("home", vec![], vec![], true),
+        ("home-verify", vec![], vec![verify], true),
+        ("home-off", vec![off], vec![off], false),
+        ("home-off-verify", vec![off], vec![off, verify], false),
+        ("home-on-then-off", vec![], vec![off], false),
+    ];
+    for (cache, first_env, second_env, hit) in ways {
+        std::fs::write(directory.join("main.lsc"), root(4000)).unwrap();
+        let before = store_build_of(&directory, "main.lsc", cache, None, &first_env);
+        assert!(before.status.success(), "{cache}: {}", text(&before.stderr));
+        std::fs::write(directory.join("main.lsc"), root(2000)).unwrap();
+        let after = store_build_of(&directory, "main.lsc", cache, None, &second_env);
+        assert!(after.status.success(), "{cache}: {}", text(&after.stderr));
+        let lines = text(&after.stderr);
+        if hit {
+            assert!(
+                lines.lines().any(|line| line == "lsc build: check hit m"),
+                "{cache}: m's kept check was not read after the root changed size: {lines}"
+            );
+        } else {
+            assert!(
+                lines.lines().any(|line| line == "lsc build: check miss m"),
+                "{cache}: m's kept check was read under LSC_CHECK_PLACE_TYPES=off: {lines}"
+            );
+            // `verify` names itself as the reason, ahead of the kill switch.
+            let skipped = if second_env.contains(&verify) {
+                "lsc build: executables not used: LSC_CHECK_CACHE=verify"
+            } else {
+                "lsc build: executables not used: LSC_CHECK_PLACE_TYPES=off"
+            };
+            assert!(said(&after, skipped), "{cache}: an off build looked kept executables up: {lines}");
+            assert!(
+                !said(&after, "lsc build: cache hit"),
+                "{cache}: an off build took a kept executable: {lines}"
+            );
+        }
+        let fresh = store_build_of(&directory, "main.lsc", &format!("{cache}-fresh"), None, &[]);
+        assert!(fresh.status.success(), "{cache}: {}", text(&fresh.stderr));
+        assert!(
+            std::fs::read(directory.join(format!("out-{cache}/out"))).unwrap()
+                == std::fs::read(directory.join(format!("out-{cache}-fresh/out"))).unwrap(),
+            "{cache}: the kept check gave other bytes than a fresh build: {lines}"
+        );
+    }
+}
+
+/// A generic library function that changes a field in place, called with a
+/// type of the first root's (`Thing`): whatever of that call a kept job of
+/// the library holds, its types are moved as types, by each start type's
+/// kind, name and canonical form (`checkClosureStartMap`), never as nodes.
+/// So a second root that declares another `Thing`, or none, either merges
+/// the job to what checking it gives, or does not read it: each builds the
+/// bytes a build without the store gives, and under `verify` no hit
+/// differs. It asserts those bytes and `verify`, not which job holds a
+/// root's type.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_library_job_called_with_a_roots_type_in_place_builds_plain_bytes_under_other_roots() {
+    let directory = scratch("closure-place-receiver-root-type");
+    let _holder = ClosureHolder::of(&directory);
+    std::fs::create_dir_all(directory.join("g")).unwrap();
+    // `one` comes after `grow`, so that `grow` is in g's job (the last
+    // function is checked on its own).
+    std::fs::write(
+        directory.join("g/g.lsc"),
+        "struct Bag<T>:\n  items: List<T>\n\npub fn grow<T>(x: T) -> int:\n  mut b = Bag(items: [x])\n  \
+         now b.items.push(x)\n  b.items.length()\n\npub fn one() -> int:\n  1\n",
+    )
+    .unwrap();
+    let numbers: Vec<String> = (0..4000).map(|i| i.to_string()).collect();
+    std::fs::write(
+        directory.join("main.lsc"),
+        format!(
+            "import g\n\nstruct Thing:\n  a: int\n\nfn many() -> List<int>:\n  [{}]\n\nfn main[log]():\n  \
+             log(g.grow(Thing(a: 1)))\n  log(g.grow(many().length()))\n",
+            numbers.join(", ")
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("same.lsc"),
+        "import g\n\nstruct Thing:\n  b: str\n  c: int\n\nfn main[log]():\n  log(g.grow(Thing(b: \"x\", c: 2)))\n",
+    )
+    .unwrap();
+    std::fs::write(directory.join("none.lsc"), "import g\n\nfn main[log]():\n  log(g.grow(5))\n").unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    assert!(closure_refusals(&first).is_empty(), "{}", text(&first.stderr));
+    for root in ["same", "none"] {
+        let source = format!("{root}.lsc");
+        let plain = store_build_of(&directory, &source, &format!("plain-{root}"), None, &[]);
+        assert!(plain.status.success(), "{root}: {}", text(&plain.stderr));
+        let want = std::fs::read(directory.join(format!("out-plain-{root}/out"))).unwrap();
+        let shared = store_build_of(&directory, &source, &format!("shared-{root}"), Some(&store), &[]);
+        assert!(shared.status.success(), "{root}: {}", text(&shared.stderr));
+        eprintln!("{root}: {}", closure_counts(&shared));
+        assert!(
+            std::fs::read(directory.join(format!("out-shared-{root}/out"))).unwrap() == want,
+            "{root}: the store gave other bytes: {}",
+            text(&shared.stderr)
+        );
+        let verified = store_build_of(
+            &directory,
+            &source,
+            &format!("verify-{root}"),
+            Some(&store),
+            &[("LSC_CHECK_CACHE", "verify")],
+        );
+        assert!(verified.status.success(), "{root} under verify: {}", text(&verified.stderr));
+        assert!(
+            !text(&verified.stderr).contains("LSC_CLOSURE_MISMATCH"),
+            "{root}: {}",
+            text(&verified.stderr)
+        );
+    }
+}
+
+/// The root's own runs still key on its test file: a prod build lists
+/// test_main.lsc among its prod test files and a `--dev` build among those
+/// whose sums trap, so the two never share the root's closure job, while a
+/// second prod build of the run does.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_prod_and_a_dev_build_of_one_test_root_do_not_share_its_closure_job() {
+    let directory = scratch("closure-test-root-kinds");
+    let _holder = ClosureHolder::of(&directory);
+    closure_programs(&directory);
+    std::fs::rename(directory.join("main.lsc"), directory.join("test_main.lsc")).unwrap();
+    let root_hit = "lsc build: check hit test_main.lsc: its closure job merged";
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "test_main.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    // The store's executable entry would serve the same build whole, so it
+    // goes: the second build checks, and its root's job comes from the
+    // store's check entries.
+    std::fs::remove_dir_all(store.join("build")).unwrap();
+    let again = store_build_of(&directory, "test_main.lsc", "two", Some(&store), &[]);
+    assert!(again.status.success(), "{}", text(&again.stderr));
+    assert!(
+        said(&again, root_hit),
+        "a second prod build did not share the root's job: {}",
+        text(&again.stderr)
+    );
+    let plain = store_build_args(&directory, "test_main.lsc", "plain", None, &[], &["--dev"]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let dev = store_build_args(&directory, "test_main.lsc", "dev", Some(&store), &[], &["--dev"]);
+    assert!(dev.status.success(), "{}", text(&dev.stderr));
+    assert!(!said(&dev, root_hit), "a --dev build merged the prod build's root job: {}", text(&dev.stderr));
+    assert!(
+        std::fs::read(directory.join("out-dev/out")).unwrap()
+            == std::fs::read(directory.join("out-plain/out")).unwrap(),
+        "the --dev build with the store gave other bytes: {}",
+        text(&dev.stderr)
+    );
+}
+
+/// A closure hit that differs from checking it again (forced here by
+/// `LSC_TEST_CHECK_VERIFY=closure-differ:m`) fails the build with lsc's own
+/// error, one `LSC_CLOSURE_MISMATCH` line and exit status 6, apart from a
+/// program's errors, and writes the store's trip file, so every later build
+/// of the run takes no closure hit and says why.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_closure_hit_that_differs_from_checking_it_again_exits_6_and_trips_the_store() {
+    let directory = scratch("closure-mismatch");
+    let _holder = ClosureHolder::of(&directory);
+    closure_programs(&directory);
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    // Its home and state in the test's folder, where its forced mismatch
+    // must log no timings record (`lsc_command`; alert 3a0404ff).
+    let home = directory.join("home");
+    let state = directory.join("state");
+    let differs = store_build_of(
+        &directory,
+        "other.lsc",
+        "two",
+        Some(&store),
+        &[
+            ("LSC_TEST_CHECK_VERIFY", "closure-differ:m"),
+            ("HOME", home.to_str().unwrap()),
+            ("XDG_STATE_HOME", state.to_str().unwrap()),
+        ],
+    );
+    let err = text(&differs.stderr);
+    assert_eq!(differs.status.code(), Some(6), "{err}");
+    let logged = timings_logs_under(&[&home, &state]);
+    assert!(logged.is_empty(), "the forced closure mismatch logged timings: {logged:?}");
+    assert_eq!(
+        err.lines().filter(|l| l.starts_with("LSC_CLOSURE_MISMATCH module=m run=")).count(),
+        1,
+        "{err}"
+    );
+    assert!(err.contains("error: lsc's closure store: the closure job of m differs"), "{err}");
+    assert!(store.join("closure-off").exists(), "no trip file: {err}");
+    let after = store_build_of(&directory, "other.lsc", "three", Some(&store), &[]);
+    assert!(after.status.success(), "{}", text(&after.stderr));
+    let refusals = closure_refusals(&after);
+    assert_eq!(refusals.len(), 1, "{}", text(&after.stderr));
+    assert!(refusals[0].contains("closure-off is there"), "{refusals:?}");
+    assert!(!text(&after.stderr).contains("its closure job merged"), "{}", text(&after.stderr));
+}
+
+/// The kill switches: the host's kill file (`/etc/lsc/closure-store.off`,
+/// taken here through `LSC_TEST_CLOSURE_HOST_OFF`, which adds a path
+/// beside it), one lsc cannot look at (in a folder it may not search),
+/// `LSC_CHECK_ACROSS=off`, `on` and `count`, and `LSC_CHECK_RELOCATE=off`.
+/// Each turns closure reuse off with one line, and the build takes no
+/// closure hit and builds the same bytes. A kill file that is not there
+/// turns nothing off: that build merges m's closure job.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_kill_switches_turn_the_closure_store_off() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = scratch("closure-kill");
+    let _holder = ClosureHolder::of(&directory);
+    closure_programs(&directory);
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let off_file = directory.join("host.off");
+    std::fs::write(&off_file, "").unwrap();
+    let off_path = off_file.to_str().unwrap().to_string();
+    // A kill file in a folder lsc may not search: looking at it fails
+    // with "permission denied", not "not found". As root, which searches
+    // any folder, the case is left out.
+    let locked = directory.join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    let locked_off = locked.join("host.off");
+    std::fs::write(&locked_off, "").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let locked_path = locked_off.to_str().unwrap().to_string();
+    let unsearchable = matches!(
+        std::fs::metadata(&locked_off),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied
+    );
+    let mut cases: Vec<(&str, (&str, &str), String)> = vec![
+        ("the kill file", ("LSC_TEST_CLOSURE_HOST_OFF", &off_path), format!("kill file {off_path} is there")),
+        (
+            "LSC_CHECK_ACROSS=off",
+            ("LSC_CHECK_ACROSS", "off"),
+            "LSC_CHECK_ACROSS=off takes no closure reuse".to_string(),
+        ),
+        (
+            "LSC_CHECK_ACROSS=on",
+            ("LSC_CHECK_ACROSS", "on"),
+            "LSC_CHECK_ACROSS=on takes no closure reuse".to_string(),
+        ),
+        (
+            "LSC_CHECK_ACROSS=count",
+            ("LSC_CHECK_ACROSS", "count"),
+            "LSC_CHECK_ACROSS=count takes no closure reuse".to_string(),
+        ),
+        (
+            "LSC_CHECK_RELOCATE=off",
+            ("LSC_CHECK_RELOCATE", "off"),
+            "LSC_CHECK_RELOCATE=off (closure keys need it on)".to_string(),
+        ),
+    ];
+    if unsearchable {
+        cases.push((
+            "a kill file lsc cannot look at",
+            ("LSC_TEST_CLOSURE_HOST_OFF", &locked_path),
+            format!("kill file {locked_path} cannot be read: "),
+        ));
+    }
+    let mut failed: Vec<String> = Vec::new();
+    for (i, (what, setting, why)) in cases.iter().enumerate() {
+        let cache = format!("killed-{i}");
+        let built = store_build_of(&directory, "other.lsc", &cache, Some(&store), &[*setting]);
+        let refusals = closure_refusals(&built);
+        if !built.status.success() {
+            failed.push(format!("{what}: failed: {}", text(&built.stderr)));
+        } else if refusals.len() != 1 || !refusals[0].contains(why.as_str()) {
+            failed.push(format!("{what}: not one line with {why:?}: {refusals:?}"));
+        } else if text(&built.stderr).contains("its closure job merged") {
+            failed.push(format!("{what}: a closure hit: {}", text(&built.stderr)));
+        } else if std::fs::read(directory.join(format!("out-{cache}/out"))).unwrap() != want {
+            failed.push(format!("{what}: other bytes"));
+        }
+    }
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(failed.is_empty(), "{failed:#?}");
+    let missing = directory.join("no-such.off");
+    let on = store_build_of(
+        &directory,
+        "other.lsc",
+        "missing",
+        Some(&store),
+        &[("LSC_TEST_CLOSURE_HOST_OFF", missing.to_str().unwrap())],
+    );
+    assert!(on.status.success(), "{}", text(&on.stderr));
+    assert!(closure_refusals(&on).is_empty(), "a missing kill file: {}", text(&on.stderr));
+    assert!(
+        said(&on, "lsc build: check hit m: its closure job merged"),
+        "a missing kill file turned the store off: {}",
+        text(&on.stderr)
+    );
+    assert!(
+        std::fs::read(directory.join("out-missing/out")).unwrap() == want,
+        "a missing kill file: other bytes"
+    );
+}
+
+/// The closure counts line a build printed (`check closure: ...`).
+#[cfg(target_os = "linux")]
+fn closure_counts(output: &Output) -> String {
+    text(&output.stderr)
+        .lines()
+        .find(|line| line.starts_with("lsc build: check closure: "))
+        .unwrap_or("")
+        .to_string()
+}
+
+/// A closure job refused before its merge (forced here by
+/// `LSC_TEST_CHECK_VERIFY=refuse:m`, as a recorded read that differs
+/// refuses one) is counted and said, m is checked again, and the build
+/// gives the bytes a build without the store gives.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_closure_job_is_checked_again_and_builds_the_same_bytes() {
+    let directory = scratch("closure-refused");
+    let _holder = ClosureHolder::of(&directory);
+    closure_programs(&directory);
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let refused = store_build_of(
+        &directory,
+        "other.lsc",
+        "two",
+        Some(&store),
+        &[("LSC_TEST_CHECK_VERIFY", "refuse:m")],
+    );
+    let err = text(&refused.stderr);
+    assert!(refused.status.success(), "{err}");
+    assert!(
+        said(
+            &refused,
+            "lsc build: check closure job of m refused: a refusal for the test (LSC_TEST_CHECK_VERIFY)"
+        ),
+        "{err}"
+    );
+    assert!(!err.contains("its closure job merged"), "{err}");
+    assert!(closure_counts(&refused).contains(" 1 refused,"), "{err}");
+    // The root's miss (run 0) starts the job workers, so m's entry is read
+    // ahead for them, and m's turn takes it: the refusal is of the entry
+    // read then.
+    let [entries, taken, dropped] = read_ahead_counts(read_ahead_line(&err));
+    assert_eq!([entries, taken, dropped], [1, 1, 0], "{err}");
+    assert!(
+        std::fs::read(directory.join("out-two/out")).unwrap() == want,
+        "the refused build gave other bytes: {err}"
+    );
+}
+
+/// A closure job refused at the run whose miss starts the job workers (m:
+/// the root misses first, without starting them, as D(first) has a mark in
+/// the cache home) is not read ahead again for them: that run is past its
+/// own closure lookup, so an entry kept for it would be neither taken nor
+/// dropped. The build gives the bytes a build without the store gives.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_closure_job_refused_where_the_workers_start_is_not_read_ahead_again() {
+    let directory = scratch("closure-refused-start");
+    let _holder = ClosureHolder::of(&directory);
+    closure_programs(&directory);
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    // D(first)'s mark and other.lsc's kept jobs, in cache home two.
+    let marked = store_build_of(&directory, "other.lsc", "two", None, &[]);
+    assert!(marked.status.success(), "{}", text(&marked.stderr));
+    // A root body that interns types of its own: the root misses, and so
+    // does m, whose kept job in cache home two was keyed after the old
+    // root's delta.
+    std::fs::write(
+        directory.join("other.lsc"),
+        "import m\n\nfn theirs() -> str:\n  \"other\"\n\nfn main[log]():\n  log(theirs())\n  log([\"a\"].map(x => x.length()).length())\n  log(m.s().add(m.f(), saturate))\n",
+    )
+    .unwrap();
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let refused = store_build_of(
+        &directory,
+        "other.lsc",
+        "two",
+        Some(&store),
+        &[("LSC_TEST_CHECK_VERIFY", "refuse:m")],
+    );
+    let err = text(&refused.stderr);
+    assert!(refused.status.success(), "{err}");
+    assert!(
+        said(
+            &refused,
+            "lsc build: check closure job of m refused: a refusal for the test (LSC_TEST_CHECK_VERIFY)"
+        ),
+        "{err}"
+    );
+    assert!(said(&refused, "lsc build: check miss other.lsc"), "{err}");
+    assert!(
+        err.lines().any(|line| line.starts_with("lsc build: check jobs: ") && line.contains(" from run 1 ")),
+        "the workers did not start at m: {err}"
+    );
+    let [entries, taken, dropped] = read_ahead_counts(read_ahead_line(&err));
+    assert_eq!(entries, taken + dropped, "an entry read ahead was neither taken nor dropped: {err}");
+    assert_eq!(entries, 0, "m's own entry was read ahead again: {err}");
+    assert!(
+        std::fs::read(directory.join("out-two/out")).unwrap() == want,
+        "the refused build gave other bytes: {err}"
+    );
+}
+
+/// A closure hit the production sample draws (forced here by
+/// `LSC_TEST_CHECK_VERIFY=closure:m`, as one key in 50 is drawn) is
+/// checked again and compared; where the two are the same the build goes
+/// on, with the hit merged, and gives the bytes a build without the store
+/// gives.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sampled_closure_hit_that_compares_equal_is_merged() {
+    let directory = scratch("closure-sampled");
+    let _holder = ClosureHolder::of(&directory);
+    closure_programs(&directory);
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let sampled = store_build_of(
+        &directory,
+        "other.lsc",
+        "two",
+        Some(&store),
+        &[("LSC_TEST_CHECK_VERIFY", "closure:m")],
+    );
+    let err = text(&sampled.stderr);
+    assert!(sampled.status.success(), "{err}");
+    assert!(said(&sampled, "lsc build: check hit m: its closure job merged"), "{err}");
+    assert!(closure_counts(&sampled).contains(" 1 compared, 0 differed;"), "{err}");
+    assert!(!err.contains("LSC_CLOSURE_MISMATCH"), "{err}");
+    assert!(!store.join("closure-off").exists(), "a trip file: {err}");
+    assert!(
+        std::fs::read(directory.join("out-two/out")).unwrap() == want,
+        "the sampled build gave other bytes: {err}"
+    );
+}
+
+/// Two programs of one run that share modules m and n, for the closure
+/// sample's budget and cap: `closure_programs` with n beside m.
+#[cfg(target_os = "linux")]
+fn closure_programs_two(directory: &Path) {
+    closure_programs(directory);
+    std::fs::create_dir_all(directory.join("n")).unwrap();
+    std::fs::write(
+        directory.join("n/n.lsc"),
+        "pub fn g() -> int:\n  2\n\npub fn t() -> int:\n  [3].map(x => x.add(2, saturate)).length()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("main.lsc"),
+        "import m\nimport n\n\nfn mine() -> int:\n  5\n\nfn main[log]():\n  log(m.f().add(m.s(), saturate).add(mine(), saturate))\n  log(n.g().add(n.t(), saturate))\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("other.lsc"),
+        "import m\nimport n\n\nfn theirs() -> str:\n  \"other\"\n\nfn main[log]():\n  log(theirs())\n  log(m.s().add(m.f(), saturate))\n  log(n.t().add(n.g(), saturate))\n",
+    )
+    .unwrap();
+}
+
+/// The lines a build said that start with `prefix`.
+#[cfg(target_os = "linux")]
+fn said_starting(output: &Output, prefix: &str) -> Vec<String> {
+    text(&output.stderr).lines().filter(|l| l.starts_with(prefix)).map(str::to_string).collect()
+}
+
+/// The closure store's sample checks a drawn hit again only within its
+/// budget and the cutoff's time cap: with m and n both drawn
+/// (`LSC_TEST_CHECK_DRAW`) and each check again counted as 300 ms
+/// (`LSC_TEST_CHECK_FRESH_MS`, past the 250 ms cap), the first is checked
+/// again and compared and the second is not, counted as capped and said;
+/// both merge, and the build gives the bytes a build without the store
+/// gives. `LSC_CHECK_CLOSURE_SAMPLE=all`, the kill switch, checks both.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_closure_sample_past_its_time_cap_checks_no_more_hits_and_counts_them() {
+    let directory = scratch("closure-sample-cap");
+    let _holder = ClosureHolder::of(&directory);
+    closure_programs_two(&directory);
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let drawn = [("LSC_TEST_CHECK_DRAW", "m|n"), ("LSC_TEST_CHECK_FRESH_MS", "300")];
+    let capped = store_build_of(&directory, "other.lsc", "two", Some(&store), &drawn);
+    let err = text(&capped.stderr);
+    assert!(capped.status.success(), "{err}");
+    assert!(said(&capped, "lsc build: check hit m: its closure job merged"), "{err}");
+    assert!(said(&capped, "lsc build: check hit n: its closure job merged"), "{err}");
+    let skipped = said_starting(&capped, "lsc build: check closure sample skipped ");
+    assert_eq!(skipped.len(), 1, "{err}");
+    assert!(skipped[0].ends_with(": past its cap of 250 ms"), "{err}");
+    assert!(
+        closure_counts(&capped).contains(" 0 sample skipped, 1 sample capped, 1 compared, 0 differed;"),
+        "{err}"
+    );
+    assert!(
+        std::fs::read(directory.join("out-two/out")).unwrap() == want,
+        "the capped build gave other bytes: {err}"
+    );
+    let mut every = drawn.to_vec();
+    every.push(("LSC_CHECK_CLOSURE_SAMPLE", "all"));
+    let all = store_build_of(&directory, "other.lsc", "three", Some(&store), &every);
+    let err = text(&all.stderr);
+    assert!(all.status.success(), "{err}");
+    assert!(said_starting(&all, "lsc build: check closure sample skipped ").is_empty(), "{err}");
+    assert!(
+        closure_counts(&all).contains(" 0 sample skipped, 0 sample capped, 2 compared, 0 differed;"),
+        "{err}"
+    );
+    assert!(std::fs::read(directory.join("out-three/out")).unwrap() == want, "all gave other bytes: {err}");
+}
+
+/// The closure store's entries the job workers' look ahead read
+/// (`checkKeptAhead`) are merged at their runs' turns as read then, unless
+/// `LSC_CHECK_CLOSURE_LEAN=off`: a program whose own module `aa` misses
+/// before m starts the workers, m's entry is read ahead and taken at its
+/// turn, the delta of module `zz`, checked after m's hit, is left out, and
+/// the build gives the bytes the kill switch's build and a build without
+/// the store give, with the same closure counts.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_closure_entry_read_ahead_merges_at_its_turn_and_builds_the_same_bytes() {
+    let directory = scratch("closure-read-ahead");
+    let _holder = ClosureHolder::of(&directory);
+    closure_programs(&directory);
+    std::fs::create_dir_all(directory.join("aa")).unwrap();
+    std::fs::write(directory.join("aa/aa.lsc"), "pub fn g() -> int:\n  7\n").unwrap();
+    closure_later_programs(&directory, "import aa\nimport m\nimport zz\n", "aa.g().add(");
+    closure_later_module(&directory, 10);
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let mut counts = Vec::new();
+    for (switch, cache) in [("on", "on"), ("off", "off")] {
+        let store = closure_store(&directory, &format!("store-{switch}"), Some(this_owner()));
+        closure_later_module(&directory, 9);
+        let first = store_build_of(&directory, "main.lsc", &format!("one-{cache}"), Some(&store), &[]);
+        assert!(first.status.success(), "{}", text(&first.stderr));
+        closure_later_module(&directory, 10);
+        let env: Vec<(&str, &str)> = if switch == "off" {
+            vec![("LSC_MODULE_KEYS", "on"), ("LSC_CHECK_CLOSURE_LEAN", "off")]
+        } else {
+            vec![("LSC_MODULE_KEYS", "on")]
+        };
+        let second = store_build_of(&directory, "other.lsc", cache, Some(&store), &env);
+        let err = text(&second.stderr);
+        assert!(second.status.success(), "LSC_CHECK_CLOSURE_LEAN={switch}: {err}");
+        assert!(said(&second, "lsc build: check hit m: its closure job merged"), "{switch}: {err}");
+        assert!(missed_after_hit(&err, "m", "zz"), "{switch}: zz was not checked after m's hit: {err}");
+        let ahead = err.lines().find(|line| line.starts_with("lsc build: check closure read ahead: "));
+        if switch == "off" {
+            assert!(ahead.is_none(), "the kill switch read ahead: {err}");
+        } else {
+            let ahead = ahead.unwrap_or_else(|| panic!("no read-ahead line: {err}"));
+            let [entries, taken, dropped] = read_ahead_counts(ahead);
+            assert!(taken >= 1, "no entry read ahead was taken at its turn: {err}");
+            assert_eq!(entries, taken, "an entry read ahead was not taken at its turn: {err}");
+            assert_eq!(dropped, 0, "an entry read ahead was dropped: {err}");
+            assert!(read_ahead_left_out(ahead) >= 1, "no checked run's delta was left out: {err}");
+        }
+        assert!(
+            std::fs::read(directory.join(format!("out-{cache}/out"))).unwrap() == want,
+            "LSC_CHECK_CLOSURE_LEAN={switch} gave other bytes: {err}"
+        );
+        let line = closure_counts(&second);
+        counts.push(line.split(';').next().unwrap_or("").to_string());
+    }
+    assert_eq!(counts[0], counts[1], "the closure counts differ between on and off");
+}
+
+/// The `check merge decode: N merges, M merges decoded twice` line's two
+/// counts, or None where the log has no such line.
+#[cfg(target_os = "linux")]
+fn merge_decode_counts(err: &str) -> Option<(usize, usize)> {
+    let line = err.lines().find_map(|line| line.strip_prefix("lsc build: check merge decode: "))?;
+    let (merges, rest) = line.split_once(" merges, ")?;
+    let (twice, _) = rest.split_once(" merges decoded twice")?;
+    Some((merges.parse().ok()?, twice.parse().ok()?))
+}
+
+/// A build whose check merges kept jobs (a closure-store hit read ahead
+/// and taken at its turn, and the job workers' runs) says how many merges
+/// it made and how many of them decoded the delta's largest tables twice:
+/// none by default, every one under the kill switch
+/// `LSC_CHECK_MERGE_DECODE=twice` and under the test hook that makes each
+/// merge's second read find another type map
+/// (`LSC_TEST_CHECK_VERIFY=merge-twice`). All three give the bytes a build
+/// without the store gives.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_counts_its_merges_decoded_twice_none_by_default_and_every_one_under_twice_or_the_hook() {
+    let directory = scratch("merge-decode-counts");
+    let _holder = ClosureHolder::of(&directory);
+    closure_programs(&directory);
+    std::fs::create_dir_all(directory.join("aa")).unwrap();
+    std::fs::write(directory.join("aa/aa.lsc"), "pub fn g() -> int:\n  7\n").unwrap();
+    closure_later_programs(&directory, "import aa\nimport m\nimport zz\n", "aa.g().add(");
+    closure_later_module(&directory, 10);
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let ways: [(&str, &[(&str, &str)]); 3] = [
+        ("once", &[]),
+        ("twice", &[("LSC_CHECK_MERGE_DECODE", "twice")]),
+        ("hook", &[("LSC_TEST_CHECK_VERIFY", "merge-twice")]),
+    ];
+    for (way, env) in ways {
+        let store = closure_store(&directory, &format!("store-{way}"), Some(this_owner()));
+        closure_later_module(&directory, 9);
+        let first = store_build_of(&directory, "main.lsc", &format!("one-{way}"), Some(&store), &[]);
+        assert!(first.status.success(), "{}", text(&first.stderr));
+        closure_later_module(&directory, 10);
+        let second = store_build_of(&directory, "other.lsc", way, Some(&store), env);
+        let err = text(&second.stderr);
+        assert!(second.status.success(), "{way}: {err}");
+        assert!(said(&second, "lsc build: check hit m: its closure job merged"), "{way}: {err}");
+        let (merges, twice) =
+            merge_decode_counts(&err).unwrap_or_else(|| panic!("{way}: no merge decode line: {err}"));
+        assert!(merges >= 1, "{way}: no merges: {err}");
+        let want_twice = if way == "once" { 0 } else { merges };
+        assert_eq!(twice, want_twice, "{way}: merges decoded twice: {err}");
+        assert_eq!(
+            err.contains(" merges decoded twice (LSC_CHECK_MERGE_DECODE=twice)"),
+            way == "twice",
+            "{way}: the kill switch's mark: {err}"
+        );
+        assert!(
+            std::fs::read(directory.join(format!("out-{way}/out"))).unwrap() == want,
+            "{way} gave other bytes: {err}"
+        );
+    }
+}
+
+/// `closure_programs`, with module `zz` imported last by both programs,
+/// `other.lsc` importing `imports` and logging `before` ahead of m's sum:
+/// with `zz` changed between the two builds (`closure_later_module`), m's
+/// closure job hits and `zz` is checked after it.
+#[cfg(target_os = "linux")]
+fn closure_later_programs(directory: &Path, imports: &str, before: &str) {
+    std::fs::write(
+        directory.join("main.lsc"),
+        "import m\nimport zz\n\nfn mine() -> int:\n  5\n\nfn main[log]():\n  log(m.f().add(m.s(), saturate).add(mine(), saturate))\n  log(zz.h())\n  log(zz.end())\n",
+    )
+    .unwrap();
+    let close = if before.is_empty() { "" } else { ", saturate)" };
+    std::fs::write(
+        directory.join("other.lsc"),
+        format!(
+            "{imports}\nfn theirs() -> str:\n  \"other\"\n\nfn main[log]():\n  log(theirs())\n  log({before}m.s().add(m.f(), saturate){close})\n  log(zz.h())\n  log(zz.end())\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// Module `zz` of `closure_later_programs`: `h`, which calls m's `f` and
+/// holds `value`, and `end`, so that `h` is not the program's last function,
+/// which the check loop leaves to its end.
+#[cfg(target_os = "linux")]
+fn closure_later_module(directory: &Path, value: u32) {
+    std::fs::create_dir_all(directory.join("zz")).unwrap();
+    std::fs::write(
+        directory.join("zz/zz.lsc"),
+        format!(
+            "import m\n\npub fn h() -> int:\n  [{value}].map(x => x.add(m.f(), saturate)).length()\n\npub fn end() -> int:\n  3\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// Whether build log `err` says module `later` missed after module `hit`'s
+/// closure job merged.
+#[cfg(target_os = "linux")]
+fn missed_after_hit(err: &str, hit: &str, later: &str) -> bool {
+    let lines: Vec<&str> = err.lines().collect();
+    let merged = format!("lsc build: check hit {hit}: its closure job merged");
+    let missed = format!("lsc build: check miss {later}");
+    match (lines.iter().position(|l| *l == merged), lines.iter().position(|l| *l == missed)) {
+        (Some(h), Some(m)) => m > h,
+        _ => false,
+    }
+}
+
+/// The entries a `check closure read ahead:` line says were read ahead,
+/// taken at their runs' turns and dropped at turns that ended earlier.
+#[cfg(target_os = "linux")]
+fn read_ahead_line(err: &str) -> &str {
+    err.lines()
+        .find(|line| line.starts_with("lsc build: check closure read ahead: "))
+        .unwrap_or_else(|| panic!("no read-ahead line: {err}"))
+}
+
+/// The entries, taken and dropped counts of a read-ahead line.
+#[cfg(target_os = "linux")]
+fn read_ahead_counts(line: &str) -> [usize; 3] {
+    let counts = line.split("; ").next().unwrap_or("");
+    let mut out = [0; 3];
+    for (at, part) in counts.split(", ").enumerate().take(3) {
+        out[at] = part
+            .rsplit(": ")
+            .next()
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("an unread read-ahead line: {line}"));
+    }
+    out
+}
+
+/// The checked runs' deltas a `check closure read ahead:` line says were
+/// left out (`LSC_CHECK_CLOSURE_LEAN`).
+#[cfg(target_os = "linux")]
+fn read_ahead_left_out(line: &str) -> usize {
+    line.split("; ")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("an unread read-ahead line: {line}"))
+}
+
+/// Under `LSC_MODULE_KEYS=verify`, a run checked after a closure hit (module
+/// `zz`, after m's) keeps its delta, which the module keys' compare reads,
+/// so the read-ahead line says none was left out; the build passes, alone and with
+/// `LSC_CHECK_CACHE=verify` too, and gives the bytes a build without the
+/// store gives.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_run_checked_after_a_closure_hit_under_the_module_keys_verify_keeps_its_delta() {
+    let directory = scratch("closure-lean-module-keys");
+    let _holder = ClosureHolder::of(&directory);
+    closure_programs(&directory);
+    closure_later_programs(&directory, "import m\nimport zz\n", "");
+    closure_later_module(&directory, 10);
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    for (name, env) in [
+        ("keys", vec![("LSC_MODULE_KEYS", "verify")]),
+        ("both", vec![("LSC_MODULE_KEYS", "verify"), ("LSC_CHECK_CACHE", "verify")]),
+    ] {
+        let store = closure_store(&directory, &format!("store-{name}"), Some(this_owner()));
+        closure_later_module(&directory, 9);
+        let first = store_build_of(&directory, "main.lsc", &format!("one-{name}"), Some(&store), &[]);
+        assert!(first.status.success(), "{}", text(&first.stderr));
+        closure_later_module(&directory, 10);
+        let second = store_build_of(&directory, "other.lsc", name, Some(&store), &env);
+        let err = text(&second.stderr);
+        assert!(second.status.success(), "{name}: {err}");
+        assert!(closure_counts(&second).contains(" 0 differed"), "{name}: {err}");
+        assert!(missed_after_hit(&err, "m", "zz"), "{name}: zz was not checked after m's hit: {err}");
+        if name == "keys" {
+            let ahead = err
+                .lines()
+                .find(|line| line.starts_with("lsc build: check closure read ahead: "))
+                .unwrap_or_else(|| panic!("no read-ahead line: {err}"));
+            assert_eq!(read_ahead_left_out(ahead), 0, "a delta the module keys compare was left out: {err}");
+            assert!(said(&second, "lsc build: check hit m: its closure job merged"), "{err}");
+        }
+        assert!(
+            std::fs::read(directory.join(format!("out-{name}/out"))).unwrap() == want,
+            "{name} gave other bytes: {err}"
+        );
+    }
+}
+
+/// A closure job whose merge stops part way (forced here by
+/// `LSC_TEST_CHECK_VERIFY=closure-broken:m`) is removed from the store, as
+/// a private kept job is, and every run is checked again; the build gives
+/// the bytes a build without the store gives, and so does the next build
+/// of the run.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_closure_job_whose_merge_stops_part_way_is_removed_from_the_store() {
+    let directory = scratch("closure-broken");
+    let _holder = ClosureHolder::of(&directory);
+    closure_programs(&directory);
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let broken = store_build_of(
+        &directory,
+        "other.lsc",
+        "two",
+        Some(&store),
+        &[("LSC_TEST_CHECK_VERIFY", "closure-broken:m")],
+    );
+    let err = text(&broken.stderr);
+    assert!(broken.status.success(), "{err}");
+    assert!(
+        said(
+            &broken,
+            "lsc build: check closure job of m stopped part way: it is removed, and every run is checked again, without jobs"
+        ),
+        "{err}"
+    );
+    assert!(
+        std::fs::read(directory.join("out-two/out")).unwrap() == want,
+        "the broken build gave other bytes: {err}"
+    );
+    let next = store_build_of(&directory, "other.lsc", "three", Some(&store), &[]);
+    assert!(next.status.success(), "{}", text(&next.stderr));
+    assert!(!text(&next.stderr).contains("stopped part way"), "{}", text(&next.stderr));
+    assert!(
+        std::fs::read(directory.join("out-three/out")).unwrap() == want,
+        "the next build gave other bytes"
+    );
+}
+
+/// `lsc check` takes a closure hit from the store as `lsc build` does,
+/// and says so with its own prefix; `lsc run` and `lsc test`, which take
+/// no closure store, each say so in one line and run, and none of their
+/// build or check children writes to the store each was given.
+#[cfg(target_os = "linux")]
+#[test]
+fn lsc_check_takes_a_closure_hit_and_lsc_run_says_it_takes_no_store() {
+    let directory = scratch("closure-check-run");
+    let _holder = ClosureHolder::of(&directory);
+    closure_programs(&directory);
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let checked = store_lsc(&directory, &["check", "other.lsc"], "check", Some(&store), &[]);
+    let err = text(&checked.stderr);
+    assert!(checked.status.success(), "{err}");
+    assert!(!err.contains("closure store not used"), "{err}");
+    assert!(said(&checked, "lsc check: check hit m: its closure job merged"), "{err}");
+    // The run and the test below each get a store of their own and a cache
+    // home of their own. The run's store holds m's job, kept by a build of
+    // main.lsc, and the run asks for m's merge to stop part way
+    // (`LSC_TEST_CHECK_VERIFY=closure-broken:m`), so a build child that
+    // took a hit there would remove it; the test's is empty but for its
+    // owner record, so a build child that took it would keep its check
+    // jobs there. Neither the run's nor the test's own children (their
+    // builds and checks, started in lsc's raw form with the parent's
+    // environment) take it: each store holds the same files after as
+    // before.
+    let run_store = closure_store(&directory, "store-run", Some(this_owner()));
+    let filled = store_build_of(&directory, "main.lsc", "fill", Some(&run_store), &[]);
+    assert!(filled.status.success(), "{}", text(&filled.stderr));
+    let before = files_under(&run_store);
+    let ran = store_lsc(
+        &directory,
+        &["run", "other.lsc"],
+        "run",
+        Some(&run_store),
+        &[("LSC_TEST_CHECK_VERIFY", "closure-broken:m")],
+    );
+    let err = text(&ran.stderr);
+    assert!(ran.status.success(), "{err}");
+    let after = files_under(&run_store);
+    assert!(before == after, "lsc run's children used the store: {before:?} then {after:?}");
+    assert_eq!(
+        err.lines()
+            .filter(|line| *line
+                == "lsc run: closure store not used: lsc run takes no closure store (only lsc build and lsc check do)")
+            .count(),
+        1,
+        "{err}"
+    );
+    // The probe works: `lsc build` of the same program with the same store
+    // and switch takes the hit, stops part way and removes m's job.
+    let built = store_build_of(
+        &directory,
+        "other.lsc",
+        "probe",
+        Some(&run_store),
+        &[("LSC_TEST_CHECK_VERIFY", "closure-broken:m")],
+    );
+    let err = text(&built.stderr);
+    assert!(built.status.success(), "{err}");
+    assert!(
+        said(
+            &built,
+            "lsc build: check closure job of m stopped part way: it is removed, and every run is checked again, without jobs"
+        ),
+        "{err}"
+    );
+    std::fs::write(
+        directory.join("m/m.test.lsc"),
+        "import lsc/testing\n\ndescribe \"f\":\n  it \"is one\":\n    testing.expectEqual(f(), 1)!\n",
+    )
+    .unwrap();
+    let test_store = closure_store(&directory, "store-test", Some(this_owner()));
+    let before = files_under(&test_store);
+    let tested = store_lsc(&directory, &["test", "m/m.test.lsc"], "test", Some(&test_store), &[]);
+    let err = text(&tested.stderr);
+    assert!(tested.status.success(), "{err}\n{}", text(&tested.stdout));
+    let after = files_under(&test_store);
+    assert!(before == after, "lsc test's children used the store: {before:?} then {after:?}");
+    assert_eq!(
+        err.lines()
+            .filter(|line| *line
+                == "lsc test: closure store not used: lsc test takes no closure store (only lsc build and lsc check do)")
+            .count(),
+        1,
+        "{err}"
+    );
+    let unset = store_lsc(&directory, &["run", "other.lsc"], "run", None, &[]);
+    assert!(unset.status.success(), "{}", text(&unset.stderr));
+    assert!(!text(&unset.stderr).contains("closure store"), "{}", text(&unset.stderr));
+}
+
+/// The folders around a store and its owner, checked before it is used,
+/// and a trip file lsc may not read: a store whose `build` folder is a
+/// symlink, one whose `check` folder is open to
+/// its group, one in a folder that anyone may write to (0777, not
+/// sticky), one named by a path through a symlink, one whose owner record
+/// names another account's live process (pid 1, where this test can see
+/// it and does not run as its owner) or one hidden from this account (pid
+/// 1 under `hidepid`), one whose trip file is mode 000, and one of mode
+/// 000, where lsc cannot look for its trip file, are each refused with
+/// one line, and the build is byte for byte a build without the variable.
+/// (A folder above the store owned by another account, which a test can't
+/// make, is check_closure.test.lsc's.)
+#[cfg(target_os = "linux")]
+#[test]
+fn a_store_whose_folders_or_owner_another_account_may_change_is_refused() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let directory = scratch("closure-around");
+    let _holder = ClosureHolder::of(&directory);
+    program(&directory);
+    let plain = store_build(&directory, "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let me = this_owner();
+    let linked = closure_store(&directory, "store-linked-build", Some(me));
+    std::fs::create_dir_all(directory.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(directory.join("elsewhere"), linked.join("build")).unwrap();
+    let open_check = closure_store(&directory, "store-open-check", Some(me));
+    std::fs::create_dir(open_check.join("check")).unwrap();
+    std::fs::set_permissions(open_check.join("check"), std::fs::Permissions::from_mode(0o770)).unwrap();
+    let wide = closure_store(&directory, "wide/store", Some(me));
+    std::fs::set_permissions(wide.parent().unwrap(), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let good = closure_store(&directory, "store-good", Some(me));
+    let holder = closure_holder(&directory);
+    std::os::unix::fs::symlink(&holder, directory.join("holder-link")).unwrap();
+    let through_link = directory.join("holder-link").join("store-good");
+    let tripped = closure_store(&directory, "store-tripped", Some(me));
+    std::fs::write(tripped.join("closure-off"), "").unwrap();
+    std::fs::set_permissions(tripped.join("closure-off"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let mut cases: Vec<(&str, PathBuf, String)> = vec![
+        ("a symlinked build folder", linked.clone(), format!("{}/build is a symlink", linked.display())),
+        ("an open check folder", open_check.clone(), "/check is not private (mode 0770".to_string()),
+        (
+            "a folder above anyone may write to",
+            wide.clone(),
+            format!(
+                "{}, above the store, gives write to its group or others (mode 0777) and is not sticky",
+                wide.parent().unwrap().display()
+            ),
+        ),
+        ("a path through a symlink", through_link, "is not its real path".to_string()),
+        ("a trip file of mode 000", tripped, "closure-off is there".to_string()),
+    ];
+    let my_uid = std::fs::metadata("/proc/self").unwrap().uid();
+    // A store of mode 000: still private and this account's, but lsc may
+    // not search it, so it cannot look for its trip file, which refuses
+    // the store as a trip file that is there does (root searches any
+    // folder, so the case needs another account).
+    if my_uid != 0 {
+        let unsearchable = closure_store(&directory, "store-unsearchable", Some(me));
+        std::fs::set_permissions(&unsearchable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        cases.push((
+            "a store lsc may not search for its trip file",
+            unsearchable.clone(),
+            format!("{}/closure-off cannot be read: ", unsearchable.display()),
+        ));
+    } else {
+        eprintln!("the unsearchable store case is skipped: this test runs as root");
+    }
+    // Pid 1, where this test can read its stat and is not its owner: the
+    // owner check refuses another account's process. Where /proc/1 is
+    // hidden from this account (`hidepid`, as on the PR hosts), lsc can't
+    // read its stat either, so an owner record naming it reads as ended.
+    let init = std::fs::read_to_string("/proc/1/stat").ok().zip(std::fs::metadata("/proc/1").ok());
+    match init {
+        Some((_, meta)) if meta.uid() != my_uid => {
+            let forged = closure_store(&directory, "store-forged", Some((1, start_time_of(1))));
+            cases.push((
+                "an owner record naming another account's process",
+                forged,
+                format!("its owner (pid 1) is another account's process (uid {})", meta.uid()),
+            ));
+        }
+        Some(_) => {
+            eprintln!("the forged owner case is skipped: /proc/1 is this account's");
+        }
+        None => {
+            let forged = closure_store(&directory, "store-forged", Some((1, 0)));
+            cases.push((
+                "an owner record naming a process hidden from this account",
+                forged,
+                "the process that made it (pid 1, started at 0) has ended".to_string(),
+            ));
+        }
+    }
+    let mut failed: Vec<String> = Vec::new();
+    for (i, (what, store, why)) in cases.iter().enumerate() {
+        let cache = format!("refused-{i}");
+        let built = store_build(&directory, &cache, Some(store), &[]);
+        let err = text(&built.stderr);
+        let said = closure_refusals(&built);
+        if !built.status.success() {
+            failed.push(format!("{what}: failed: {err}"));
+        } else if said.len() != 1 || !said[0].contains(why.as_str()) {
+            failed.push(format!("{what}: not one line with {why:?}: {said:?}"));
+        } else if std::fs::read(directory.join(format!("out-{cache}/out"))).unwrap() != want {
+            failed.push(format!("{what}: another binary than without the variable"));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+    let used = store_build(&directory, "used", Some(&good), &[]);
+    assert!(used.status.success(), "{}", text(&used.stderr));
+    assert!(closure_refusals(&used).is_empty(), "{}", text(&used.stderr));
+}
+
+/// Under `LSC_CHECK_CACHE=verify`, a closure hit that merges where
+/// checking it again fails (forced here by `LSC_TEST_CHECK_VERIFY=fresh:m`)
+/// is a closure mismatch, as one whose state differs is: one
+/// `LSC_CLOSURE_MISMATCH` line, lsc's closure error, exit status 6 and the
+/// store's trip file.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_closure_hit_whose_check_again_fails_under_verify_exits_6_and_trips_the_store() {
+    let directory = scratch("closure-verify-fresh");
+    let _holder = ClosureHolder::of(&directory);
+    closure_programs(&directory);
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    // Its home and state in the test's folder, where its forced mismatch
+    // must log no timings record (`lsc_command`; alert 3a0404ff).
+    let home = directory.join("home");
+    let state = directory.join("state");
+    let failed = store_build_of(
+        &directory,
+        "other.lsc",
+        "two",
+        Some(&store),
+        &[
+            ("LSC_CHECK_CACHE", "verify"),
+            ("LSC_TEST_CHECK_VERIFY", "fresh:m"),
+            ("HOME", home.to_str().unwrap()),
+            ("XDG_STATE_HOME", state.to_str().unwrap()),
+        ],
+    );
+    let err = text(&failed.stderr);
+    assert_eq!(failed.status.code(), Some(6), "{err}");
+    let logged = timings_logs_under(&[&home, &state]);
+    assert!(logged.is_empty(), "the forced closure mismatch logged timings: {logged:?}");
+    assert_eq!(
+        err.lines().filter(|l| l.starts_with("LSC_CLOSURE_MISMATCH module=m run=")).count(),
+        1,
+        "{err}"
+    );
+    assert!(
+        err.contains(
+            "error: lsc's closure store: the closure job of m differs from checking it again (checking it again failed: LSC_TEST_CHECK_VERIFY: checking it again failed)"
+        ),
+        "{err}"
+    );
+    assert!(store.join("closure-off").exists(), "no trip file: {err}");
+}
+
+/// The cache entries under `dir`, at any depth, with their versions: each
+/// file named by 64 hex digits and the first line of its meta file.
+#[cfg(target_os = "linux")]
+fn entries_under(dir: &Path) -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(at) = stack.pop() {
+        let Ok(listed) = std::fs::read_dir(&at) else { continue };
+        for entry in listed {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let name = path.file_name().unwrap().to_str().unwrap_or("");
+            if name.len() != 64 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let meta = std::fs::read(path.with_extension("meta")).unwrap_or_default();
+            if let Some(version) = text(&meta).lines().next() {
+                out.push((path.clone(), version.to_string()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// `entries_under`'s count of each version.
+#[cfg(target_os = "linux")]
+fn versions_under(dir: &Path) -> std::collections::BTreeMap<String, usize> {
+    let mut out = std::collections::BTreeMap::new();
+    for (_, version) in entries_under(dir) {
+        *out.entry(version).or_insert(0) += 1;
+    }
+    out
+}
+
+/// A build that takes a closure hit keeps nothing made from it in its
+/// cache home (144RTW R2 end to end): no lowered module, type memo, key
+/// memo, encode pack, side or family, units entry or executable, where a
+/// build without the store in a fresh cache home keeps lowered modules, a
+/// type memo and an executable. What it keeps there is made apart from
+/// the hit: the check jobs its workers checked from the loop's start
+/// alone and its first part's entry (keyed by the start), module facts
+/// put before the hit, and the tree entries, made from the sources alone.
+/// R2: "after a build's first closure hit lsc keeps no lowered module, key
+/// memo, encode pack, side or family, or link entry in the cache home:
+/// those writes are skipped, not redirected". Its link takes the first
+/// program's link entries from the store, and a link entry taken from the
+/// store is a closure hit too, so it keeps no link entry there at all,
+/// where a plain build keeps some. The closure hit's bytes are a plain
+/// build's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_that_takes_a_closure_hit_keeps_nothing_made_from_it_in_its_cache_home() {
+    let directory = scratch("closure-home");
+    let _holder = ClosureHolder::of(&directory);
+    closure_programs(&directory);
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let made_after_the_check = [
+        "lsc2-lower-cache 1",
+        "lsc2-lower-g-marker 1",
+        "lsc2-lower-key-memo 1",
+        "lsc2-lower-module-key 1",
+        "lsc2-encode-pack 2",
+        "lsc2-encode-side 1",
+        "lsc2-encode-family 2",
+        "lsc2-units-cache 2",
+        "lsc2-build-cache 1",
+    ];
+    let plain_versions = versions_under(&directory.join("cache-plain"));
+    assert!(
+        plain_versions.contains_key("lsc2-lower-cache 1")
+            && plain_versions.contains_key("lsc2-lower-g-marker 1")
+            && plain_versions.contains_key("lsc2-build-cache 1"),
+        "a build without the store keeps no lowered module, G marker or executable: {plain_versions:?}"
+    );
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let second = store_build_of(&directory, "other.lsc", "two", Some(&store), &[]);
+    let err = text(&second.stderr);
+    assert!(second.status.success(), "{err}");
+    assert!(said(&second, "lsc build: check hit m: its closure job merged"), "{err}");
+    assert!(std::fs::read(directory.join("out-two/out")).unwrap() == want, "other bytes: {err}");
+    let home = versions_under(&directory.join("cache-two"));
+    let kept: Vec<&&str> = made_after_the_check.iter().filter(|v| home.contains_key(**v)).collect();
+    assert!(kept.is_empty(), "the cache home keeps {kept:?} after a closure hit: {home:?}");
+    // The lowering's type memo, named `type-names-<16 hex>` (so
+    // `entries_under` does not see it), is written after the check too:
+    // a plain build keeps one, the closure hit's build none.
+    let plain_memos = type_memos_under(&directory.join("cache-plain"));
+    assert!(!plain_memos.is_empty(), "a build without the store keeps no type memo");
+    let memos = type_memos_under(&directory.join("cache-two"));
+    assert!(memos.is_empty(), "the cache home keeps a type memo after a closure hit: {memos:?}");
+    // The link took closure entries before the check: from the first,
+    // the cache home keeps no link entry, where a plain build keeps some.
+    assert!(!link_closure_hits(&second).is_empty(), "the link took no closure entry: {err}");
+    let links = |cache: &str| -> Vec<PathBuf> {
+        entries_under(&directory.join(cache))
+            .into_iter()
+            .filter(|(_, version)| version == "lsc2-link-cache 1")
+            .map(|(path, _)| path)
+            .collect()
+    };
+    assert!(!links("cache-plain").is_empty(), "a build without the store keeps no link entry");
+    let hit_links = links("cache-two");
+    assert!(hit_links.is_empty(), "the closure hit's build keeps link entries: {hit_links:?}");
+}
+
+/// Every file under `dir`, at any depth, by its path.
+#[cfg(target_os = "linux")]
+fn files_under(dir: &Path) -> std::collections::BTreeSet<PathBuf> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(at) = stack.pop() {
+        let Ok(listed) = std::fs::read_dir(&at) else { continue };
+        for entry in listed {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                out.insert(path);
+            }
+        }
+    }
+    out
+}
+
+/// The lowering's type memos under `dir`, at any depth: each file named
+/// `type-names-` and 16 hex digits (lower_types_key.lsc, `typeMemoKey`).
+#[cfg(target_os = "linux")]
+fn type_memos_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(at) = stack.pop() {
+        let Ok(listed) = std::fs::read_dir(&at) else { continue };
+        for entry in listed {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let name = path.file_name().unwrap().to_str().unwrap_or("");
+            let Some(digits) = name.strip_prefix("type-names-") else { continue };
+            if digits.len() == 16 && digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+                out.push(path.clone());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A closure entry changed on disk, a byte in its middle flipped with its
+/// size and modification time kept (so the cache's meta file still names
+/// it), is no entry: its sha256 does not match (`checkClosureEntryRead`),
+/// the module is checked again, and the build gives a plain build's
+/// bytes, with no mismatch.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_closure_entry_changed_on_disk_is_not_read() {
+    let directory = scratch("closure-corrupt");
+    let _holder = ClosureHolder::of(&directory);
+    closure_programs(&directory);
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let entries: Vec<PathBuf> = entries_under(&store.join("check"))
+        .into_iter()
+        .filter(|(_, version)| version == "lsc2-check-cache 11")
+        .map(|(path, _)| path)
+        .collect();
+    assert!(!entries.is_empty(), "no closure entry in the store");
+    for entry in &entries {
+        let modified = std::fs::metadata(entry).unwrap().modified().unwrap();
+        let mut bytes = std::fs::read(entry).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0x5a;
+        std::fs::write(entry, &bytes).unwrap();
+        std::fs::File::options().write(true).open(entry).unwrap().set_modified(modified).unwrap();
+        // The write set the entry's status change time, which its meta file
+        // records (compiler/lsc/cache.lsc, `programIdentity`), so the lookup
+        // alone would miss: the meta file is made to name the changed file,
+        // so only what it holds can tell.
+        use std::os::unix::fs::MetadataExt;
+        let meta = entry.with_extension("meta");
+        let kept = std::fs::read_to_string(&meta).unwrap();
+        let info = std::fs::metadata(entry).unwrap();
+        let named = format!(
+            "{} {} {} {}",
+            info.size(),
+            info.ino(),
+            info.mtime() * 1_000_000_000 + info.mtime_nsec(),
+            info.ctime() * 1_000_000_000 + info.ctime_nsec()
+        );
+        let mut lines: Vec<&str> = kept.split('\n').collect();
+        lines[1] = &named;
+        std::fs::write(&meta, lines.join("\n")).unwrap();
+        // Sealed again, as lsc seals what it writes (cache.lsc,
+        // `cacheSealedWrite`), so the meta file's seal does not tell.
+        cache_seal::reseal_meta(&meta);
+    }
+    let second = store_build_of(&directory, "other.lsc", "two", Some(&store), &[]);
+    let err = text(&second.stderr);
+    assert!(second.status.success(), "{err}");
+    assert!(!err.contains("its closure job merged"), "{err}");
+    assert!(
+        said(&second, "lsc build: check closure job of m not read here: its entry does not parse"),
+        "{err}"
+    );
+    assert!(!err.contains("LSC_CLOSURE_MISMATCH"), "{err}");
+    assert!(std::fs::read(directory.join("out-two/out")).unwrap() == want, "other bytes: {err}");
+}
+
+/// The library of the link-across tests: `m`, which encodes a struct with
+/// a field default and calls its own free function `tally` as a method
+/// (`[1, 2, 3].tally()`, a free call while no type of the program has a
+/// method of that name), and `n`, which imports `m`. Four roots import
+/// both: `main.lsc` and `other.lsc` differ only in their own items;
+/// `own.lsc` declares items named as `m`'s own (`tally`, `shown`), which
+/// `m` never asks of the root; `meth.lsc` declares a method `tally`, so
+/// `m`'s call is a method call there, of `List<int>`, which has none.
+#[cfg(target_os = "linux")]
+fn link_across_programs(directory: &Path) {
+    for dir in ["m", "n"] {
+        std::fs::create_dir_all(directory.join(dir)).unwrap();
+    }
+    std::fs::write(
+        directory.join("m/m.lsc"),
+        "import lsc/json\n\npub struct Point:\n  x: int\n  y: int = 2\n\npub fn tally(xs: List<int>) -> int:\n  xs.length()\n\npub fn sum3() -> int:\n  [1, 2, 3].tally()\n\npub fn shown() -> str:\n  r = json.encode<Point>(Point(x: 1))\n  if r is str: return r\n  \"failed\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("n/n.lsc"),
+        "import m\n\npub fn twice() -> int:\n  m.sum3().add(m.sum3(), saturate)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("main.lsc"),
+        "import m\nimport n\n\nfn mine() -> int:\n  5\n\nfn main[log]():\n  log(n.twice().add(mine(), saturate).text())\n  log(m.shown())\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("other.lsc"),
+        "import m\nimport n\n\nfn theirs() -> str:\n  \"other\"\n\nfn main[log]():\n  log(theirs())\n  log(m.shown())\n  log(n.twice().text())\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("own.lsc"),
+        "import m\nimport n\n\nfn tally() -> int:\n  7\n\nfn shown() -> str:\n  \"mine\"\n\nfn main[log]():\n  log(n.twice().add(tally(), saturate).text())\n  log(m.shown() + shown())\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("meth.lsc"),
+        "import m\nimport n\n\nstruct Bag:\n  k: int\n\n  fn tally(self) -> int:\n    self.k\n\nfn main[log]():\n  log(n.twice().add(Bag(k: 1).tally(), saturate).text())\n  log(m.shown())\n",
+    )
+    .unwrap();
+}
+
+/// `runtimeDefaults` resolves `builtByNew` per module strictly within that
+/// module's own declarations and imports (`DefaultScope`), rather than by
+/// unqualified short struct name across the whole program. Here only the
+/// second program has an unrelated module `x` whose `struct Made` defines
+/// `fn new`, and both programs have `y`'s `Other` with `fn new` so the
+/// `constructors` non-empty read matches. Because `k` and `lib` do not
+/// import `x`, `k`'s `Cfg.m` default `Made(n: 1)` stays compile-time in both
+/// programs, so the second program hits both `k`'s and `lib`'s closure
+/// entries and builds the exact bytes of a build without the store.
+#[cfg(target_os = "linux")]
+#[test]
+fn unrelated_new_constructor_does_not_miss_closure_entries() {
+    let directory = scratch("link-across-moved-default");
+    let _holder = ClosureHolder::of(&directory);
+    for dir in ["k", "lib", "x", "y"] {
+        std::fs::create_dir_all(directory.join(dir)).unwrap();
+    }
+    let files = [
+        ("k/k.lsc", "pub struct Made:\n  n: int\n\npub struct Cfg:\n  m: Made = Made(n: 1)\n"),
+        ("lib/lib.lsc", "import k\n\npub fn cfg() -> int:\n  k.Cfg().m.n\n"),
+        (
+            "x/x.lsc",
+            "pub struct Made:\n  n: int\n\n  fn new(n: int) -> Made:\n    Self(n: n)\n\npub fn xn() -> int:\n  Made(n: 2).n\n",
+        ),
+        (
+            "y/y.lsc",
+            "pub struct Other:\n  n: int\n\n  fn new(n: int) -> Other:\n    Self(n: n)\n\npub fn yn() -> int:\n  Other(n: 3).n\n",
+        ),
+        (
+            "one.lsc",
+            "import lib\nimport y\n\nfn main[log]():\n  log(lib.cfg().add(y.yn(), saturate).text())\n",
+        ),
+        (
+            "two.lsc",
+            "import lib\nimport y\nimport x\n\nfn main[log]():\n  log(lib.cfg().add(y.yn(), saturate).add(x.xn(), saturate).text())\n",
+        ),
+    ];
+    for (path, body) in files {
+        std::fs::write(directory.join(path), body).unwrap();
+    }
+    let plain = store_build_of(&directory, "two.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "one.lsc", "one", Some(&store), &[]);
+    let first_err = text(&first.stderr);
+    assert!(first.status.success(), "{first_err}");
+    assert!(!link_closure_entries(&store).is_empty(), "the first program kept no closure entry: {first_err}");
+    let second = store_build_of(&directory, "two.lsc", "two", Some(&store), &[]);
+    let err = text(&second.stderr);
+    assert!(second.status.success(), "{err}");
+    let hits = link_closure_hits(&second);
+    for module in ["k", "lib"] {
+        assert!(hits.iter().any(|h| h == module), "{module}'s closure entry was missed: {err}");
+    }
+    assert!(std::fs::read(directory.join("out-two/out")).unwrap() == want, "two bytes: {err}");
+}
+
+/// The modules a build linked by replaying another program's entry from
+/// the closure store (`link cache hit <name>: its closure entry`).
+#[cfg(target_os = "linux")]
+fn link_closure_hits(output: &Output) -> Vec<String> {
+    text(&output.stderr)
+        .lines()
+        .filter_map(|line| line.strip_prefix("lsc build: link cache hit "))
+        .filter_map(|rest| rest.strip_suffix(": its closure entry"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The closure-store link entries under `dir`.
+#[cfg(target_os = "linux")]
+fn link_closure_entries(dir: &Path) -> Vec<PathBuf> {
+    entries_under(dir)
+        .into_iter()
+        .filter(|(_, version)| version == "lsc2-link-closure 1")
+        .map(|(path, _)| path)
+        .collect()
+}
+
+/// Two programs of one run share their library modules' links through the
+/// run's closure store: the first keeps each library module's entry there
+/// under its closure key, and the second, whose own cache home holds
+/// nothing, replays `m`'s and `n`'s, with their recorded reads checked, and
+/// builds the bytes of a build without any store. The first program takes
+/// no such entry (the store is empty), and nothing of the store's goes to
+/// a cache home. Under `LSC_LINK_CACHE=verify` each closure entry is linked
+/// again and compared, and none differs.
+#[cfg(target_os = "linux")]
+#[test]
+fn two_programs_of_one_run_share_a_modules_link_through_the_closure_store() {
+    let directory = scratch("link-across-two-programs");
+    let _holder = ClosureHolder::of(&directory);
+    link_across_programs(&directory);
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    assert!(link_closure_hits(&first).is_empty(), "the first program hit: {}", text(&first.stderr));
+    assert!(
+        !link_closure_entries(&store.join("link")).is_empty(),
+        "the first program kept no link entry in the store: {}",
+        text(&first.stderr)
+    );
+    assert!(
+        link_closure_entries(&directory.join("cache-one")).is_empty(),
+        "a closure-store link entry went to the cache home"
+    );
+    let second = store_build_of(&directory, "other.lsc", "two", Some(&store), &[]);
+    let err = text(&second.stderr);
+    assert!(second.status.success(), "{err}");
+    let hits = link_closure_hits(&second);
+    for module in ["m", "n"] {
+        assert!(hits.iter().any(|h| h == module), "{module}'s link from main.lsc was not replayed: {err}");
+    }
+    assert!(std::fs::read(directory.join("out-two/out")).unwrap() == want, "other bytes: {err}");
+    let verified =
+        store_build_of(&directory, "other.lsc", "three", Some(&store), &[("LSC_LINK_CACHE", "verify")]);
+    let err = text(&verified.stderr);
+    assert!(verified.status.success(), "under verify: {err}");
+    assert!(std::fs::read(directory.join("out-three/out")).unwrap() == want, "verify: other bytes: {err}");
+    let matched = err
+        .lines()
+        .find_map(|line| line.strip_prefix("lsc build: link cache verify: "))
+        .and_then(|rest| rest.strip_suffix(" kept modules match"))
+        .and_then(|count| count.parse::<usize>().ok())
+        .unwrap_or(0);
+    assert!(matched >= 2, "verify compared {matched} kept modules: {err}");
+}
+
+/// Under `LSC_CODEC_PER_MODULE=off` a module's codec entries are named
+/// across the program, so no link entry is shared through the closure
+/// store: a build with it off takes none of the entries a first program
+/// kept there, and asks for none (no closure line), and a first program
+/// with it off keeps none there. Each builds the bytes of a build with it
+/// off and without any store.
+#[cfg(target_os = "linux")]
+#[test]
+fn with_codecs_named_across_the_program_no_link_goes_through_the_closure_store() {
+    let off = [("LSC_CODEC_PER_MODULE", "off")];
+    for first_off in [false, true] {
+        let directory = scratch(&format!("link-across-codecs-off-{first_off}"));
+        let _holder = ClosureHolder::of(&directory);
+        link_across_programs(&directory);
+        let plain = store_build_of(&directory, "other.lsc", "plain", None, &off);
+        assert!(plain.status.success(), "{}", text(&plain.stderr));
+        let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+        let store = closure_store(&directory, "store", Some(this_owner()));
+        let first_env: &[(&str, &str)] = if first_off { &off } else { &[] };
+        let first = store_build_of(&directory, "main.lsc", "one", Some(&store), first_env);
+        let first_err = text(&first.stderr);
+        assert!(first.status.success(), "{first_err}");
+        assert_eq!(
+            link_closure_entries(&store).is_empty(),
+            first_off,
+            "first program with the switch off: {first_off}; its closure entries: {first_err}"
+        );
+        let second = store_build_of(&directory, "other.lsc", "two", Some(&store), &off);
+        let err = text(&second.stderr);
+        assert!(second.status.success(), "{err}");
+        assert!(
+            link_closure_hits(&second).is_empty(),
+            "a closure entry was taken with the switch off: {err}"
+        );
+        assert!(
+            !err.lines().any(|line| line.starts_with("lsc build: link cache closure ")),
+            "the link asked the closure store with the switch off: {err}"
+        );
+        assert!(std::fs::read(directory.join("out-two/out")).unwrap() == want, "other bytes: {err}");
+    }
+}
+
+/// A root that declares items named as a library module's own (`tally`,
+/// `shown` in `m`) still shares that module's link: `m` reads its own
+/// names, never the root's, so no read it recorded differs.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_root_that_declares_a_librarys_own_names_still_shares_its_link() {
+    let directory = scratch("link-across-own-names");
+    let _holder = ClosureHolder::of(&directory);
+    link_across_programs(&directory);
+    let plain = store_build_of(&directory, "own.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let second = store_build_of(&directory, "own.lsc", "two", Some(&store), &[]);
+    let err = text(&second.stderr);
+    assert!(second.status.success(), "{err}");
+    assert!(link_closure_hits(&second).iter().any(|h| h == "m"), "m was linked again: {err}");
+    assert!(std::fs::read(directory.join("out-two/out")).unwrap() == want, "other bytes: {err}");
+}
+
+/// A method name the second program declares (`Bag.tally`) turns `m`'s
+/// free call `[1, 2, 3].tally()` into a method call, which `List<int>`
+/// lacks: `m`'s recorded lookup of `tally` differs, so its entry is not
+/// replayed, and the build fails as a build without the store does. `n`,
+/// which asked no such name, still replays.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_method_name_the_second_program_declares_misses_the_module_that_called_it_free() {
+    let directory = scratch("link-across-method-name");
+    let _holder = ClosureHolder::of(&directory);
+    link_across_programs(&directory);
+    let plain = store_build_of(&directory, "meth.lsc", "plain", None, &[]);
+    let plain_err = text(&plain.stderr);
+    assert!(!plain.status.success(), "meth.lsc built without the store: {plain_err}");
+    let refusal = plain_err
+        .lines()
+        .find(|line| line.contains("error: unknown method `tally` for `List<int>`"))
+        .unwrap_or_else(|| panic!("no refusal of m's call: {plain_err}"))
+        .to_string();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let second = store_build_of(&directory, "meth.lsc", "two", Some(&store), &[]);
+    let err = text(&second.stderr);
+    assert!(!second.status.success(), "meth.lsc built from a replayed entry: {err}");
+    assert!(err.lines().any(|line| line == refusal), "not the refusal of a build without the store: {err}");
+    let hits = link_closure_hits(&second);
+    assert!(!hits.iter().any(|h| h == "m"), "m's entry was replayed: {err}");
+    assert!(hits.iter().any(|h| h == "n"), "n's entry was not replayed: {err}");
+    assert!(
+        err.lines().any(|line| line
+            == "lsc build: link cache closure miss m: its read of `tally` differs (a method name)"),
+        "no closure miss of m on its read of the method name `tally`: {err}"
+    );
+}
+
+/// The library of the root-read tests: `vleak` reads a value `limit` and
+/// `tleak` a type `Widget` that no module of its closure has, and `plain`
+/// reads neither. `badv.lsc` and `badt.lsc` have no such item either, so
+/// they fail in their check, after their link kept each module's closure
+/// entry; `val.lsc` declares a `limit` and `typ.lsc` a `Widget`, which
+/// `vleak` and `tleak` may not use (a module never reads the root's
+/// items). `one.lsc` declares nothing of the kind, and `made.lsc` a struct
+/// with `fn new`, the program's only one.
+#[cfg(target_os = "linux")]
+fn link_across_root_reads(directory: &Path) {
+    for dir in ["vleak", "tleak", "plain"] {
+        std::fs::create_dir_all(directory.join(dir)).unwrap();
+    }
+    std::fs::write(directory.join("vleak/vleak.lsc"), "pub fn get() -> int:\n  limit.add(1, saturate)\n")
+        .unwrap();
+    std::fs::write(directory.join("tleak/tleak.lsc"), "pub fn wrap(w: Widget) -> Widget:\n  w\n").unwrap();
+    std::fs::write(
+        directory.join("plain/plain.lsc"),
+        "pub fn twice(x: int) -> int:\n  x.add(x, saturate)\n\npub fn run() -> int:\n  twice(4)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("badv.lsc"),
+        "import plain\nimport vleak\n\nfn main[log]():\n  log(vleak.get().add(plain.run(), saturate).text())\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("badt.lsc"),
+        "import plain\nimport tleak\n\nfn main[log]():\n  log(plain.run().text())\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("val.lsc"),
+        "import plain\nimport vleak\n\nconst limit = 3\n\nfn main[log]():\n  log(vleak.get().add(plain.run(), saturate).add(limit, saturate).text())\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("typ.lsc"),
+        "import plain\nimport tleak\n\nstruct Widget:\n  k: int\n\nfn main[log]():\n  log(plain.run().add(Widget(k: 1).k, saturate).text())\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("one.lsc"),
+        "import plain\n\nfn main() -> int in 0..255:\n  if plain.run() == 8: 0 else: 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("made.lsc"),
+        "import plain\n\nstruct Made:\n  n: int\n\n  fn new(n: int) -> Made:\n    Self(n: n)\n\nfn main() -> int in 0..255:\n  if Made(n: 1).n.add(plain.run(), saturate) == 9: 0 else: 1\n",
+    )
+    .unwrap();
+}
+
+/// A module whose link asked the root for a value or a type it does not
+/// have (`limit` in `vleak`, `Widget` in `tleak`) keeps its closure entry
+/// with that read, even from a build that then fails in its check; a
+/// second program whose root declares that item misses the entry on that
+/// read, and its link refuses the module's use of the root's item as a
+/// build without the store does. Taken, the entry would let the module
+/// use it. (The link stops at that refusal, before the build logs its
+/// link's hits and misses: link_across.test.lsc checks the miss's line.)
+#[cfg(target_os = "linux")]
+#[test]
+fn a_value_or_type_the_second_root_declares_misses_the_module_that_asked_the_root_for_it() {
+    for (first_root, root, module, name) in
+        [("badv.lsc", "val.lsc", "vleak", "limit"), ("badt.lsc", "typ.lsc", "tleak", "Widget")]
+    {
+        let directory = scratch(&format!("link-across-root-{name}"));
+        let _holder = ClosureHolder::of(&directory);
+        link_across_root_reads(&directory);
+        let plain = store_build_of(&directory, root, "plain", None, &[]);
+        let plain_err = text(&plain.stderr);
+        assert!(!plain.status.success(), "{root} built without the store: {plain_err}");
+        let opening =
+            format!("error: `{name}` is not defined in module `{module}`: it belongs to the root module");
+        let refusal = plain_err
+            .lines()
+            .find(|line| line.contains(&opening))
+            .unwrap_or_else(|| panic!("no refusal of {module}'s `{name}` without the store: {plain_err}"))
+            .to_string();
+        let store = closure_store(&directory, "store", Some(this_owner()));
+        let first = store_build_of(&directory, first_root, "one", Some(&store), &[]);
+        let first_err = text(&first.stderr);
+        assert!(!first.status.success(), "{first_root} built: {first_err}");
+        assert!(
+            first_err.lines().any(|line| line.contains("error:") && line.contains(&format!("`{name}`"))),
+            "{first_root} did not fail on `{name}` in its check: {first_err}"
+        );
+        assert!(!link_closure_entries(&store).is_empty(), "{first_root} kept no closure entry: {first_err}");
+        let second = store_build_of(&directory, root, "two", Some(&store), &[]);
+        let err = text(&second.stderr);
+        assert!(!second.status.success(), "{root} built from a replayed entry: {err}");
+        assert!(err.lines().any(|line| line == refusal), "{root}: not the refusal {refusal:?}: {err}");
+        assert!(
+            !link_closure_hits(&second).iter().any(|h| h == module),
+            "{module}'s entry was replayed: {err}"
+        );
+    }
+}
+
+/// A struct with `fn new` that only a second program has gives the
+/// linker's constructors their first entry: `plain`'s link checked that
+/// table only where it has one, so its closure entry, which recorded it
+/// empty, is not taken, and the build gives the bytes of a build without
+/// any store. (The entry would give the same bytes: no constructor
+/// outside a module's closure takes its calls.)
+#[cfg(target_os = "linux")]
+#[test]
+fn a_constructor_only_the_second_program_has_misses_on_whether_the_table_has_any_entry() {
+    let directory = scratch("link-across-root-some");
+    let _holder = ClosureHolder::of(&directory);
+    link_across_root_reads(&directory);
+    let plain = store_build_of(&directory, "made.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "one.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let second = store_build_of(&directory, "made.lsc", "two", Some(&store), &[]);
+    let err = text(&second.stderr);
+    assert!(second.status.success(), "{err}");
+    assert!(!link_closure_hits(&second).iter().any(|h| h == "plain"), "plain's entry was replayed: {err}");
+    let miss = "lsc build: link cache closure miss plain: its read of `constructors` differs (whether a table has any entry)";
+    assert!(err.lines().any(|line| line == miss), "no line {miss:?}: {err}");
+    assert!(std::fs::read(directory.join("out-two/out")).unwrap() == want, "made bytes: {err}");
+}
+
+/// The library of the method-call tests: `kit`, whose `build` takes a
+/// receiver block of `Sheet`, whose method `cell` has a default, and
+/// `shared`, which imports `kit` and calls methods by name: `c.tally(2)`,
+/// filled with `Counter.tally`'s default, `c.shift(high: 1, low: 2)`, put
+/// in `Counter.shift`'s order, and `.cell(5)`, an item of `kit.build`'s
+/// receiver block, filled by `Sheet`'s method. `main.lsc` declares no
+/// other method; `fill.lsc` declares a `tally` that fills `step` with
+/// another default (one that takes `c.tally(2)` as written, filling
+/// nothing, would no longer stop the fill) and
+/// `order.lsc` a `shift` that takes the labels in another order, so
+/// `shared`'s calls are filled or ordered by neither there (and the typer
+/// refuses them); `far.lsc` declares a `tally`, a `shift` and a `cell` that
+/// take none of `shared`'s calls, which change nothing there.
+#[cfg(target_os = "linux")]
+fn link_across_method_calls(directory: &Path) {
+    for dir in ["kit", "shared"] {
+        std::fs::create_dir_all(directory.join(dir)).unwrap();
+    }
+    std::fs::write(
+        directory.join("kit/kit.lsc"),
+        "pub struct Sheet:\n  rows: int\n\n  fn cell(self, value: int, width: int = 2) -> int:\n    value.add(width, saturate)\n\npub fn build(body: (.Sheet) -> List<int>) -> List<int>:\n  body(Sheet(rows: 0))\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("shared/shared.lsc"),
+        "import kit\n\npub struct Counter:\n  n: int\n\n  fn tally(self, by: int, step: int = 3) -> int:\n    self.n.add(by, saturate).add(step, saturate)\n\n  fn shift(self, low: int, high: int) -> int:\n    self.n.add(low, saturate).sub(high, saturate)\n\npub fn count() -> int:\n  c = Counter(n: 1)\n  c.tally(2)\n\npub fn moved() -> int:\n  c = Counter(n: 1)\n  c.shift(high: 1, low: 2)\n\npub fn cells() -> int:\n  xs = kit.build():\n    .cell(5)\n  xs.length().add(xs.get(0) ?: 0, saturate)\n",
+    )
+    .unwrap();
+    let uses = "  log(shared.count().text())\n  log(shared.moved().text())\n  log(shared.cells().text())\n";
+    std::fs::write(directory.join("main.lsc"), format!("import shared\n\nfn main[log]():\n{uses}")).unwrap();
+    std::fs::write(
+        directory.join("fill.lsc"),
+        format!(
+            "import shared\n\nstruct Other:\n  k: int\n\n  fn tally(self, by: int, step: int = 4) -> int:\n    self.k.add(by, saturate).add(step, saturate)\n\nfn main[log]():\n  log(Other(k: 1).tally(2, step: 4).text())\n{uses}"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("order.lsc"),
+        format!(
+            "import shared\n\nstruct Other:\n  k: int\n\n  fn shift(self, high: int, low: int) -> int:\n    self.k.add(high, saturate).sub(low, saturate)\n\nfn main[log]():\n  log(Other(k: 1).shift(high: 1, low: 2).text())\n{uses}"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("far.lsc"),
+        format!(
+            "import shared\n\nstruct Other:\n  k: int\n\n  fn tally(self) -> int:\n    self.k\n\n  fn shift(self) -> int:\n    self.k\n\n  fn cell(self) -> int:\n    self.k\n\nfn main[log]():\n  o = Other(k: 1)\n  log(o.tally().add(o.shift(), saturate).add(o.cell(), saturate).text())\n{uses}"
+        ),
+    )
+    .unwrap();
+}
+
+/// A method of a name `shared` calls by name, which a second program
+/// declares, so that the call's label plan changes there (no default
+/// fills `c.tally(2)`, or the labels of `c.shift(high: 1, low: 2)` stay
+/// as written), misses `shared`'s closure entry on that call's recorded
+/// read, and the build fails as a build without the store does. `kit`,
+/// which calls no such method, still takes its entry.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_method_that_changes_a_shared_calls_label_plan_misses_its_closure_entry() {
+    for (root, method) in [("fill.lsc", "tally"), ("order.lsc", "shift")] {
+        let directory = scratch(&format!("link-across-plan-{method}"));
+        let _holder = ClosureHolder::of(&directory);
+        link_across_method_calls(&directory);
+        let plain = store_build_of(&directory, root, "plain", None, &[]);
+        let plain_err = text(&plain.stderr);
+        assert!(!plain.status.success(), "{root} built without the store: {plain_err}");
+        let refusals: Vec<&str> = plain_err.lines().filter(|line| line.contains("error:")).collect();
+        assert!(!refusals.is_empty(), "no refusal of {root} without the store: {plain_err}");
+        let store = closure_store(&directory, "store", Some(this_owner()));
+        let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[]);
+        assert!(first.status.success(), "{}", text(&first.stderr));
+        let second = store_build_of(&directory, root, "two", Some(&store), &[]);
+        let err = text(&second.stderr);
+        assert!(!second.status.success(), "{root} built from a replayed entry: {err}");
+        for refusal in &refusals {
+            assert!(err.lines().any(|line| line == *refusal), "{root}: not the refusal {refusal:?}: {err}");
+        }
+        let hits = link_closure_hits(&second);
+        assert!(!hits.iter().any(|h| h == "shared"), "{root}: shared's entry was replayed: {err}");
+        assert!(hits.iter().any(|h| h == "kit"), "{root}: kit's entry was not replayed: {err}");
+        let miss = format!("`{method}` differs (a call of a method of that name)");
+        assert!(
+            err.lines().any(|line| line.starts_with("lsc build: link cache closure miss shared: ")
+                && line.contains(&miss)),
+            "{root}: no closure miss of shared naming `{method}`: {err}"
+        );
+    }
+}
+
+/// Methods of the names `shared` calls (`tally`, `shift`, `cell`), on a
+/// type of a second program's own, that take none of its calls change no
+/// call's block receiver or label plan: `shared` takes its closure entry,
+/// with its recorded reads the same, and the build gives the bytes of a
+/// build without any store.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_method_of_the_same_name_that_takes_none_of_a_shared_calls_still_shares_its_link() {
+    let directory = scratch("link-across-far-method");
+    let _holder = ClosureHolder::of(&directory);
+    link_across_method_calls(&directory);
+    let plain = store_build_of(&directory, "far.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let second = store_build_of(&directory, "far.lsc", "two", Some(&store), &[]);
+    let err = text(&second.stderr);
+    assert!(second.status.success(), "{err}");
+    let hits = link_closure_hits(&second);
+    for module in ["shared", "kit"] {
+        assert!(hits.iter().any(|h| h == module), "{module}'s link was not replayed: {err}");
+    }
+    assert!(std::fs::read(directory.join("out-two/out")).unwrap() == want, "far bytes: {err}");
+}
+
+/// A `.` item's method found by its receiver block's type (`.cell(5)` of
+/// `kit.build`'s `Sheet`): that type is of a module the caller's closure
+/// holds, so a second program whose `Sheet.cell` differs (another default
+/// here) has another `kit`, and `shared`'s closure entry is not taken; the
+/// build gives the bytes of a build without any store.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_changed_method_of_a_receiver_blocks_type_misses_the_callers_closure_entry() {
+    let directory = scratch("link-across-owned-method");
+    let _holder = ClosureHolder::of(&directory);
+    link_across_method_calls(&directory);
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    edit(&directory, "kit/kit.lsc", "width: int = 2", "width: int = 4");
+    let plain = store_build_of(&directory, "main.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let second = store_build_of(&directory, "main.lsc", "two", Some(&store), &[]);
+    let err = text(&second.stderr);
+    assert!(second.status.success(), "{err}");
+    let hits = link_closure_hits(&second);
+    assert!(
+        !hits.iter().any(|h| h == "shared" || h == "kit"),
+        "a changed kit's entries were replayed: {err}"
+    );
+    assert!(
+        err.lines().any(|line| line.starts_with("lsc build: link cache closure miss shared: ")),
+        "no closure miss of shared: {err}"
+    );
+    assert!(std::fs::read(directory.join("out-two/out")).unwrap() == want, "bytes: {err}");
+}
+
+/// Two roots over a module `lib` whose functions' parameters have
+/// defaults, one of them a constant of `kit`, and a module `acc` whose
+/// method calls fill a default of its own method: the link appends each
+/// default's literal past the joined program's nodes, module by module,
+/// and `big.lsc` imports first a module with more defaults of `kit.step` than
+/// `small.lsc`'s (`a_many`, `a_few`), so the two programs put `lib`'s and
+/// `acc`'s literals at other ids.
+#[cfg(target_os = "linux")]
+fn link_across_defaults(directory: &Path) {
+    for dir in ["kit", "lib", "acc", "a_few", "a_many"] {
+        std::fs::create_dir_all(directory.join(dir)).unwrap();
+    }
+    let few = "import kit\n\npub fn few(a: int = kit.step) -> int:\n  a\n";
+    std::fs::write(directory.join("a_few/a_few.lsc"), few).unwrap();
+    let mut many = String::from("import kit\n\n");
+    for i in 0..12 {
+        many.push_str(&format!(
+            "pub fn many{i}(a: int = kit.step, b: int = kit.step) -> int:\n  a.add(b, saturate)\n\n"
+        ));
+    }
+    std::fs::write(directory.join("a_many/a_many.lsc"), many).unwrap();
+    std::fs::write(
+        directory.join("acc/acc.lsc"),
+        "import kit\n\npub struct Acc:\n  n: int\n\n  fn bump(self, x: int, by: int = kit.step) -> int:\n    self.n.add(x, saturate).add(by, saturate)\n\n  fn twice(self) -> int:\n    self.bump(1).add(self.bump(3), saturate)\n\npub fn run(n: int) -> int:\n  Acc(n: n).twice()\n",
+    )
+    .unwrap();
+    std::fs::write(directory.join("kit/kit.lsc"), "pub const step = 3\n").unwrap();
+    std::fs::write(
+        directory.join("lib/lib.lsc"),
+        "import kit\n\npub fn scaled(x: int, by: int = kit.step) -> int:\n  x.add(by, saturate)\n\npub fn twice(x: int, by: int = 2) -> int:\n  x.add(by, saturate).add(by, saturate)\n",
+    )
+    .unwrap();
+    let uses = "  log(lib.scaled(1).add(lib.twice(1), saturate).add(acc.run(4), saturate).text())\n";
+    let small = "import a_few\nimport acc\nimport lib\n\nfn main[log]():\n  log(a_few.few().text())\n";
+    std::fs::write(directory.join("small.lsc"), format!("{small}{uses}")).unwrap();
+    let mut big = String::from("import a_many\nimport acc\nimport lib\n\n");
+    for i in 0..12 {
+        big.push_str(&format!(
+            "fn extra{i}(a: int = {i}) -> int:\n  [a, {i}, a.add({i}, saturate)].length()\n\n"
+        ));
+    }
+    big.push_str(&format!(
+        "fn main[log]():\n  log(extra0().add(extra11(), saturate).add(a_many.many3(), saturate).text())\n{uses}"
+    ));
+    std::fs::write(directory.join("big.lsc"), big).unwrap();
+}
+
+/// A parameter's default that the link appends is keyed in its module's
+/// closure key by where its module's link put it (the module, the pass,
+/// which of the module's sections, how far in) and by its content, not by
+/// its id in the joined program: a second program with more nodes before
+/// it still takes `lib`'s closure entry, and builds a plain build's bytes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_parameter_default_the_link_appends_elsewhere_in_another_program_still_shares_its_link() {
+    let directory = scratch("link-across-default-moved");
+    let _holder = ClosureHolder::of(&directory);
+    link_across_defaults(&directory);
+    let plain = store_build_of(&directory, "big.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "small.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let second = store_build_of(&directory, "big.lsc", "two", Some(&store), &[]);
+    let err = text(&second.stderr);
+    assert!(second.status.success(), "{err}");
+    let hits = link_closure_hits(&second);
+    assert!(hits.iter().any(|h| h == "lib"), "lib's link was not replayed: {err}");
+    assert!(std::fs::read(directory.join("out-two/out")).unwrap() == want, "big bytes: {err}");
+}
+
+/// A method call that fills a default (`self.bump(1)`, whose `by` is
+/// `kit.step`)
+/// reads the default's literal, which the link appended: its recorded
+/// read writes that id by where the link put it, not by its id in the
+/// joined program, so a second program that appends more before it still
+/// takes `acc`'s closure entry, and builds a plain build's bytes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_method_call_that_fills_a_default_the_link_appends_elsewhere_still_shares_its_link() {
+    let directory = scratch("link-across-default-read");
+    let _holder = ClosureHolder::of(&directory);
+    link_across_defaults(&directory);
+    let plain = store_build_of(&directory, "big.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "small.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let second = store_build_of(&directory, "big.lsc", "two", Some(&store), &[]);
+    let err = text(&second.stderr);
+    assert!(second.status.success(), "{err}");
+    let hits = link_closure_hits(&second);
+    assert!(hits.iter().any(|h| h == "acc"), "acc's link was not replayed: {err}");
+    assert!(std::fs::read(directory.join("out-two/out")).unwrap() == want, "big bytes: {err}");
+}
+
+/// The same place with other content: `kit.step` changes from 3 to 5, so
+/// `lib`'s default literal is the same node of the same section of `lib`'s
+/// link, at the same id even, with another value. `lib`'s closure entry is
+/// not taken, and the build gives the bytes of a build without any store.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_parameter_default_at_the_same_place_with_other_content_misses_its_closure_entry() {
+    let directory = scratch("link-across-default-other");
+    let _holder = ClosureHolder::of(&directory);
+    link_across_defaults(&directory);
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "small.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    edit(&directory, "kit/kit.lsc", "pub const step = 3", "pub const step = 5");
+    let plain = store_build_of(&directory, "small.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let second = store_build_of(&directory, "small.lsc", "two", Some(&store), &[]);
+    let err = text(&second.stderr);
+    assert!(second.status.success(), "{err}");
+    let hits = link_closure_hits(&second);
+    assert!(!hits.iter().any(|h| h == "lib"), "lib's entry was replayed with another default: {err}");
+    assert!(
+        err.lines().any(|line| line.starts_with("lsc build: link cache closure miss lib: ")),
+        "no closure miss of lib: {err}"
+    );
+    assert!(std::fs::read(directory.join("out-two/out")).unwrap() == want, "bytes: {err}");
+}
+
+/// The kill switch and a build without a store: under `LSC_LINK_ACROSS=off`
+/// a build with the store replays no closure entry and keeps none, and a
+/// build without a store reads none; both give the bytes of a plain build.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_link_across_kill_switch_and_a_storeless_build_take_no_closure_entry() {
+    let directory = scratch("link-across-off");
+    let _holder = ClosureHolder::of(&directory);
+    link_across_programs(&directory);
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let off_store = closure_store(&directory, "off", Some(this_owner()));
+    let off_first =
+        store_build_of(&directory, "main.lsc", "off-one", Some(&off_store), &[("LSC_LINK_ACROSS", "off")]);
+    assert!(off_first.status.success(), "{}", text(&off_first.stderr));
+    assert!(link_closure_entries(&off_store).is_empty(), "a link entry was kept in the store under off");
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    assert!(!link_closure_entries(&store.join("link")).is_empty(), "no link entry in the store");
+    let off = store_build_of(&directory, "other.lsc", "two", Some(&store), &[("LSC_LINK_ACROSS", "off")]);
+    let err = text(&off.stderr);
+    assert!(off.status.success(), "{err}");
+    assert!(link_closure_hits(&off).is_empty(), "a closure entry was replayed under off: {err}");
+    assert!(std::fs::read(directory.join("out-two/out")).unwrap() == want, "off: other bytes: {err}");
+    let storeless = store_build_of(&directory, "other.lsc", "one", None, &[]);
+    let err = text(&storeless.stderr);
+    assert!(storeless.status.success(), "{err}");
+    assert!(link_closure_hits(&storeless).is_empty(), "a storeless build replayed a closure entry: {err}");
+    assert!(std::fs::read(directory.join("out-one/out")).unwrap() == want, "storeless: other bytes: {err}");
+    for cache in ["cache-one", "cache-two", "cache-off-one"] {
+        assert!(link_closure_entries(&directory.join(cache)).is_empty(), "a closure link entry in {cache}");
+    }
+}
+
+/// R2 (144RTW) for the link: a build whose link takes closure entries and
+/// whose check takes none keeps nothing in its cache home from the first
+/// taken: no link entry (the taken ones included, and those of modules
+/// linked before them), lowered module, key memo, encode pack, side or
+/// family, units entry, executable, type memo, codec tree pointer or kept
+/// codecs; by default (`LSC_CODEC_WALK_ACROSS`, c1a) it keeps the codecs'
+/// tree, its pointers and their walk kept by content alone, which are keyed
+/// by all they read and hold no module's slot. A later build of the same
+/// program in that cache home without the store finds nothing a closure
+/// entry made, links every module itself, and builds a plain build's
+/// bytes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_whose_link_takes_a_closure_entry_keeps_nothing_in_its_cache_home() {
+    let directory = scratch("link-across-home");
+    let _holder = ClosureHolder::of(&directory);
+    link_across_programs(&directory);
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let plain_versions = versions_under(&directory.join("cache-plain"));
+    assert!(
+        plain_versions.contains_key("lsc2-link-cache 1") && plain_versions.contains_key("lsc2-lower-cache 1"),
+        "a build without the store keeps no link entry or lowered module: {plain_versions:?}"
+    );
+    // `m`'s `json.encode<Point>` gives the program codecs, whose tree
+    // pointer and kept link a build without the store keeps too.
+    assert!(
+        plain_versions.contains_key("lsc2-codec-pointer 1")
+            && plain_versions.contains_key("lsc2-codec-kept 6"),
+        "a build without the store keeps no codec tree pointer or kept codecs: {plain_versions:?}"
+    );
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    // Under `LSC_CODEC_WALK_ACROSS=off` the cache home keeps nothing; by
+    // default (c1a, codec_kept.lsc) it keeps the codecs' tree, its
+    // pointers and their walk kept by content, whose keys hold all they
+    // read, and nothing else.
+    for (cache, walk) in [("two", Some("off")), ("three", None)] {
+        // The check's closure entries go, and so do the executable and
+        // units the store keeps, so the build's closure hits are its
+        // link's alone, and its link's entries are what a cache home would
+        // keep.
+        let _ = std::fs::remove_dir_all(store.join("check"));
+        let _ = std::fs::remove_dir_all(store.join("build"));
+        let env: Vec<(&str, &str)> = walk.map(|w| ("LSC_CODEC_WALK_ACROSS", w)).into_iter().collect();
+        let second = store_build_of(&directory, "other.lsc", cache, Some(&store), &env);
+        let err = text(&second.stderr);
+        assert!(second.status.success(), "{cache}: {err}");
+        assert!(!link_closure_hits(&second).is_empty(), "{cache}: the link took no closure entry: {err}");
+        assert!(!err.contains("its closure job"), "{cache}: the check took a closure hit: {err}");
+        assert!(
+            std::fs::read(directory.join(format!("out-{cache}/out"))).unwrap() == want,
+            "{cache}: other bytes: {err}"
+        );
+        let home = versions_under(&directory.join(format!("cache-{cache}")));
+        for version in [
+            "lsc2-link-cache 1",
+            "lsc2-lower-cache 1",
+            "lsc2-lower-g-marker 1",
+            "lsc2-lower-key-memo 1",
+            "lsc2-lower-module-key 1",
+            "lsc2-encode-pack 2",
+            "lsc2-encode-side 1",
+            "lsc2-encode-family 2",
+            "lsc2-units-cache 2",
+            "lsc2-build-cache 1",
+        ] {
+            assert!(
+                !home.contains_key(version),
+                "{cache}: the cache home keeps {version} after a link closure hit: {home:?}"
+            );
+        }
+        for version in ["lsc2-codec-pointer 1", "lsc2-codec-kept 6"] {
+            assert_eq!(
+                home.contains_key(version),
+                walk.is_none(),
+                "{cache}: {version} after a link closure hit: {home:?}: {err}"
+            );
+        }
+        let memos = type_memos_under(&directory.join(format!("cache-{cache}")));
+        assert!(
+            memos.is_empty(),
+            "{cache}: the cache home keeps a type memo after a link closure hit: {memos:?}"
+        );
+        let after = store_build_of(&directory, "other.lsc", cache, None, &[]);
+        let err = text(&after.stderr);
+        assert!(after.status.success(), "{cache}: {err}");
+        assert!(
+            link_closure_hits(&after).is_empty(),
+            "{cache}: a storeless build took a closure entry: {err}"
+        );
+        let read: Vec<&str> =
+            err.lines().filter(|line| line.starts_with("lsc build: link cache hit ")).collect();
+        assert!(
+            read.is_empty(),
+            "{cache}: the storeless build took link entries from the cache home: {read:?}"
+        );
+        assert!(
+            std::fs::read(directory.join(format!("out-{cache}/out"))).unwrap() == want,
+            "{cache}: storeless: other bytes: {err}"
+        );
+    }
+}
+
+/// R7 and R10 (144RTW) for the link: a closure entry the sample draws (one
+/// key in 50, or the modules `LSC_TEST_CHECK_DRAW` names) is taken and its
+/// module linked again, and the two compared; where they are the same the
+/// build goes on with a plain build's bytes. Where they differ (forced
+/// here by `LSC_TEST_CHECK_VERIFY=link-differ:m`) the build fails with
+/// lsc's own error, one `LSC_CLOSURE_MISMATCH` line and exit status 6, and
+/// writes no executable and the store's trip file, so a later build of the
+/// run takes no closure entry and builds a plain build's bytes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_closure_link_entry_that_differs_from_linking_it_again_exits_6_and_trips_the_store() {
+    let directory = scratch("link-across-mismatch");
+    let _holder = ClosureHolder::of(&directory);
+    link_across_programs(&directory);
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let drawn = store_build_of(&directory, "other.lsc", "two", Some(&store), &[("LSC_TEST_CHECK_DRAW", "m")]);
+    let err = text(&drawn.stderr);
+    assert!(drawn.status.success(), "{err}");
+    assert!(link_closure_hits(&drawn).iter().any(|h| h == "m"), "m's closure entry was not taken: {err}");
+    assert!(
+        said(&drawn, "lsc build: link cache closure compared m: the same as linking it again"),
+        "m's closure entry was not compared: {err}"
+    );
+    assert!(!err.contains("LSC_CLOSURE_MISMATCH"), "{err}");
+    assert!(std::fs::read(directory.join("out-two/out")).unwrap() == want, "drawn: other bytes: {err}");
+    // The executable the drawn build kept in the store's `build` folder
+    // would serve the next build of the program whole, with no link.
+    std::fs::remove_dir_all(store.join("build")).unwrap();
+    let differs = store_build_of(
+        &directory,
+        "other.lsc",
+        "three",
+        Some(&store),
+        &[("LSC_TEST_CHECK_VERIFY", "link-differ:m")],
+    );
+    let err = text(&differs.stderr);
+    assert_eq!(differs.status.code(), Some(6), "{err}");
+    assert_eq!(
+        err.lines().filter(|l| l.starts_with("LSC_CLOSURE_MISMATCH module=m run=")).count(),
+        1,
+        "{err}"
+    );
+    assert!(err.contains("error: lsc's closure store: the closure link entry of m differs"), "{err}");
+    assert!(!directory.join("out-three/out").exists(), "an executable was written: {err}");
+    assert!(store.join("closure-off").exists(), "no trip file: {err}");
+    let after = store_build_of(&directory, "other.lsc", "four", Some(&store), &[]);
+    let err = text(&after.stderr);
+    assert!(after.status.success(), "{err}");
+    let refusals = closure_refusals(&after);
+    assert_eq!(refusals.len(), 1, "{err}");
+    assert!(refusals[0].contains("closure-off is there"), "{refusals:?}");
+    assert!(link_closure_hits(&after).is_empty(), "a closure entry was taken after the trip: {err}");
+    assert!(std::fs::read(directory.join("out-four/out")).unwrap() == want, "after: other bytes: {err}");
+}
+
+/// A module's line place (`linkLinePlaces`, link_across.lsc) ends at its own
+/// `unitEnd(unit)`, never at the next loaded module's `first_line` or
+/// `linkPlaceOpen()`: a multi-file library module (`leaf`, slotted line
+/// layout) stored when it is not the last loaded module (`non_last.lsc`) and
+/// drawn when it is the last loaded module (`as_last.lsc`), and the reverse,
+/// both match linking it again with no `LSC_CLOSURE_MISMATCH` and build a
+/// plain build's bytes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_closure_link_entry_matches_whether_the_module_is_last_loaded_or_not() {
+    let directory = scratch("link-across-last-loaded");
+    let _holder = ClosureHolder::of(&directory);
+    for dir in ["leaf", "head", "tail"] {
+        std::fs::create_dir_all(directory.join(dir)).unwrap();
+    }
+    std::fs::write(
+        directory.join("leaf/a.lsc"),
+        "pub struct Row:\n  name: str\n  tag: str = \"\"\n\npub fn rows() -> List<Row>:\n  [Row(name: \"one\"), Row(name: \"two\", tag: \"b\")]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("leaf/b.lsc"),
+        "const table = \"a b c\"\n\npub fn parts() -> List<str>:\n  if table == \"\": return []\n  table.split(\" \")\n",
+    )
+    .unwrap();
+    std::fs::write(directory.join("head/head.lsc"), "pub fn h() -> int:\n  10\n").unwrap();
+    std::fs::write(directory.join("tail/tail.lsc"), "pub fn t() -> int:\n  20\n").unwrap();
+    std::fs::write(
+        directory.join("non_last.lsc"),
+        "import leaf\nimport tail\n\nfn main[log]():\n  log(leaf.rows().length().add(leaf.parts().length(), saturate).add(tail.t(), saturate))\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("as_last.lsc"),
+        "import head\nimport leaf\n\nfn main[log]():\n  log(head.h().add(leaf.rows().length(), saturate).add(leaf.parts().length(), saturate))\n",
+    )
+    .unwrap();
+    let plain_last = store_build_of(&directory, "as_last.lsc", "plain-last", None, &[]);
+    assert!(plain_last.status.success(), "{}", text(&plain_last.stderr));
+    let want_last = std::fs::read(directory.join("out-plain-last/out")).unwrap();
+    let plain_non_last = store_build_of(&directory, "non_last.lsc", "plain-non-last", None, &[]);
+    assert!(plain_non_last.status.success(), "{}", text(&plain_non_last.stderr));
+    let want_non_last = std::fs::read(directory.join("out-plain-non-last/out")).unwrap();
+
+    // Stored as non-last, drawn as last (the exact shape of a last-loaded
+    // module hitting a store entry from a program with modules after it).
+    let store_a = closure_store(&directory, "store-a", Some(this_owner()));
+    let first_a = store_build_of(&directory, "non_last.lsc", "a1", Some(&store_a), &[]);
+    assert!(first_a.status.success(), "{}", text(&first_a.stderr));
+    let drawn_a =
+        store_build_of(&directory, "as_last.lsc", "a2", Some(&store_a), &[("LSC_TEST_CHECK_DRAW", "leaf")]);
+    let err_a = text(&drawn_a.stderr);
+    assert!(drawn_a.status.success(), "non-last -> last failed: {err_a}");
+    assert!(link_closure_hits(&drawn_a).iter().any(|h| h == "leaf"), "leaf not taken: {err_a}");
+    assert!(
+        said(&drawn_a, "lsc build: link cache closure compared leaf: the same as linking it again"),
+        "leaf not compared: {err_a}"
+    );
+    assert!(!err_a.contains("LSC_CLOSURE_MISMATCH"), "{err_a}");
+    assert!(std::fs::read(directory.join("out-a2/out")).unwrap() == want_last, "a2 bytes: {err_a}");
+
+    // Reverse: stored as last, drawn as non-last.
+    let store_b = closure_store(&directory, "store-b", Some(this_owner()));
+    let first_b = store_build_of(&directory, "as_last.lsc", "b1", Some(&store_b), &[]);
+    assert!(first_b.status.success(), "{}", text(&first_b.stderr));
+    let drawn_b =
+        store_build_of(&directory, "non_last.lsc", "b2", Some(&store_b), &[("LSC_TEST_CHECK_DRAW", "leaf")]);
+    let err_b = text(&drawn_b.stderr);
+    assert!(drawn_b.status.success(), "last -> non-last failed: {err_b}");
+    assert!(link_closure_hits(&drawn_b).iter().any(|h| h == "leaf"), "leaf not taken: {err_b}");
+    assert!(
+        said(&drawn_b, "lsc build: link cache closure compared leaf: the same as linking it again"),
+        "leaf not compared: {err_b}"
+    );
+    assert!(!err_b.contains("LSC_CLOSURE_MISMATCH"), "{err_b}");
+    assert!(std::fs::read(directory.join("out-b2/out")).unwrap() == want_non_last, "b2 bytes: {err_b}");
+}
+
+/// The programs of the codecs' walk kept by content (codec_kept.lsc,
+/// `codecWalkPartsText`): `main` and `other` request the same codecs of
+/// `shapes`' types in the same order, so their codec text is the same;
+/// `padded` requests them in that order too, with `pad` before `shapes`,
+/// so `shapes` (and lsc/json) sit at other module indexes; `flip` requests
+/// them in the other order, with `pad` too.
+#[cfg(target_os = "linux")]
+fn codec_walk_programs(directory: &Path) {
+    for (module, body) in [("shapes", CODEC_ROOTS_SHAPES), ("pad", "pub fn pad() -> int:\n  7\n")] {
+        std::fs::create_dir_all(directory.join(module)).unwrap();
+        std::fs::write(directory.join(format!("{module}/{module}.lsc")), body).unwrap();
+    }
+    let point = "  p = json.encode<shapes.Point>(shapes.Point(x: 1))\n  if p is str: log(p)\n";
+    let tag = "  t = json.encode<shapes.Tag>(shapes.Tag(name: \"t\"))\n  if t is str: log(t)\n";
+    let plain = "import lsc/json\nimport shapes\n\nfn main[log]():\n";
+    let padded = "import lsc/json\nimport pad\nimport shapes\n\nfn main[log]():\n  log(pad.pad())\n";
+    for (name, text) in [
+        ("main.lsc", format!("{plain}{point}{tag}")),
+        ("other.lsc", format!("{plain}  log(\"other\")\n{point}{tag}  log(2)\n")),
+        ("padded.lsc", format!("{padded}{point}{tag}")),
+        ("flip.lsc", format!("{padded}{tag}{point}")),
+    ] {
+        std::fs::write(directory.join(name), text).unwrap();
+    }
+}
+
+/// What a build said of the json codecs' kept link
+/// (`lsc build: link cache codecs: <said>`, codec_kept.lsc,
+/// `codecKeptLogLine`), whole.
+#[cfg(target_os = "linux")]
+fn codec_walk_said(output: &Output) -> Option<String> {
+    text(&output.stderr)
+        .lines()
+        .find_map(|line| line.strip_prefix("lsc build: link cache codecs: "))
+        .map(str::to_string)
+}
+
+/// The closure store's sample pinned to draw nothing, so a test's line
+/// does not hang on whether its key is the one in 50 drawn.
+#[cfg(target_os = "linux")]
+const DRAW_NONE: (&str, &str) = ("LSC_TEST_CHECK_DRAW", "none");
+
+/// c1a: the json codecs' walk is kept by what it reads, so a second program
+/// of a run whose codec requests are the first's takes the first's walk
+/// from the shared cache home (`kept (by content)`), though its own program
+/// path, root and module slots differ, and builds the bytes of a build
+/// without any store. The first program, with nothing to take, walks and
+/// keeps its walk by content.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_second_program_with_the_same_codecs_takes_the_codecs_walk_by_content() {
+    let directory = scratch("codec-walk-two-programs");
+    let _holder = ClosureHolder::of(&directory);
+    codec_walk_programs(&directory);
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[DRAW_NONE]);
+    let err = text(&first.stderr);
+    assert!(first.status.success(), "{err}");
+    let said = codec_walk_said(&first).unwrap_or_default();
+    assert!(said.starts_with("linked (") && said.ends_with(", kept by content"), "first: {said}: {err}");
+    for (name, cache) in [("other.lsc", "one"), ("padded.lsc", "one")] {
+        let plain = store_build_of(&directory, name, &format!("plain-{cache}-{name}"), None, &[]);
+        assert!(plain.status.success(), "{}", text(&plain.stderr));
+        let want = std::fs::read(directory.join(format!("out-plain-{cache}-{name}/out"))).unwrap();
+        let second = store_build_of(&directory, name, cache, Some(&store), &[DRAW_NONE]);
+        let err = text(&second.stderr);
+        assert!(second.status.success(), "{name}: {err}");
+        assert_eq!(codec_walk_said(&second).as_deref(), Some("kept (by content)"), "{name}: {err}");
+        assert!(
+            std::fs::read(directory.join(format!("out-{cache}/out"))).unwrap() == want,
+            "{name}: other bytes: {err}"
+        );
+    }
+}
+
+/// c1a: two roots that request the same codec types in the opposite order,
+/// with `shapes` at another module index in the second, take no walk that
+/// is not theirs. The codecs keep each module's requests in the order it
+/// makes them (json_codec.lsc, `codecRequestsInModuleOrder`), so the
+/// second's codecs are other text: no kept tree is theirs (`parsed`). The
+/// walk is looked up early, before the link writes the text
+/// (tree_cache.lsc, `codecTreesFor`), by the tree key the home pointer
+/// names, the first's, so the lookup finds the first's entry, the only one
+/// in the home, and its key's `source` part refuses it (`linked (key:
+/// source)`, a reason only a found entry gives: codec_kept.lsc,
+/// `codecKeptMoved`). This pins that the order reaches the text and that
+/// the key refuses another text's walk. In both namings only `source`
+/// differs: by count the aliases are numbered in one order in both
+/// programs, and by type they are declared in the bodies' order, by name
+/// (json_codec.lsc, `writeCodecs`), so lsc/json declares them alike and
+/// its member row matches; declared in request order, the row would differ
+/// by order alone (`key: source, members`). The second's build is the bytes
+/// of a build without any store, and under `LSC_CODEC_WALK_ACROSS=verify`
+/// nothing differs. (Same text with a shared module at another index,
+/// which does take, is `padded` in
+/// `a_second_program_with_the_same_codecs_takes_the_codecs_walk_by_content`.)
+#[cfg(target_os = "linux")]
+#[test]
+fn two_roots_requesting_codecs_in_other_orders_take_no_wrong_walk() {
+    for (mode, naming) in [("type", None), ("count", Some(("LSC_CODEC_NAMES", "count")))] {
+        let directory = scratch(&format!("codec-walk-other-orders-{mode}"));
+        let _holder = ClosureHolder::of(&directory);
+        codec_walk_programs(&directory);
+        let env: Vec<(&str, &str)> = naming.into_iter().collect();
+        let mut drawn = env.clone();
+        drawn.push(DRAW_NONE);
+        let mut verify = drawn.clone();
+        verify.push(("LSC_CODEC_WALK_ACROSS", "verify"));
+        let plain = store_build_of(&directory, "flip.lsc", "plain", None, &env);
+        assert!(plain.status.success(), "{mode}: {}", text(&plain.stderr));
+        let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+        let store = closure_store(&directory, "store", Some(this_owner()));
+        let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &drawn);
+        let err = text(&first.stderr);
+        assert!(first.status.success(), "{mode}: {err}");
+        let kept = codec_walk_said(&first).unwrap_or_default();
+        assert!(kept.ends_with(", kept by content"), "{mode}: the first kept no walk: {kept}: {err}");
+        let second = store_build_of(&directory, "flip.lsc", "one", Some(&store), &drawn);
+        let err = text(&second.stderr);
+        assert!(second.status.success(), "{mode}: {err}");
+        assert!(
+            said(&second, "lsc build: tree cache codecs: parsed"),
+            "{mode}: the codecs are the first's text: {err}"
+        );
+        let line = codec_walk_said(&second).unwrap_or_default();
+        assert_eq!(line, "linked (key: source), kept by content", "{mode}: {err}");
+        assert!(std::fs::read(directory.join("out-one/out")).unwrap() == want, "{mode}: other bytes: {err}");
+        let verified = store_build_of(&directory, "flip.lsc", "one", Some(&store), &verify);
+        let err = text(&verified.stderr);
+        assert!(verified.status.success(), "{mode}: under verify: {err}");
+        assert!(!err.contains("LSC_CLOSURE_MISMATCH"), "{mode}: {err}");
+        assert!(
+            said(&verified, "lsc build: cache lookup skipped: LSC_CODEC_WALK_ACROSS=verify"),
+            "{mode}: {err}"
+        );
+        assert_eq!(codec_walk_said(&verified).as_deref(), Some("compared (by content)"), "{mode}: {err}");
+        assert!(
+            std::fs::read(directory.join("out-one/out")).unwrap() == want,
+            "{mode}: verify: other bytes: {err}"
+        );
+    }
+}
+
+/// c1a: two programs that each encode a `Point` of a module of its own,
+/// `pa` and `pb`, with the same fields, take no walk of each other's, and
+/// the second builds the bytes of a build without any store. With the
+/// codecs named by count (`LSC_CODEC_NAMES=count`) the two programs'
+/// codecs are the same text (the second takes the first's codecs tree,
+/// `read, from another program`), which names the type only by the alias:
+/// the walk kept by content is keyed by the type each alias names, which
+/// tells them apart. Named by type, the default, each body's name holds a
+/// hash of its type (json_codec.lsc, `CodecTypes.nameAll`), so the two
+/// texts differ (`parsed`) and the key's `source` part refuses the first's
+/// walk too. (Two real programs first suspected of this case turned out to
+/// name the same types; this test builds the case itself.)
+#[cfg(target_os = "linux")]
+#[test]
+fn the_same_codecs_text_with_aliases_of_other_types_takes_no_walk() {
+    for (mode, names) in [("type", None), ("count", Some(("LSC_CODEC_NAMES", "count")))] {
+        let directory = scratch(&format!("codec-walk-other-alias-types-{mode}"));
+        let _holder = ClosureHolder::of(&directory);
+        for module in ["pa", "pb"] {
+            std::fs::create_dir_all(directory.join(module)).unwrap();
+            std::fs::write(
+                directory.join(format!("{module}/{module}.lsc")),
+                "pub struct Point:\n  x: int\n  y: int = 2\n",
+            )
+            .unwrap();
+            std::fs::write(
+                directory.join(format!("twin_{module}.lsc")),
+                format!(
+                    "import lsc/json\nimport {module}\n\nfn main[log]():\n  p = json.encode<{module}.Point>({module}.Point(x: 1))\n  if p is str: log(p)\n"
+                ),
+            )
+            .unwrap();
+        }
+        let env: Vec<(&str, &str)> = names.into_iter().collect();
+        let plain = store_build_of(&directory, "twin_pb.lsc", "plain", None, &env);
+        assert!(plain.status.success(), "{mode}: {}", text(&plain.stderr));
+        let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+        let store = closure_store(&directory, "store", Some(this_owner()));
+        let mut drawn = env.clone();
+        drawn.push(DRAW_NONE);
+        let first = store_build_of(&directory, "twin_pa.lsc", "one", Some(&store), &drawn);
+        let err = text(&first.stderr);
+        assert!(first.status.success(), "{mode}: {err}");
+        let line = codec_walk_said(&first).unwrap_or_default();
+        assert!(line.ends_with(", kept by content"), "{mode}: first: {line}: {err}");
+        let second = store_build_of(&directory, "twin_pb.lsc", "one", Some(&store), &drawn);
+        let err = text(&second.stderr);
+        assert!(second.status.success(), "{mode}: {err}");
+        let tree = if names.is_some() {
+            "lsc build: tree cache codecs: read, from another program"
+        } else {
+            "lsc build: tree cache codecs: parsed"
+        };
+        assert!(said(&second, tree), "{mode}: the codecs' tree is not `{tree}`: {err}");
+        let line = codec_walk_said(&second).unwrap_or_default();
+        assert!(line.contains("by content"), "{mode}: the walk by content was not asked: {line}: {err}");
+        assert!(
+            line.starts_with("linked ("),
+            "{mode}: the walk of an alias of another type was taken: {line}: {err}"
+        );
+        assert!(std::fs::read(directory.join("out-one/out")).unwrap() == want, "{mode}: other bytes: {err}");
+    }
+}
+
+/// c1a: the codecs' arena holds more than the types the aliases name: the
+/// types of the fields of the program's structs too, each by its linked name,
+/// and a root's own type has no prefix there. A root that declares `Reply`
+/// and a struct with a field of it (`Held.reply`) puts a bare `Reply` in
+/// the arena, though no codec request or alias names it. The walk reads the arena only
+/// through the aliases, so that name is not in its key (codec_kept.lsc,
+/// `codecWalkNames` takes the names of the types the aliases name, not the
+/// whole arena): a second root that differs only elsewhere takes the first's
+/// walk and builds the bytes of a build without any store. Were the arena's
+/// bare names read, each root's text would be in the key's members and the
+/// second would miss with `linked (key: members)`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_root_type_of_a_bare_codec_name_no_alias_names_keeps_the_walk_across_programs() {
+    let directory = scratch("codec-walk-root-bare-name");
+    let _holder = ClosureHolder::of(&directory);
+    std::fs::create_dir_all(directory.join("replies")).unwrap();
+    std::fs::write(
+        directory.join("replies/replies.lsc"),
+        "import lsc/json\n\npub struct Reply:\n  ok: bool\n  n: int = 3\n\npub fn said() -> str:\n  r = json.encode<Reply>(Reply(ok: true))\n  if r is str: return r\n  \"failed\"\n",
+    )
+    .unwrap();
+    let root = "import replies\n\nstruct Reply:\n  text: str\n\nstruct Held:\n  reply: Reply\n  n: int\n\nfn main[log]():\n  h = Held(reply: Reply(text: \"root\"), n: 1)\n  log(h.reply.text)\n  log(h.n)\n  log(replies.said())\n";
+    std::fs::write(directory.join("one.lsc"), root).unwrap();
+    std::fs::write(directory.join("two.lsc"), format!("{root}  log(\"two\")\n")).unwrap();
+    let plain = store_build_of(&directory, "two.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "one.lsc", "one", Some(&store), &[DRAW_NONE]);
+    let err = text(&first.stderr);
+    assert!(first.status.success(), "{err}");
+    let line = codec_walk_said(&first).unwrap_or_default();
+    assert!(line.ends_with(", kept by content"), "first: {line}: {err}");
+    let second = store_build_of(&directory, "two.lsc", "one", Some(&store), &[DRAW_NONE]);
+    let err = text(&second.stderr);
+    assert!(second.status.success(), "{err}");
+    assert!(
+        said(&second, "lsc build: tree cache codecs: read, from another program"),
+        "the two programs' codecs are not the same text, so this tests nothing: {err}"
+    );
+    assert_eq!(codec_walk_said(&second).as_deref(), Some("kept (by content)"), "{err}");
+    assert!(std::fs::read(directory.join("out-one/out")).unwrap() == want, "other bytes: {err}");
+}
+
+/// c1a: a root's own struct that the codecs decode is read by the walk
+/// beyond the codecs' text: its decoder ends in a call of the struct's
+/// `fn new` with the fields passed by `new`'s parameters (modules.lsc,
+/// `decodedByNew`), which sit in the root's share of G alone. Two roots
+/// whose codecs are the same text but whose `Point`'s `new` takes its
+/// parameters in another order have the root among the walk's members
+/// (`codecWalkMembers`: a name of the codecs the root declares), so the
+/// second's walk is refused by its key's `members` part (`linked (key:
+/// members)`) and it builds the bytes of a build without any store.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_root_struct_whose_new_takes_other_parameters_takes_no_walk() {
+    let directory = scratch("codec-walk-root-new");
+    let _holder = ClosureHolder::of(&directory);
+    let root = |params: &str| {
+        format!(
+            "import lsc/json\n\nstruct Point:\n  x: int\n  y: int\n\n  fn new({params}) -> Point:\n    Self(x: x, y: y)\n\nfn main[log]():\n  p = json.decode<Point>(\"{{\\\"x\\\": 1, \\\"y\\\": 2}}\")\n  if p is Point: log(f'${{p.x}} ${{p.y}}')\n"
+        )
+    };
+    std::fs::write(directory.join("xy.lsc"), root("x: int, y: int")).unwrap();
+    std::fs::write(directory.join("yx.lsc"), root("y: int, x: int")).unwrap();
+    let plain = store_build_of(&directory, "yx.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "xy.lsc", "one", Some(&store), &[DRAW_NONE]);
+    let err = text(&first.stderr);
+    assert!(first.status.success(), "{err}");
+    let line = codec_walk_said(&first).unwrap_or_default();
+    assert!(line.ends_with(", kept by content"), "first: {line}: {err}");
+    let second = store_build_of(&directory, "yx.lsc", "one", Some(&store), &[DRAW_NONE]);
+    let err = text(&second.stderr);
+    assert!(second.status.success(), "{err}");
+    assert!(
+        said(&second, "lsc build: tree cache codecs: read, from another program"),
+        "the two programs' codecs are not the same text, so this tests nothing: {err}"
+    );
+    // The root's `new` differs only in the root's share of G, the root's
+    // `members` row: the key part that refuses the first's walk.
+    let line = codec_walk_said(&second).unwrap_or_default();
+    assert_eq!(line, "linked (key: members), kept by content", "the walk of another root's `new`: {err}");
+    assert!(std::fs::read(directory.join("out-one/out")).unwrap() == want, "other bytes: {err}");
+}
+
+/// c1a: `LSC_CODEC_WALK_ACROSS` acts only with a closure store
+/// (build_cache.lsc, `cacheModes`), so without one its `verify` leaves the
+/// build's lookup and the kept executable as they are: a second build of
+/// the program takes the first's executable and links nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_codec_walk_verify_without_a_closure_store_keeps_the_build_cache() {
+    let directory = scratch("codec-walk-verify-no-store");
+    codec_walk_programs(&directory);
+    let verify = [("LSC_CODEC_WALK_ACROSS", "verify")];
+    for round in ["first", "second"] {
+        let built = store_build_of(&directory, "main.lsc", "one", None, &verify);
+        let err = text(&built.stderr);
+        assert!(built.status.success(), "{round}: {err}");
+        assert!(!err.contains("LSC_CODEC_WALK_ACROSS=verify"), "{round}: {err}");
+        if round == "second" {
+            assert!(codec_walk_said(&built).is_none(), "second: the program was linked again: {err}");
+        }
+    }
+}
+
+/// c1a's verify and sample (R7 and R10 of 144RTW, as for a closure link
+/// entry): a walk taken by content that the sample draws (one key in 50,
+/// or `LSC_TEST_CHECK_DRAW=lsc/json#codecs`) is walked again and compared,
+/// and where the two are the same the build goes on with a plain build's
+/// bytes. Where they differ (forced here by
+/// `LSC_TEST_CHECK_VERIFY=codec-walk-differ`) the build fails with lsc's
+/// own error, one `LSC_CLOSURE_MISMATCH` line and exit status 6, writes no
+/// executable and trips the store.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_codecs_walk_taken_by_content_that_differs_exits_6_and_trips_the_store() {
+    let directory = scratch("codec-walk-mismatch");
+    let _holder = ClosureHolder::of(&directory);
+    codec_walk_programs(&directory);
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[DRAW_NONE]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let drawn = store_build_of(
+        &directory,
+        "other.lsc",
+        "one",
+        Some(&store),
+        &[("LSC_TEST_CHECK_DRAW", "lsc/json#codecs")],
+    );
+    let err = text(&drawn.stderr);
+    assert!(drawn.status.success(), "{err}");
+    assert_eq!(codec_walk_said(&drawn).as_deref(), Some("compared (by content)"), "{err}");
+    assert!(!err.contains("LSC_CLOSURE_MISMATCH"), "{err}");
+    assert!(std::fs::read(directory.join("out-one/out")).unwrap() == want, "drawn: other bytes: {err}");
+    // The executable the drawn build kept in the store's `build` folder
+    // would serve the next build of the program whole, with no link.
+    let _ = std::fs::remove_dir_all(store.join("build"));
+    // In the first's cache home, which holds the walk, to an output of
+    // its own.
+    let differs = {
+        std::fs::create_dir_all(directory.join("out-differ")).unwrap();
+        store_lsc(
+            &directory,
+            &["build", "other.lsc", "-o", "out-differ/out"],
+            "one",
+            Some(&store),
+            &[DRAW_NONE, ("LSC_TEST_CHECK_VERIFY", "codec-walk-differ")],
+        )
+    };
+    let err = text(&differs.stderr);
+    assert_eq!(differs.status.code(), Some(6), "{err}");
+    assert_eq!(
+        err.lines().filter(|l| l.starts_with("LSC_CLOSURE_MISMATCH module=lsc/json#codecs run=")).count(),
+        1,
+        "{err}"
+    );
+    assert!(
+        err.contains("error: lsc's closure store: the closure link entry of lsc/json#codecs differs"),
+        "{err}"
+    );
+    assert!(!directory.join("out-differ/out").exists(), "an executable was written: {err}");
+    assert!(store.join("closure-off").exists(), "no trip file: {err}");
+}
+
+/// c1a's kill switch: under `LSC_CODEC_WALK_ACROSS=off` the codecs' link
+/// says today's lines (none `by content`), keeps no walk by content, and
+/// builds a plain build's bytes; with it on, a later program in the same
+/// cache home finds no walk the switched-off builds kept, walks, and keeps
+/// its own by content.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_codec_walk_kill_switch_restores_the_link_by_program() {
+    let directory = scratch("codec-walk-off");
+    let _holder = ClosureHolder::of(&directory);
+    codec_walk_programs(&directory);
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let off = [DRAW_NONE, ("LSC_CODEC_WALK_ACROSS", "off")];
+    for name in ["main.lsc", "other.lsc"] {
+        let built = store_build_of(&directory, name, "one", Some(&store), &off);
+        let err = text(&built.stderr);
+        assert!(built.status.success(), "{name}: {err}");
+        let said = codec_walk_said(&built).unwrap_or_default();
+        assert!(said.starts_with("linked (") || said == "kept", "{name}: {said}: {err}");
+        assert!(!err.contains("by content"), "{name}: {err}");
+    }
+    assert!(std::fs::read(directory.join("out-one/out")).unwrap() == want, "off: other bytes");
+    let _ = std::fs::remove_dir_all(store.join("build"));
+    let on = store_build_of(&directory, "other.lsc", "one", Some(&store), &[DRAW_NONE]);
+    let err = text(&on.stderr);
+    assert!(on.status.success(), "{err}");
+    let said = codec_walk_said(&on).unwrap_or_default();
+    assert!(said.starts_with("linked (") && said.ends_with(", kept by content"), "on: {said}: {err}");
+    assert!(std::fs::read(directory.join("out-one/out")).unwrap() == want, "on: other bytes: {err}");
+}
+
+/// A module that calls flow-narrowed optional closures (`Held<T>` `:=` and
+/// optional union `!= null`) remaps `ClosureCall|<ty>` cleanly when its kept
+/// check job merges after an earlier module shifts type ids, and misses /
+/// rebuilds with the new behavior when only the closure's body or its
+/// callee's signature changes.
+#[test]
+fn a_narrowed_closure_call_check_cache_remaps_and_rebuilds_on_closure_edit() {
+    let directory = scratch("narrowed-closure-call-check");
+    std::fs::create_dir_all(directory.join("early")).unwrap();
+    std::fs::create_dir_all(directory.join("late")).unwrap();
+    std::fs::write(
+        directory.join("early/early.lsc"),
+        "pub fn bump(n: int) -> int:\n  n.add(1, saturate)\n\npub fn spare() -> int:\n  1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("late/late.lsc"),
+        "import early\n\nstruct Held<T>:\n  value: T | null\n\npub fn run(x: int) -> str:\n  inc = n => early.bump(n).text()\n  held = Held(value: inc)\n  let a = \"\"\n  if cb := held.value: now a = cb(x)\n  opt = if x > 0: inc else: null\n  let b = \"\"\n  if opt != null: now b = opt(x)\n  a + \" \" + b\n\npub fn tag() -> str:\n  \"ok\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("main.lsc"),
+        "import early\nimport late\n\nfn main[log]():\n  log(f'${early.spare()} ${late.run(3)} ${late.tag()}')\n",
+    )
+    .unwrap();
+    let run_out = |dir: &Path, way: &str| -> String {
+        let out = output_of(&mut Command::new(dir.join(format!("out-{way}/out"))));
+        assert!(out.status.success(), "{way} out failed: {}", text(&out.stderr));
+        text(&out.stdout).trim().to_string()
+    };
+
+    // Cold build with jobs (also checks against `verify` and `off`).
+    let cold = step_ways(&directory, "kept", "jobs", &[]);
+    assert!(cold.on.status.success(), "cold: {}", text(&cold.on.stderr));
+    assert_eq!(run_out(&directory, "kept"), "1 4 4 ok");
+
+    // 1. Add a closure + interned types in `early`, shifting type ids before
+    // `late`: `late`'s kept check job merges with remapped `ClosureCall|<ty>`.
+    edit(
+        &directory,
+        "early/early.lsc",
+        "pub fn spare() -> int:\n  1\n",
+        "pub fn spare() -> int:\n  got = [1, 2].map(n => n.text())\n  got.length()\n",
+    );
+    let shifted = step_ways(&directory, "kept", "jobs", &[]);
+    assert!(shifted.on.status.success(), "shifted: {}", text(&shifted.on.stderr));
+    assert_eq!(shifted.misses, names(&["early"]), "shifted: {}", text(&shifted.on.stderr));
+    assert!(shifted.hits.contains(&"late".to_string()), "shifted hits: {:?}", shifted.hits);
+    assert!(
+        text(&shifted.on.stderr).contains("lsc build: check hit late: its kept job merged"),
+        "shifted did not merge late: {}",
+        text(&shifted.on.stderr)
+    );
+    assert_eq!(run_out(&directory, "kept"), "2 4 4 ok");
+
+    // 2. Edit only the narrowed closure's body in `late`: `late` must miss and rebuild.
+    edit(
+        &directory,
+        "late/late.lsc",
+        "  inc = n => early.bump(n).text()\n",
+        "  inc = n => early.bump(n).add(10, saturate).text()\n",
+    );
+    let body_edit = step_ways(&directory, "kept", "jobs", &[]);
+    assert!(body_edit.on.status.success(), "body edit: {}", text(&body_edit.on.stderr));
+    assert!(body_edit.misses.contains(&"late".to_string()), "body edit misses: {:?}", body_edit.misses);
+    assert_eq!(run_out(&directory, "kept"), "2 14 14 ok");
+
+    // 3. Edit only `early.bump`'s parameter signature (int -> int | null)
+    // without touching `late`: `late`'s check reads `early.bump` inside the
+    // narrowed closure, so `late` must miss and rebuild with the new behavior.
+    edit(
+        &directory,
+        "early/early.lsc",
+        "pub fn bump(n: int) -> int:\n  n.add(1, saturate)\n",
+        "pub fn bump(n: int | null) -> int:\n  (n ?: 0).add(2, saturate)\n",
+    );
+    let sig_edit = step_ways(&directory, "kept", "jobs", &[]);
+    assert!(sig_edit.on.status.success(), "sig edit: {}", text(&sig_edit.on.stderr));
+    assert!(sig_edit.misses.contains(&"early".to_string()), "sig edit misses: {:?}", sig_edit.misses);
+    assert!(sig_edit.misses.contains(&"late".to_string()), "sig edit misses: {:?}", sig_edit.misses);
+    assert_eq!(run_out(&directory, "kept"), "2 15 15 ok");
+}
+
+/// The check digest across line a build printed (`check digest across:
+/// <mode>, ...`): its mode and its numbers, in order (`count, would hit H
+/// of G, differ D`; `closure, reused R of G, compared C, differ D`), or
+/// none where it printed none.
+#[cfg(target_os = "linux")]
+fn digest_across(output: &Output) -> Option<(String, Vec<usize>)> {
+    let err = text(&output.stderr);
+    let line = err.lines().find_map(|line| line.strip_prefix("lsc build: check digest across: "))?;
+    let mode = line.split(',').next().unwrap_or("").to_string();
+    let numbers: Vec<usize> = line
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|word| !word.is_empty())
+        .map(|word| word.parse().unwrap())
+        .collect();
+    Some((mode, numbers))
+}
+
+/// Two programs over one library module m, at another index in each: the
+/// second's root imports q first, so m's slot, its module index and every
+/// id before it differ, and its root differs too. m's import closure (m
+/// alone) is the same in both.
+#[cfg(target_os = "linux")]
+fn digest_across_programs(directory: &Path) {
+    for dir in ["m", "q"] {
+        std::fs::create_dir_all(directory.join(dir)).unwrap();
+    }
+    std::fs::write(
+        directory.join("m/m.lsc"),
+        "pub struct Point:\n  x: int\n  y: int = 2\n\npub fn f() -> int:\n  Point(x: 1).y\n\npub fn s() -> int:\n  [2, 3].map(x => x.add(1, saturate)).length()\n",
+    )
+    .unwrap();
+    std::fs::write(directory.join("q/q.lsc"), "pub fn q() -> int:\n  [7, 8, 9].length()\n").unwrap();
+    std::fs::write(
+        directory.join("main.lsc"),
+        "import m\n\nfn mine() -> int:\n  5\n\nfn main[log]():\n  log(m.f().add(m.s(), saturate).add(mine(), saturate).text())\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("other.lsc"),
+        "import q\nimport m\n\nfn theirs() -> str:\n  \"other\"\n\nfn more() -> int:\n  [1, 2, 3, 4].length()\n\nfn main[log]():\n  log(theirs())\n  log(q.q().add(m.s(), saturate).add(m.f(), saturate).add(more(), saturate).text())\n",
+    )
+    .unwrap();
+}
+
+/// The closure-store digest entries under `dir`.
+#[cfg(target_os = "linux")]
+fn digest_across_entries(dir: &Path) -> Vec<PathBuf> {
+    entries_under(dir)
+        .into_iter()
+        .filter(|(_, version)| version == "lsc2-check-digest-across 1")
+        .map(|(path, _)| path)
+        .collect()
+}
+
+/// The closure-store digest entries under `dir` with their bytes and
+/// their meta files' bytes, in order, so a test sees an entry rewritten in
+/// place as well as one added or removed.
+#[cfg(target_os = "linux")]
+fn digest_across_contents(dir: &Path) -> Vec<(PathBuf, Vec<u8>, Vec<u8>)> {
+    let mut contents: Vec<(PathBuf, Vec<u8>, Vec<u8>)> = digest_across_entries(dir)
+        .into_iter()
+        .map(|path| {
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            let meta = std::fs::read(path.with_extension("meta")).unwrap_or_default();
+            (path, bytes, meta)
+        })
+        .collect();
+    contents.sort();
+    contents
+}
+
+/// 3f-2a (the closure keys' Amendment 4): a group's slot parts are
+/// shared across the programs of one run through the closure store
+/// (`LSC_CHECK_DIGEST_ACROSS`, check_digest_reuse.lsc), keyed by its
+/// module's closure link key and recorded reads, not by its index or the
+/// program's `link_after`. m sits at another index under another root in
+/// the second program, whose own cache home holds nothing: under `closure`
+/// it takes m's parts from the first program's entry, and builds the bytes
+/// a build without any store builds. Under `count` it takes nothing and
+/// says how many it would have taken and that none differs from working
+/// them out; under `verify` every taken group is worked out again and none
+/// differs; and builds that find every group they key leave each entry's
+/// bytes as they were. Unset, the mode is `off`: no line, and no digest
+/// entry read or kept.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_module_at_another_index_under_another_root_shares_its_digests_through_the_closure_store() {
+    let directory = scratch("digest-across-two-programs");
+    let _holder = ClosureHolder::of(&directory);
+    digest_across_programs(&directory);
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    assert!(digest_across(&plain).is_none(), "a build without a store: {}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let closure = [("LSC_CHECK_DIGEST_ACROSS", "closure")];
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &closure);
+    let err = text(&first.stderr);
+    assert!(first.status.success(), "{err}");
+    let (mode, numbers) = digest_across(&first).unwrap_or_else(|| panic!("no digest across line: {err}"));
+    assert_eq!(mode, "closure", "{err}");
+    assert_eq!(numbers[0], 0, "the first program took a digest across: {err}");
+    assert!(
+        !digest_across_entries(&store.join("check")).is_empty(),
+        "the first program kept no digest entry in the store: {err}"
+    );
+    assert!(
+        digest_across_entries(&directory.join("cache-one")).is_empty(),
+        "a closure-store digest entry went to the cache home"
+    );
+    let second = store_build_of(&directory, "other.lsc", "two", Some(&store), &closure);
+    let err = text(&second.stderr);
+    assert!(second.status.success(), "{err}");
+    assert!(link_closure_hits(&second).iter().any(|h| h == "m"), "m's link was not shared: {err}");
+    let (mode, numbers) = digest_across(&second).unwrap_or_else(|| panic!("no digest across line: {err}"));
+    assert_eq!(mode, "closure", "{err}");
+    assert!(numbers[0] >= 1, "m's groups were not taken across programs: {err}");
+    assert_eq!(numbers.last(), Some(&0), "a taken group differs: {err}");
+    assert!(std::fs::read(directory.join("out-two/out")).unwrap() == want, "other bytes: {err}");
+    // The store now holds every group of other.lsc's with a key, so the
+    // builds of it below find each and keep nothing more
+    // (`checkDigestAcrossStore` keeps only groups worked out and not found):
+    // each entry's bytes and meta stay as they are.
+    let held = digest_across_contents(&store.join("check"));
+    // `count`: nothing taken, the would-be hits compared. The store
+    // already keeps other.lsc's executable (build_cache.lsc,
+    // `closureBuildDir`), which a build of the same sources would take
+    // whole; `LSC_CHECK_MERGE_DECODE=twice` leaves kept executables unused.
+    let counted = store_build_of(
+        &directory,
+        "other.lsc",
+        "three",
+        Some(&store),
+        &[("LSC_CHECK_DIGEST_ACROSS", "count"), ("LSC_CHECK_MERGE_DECODE", "twice")],
+    );
+    let err = text(&counted.stderr);
+    assert!(counted.status.success(), "{err}");
+    let (mode, numbers) = digest_across(&counted).unwrap_or_else(|| panic!("no digest across line: {err}"));
+    assert_eq!(mode, "count", "{err}");
+    assert!(numbers[0] >= 1, "count would hit nothing: {err}");
+    assert_eq!(numbers.last(), Some(&0), "a would-be hit differs: {err}");
+    assert!(std::fs::read(directory.join("out-three/out")).unwrap() == want, "count: other bytes: {err}");
+    // `verify`: every taken group worked out again, none differs.
+    let verified = store_build_of(
+        &directory,
+        "other.lsc",
+        "four",
+        Some(&store),
+        &[("LSC_CHECK_DIGEST_ACROSS", "closure"), ("LSC_CHECK_CACHE", "verify")],
+    );
+    let err = text(&verified.stderr);
+    assert!(verified.status.success(), "under verify: {err}");
+    let (_, numbers) = digest_across(&verified).unwrap_or_else(|| panic!("no digest across line: {err}"));
+    assert!(numbers[0] >= 1, "verify took nothing: {err}");
+    assert_eq!(numbers[2], numbers[0], "verify compared not every taken group: {err}");
+    assert_eq!(numbers[3], 0, "{err}");
+    assert!(!err.contains("LSC_CLOSURE_MISMATCH"), "{err}");
+    assert!(
+        digest_across_contents(&store.join("check")) == held,
+        "a build that found each of its groups changed the store's digest entries"
+    );
+    // Unset, `off`: no line, no digest entry read or kept, the same bytes.
+    let unset =
+        store_build_of(&directory, "other.lsc", "five", Some(&store), &[("LSC_CHECK_MERGE_DECODE", "twice")]);
+    let err = text(&unset.stderr);
+    assert!(unset.status.success(), "unset: {err}");
+    assert!(err.contains("check cache: "), "unset: no check: {err}");
+    assert!(digest_across(&unset).is_none(), "unset: a digest across line: {err}");
+    assert!(
+        digest_across_contents(&store.join("check")) == held,
+        "unset: the store's digest entries changed"
+    );
+    assert!(std::fs::read(directory.join("out-five/out")).unwrap() == want, "unset: other bytes: {err}");
+}
+
+/// The cache home's module facts entries under `dir` that hold a check
+/// digest pack (check_digest_reuse.lsc, `checkDigestPackKind`).
+#[cfg(target_os = "linux")]
+fn digest_packs_at_home(dir: &Path) -> usize {
+    entries_under(dir)
+        .into_iter()
+        .filter(|(_, version)| version == "lsc2-module-facts 1")
+        .filter(|(path, _)| {
+            let bytes = std::fs::read(path).unwrap_or_default();
+            bytes.windows(17).any(|w| w == b"check-digest-pack")
+        })
+        .count()
+}
+
+/// The rule that keeps the store's parts out of the cache home
+/// (check_cache.lsc, where a check that took a group across programs sets
+/// `CheckCache.closure_tainted`): here no other closure hit sets it. The
+/// store keeps only the first program's digest entries, its link and
+/// check entries removed, so the second program links and checks m
+/// itself, keeping both back in the store, and takes m's groups alone.
+/// Its cache home keeps no digest pack, where the first program's, which
+/// took nothing, keeps one; and it builds the bytes a build without any
+/// store builds.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_check_that_takes_digests_across_with_no_other_closure_hit_keeps_no_digest_pack_at_home() {
+    let directory = scratch("digest-across-taint");
+    let _holder = ClosureHolder::of(&directory);
+    digest_across_programs(&directory);
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let closure = [("LSC_CHECK_DIGEST_ACROSS", "closure")];
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &closure);
+    let err = text(&first.stderr);
+    assert!(first.status.success(), "{err}");
+    assert!(
+        digest_packs_at_home(&directory.join("cache-one")) > 0,
+        "the first program kept no digest pack in its cache home: {err}"
+    );
+    let digests = digest_across_entries(&store);
+    assert!(!digests.is_empty(), "the first program kept no digest entry in the store: {err}");
+    let mut removed = 0;
+    for (path, _) in entries_under(&store) {
+        if !digests.contains(&path) {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::remove_file(path.with_extension("meta")).unwrap();
+            removed += 1;
+        }
+    }
+    assert!(removed > 0, "the store held no link or check entry: {err}");
+    let second = store_build_of(&directory, "other.lsc", "two", Some(&store), &closure);
+    let err = text(&second.stderr);
+    assert!(second.status.success(), "{err}");
+    assert!(link_closure_hits(&second).is_empty(), "a link was a closure hit: {err}");
+    assert!(err.contains("lsc build: check closure: 0 hits"), "a check job was a closure hit: {err}");
+    let (mode, numbers) = digest_across(&second).unwrap_or_else(|| panic!("no digest across line: {err}"));
+    assert_eq!(mode, "closure", "{err}");
+    assert!(numbers[0] >= 1, "m's groups were not taken across programs: {err}");
+    assert_eq!(numbers.last(), Some(&0), "a taken group differs: {err}");
+    assert_eq!(
+        digest_packs_at_home(&directory.join("cache-two")),
+        0,
+        "a check that took groups across programs kept a digest pack in its cache home: {err}"
+    );
+    assert!(std::fs::read(directory.join("out-two/out")).unwrap() == want, "other bytes: {err}");
+}
+
+/// Must-miss 4 (found by the S1→S2 gate in `count`): a group whose slot
+/// digest writes a place as the joined text has it, here a typed const's
+/// colon (`L:C`, parser.lsc's `colon`), keys apart in a program where its
+/// module starts at another line. k sits after a long q in the second
+/// program, so its colon's line differs while its closure link key, which
+/// counts lines from the module's own first, does not. With the key
+/// without the group's places (check_digest_reuse.lsc,
+/// `checkDigestAcrossPlaces`), the second program's compare found k's
+/// group differ and failed the build (exit 6); with them, k's group misses,
+/// m's (moved as far, with no such place) still hits, and nothing differs,
+/// under `count` and under `closure` with `verify`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_typed_const_in_a_module_at_another_line_keys_its_group_apart_across_programs() {
+    let directory = scratch("digest-across-typed-const");
+    let _holder = ClosureHolder::of(&directory);
+    digest_across_programs(&directory);
+    std::fs::create_dir_all(directory.join("k")).unwrap();
+    std::fs::write(
+        directory.join("k/k.lsc"),
+        "pub const limit: int = 3\n\npub fn k() -> int:\n  limit.add(1, saturate)\n",
+    )
+    .unwrap();
+    let pad = "// a line before q's code\n".repeat(2100);
+    std::fs::write(directory.join("q/q.lsc"), format!("{pad}pub fn q() -> int:\n  [7, 8, 9].length()\n"))
+        .unwrap();
+    std::fs::write(
+        directory.join("main.lsc"),
+        "import m\nimport k\n\nfn main[log]():\n  log(m.f().add(k.k(), saturate).text())\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("other.lsc"),
+        "import q\nimport m\nimport k\n\nfn main[log]():\n  log(q.q().add(m.s(), saturate).add(k.k(), saturate).text())\n",
+    )
+    .unwrap();
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let count = [("LSC_CHECK_DIGEST_ACROSS", "count")];
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &count);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let second = store_build_of(&directory, "other.lsc", "two", Some(&store), &count);
+    let err = text(&second.stderr);
+    assert!(second.status.success(), "{err}");
+    assert!(!err.contains("LSC_CLOSURE_MISMATCH"), "{err}");
+    let (mode, numbers) = digest_across(&second).unwrap_or_else(|| panic!("no digest across line: {err}"));
+    assert_eq!(mode, "count", "{err}");
+    assert!(numbers[0] >= 1, "m's groups would hit nothing: {err}");
+    assert_eq!(numbers.last(), Some(&0), "a would-be hit differs: {err}");
+    assert!(std::fs::read(directory.join("out-two/out")).unwrap() == want, "count: other bytes: {err}");
+    // `closure` under `verify`: every taken group worked out again. The
+    // store keeps other.lsc's executable from the build before, which
+    // `LSC_CHECK_MERGE_DECODE=twice` leaves unused.
+    let verified = store_build_of(
+        &directory,
+        "other.lsc",
+        "three",
+        Some(&store),
+        &[
+            ("LSC_CHECK_DIGEST_ACROSS", "closure"),
+            ("LSC_CHECK_CACHE", "verify"),
+            ("LSC_CHECK_MERGE_DECODE", "twice"),
+        ],
+    );
+    let err = text(&verified.stderr);
+    assert!(verified.status.success(), "under verify: {err}");
+    assert!(!err.contains("LSC_CLOSURE_MISMATCH"), "{err}");
+    let (_, numbers) = digest_across(&verified).unwrap_or_else(|| panic!("no digest across line: {err}"));
+    assert!(numbers[0] >= 1, "verify took nothing: {err}");
+    assert_eq!(numbers[3], 0, "{err}");
+    assert!(std::fs::read(directory.join("out-three/out")).unwrap() == want, "verify: other bytes: {err}");
+}
+
+/// Under `LSC_CODEC_PER_MODULE=off` a module's codec entries are named
+/// across the program, so its link has no closure key and its groups no
+/// key across programs: the second program takes none of the first's
+/// digest entries and says nothing of them, and builds the bytes of a
+/// build with it off and without any store.
+#[cfg(target_os = "linux")]
+#[test]
+fn with_codecs_named_across_the_program_no_digest_goes_through_the_closure_store() {
+    let directory = scratch("digest-across-codecs-off");
+    let _holder = ClosureHolder::of(&directory);
+    digest_across_programs(&directory);
+    let off = [("LSC_CODEC_PER_MODULE", "off"), ("LSC_CHECK_DIGEST_ACROSS", "closure")];
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &off);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(
+        &directory,
+        "main.lsc",
+        "one",
+        Some(&store),
+        &[("LSC_CHECK_DIGEST_ACROSS", "closure")],
+    );
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let second = store_build_of(&directory, "other.lsc", "two", Some(&store), &off);
+    let err = text(&second.stderr);
+    assert!(second.status.success(), "{err}");
+    if let Some((_, numbers)) = digest_across(&second) {
+        assert_eq!(numbers[0], 0, "a group was taken across programs: {err}");
+    }
+    assert!(std::fs::read(directory.join("out-two/out")).unwrap() == want, "other bytes: {err}");
+}
+
+/// Tag 16 (check_cache.lsc's `madeNamePlace`), the one writer found that
+/// puts an accessor whose line is not its slot's module's in a slot: m's
+/// `Box` takes k's `Style()` as a field's default, whose `tier` defaults
+/// to k's `.high`, and the checker's completion of `Box()` copies that
+/// accessor, at m's line, into the root's slot (`moduleLineOf fell back
+/// for 1 of 4 accessor nodes`), where `madeNamePlace` keeps the joined
+/// text's line, which differs between these two programs. The root has no
+/// key across programs, so nothing differs today; were such a copy in a
+/// keyed module's slot, the places part keys its line
+/// (check_digest_reuse.lsc, `checkDigestAcrossPlaces`, key version 3; the
+/// unit case `keys each accessor's line as the slot digest writes it`).
+/// Under `count` and under `closure` with `verify`, nothing differs and
+/// the bytes are a plain build's.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_accessor_copied_from_another_modules_default_differs_nowhere_across_programs() {
+    let directory = scratch("digest-across-copied-accessor");
+    let _holder = ClosureHolder::of(&directory);
+    for dir in ["k", "m", "q"] {
+        std::fs::create_dir_all(directory.join(dir)).unwrap();
+    }
+    std::fs::write(
+        directory.join("k/k.lsc"),
+        "pub type Tier = .low | .high\n\npub struct Style:\n  tier: Tier = .high\n  n: int = 1\n\npub fn shown(s: Style) -> str:\n  f'${s.tier} ${s.n}'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("m/m.lsc"),
+        "import k\n\npub struct Box:\n  style: k.Style = k.Style()\n  w: int = 2\n\npub fn made() -> str:\n  b = Box()\n  k.shown(b.style)\n",
+    )
+    .unwrap();
+    let pad = "// a line before q's code\n".repeat(2100);
+    std::fs::write(directory.join("q/q.lsc"), format!("{pad}pub fn q() -> int:\n  [7, 8, 9].length()\n"))
+        .unwrap();
+    std::fs::write(directory.join("main.lsc"), "import k\nimport m\n\nfn main[log]():\n  log(m.made())\n")
+        .unwrap();
+    std::fs::write(
+        directory.join("other.lsc"),
+        "import q\nimport k\nimport m\n\nfn main[log]():\n  log(q.q().text())\n  log(m.made())\n",
+    )
+    .unwrap();
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let count = [("LSC_CHECK_DIGEST_ACROSS", "count")];
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &count);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let second = store_build_of(&directory, "other.lsc", "two", Some(&store), &count);
+    let err = text(&second.stderr);
+    assert!(second.status.success(), "{err}");
+    assert!(!err.contains("LSC_CLOSURE_MISMATCH"), "{err}");
+    let (mode, numbers) = digest_across(&second).unwrap_or_else(|| panic!("no digest across line: {err}"));
+    assert_eq!(mode, "count", "{err}");
+    assert_eq!(numbers.last(), Some(&0), "a would-be hit differs: {err}");
+    assert!(std::fs::read(directory.join("out-two/out")).unwrap() == want, "count: other bytes: {err}");
+    // `closure` under `verify`: every taken group worked out again. The
+    // store keeps other.lsc's executable from the build before, which
+    // `LSC_CHECK_MERGE_DECODE=twice` leaves unused.
+    let verified = store_build_of(
+        &directory,
+        "other.lsc",
+        "three",
+        Some(&store),
+        &[
+            ("LSC_CHECK_DIGEST_ACROSS", "closure"),
+            ("LSC_CHECK_CACHE", "verify"),
+            ("LSC_CHECK_MERGE_DECODE", "twice"),
+        ],
+    );
+    let err = text(&verified.stderr);
+    assert!(verified.status.success(), "under verify: {err}");
+    assert!(!err.contains("LSC_CLOSURE_MISMATCH"), "{err}");
+    let (_, numbers) = digest_across(&verified).unwrap_or_else(|| panic!("no digest across line: {err}"));
+    assert_eq!(numbers[3], 0, "{err}");
+    assert!(std::fs::read(directory.join("out-three/out")).unwrap() == want, "verify: other bytes: {err}");
+}
+
+/// A digest entry of the closure store that differs from working its
+/// group out again (its parts read back as zeros here, by
+/// `LSC_TEST_CHECK_VERIFY=digest-across-tamper`) fails the build as a
+/// closure hit that differs does (R7): one `LSC_CLOSURE_MISMATCH` line
+/// with `kind=digest`, lsc's own error, exit status 6, the store's trip
+/// file, no binary, and one line in the record of digest differences
+/// (`LSC_CHECK_DIGEST_RECORD`) with `mode=closure`. Each way `closure`
+/// finds it: the sample (`LSC_TEST_CHECK_DRAW=m` draws m's groups) and
+/// `verify`. Under `count`,
+/// which takes nothing, the build goes on
+/// (`a_count_mode_digest_difference_keeps_the_build_and_its_record_refuses_closure`).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_digest_entry_that_differs_from_working_it_out_again_exits_6_and_trips_the_store() {
+    let ways: [(&str, Vec<(&str, &str)>); 2] = [
+        ("sample", vec![("LSC_CHECK_DIGEST_ACROSS", "closure"), ("LSC_TEST_CHECK_DRAW", "m")]),
+        ("verify", vec![("LSC_CHECK_DIGEST_ACROSS", "closure"), ("LSC_CHECK_CACHE", "verify")]),
+    ];
+    for (way, env) in ways {
+        let directory = scratch(&format!("digest-across-tamper-{way}"));
+        let _holder = ClosureHolder::of(&directory);
+        digest_across_programs(&directory);
+        let store = closure_store(&directory, "store", Some(this_owner()));
+        let first = store_build_of(
+            &directory,
+            "main.lsc",
+            "one",
+            Some(&store),
+            &[("LSC_CHECK_DIGEST_ACROSS", "count")],
+        );
+        assert!(first.status.success(), "{way}: {}", text(&first.stderr));
+        let home = directory.join("home");
+        let state = directory.join("state");
+        let record = directory.join("record.log");
+        let record_path = record.to_str().unwrap().to_string();
+        let mut tampered = env.clone();
+        tampered.push(("LSC_TEST_CHECK_VERIFY", "digest-across-tamper"));
+        tampered.push(("LSC_CHECK_DIGEST_RECORD", record_path.as_str()));
+        tampered.push(("HOME", home.to_str().unwrap()));
+        tampered.push(("XDG_STATE_HOME", state.to_str().unwrap()));
+        let differs = store_build_of(&directory, "other.lsc", "two", Some(&store), &tampered);
+        let err = text(&differs.stderr);
+        assert_eq!(differs.status.code(), Some(6), "{way}: {err}");
+        let lines: Vec<&str> =
+            err.lines().filter(|l| l.starts_with("LSC_CLOSURE_MISMATCH module=m run=")).collect();
+        assert_eq!(lines.len(), 1, "{way}: {err}");
+        assert!(lines[0].ends_with(" kind=digest"), "{way}: {err}");
+        assert!(
+            err.contains("error: lsc's closure store: the closure job of m group ")
+                && err.contains("content digest"),
+            "{way}: {err}"
+        );
+        assert!(store.join("closure-off").exists(), "{way}: no trip file: {err}");
+        assert!(!directory.join("out-two/out").exists(), "{way}: a binary: {err}");
+        let kept = std::fs::read_to_string(&record).unwrap_or_default();
+        let kept_lines: Vec<&str> = kept.lines().collect();
+        assert_eq!(kept_lines.len(), 1, "{way}: record: {kept:?}");
+        assert!(
+            kept_lines[0].starts_with("v1 key=3 at=")
+                && kept_lines[0].contains(" mode=closure lsc=")
+                && kept_lines[0].contains(" module=m group="),
+            "{way}: record: {kept:?}"
+        );
+        let logged = timings_logs_under(&[&home, &state]);
+        assert!(logged.is_empty(), "{way}: the mismatch logged timings: {logged:?}");
+    }
+}
+
+/// 3f-2a-r: under `count` (set by env; unset is `off`), a digest entry
+/// that differs from working its group out again (read back as zeros by
+/// `LSC_TEST_CHECK_VERIFY=digest-across-tamper`) was taken by nothing, so
+/// the build keeps its own verdict and binary, the bytes of a build
+/// without any store. It still says so loudly: one `LSC_CLOSURE_MISMATCH`
+/// line ending `kind=digest mode=count (nothing reused)`, a warning, the
+/// store's trip file, and one `key=3` line in the record of digest
+/// differences (`LSC_CHECK_DIGEST_RECORD`, check_digest_reuse.lsc,
+/// `checkDigestRecordPath`). While that record holds it, `closure` is
+/// refused, in a store of its own too, and the check compares as `count`;
+/// a record of an older key's version alone refuses nothing, and a record
+/// that is not a readable file refuses.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_count_mode_digest_difference_keeps_the_build_and_its_record_refuses_closure() {
+    let directory = scratch("digest-across-count-differs");
+    let _holder = ClosureHolder::of(&directory);
+    digest_across_programs(&directory);
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let record = directory.join("record.log");
+    let record_path = record.to_str().unwrap().to_string();
+    let recorded = ("LSC_CHECK_DIGEST_RECORD", record_path.as_str());
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let count = ("LSC_CHECK_DIGEST_ACROSS", "count");
+    let first = store_build_of(&directory, "main.lsc", "one", Some(&store), &[recorded, count]);
+    let err = text(&first.stderr);
+    assert!(first.status.success(), "{err}");
+    assert_eq!(digest_across(&first).map(|(mode, _)| mode), Some("count".to_string()), "{err}");
+    assert!(!record.exists(), "a build with no difference kept a record: {err}");
+    let differs = store_build_of(
+        &directory,
+        "other.lsc",
+        "two",
+        Some(&store),
+        &[recorded, count, ("LSC_TEST_CHECK_VERIFY", "digest-across-tamper")],
+    );
+    let err = text(&differs.stderr);
+    assert!(differs.status.success(), "count failed the build: {err}");
+    let lines: Vec<&str> =
+        err.lines().filter(|l| l.starts_with("LSC_CLOSURE_MISMATCH module=m run=")).collect();
+    assert_eq!(lines.len(), 1, "{err}");
+    assert!(lines[0].ends_with(" kind=digest mode=count (nothing reused)"), "{err}");
+    assert!(
+        err.contains("lsc build: warning: lsc's closure store: m group ")
+            && err.contains("LSC_CHECK_DIGEST_ACROSS=count took nothing"),
+        "{err}"
+    );
+    assert!(!err.contains("error: lsc's closure store"), "{err}");
+    assert!(store.join("closure-off").exists(), "no trip file: {err}");
+    assert!(std::fs::read(directory.join("out-two/out")).unwrap() == want, "other bytes: {err}");
+    let kept = std::fs::read_to_string(&record).unwrap_or_default();
+    let kept_lines: Vec<&str> = kept.lines().collect();
+    assert_eq!(kept_lines.len(), 1, "record: {kept:?}");
+    assert!(
+        kept_lines[0].starts_with("v1 key=3 at=")
+            && kept_lines[0].contains(" mode=count lsc=")
+            && kept_lines[0].contains(" module=m group="),
+        "record: {kept:?}"
+    );
+    // `closure` in a fresh store, while the record holds a difference:
+    // refused, compared as `count`, the same bytes.
+    let fresh = closure_store(&directory, "fresh", Some(this_owner()));
+    let closure = ("LSC_CHECK_DIGEST_ACROSS", "closure");
+    let refused = store_build_of(&directory, "other.lsc", "three", Some(&fresh), &[recorded, closure]);
+    let err = text(&refused.stderr);
+    assert!(refused.status.success(), "{err}");
+    assert!(
+        err.contains("lsc build: LSC_CHECK_DIGEST_ACROSS=closure refused, checked as count: ")
+            && err.contains("records 1 digest difference(s) under key version 3"),
+        "{err}"
+    );
+    assert_eq!(digest_across(&refused).map(|(mode, _)| mode), Some("count".to_string()), "{err}");
+    assert!(std::fs::read(directory.join("out-three/out")).unwrap() == want, "refused: other bytes: {err}");
+    // A record of key version 2's differences alone refuses nothing.
+    let older = directory.join("older.log");
+    std::fs::write(&older, "v1 key=2 at=1 mode=count lsc=0123456789abcdef module=m group=0 store=/s\n")
+        .unwrap();
+    let older_path = older.to_str().unwrap().to_string();
+    let other = closure_store(&directory, "other", Some(this_owner()));
+    let taken = store_build_of(
+        &directory,
+        "main.lsc",
+        "four",
+        Some(&other),
+        &[("LSC_CHECK_DIGEST_RECORD", older_path.as_str()), closure],
+    );
+    let err = text(&taken.stderr);
+    assert!(taken.status.success(), "{err}");
+    assert!(!err.contains("refused, checked as count"), "an older key's record refused closure: {err}");
+    assert_eq!(digest_across(&taken).map(|(mode, _)| mode), Some("closure".to_string()), "{err}");
+    // A folder where the record should be: refused, never read as empty.
+    let folder = directory.join("record-folder");
+    std::fs::create_dir_all(&folder).unwrap();
+    let folder_path = folder.to_str().unwrap().to_string();
+    let last = closure_store(&directory, "last", Some(this_owner()));
+    let unreadable = store_build_of(
+        &directory,
+        "main.lsc",
+        "five",
+        Some(&last),
+        &[("LSC_CHECK_DIGEST_RECORD", folder_path.as_str()), closure],
+    );
+    let err = text(&unreadable.stderr);
+    assert!(unreadable.status.success(), "{err}");
+    assert!(err.contains("LSC_CHECK_DIGEST_ACROSS=closure refused, checked as count: "), "{err}");
+    assert_eq!(digest_across(&unreadable).map(|(mode, _)| mode), Some("count".to_string()), "{err}");
+}
+
+/// The kill switches of the digests across programs: its own
+/// (`LSC_CHECK_DIGEST_ACROSS=off`), the digest reuse's
+/// (`LSC_CHECK_DIGEST_REUSE=off`), and the closure store's
+/// (`LSC_CHECK_ACROSS=off`, the host's kill file through
+/// `LSC_TEST_CLOSURE_HOST_OFF`). Each takes no digest across programs,
+/// says no `check digest across` line, leaves the store's digest entries
+/// as they were, each byte of each entry and its meta file, and builds the
+/// bytes of a build without any store; with none of them set, the same
+/// build takes and keeps entries.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_kill_switches_turn_the_digests_across_programs_off() {
+    let directory = scratch("digest-across-kill");
+    let _holder = ClosureHolder::of(&directory);
+    digest_across_programs(&directory);
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let first = store_build_of(
+        &directory,
+        "main.lsc",
+        "one",
+        Some(&store),
+        &[("LSC_CHECK_DIGEST_ACROSS", "closure")],
+    );
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let kept = digest_across_contents(&store.join("check"));
+    assert!(!kept.is_empty(), "the first program kept no digest entry: {}", text(&first.stderr));
+    let plain = store_build_of(&directory, "other.lsc", "plain", None, &[]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want = std::fs::read(directory.join("out-plain/out")).unwrap();
+    let off_file = directory.join("host.off");
+    std::fs::write(&off_file, "").unwrap();
+    let off_path = off_file.to_str().unwrap().to_string();
+    let cases: Vec<(&str, (&str, &str))> = vec![
+        ("LSC_CHECK_DIGEST_ACROSS=off", ("LSC_CHECK_DIGEST_ACROSS", "off")),
+        ("LSC_CHECK_DIGEST_REUSE=off", ("LSC_CHECK_DIGEST_REUSE", "off")),
+        ("LSC_CHECK_ACROSS=off", ("LSC_CHECK_ACROSS", "off")),
+        ("the kill file", ("LSC_TEST_CLOSURE_HOST_OFF", &off_path)),
+    ];
+    // Each build of other.lsc checks: none takes the executable an earlier
+    // one kept in the store (`LSC_CHECK_MERGE_DECODE=twice` leaves kept
+    // executables unused, build_cache.lsc).
+    let twice = ("LSC_CHECK_MERGE_DECODE", "twice");
+    let mut failed: Vec<String> = Vec::new();
+    for (i, (what, setting)) in cases.iter().enumerate() {
+        let cache = format!("killed-{i}");
+        let built = store_build_of(
+            &directory,
+            "other.lsc",
+            &cache,
+            Some(&store),
+            &[("LSC_CHECK_DIGEST_ACROSS", "closure"), twice, *setting],
+        );
+        if !built.status.success() {
+            failed.push(format!("{what}: failed: {}", text(&built.stderr)));
+        } else if !text(&built.stderr).contains("check cache: ") {
+            failed.push(format!("{what}: no check: {}", text(&built.stderr)));
+        } else if let Some(line) = digest_across(&built) {
+            failed.push(format!("{what}: a digest across line: {line:?}"));
+        } else if digest_across_contents(&store.join("check")) != kept {
+            failed.push(format!("{what}: the store's digest entries or their contents changed"));
+        } else if std::fs::read(directory.join(format!("out-{cache}/out"))).unwrap() != want {
+            failed.push(format!("{what}: other bytes"));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+    let on = store_build_of(
+        &directory,
+        "other.lsc",
+        "on",
+        Some(&store),
+        &[("LSC_CHECK_DIGEST_ACROSS", "closure"), twice],
+    );
+    let err = text(&on.stderr);
+    assert!(on.status.success(), "{err}");
+    let (_, numbers) = digest_across(&on).unwrap_or_else(|| panic!("no digest across line: {err}"));
+    assert!(numbers[0] >= 1, "with no switch off, nothing was taken: {err}");
+    assert!(
+        digest_across_contents(&store.join("check")).len() > kept.len(),
+        "with no switch off, q's groups were not kept: {err}"
+    );
+}
+
+/// Cross-program closure store with reversed module import order: a shared
+/// module cut into file groups (`a_rest.lsc` holding a variadic call
+/// `...parts: List<Bytes>`, `b_defaults.lsc` expanding defaults in both its
+/// slot and a linker-appended parameter-default section) must not have its
+/// rest-list node ids misrelocated into an `expandSpreads` section when built
+/// after another program that imports the sibling module in the opposite order.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_closure_store_relocates_rest_lists_across_reversed_module_order() {
+    let directory = scratch("closure-rest-order");
+    let _holder = ClosureHolder::of(&directory);
+    std::fs::create_dir_all(directory.join("shared")).unwrap();
+    std::fs::create_dir_all(directory.join("other")).unwrap();
+    std::fs::create_dir_all(directory.join("tail")).unwrap();
+    std::fs::write(
+        directory.join("shared/a_rest.lsc"),
+        "fn joinBytes(...parts: List<Bytes>) -> int:\n\
+         \x20 let n = 0\n\
+         \x20 for p in parts:\n\
+         \x20   now n = n.add(p.length(), saturate)\n\
+         \x20 n\n\n\
+         pub fn useRest() -> int:\n\
+         \x20 raw = \"companys-rest-list-check\".bytes()\n\
+         \x20 joinBytes(raw)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("shared/b_defaults.lsc"),
+        "pub struct Opt:\n\
+         \x20 a: int = 1\n\
+         \x20 b: int = 2\n\n\
+         fn withOpt(o: Opt = Opt(a: 3)) -> int:\n\
+         \x20 local = Opt(b: 4)\n\
+         \x20 o.a.add(o.b, saturate).add(local.a, saturate).add(local.b, saturate)\n\n\
+         pub fn useDefaults() -> int:\n\
+         \x20 withOpt()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("other/other.lsc"),
+        "import shared\n\n\
+         pub struct Pair:\n\
+         \x20 x: int = 10\n\
+         \x20 y: int = 20\n\n\
+         pub fn bump(p: Pair) -> int:\n\
+         \x20 full = shared.Opt(a: 7, b: 8)\n\
+         \x20 q = Pair(...p, x: full.a)\n\
+         \x20 q.x.add(q.y, saturate)\n",
+    )
+    .unwrap();
+    std::fs::write(directory.join("tail/tail.lsc"), "pub fn zero() -> int:\n  0\n").unwrap();
+    std::fs::write(
+        directory.join("prog_a.lsc"),
+        "import other\nimport shared\nimport tail\n\nfn main[log]():\n  log(shared.useDefaults().add(shared.useRest(), saturate).add(other.bump(other.Pair(x: 1, y: 2)), saturate).add(tail.zero(), saturate).text())\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("prog_b.lsc"),
+        "import shared\nimport other\nimport tail\n\nfn main[log]():\n  log(shared.useDefaults().add(shared.useRest(), saturate).add(other.bump(other.Pair(x: 1, y: 2)), saturate).add(tail.zero(), saturate).text())\n",
+    )
+    .unwrap();
+    let floor = ("LSC_TEST_CHECK_GROUP_FLOOR", "1");
+
+    // Clean baseline of prog_b with no closure store.
+    let plain = store_build_of(&directory, "prog_b.lsc", "plain", None, &[floor]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let want_bin = std::fs::read(directory.join("out-plain/out")).unwrap();
+
+    // Populate closure store from prog_a (imports other before shared).
+    let store = closure_store(&directory, "store", Some(this_owner()));
+    let built_a = store_build_of(&directory, "prog_a.lsc", "cache-a", Some(&store), &[floor]);
+    assert!(built_a.status.success(), "{}", text(&built_a.stderr));
+
+    // Build prog_b (imports shared before other) using the closure store in
+    // normal mode: must hit shared group 0's closure job, produce identical
+    // bytes, and print 43 instead of dereferencing raw Bytes as List<Bytes>.
+    let built_b = store_build_of(&directory, "prog_b.lsc", "cache-b", Some(&store), &[floor]);
+    let err_b = text(&built_b.stderr);
+    assert!(built_b.status.success(), "prog_b failed:\n{err_b}");
+    assert!(
+        said(&built_b, "lsc build: check hit shared group 0: its closure job merged"),
+        "prog_b did not hit shared group 0 in closure store:\n{err_b}"
+    );
+    let got_bin = std::fs::read(directory.join("out-cache-b/out")).unwrap();
+    assert_eq!(got_bin, want_bin, "prog_b binary differed from clean build:\n{err_b}");
+
+    let ran = output_of(&mut Command::new(directory.join("out-cache-b/out")));
+    assert!(ran.status.success(), "prog_b crashed: {}", text(&ran.stderr));
+    assert_eq!(text(&ran.stdout).trim(), "43");
+
+    // Also confirm LSC_CHECK_CACHE=verify passes on the closure hit.
+    let built_v = store_build_of(
+        &directory,
+        "prog_b.lsc",
+        "cache-b-verify",
+        Some(&store),
+        &[floor, ("LSC_CHECK_CACHE", "verify")],
+    );
+    let err_v = text(&built_v.stderr);
+    assert!(built_v.status.success(), "prog_b failed under verify:\n{err_v}");
+    assert!(
+        said(&built_v, "lsc build: check hit shared group 0: its closure job merged"),
+        "prog_b under verify did not hit shared group 0 in closure store:\n{err_v}"
+    );
+    let got_v = std::fs::read(directory.join("out-cache-b-verify/out")).unwrap();
+    assert_eq!(got_v, want_bin, "prog_b verify binary differed from clean build:\n{err_v}");
+}
+
+/// Per-module `expandSpreads` reuse (`LSC_SPREAD_REUSE`, spread_reuse.lsc):
+/// keeps untouched modules' spread expansions across body edits and line/slot
+/// shifts, invalidates every module when a cross-module struct field default,
+/// field type, or type alias changes, matches `LSC_SPREAD_REUSE=off` byte for
+/// byte, verifies cleanly under `LSC_SPREAD_REUSE=verify`, and drops tampered
+/// entries under `LSC_TEST_CHECK_VERIFY=spread-tamper`.
+#[test]
+fn spread_reuse_hits_relocates_invalidates_and_verifies() {
+    let directory = scratch("spread-reuse");
+    let cache = directory.join("cache");
+    std::fs::create_dir_all(directory.join("defs")).unwrap();
+    std::fs::create_dir_all(directory.join("user")).unwrap();
+    let defs_v1 = "pub struct Item:\n  a: int = 10\n  b: int = 20\n\npub type Alias = Item\n\npub fn makeItem() -> Item:\n  Item(a: 1)\n";
+    let user_src = "import defs\n\npub fn run() -> int:\n  base = defs.makeItem()\n  p = defs.Item(...base, b: 3)\n  h = defs.Alias(...defs.makeItem(), a: 5)\n  d = defs.Item()\n  p.a.add(p.b, saturate).add(h.a, saturate).add(h.b, saturate).add(d.a, saturate).add(d.b, saturate)\n";
+    let main_src = "import user\n\nfn main[log]():\n  log(user.run().text())\n";
+    std::fs::write(directory.join("defs/defs.lsc"), defs_v1).unwrap();
+    std::fs::write(directory.join("user/user.lsc"), user_src).unwrap();
+    std::fs::write(directory.join("main.lsc"), main_src).unwrap();
+
+    // Cold build under default LSC_SPREAD_REUSE=on (stores spread packs).
+    let cold = mk_build(&directory, &cache, &[("LSC_SPREAD_REUSE", "on")]);
+    assert!(cold.status.success(), "cold failed:\n{}", text(&cold.stderr));
+    assert!(
+        text(&cold.stderr).contains("spread reuse: kept 0 of "),
+        "expected cold spread reuse log:\n{}",
+        text(&cold.stderr)
+    );
+    let cold_off = mk_build(&directory, &directory.join("cache-off-1"), &[("LSC_SPREAD_REUSE", "off")]);
+    assert!(cold_off.status.success(), "cold off failed:\n{}", text(&cold_off.stderr));
+
+    // Warm body edit in defs (adds lines too, shifting user's line numbers & slot).
+    let defs_v2 = defs_v1.replace("Item(a: 1)", "x = 2\n  y = 0\n  _ = y\n  Item(a: x)");
+    std::fs::write(directory.join("defs/defs.lsc"), &defs_v2).unwrap();
+    let warm = mk_build(&directory, &cache, &[("LSC_SPREAD_REUSE", "on")]);
+    assert!(warm.status.success(), "warm failed:\n{}", text(&warm.stderr));
+    let warm_err = text(&warm.stderr);
+    assert!(
+        warm_err.contains("spread reuse: kept 2 of 3 modules"),
+        "expected 2 kept modules on warm body edit:\n{warm_err}"
+    );
+    let warm_bin = std::fs::read(directory.join("out-mk/out")).unwrap();
+
+    // Verify mode on the same warm state must pass with zero differences.
+    let verified = mk_build(&directory, &cache, &[("LSC_SPREAD_REUSE", "verify")]);
+    assert!(verified.status.success(), "verify failed:\n{}", text(&verified.stderr));
+
+    // Compare bit-exact against LSC_SPREAD_REUSE=off.
+    let warm_off = mk_build(&directory, &directory.join("cache-off-2"), &[("LSC_SPREAD_REUSE", "off")]);
+    assert!(warm_off.status.success(), "warm off failed:\n{}", text(&warm_off.stderr));
+    let warm_off_bin = std::fs::read(directory.join("out-mk/out")).unwrap();
+    assert_eq!(warm_bin, warm_off_bin, "LSC_SPREAD_REUSE=on binary differed from off");
+
+    // Cross-module struct default edit in defs must invalidate all modules' spread packs.
+    let defs_v3 = defs_v2.replace("b: int = 20", "b: int = 25");
+    std::fs::write(directory.join("defs/defs.lsc"), &defs_v3).unwrap();
+    let inv = mk_build(&directory, &cache, &[("LSC_SPREAD_REUSE", "on")]);
+    assert!(inv.status.success(), "invalidated build failed:\n{}", text(&inv.stderr));
+    assert!(
+        text(&inv.stderr).contains("spread reuse: kept 0 of 3 modules"),
+        "struct default edit did not invalidate spread packs:\n{}",
+        text(&inv.stderr)
+    );
+    let inv_bin = std::fs::read(directory.join("out-mk/out")).unwrap();
+    let inv_off = mk_build(&directory, &directory.join("cache-off-3"), &[("LSC_SPREAD_REUSE", "off")]);
+    assert!(inv_off.status.success(), "inv off failed:\n{}", text(&inv_off.stderr));
+    assert_eq!(inv_bin, std::fs::read(directory.join("out-mk/out")).unwrap());
+
+    // Tamper hook under LSC_SPREAD_REUSE=verify must fail loudly and drop the bad pack.
+    let defs_v4 = defs_v3.replace("x = 2", "x = 3");
+    std::fs::write(directory.join("defs/defs.lsc"), &defs_v4).unwrap();
+    let tampered = mk_build(
+        &directory,
+        &cache,
+        &[("LSC_SPREAD_REUSE", "verify"), ("LSC_TEST_CHECK_VERIFY", "spread-tamper")],
+    );
+    assert!(!tampered.status.success(), "tampered verify unexpectedly succeeded");
+    assert!(
+        text(&tampered.stderr).contains("LSC_SPREAD_REUSE=verify"),
+        "missing verify diagnostic on tamper:\n{}",
+        text(&tampered.stderr)
+    );
+    // Clean rebuild after tamper drop succeeds, re-expands every module afresh
+    // (proving the tampered pack was actually dropped), and matches off.
+    let after_drop = mk_build(&directory, &cache, &[("LSC_SPREAD_REUSE", "verify")]);
+    assert!(after_drop.status.success(), "post-drop rebuild failed:\n{}", text(&after_drop.stderr));
+    assert!(
+        text(&after_drop.stderr).contains("spread reuse: kept 0 of 3 modules"),
+        "post-drop rebuild did not expand from empty pack:\n{}",
+        text(&after_drop.stderr)
+    );
+}
+
+/// Regression tests for `checkStopsKept` passing `codec_from, codec_to`
+/// (`compiler/lsc/check_stops.lsc:702`) and `checkModuleEnds` passing `m.place`
+/// (`compiler/lsc/check_module_keys.lsc:661, 690`) under `LSC_CHECK_RELOCATE=on`
+/// and `LSC_MODULE_KEYS=verify`:
+/// - When `a` outgrows its slot and shifts the codec section (`moved > from`),
+///   both keys hit the relocated codec unit end facts: `0 lost reuse` and every
+///   kept unit (including the codec unit) is decoded and counted in
+///   `both_compared`. Without `codec_from, codec_to` at `check_stops.lsc:702`,
+///   the codec unit's module end key misses (`1 lost reuse`, `both_compared`
+///   short by 1); without `m.place` at `check_module_keys.lsc:661`,
+///   `checkStopsRead` returns null and `both_compared` is short by 1.
+/// - When a free function in `a` starts waiting, today's D moves and every
+///   other unit — including the codec unit — hits only its module end key.
+///   Every `end` + `uses` new-key-only hit must be decoded and compared
+///   (`compared == end_new + uses_new`). Without `m.place` at
+///   `check_module_keys.lsc:690` (or `codec_from, codec_to`), `checkStopsRead`
+///   returns null for the codec unit and `compared` is short by 1.
+#[test]
+fn codec_module_ends_verify_compares_relocated_codec_unit() {
+    let directory = scratch("codec-module-ends-verify");
+    let cache = directory.join("cache");
+    codec_program(&directory);
+    edit(&directory, "a/a.lsc", "pub fn small", "fn quiet() -> int:\n  0\n\npub fn small");
+    let verify_vars = [("LSC_MODULE_KEYS", "verify"), ("LSC_MODULE_KEYS_SAMPLE", "all")];
+
+    let cold = mk_build(&directory, &cache, &verify_vars);
+    assert!(cold.status.success(), "cold failed:\n{}", text(&cold.stderr));
+    let (_, from, _) = codec_unit_line(&cold).unwrap_or_else(|| panic!("{}", text(&cold.stderr)));
+
+    // Step 1: grow `a` past its slot so the codec section relocates while
+    // today's key and the module key both hit the codec unit's end facts.
+    let ones = vec!["1"; 3000].join(", ");
+    edit(
+        &directory,
+        "a/a.lsc",
+        "pub fn small",
+        &format!("pub fn big() -> int:\n  xs = [{ones}]\n  xs.length()\n\npub fn small"),
+    );
+    let grown = mk_build(&directory, &cache, &verify_vars);
+    assert!(grown.status.success(), "grown failed:\n{}", text(&grown.stderr));
+    let (_, moved, _) = codec_unit_line(&grown).unwrap_or_else(|| panic!("{}", text(&grown.stderr)));
+    assert!(moved > from, "codecs did not relocate ({from} -> {moved}):\n{}", text(&grown.stderr));
+    assert!(codecs_hit(&grown), "codecs did not hit:\n{}", text(&grown.stderr));
+    assert!(
+        !text(&grown.stderr).contains("lsc build: check end-miss the json codecs"),
+        "codec end facts missed:\n{}",
+        text(&grown.stderr)
+    );
+    let end_kept: usize = mk_lines(&grown, "check end facts: ")
+        .first()
+        .and_then(|l| l.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("missing check end facts line:\n{}", text(&grown.stderr)));
+    let grown_line = mk_verify_line(&grown).unwrap_or_else(|| panic!("{}", text(&grown.stderr)));
+    assert!(grown_line.contains("0 differences, 0 lost reuse"), "unexpected lost reuse:\n{grown_line}");
+    let both_compared: usize = grown_line
+        .split("; ")
+        .find_map(|part| part.strip_suffix(" compared where both keys hit other entries"))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("missing both_compared in:\n{grown_line}"));
+    assert_eq!(
+        both_compared, end_kept,
+        "codec unit was not decoded/compared in checkModuleEnds both-keys path (expected {end_kept}):\n{grown_line}"
+    );
+
+    // Step 2: flip `quiet` in `a` to wait so today's D moves and every untouched
+    // unit (including the codec unit) hits only its module end key.
+    edit(
+        &directory,
+        "a/a.lsc",
+        "fn quiet() -> int:\n  0",
+        "fn quiet() -> int:\n  ch = Channel<int>(capacity: 1)\n  _ <= ch.send(1)\n  _ <= ch.receive()\n  0",
+    );
+    let waits = mk_build(&directory, &cache, &verify_vars);
+    assert!(waits.status.success(), "waits failed:\n{}", text(&waits.stderr));
+    let waits_line = mk_verify_line(&waits).unwrap_or_else(|| panic!("{}", text(&waits.stderr)));
+    assert!(waits_line.contains("0 differences, 0 lost reuse"), "unexpected diff/lost:\n{waits_line}");
+    let compared: usize = waits_line
+        .split('(')
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("missing compared count in:\n{waits_line}"));
+    let parse_first = |tag: &str| -> usize {
+        waits_line
+            .split(tag)
+            .nth(1)
+            .and_then(|s| s.split('/').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("missing {tag} in:\n{waits_line}"))
+    };
+    let end_new = parse_first("end ");
+    let uses_new = parse_first("uses ");
+    assert!(end_new >= end_kept, "expected codec unit among end_new ({end_new} < {end_kept}):\n{waits_line}");
+    assert_eq!(
+        compared,
+        end_new + uses_new,
+        "a new-key-only end hit (codec unit) was skipped instead of decoded/compared:\n{waits_line}"
+    );
+}
+
+/// Regression test for `checkCodecParts` folding the codecs' waiting bits and
+/// methods digest into `checkModuleContentDigest` under `LSC_MODULE_KEYS=on`:
+/// - Flipping the waiting bit of a free function whose name appears in codec
+///   texts (`typedMissing`) must miss the codec unit under `LSC_MODULE_KEYS=on`
+///   and match a cold build (`LSC_BUILD_CACHE=off`) byte for byte.
+/// - Changing the signature of an already-present method whose name does not
+///   appear in codec texts (`Point.otherMethod` adding `[log]`) must HIT the
+///   codec unit under `LSC_MODULE_KEYS=on` (proving `D(first)`, `d`,
+///   `checkStructDigests`, and `checkModuleReachFromTexts` do not move), while
+///   the exact same signature edit on a method whose name appears in codec
+///   texts (`Point.outText` adding `[log]`) must MISS the codec unit via
+///   `checkCodecParts`'s `methods` digest and match a cold build byte for byte.
+#[test]
+fn the_codec_unit_invalidates_on_waits_and_methods_under_module_keys() {
+    let directory = scratch("codec-unit-invalidation-on");
+    let cache = directory.join("cache");
+    std::fs::create_dir_all(directory.join("a")).unwrap();
+    let a_v1 = "pub struct Point:\n  x: int\n  y: int = 3\n\n  fn otherMethod(self) -> int:\n    self.x\n\n  fn outText(self) -> int:\n    self.x\n\npub fn typedMissing() -> int:\n  1\n\npub fn small() -> int:\n  1\n";
+    // `tags` keeps `Hen` off the flat entry (`CODEC_MAIN`), so its encode
+    // entry calls its sure encoder and `outText`, the name (ii-b) edits.
+    let main_src = "import lsc/json\nimport a\n\nstruct Hen:\n  name: str\n  tags: List<int> = []\n  eggs: int = 7\n\nfn main[log]():\n  d = json.decode<Hen>(\"{\\\"name\\\":\\\"ada\\\"}\")\n  if d is Hen: log(d.eggs)\n  r = json.encode<Hen>(Hen(name: \"ada\"))\n  if r is str: log(r)\n  log(a.small())\n";
+    std::fs::write(directory.join("a/a.lsc"), a_v1).unwrap();
+    std::fs::write(directory.join("main.lsc"), main_src).unwrap();
+
+    let on_vars = [("LSC_MODULE_KEYS", "on")];
+    let cold = mk_build(&directory, &cache, &on_vars);
+    assert!(cold.status.success(), "cold failed:\n{}", text(&cold.stderr));
+    assert!(codecs_checked(&cold), "expected cold codec check:\n{}", text(&cold.stderr));
+
+    // Control: editing an unrelated function body (`small`) keeps the codec unit warm.
+    edit(&directory, "a/a.lsc", "pub fn small() -> int:\n  1", "pub fn small() -> int:\n  2");
+    let warm_hit = mk_build(&directory, &cache, &on_vars);
+    assert!(warm_hit.status.success(), "warm_hit failed:\n{}", text(&warm_hit.stderr));
+    assert!(codecs_hit(&warm_hit), "control edit should hit codec unit:\n{}", text(&warm_hit.stderr));
+
+    // (i) Flip waiting bit of `typedMissing` (a free-function name appearing in
+    // the generated JSON codec ASTs): codec unit must MISS under
+    // `LSC_MODULE_KEYS=on` and match cold bytes.
+    edit(
+        &directory,
+        "a/a.lsc",
+        "pub fn typedMissing() -> int:\n  1",
+        "pub fn typedMissing() -> int:\n  ch = Channel<int>(capacity: 1)\n  _ <= ch.send(1)\n  _ <= ch.receive()\n  1",
+    );
+    let after_wait = mk_build(&directory, &cache, &on_vars);
+    assert!(after_wait.status.success(), "after_wait failed:\n{}", text(&after_wait.stderr));
+    assert!(
+        codecs_checked(&after_wait),
+        "codec unit stale-hit when a codec-named free function flipped waits:\n{}",
+        text(&after_wait.stderr)
+    );
+    let wait_bin = std::fs::read(directory.join("out-mk/out")).unwrap();
+    let wait_cold = mk_build(&directory, &directory.join("cache-cold-wait"), &[("LSC_BUILD_CACHE", "off")]);
+    assert!(wait_cold.status.success(), "wait_cold failed:\n{}", text(&wait_cold.stderr));
+    assert_eq!(wait_bin, std::fs::read(directory.join("out-mk/out")).unwrap());
+
+    // (ii-a) Method-signature control: adding `[log]` to `Point.otherMethod`
+    // (a method name NOT appearing in codec texts) must HIT the codec unit,
+    // proving `D(first)`, `d`, `checkStructDigests`, and
+    // `checkModuleReachFromTexts` all stay identical across this edit.
+    edit(
+        &directory,
+        "a/a.lsc",
+        "  fn otherMethod(self) -> int:\n    self.x\n",
+        "  fn otherMethod[log](self) -> int:\n    self.x\n",
+    );
+    let after_other_method = mk_build(&directory, &cache, &on_vars);
+    assert!(
+        after_other_method.status.success(),
+        "after_other_method failed:\n{}",
+        text(&after_other_method.stderr)
+    );
+    assert!(
+        codecs_hit(&after_other_method),
+        "non-codec method signature edit should hit codec unit:\n{}",
+        text(&after_other_method.stderr)
+    );
+
+    // (ii-b) The exact same signature edit (`[log]`) on already-present
+    // `Point.outText` (whose name appears in codec texts, with `Point` and
+    // `int` already seeded in `checkModuleReachFromTexts`): only
+    // `checkCodecParts`'s `methods` digest moves the codec unit key.
+    edit(
+        &directory,
+        "a/a.lsc",
+        "  fn outText(self) -> int:\n    self.x\n",
+        "  fn outText[log](self) -> int:\n    self.x\n",
+    );
+    let after_method = mk_build(&directory, &cache, &on_vars);
+    assert!(after_method.status.success(), "after_method failed:\n{}", text(&after_method.stderr));
+    assert!(
+        codecs_checked(&after_method),
+        "codec unit stale-hit when a codec-named method signature changed:\n{}",
+        text(&after_method.stderr)
+    );
+    let method_bin = std::fs::read(directory.join("out-mk/out")).unwrap();
+    let method_cold =
+        mk_build(&directory, &directory.join("cache-cold-method"), &[("LSC_BUILD_CACHE", "off")]);
+    assert!(method_cold.status.success(), "method_cold failed:\n{}", text(&method_cold.stderr));
+    assert_eq!(method_bin, std::fs::read(directory.join("out-mk/out")).unwrap());
 }

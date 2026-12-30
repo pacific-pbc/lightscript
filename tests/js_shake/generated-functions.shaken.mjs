@@ -22,4 +22,4 @@ function $f_byTable() {
 function $f_byString() {
   return 0;
 }
-$run($f_kept);
+$run($f_kept, $h0);

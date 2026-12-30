@@ -3,6 +3,8 @@
 
 #[path = "support/child_stdin.rs"]
 mod child_stdin;
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
@@ -147,10 +149,12 @@ fn entries(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// The meta file of the cached program `program` (`entries`): `<key>.meta`,
-/// beside its key's folder.
+/// The meta file of the cached program `program` (`entries`):
+/// `<key>.<name>.meta`, beside its key's folder.
 fn meta_of(program: &Path) -> PathBuf {
     let mut meta = program.parent().unwrap().as_os_str().to_owned();
+    meta.push(".");
+    meta.push(program.file_name().unwrap());
     meta.push(".meta");
     PathBuf::from(meta)
 }
@@ -770,11 +774,7 @@ fn args_script_is_the_real_path_of_the_running_script() {
     assert_eq!(text(&output.stderr), "");
 
     // Node: `lsc run --target node` passes the same variable.
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    if found {
+    if ci::node_available() {
         let output = lsc_in(&dir, &link, &["run", "--dev", "--target", "node", "where.lsc"]);
         assert_eq!(text(&output.stdout), expect(&real_path), "{}", text(&output.stderr));
         assert_eq!(text(&output.stderr), "");
@@ -959,8 +959,8 @@ fn a_manifest_build_gets_embedded_packages_unless_it_has_its_own_lsc() {
 /// stages (its smoke test 3), read from the tool itself. The header has no
 /// `--dev`, as a port's has not, so this is a prod `lsc run`: were the binary
 /// to refuse the script, the release would stage no binary for any target.
-/// The tool holds the script in two forms (smokeScripts),
-/// newest first, and the lsc of today runs the first; the second is for an
+/// The tool holds the script in three forms (smokeScripts),
+/// newest first, and the lsc of today runs the first; the others are for an
 /// lsc2 from before an earlier release, which the release bot builds when it adds a target
 /// to an older release.
 #[test]
@@ -976,7 +976,7 @@ fn the_release_smoke_script_runs_as_a_prod_script() {
     // The first script's literal, on whichever line `lsc fmt` puts it: it
     // ends at the first quote that no backslash escapes.
     let open = "\"#!/usr/bin/env -S lsc run\\n";
-    assert_eq!(tool.matches(open).count(), 2, "smokeScripts holds the script in two forms");
+    assert_eq!(tool.matches(open).count(), 3, "smokeScripts holds the script in three forms");
     let start = tool.find(open).unwrap() + 1;
     let rest = &tool[start..];
     let end = start + rest.char_indices().find(|&(i, c)| c == '"' && !rest[..i].ends_with('\\')).unwrap().0;

@@ -25,27 +25,48 @@ gets a dependency on the command line with `--dep name=dir`.
       rest resolve with no `--dep` when nothing else already names `lsc`.
    2. A `deps.lsc` in the package root lists dependencies as those flags
       do (friction log, toolchain 5): one list literal of
-      `Dep(name: "...", path: "...")`, each path relative to the folder
-      as the file system finds it (through a link to the folder, `..` is
-      the parent of the link's target). Only the root's list is read,
-      for every package's imports: a dependency's own `deps.lsc` is not,
-      and the help under an import of a dependency's file that names
-      nothing says so (`Sources::dependency_help`).
-      A name listed twice, a path that is no directory, a registry
-      package or a grant, and a `--dep` of the same name for another
-      directory are errors at the `Dep`; a `--dep` for the same directory
-      is no conflict. A package with a `package.lsc` refuses a
-      `deps.lsc`, as it refuses `--dep`. No folder above the root counts,
+      `Dep(name: "...", path: "...")`, each path relative to its `deps.lsc`
+      folder as the file system finds it (through a link to the folder,
+      `..` is the parent of the link's target). Root path bindings (`--dep`
+      or a path row of the root `deps.lsc`) remain visible to every package
+      and override a dependency folder's path binding for the same name,
+      without reading the overridden path. A dependency's path row named
+      like a root registry row, or its registry row named like a root path
+      binding, is refused. Each reachable local dependency folder's own
+      `deps.lsc` is read transitively, resolving relative paths from that
+      dependency's folder and scoping its local bindings to that dependency
+      package alone (never polluting the root or unrelated sibling
+      packages). Distinct dependency folders pointing to the same canonical
+      directory (diamonds, cycles, or standalone self-aliases) share one
+      compiled package and terminate cycles cleanly; distinct dependency
+      folders binding the same local name to different directories each
+      keep their own scoped binding. A name listed twice in the same file,
+      a root `--dep` conflicting with the root `deps.lsc`, a path that is
+      no directory (unless a root path binding of the same name overrides
+      it), a grant, or a registry row in a dependency's `deps.lsc` whose
+      registry, package, or version is not satisfied by the root `deps.lsc`
+      are errors. A folder (root or dependency)
+      with a `package.lsc` refuses a `deps.lsc`, as a root `package.lsc`
+      refuses `--dep`. No folder above the root counts,
       and the file is never a source (`lsc::manifest::FOLDER_DEPS`): in
       any other folder lsc reads, one that is no such list is an error
       that names it, and so is one beside a named source outside the
       package root, which lsc does not read.
-5. A directory of the root package with a dependency's name, with or
-   without `.lsc` files of its own, is an error, so `import http/extra` can
-   name only one module:
+5. A directory of the root package with a dependency's name that holds
+   `.lsc` module sources (other than `package.lsc` and `deps.lsc`),
+   directly or in a folder under it that is not hidden, or a folder under
+   it that lsc cannot read, is an error, so `import http/extra` can name
+   only one module:
    `` the directory `http/` and the dependency `http` share a name: rename the directory or the dependency ``.
+   One where lsc would list more than 1,024 entries, counting it and every
+   folder under it that is not hidden (lsc caps the walk and fails closed
+   to prevent unbounded traversal on every load, including warm `lsc run`
+   manifest hits), is also an error naming the limit:
+   `` lsc stops looking for module sources in `http/` after 1024 entries: rename the directory or the dependency ``.
+   An empty folder, or one with only other files within that walk bound,
+   does not clash.
    A dependency directory inside the package is
-   `` the dependency `http` is inside the package's own directory: move it out, or name it with another `--dep` name ``.
+   `` the dependency `http` is inside the package's own directory under the same name: move it under `deps/`, or give it another name ``.
 6. An import binds only in the file that writes it; a module's items stay
    visible in all its files, as Go does. So:
    1. A file names each module it uses at its top, and removing an import
@@ -127,7 +148,7 @@ gets a dependency on the command line with `--dep name=dir`.
    7. `` `helper` is not defined in module `a`: it belongs to the root module, which no module can import ``
    8. `` a module cannot import itself: remove this import ``
    9. `` `log` is a capability's name: import it with `as` and another name ``,
-      so that `log.err(x)` and `fs.readText(p)` stay capability operations.
+      so that `log.error(x)` and `fs.readText(p)` stay capability operations.
    10. Built-ins stay built-in: a module's `fn print` is
        `` `print` is a builtin and cannot be redefined ``, as in the root
        module; `import m.{String}` is

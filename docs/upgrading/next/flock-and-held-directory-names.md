@@ -18,7 +18,7 @@ pr: 5755
 2. What they see.
 
    ```
-   main.lsc:23:10: error: `.list` leaves out `a`, whose default this call cannot get; write `a:`
+   main.lsc:23:10: error: `.list` leaves out `a`, whose default this call cannot get: a built-in method is named `list` too; write `a:`
    main.lsc:11:17: error: unexpected argument label `wait`
    ```
 

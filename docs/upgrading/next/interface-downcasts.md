@@ -41,9 +41,9 @@ no error. Now:
   `Box<String>`.
 6. A value inside an interface keeps its type arguments but not their
   ranges, so a `Box<int in 0..200>` inside a `Shape` is a `Box<int>`
-  to a test. A test or `as` that names a range among the type
-  arguments, at any depth, and would look inside an interface value
-  is an error, ``s is Box<int in 0..5>` cannot look inside the
+  to a test. A test or `as` that names such a range among the type
+  arguments, at any depth (any but those item 7 keeps), and would look
+  inside an interface value is an error, ``s is Box<int in 0..5>` cannot look inside the
   `Shape` value `s`: a value inside an interface keeps its type
   arguments but not their ranges, such as `int in 0..5``, with the
   help to test for `Box<int>` and check the value. Such a test was
@@ -57,26 +57,23 @@ no error. Now:
   bound, with no call the checker sees. So is one of `x: Shape |
   Box<T>`, whose `Shape` member is looked inside at the test. A test
   for a type parameter,
-  `s is Box<T>`, never narrows and ignores ranges: it is true for a
-  `Box<int in 0..200>` where a call gives `T` a ranged `int`.
-7. A test or `as` that looks inside an interface value, or may (a
-  value whose type is a type parameter), cannot name a generic
-  struct's instance that holds a `Channel`, a closure or a
-  `GpuBuffer` of its type arguments, as `Pipe<int>` with `ch:
-  Channel<T>`, or one whose type arguments hold one, as
-  `Box<Channel<int>>`: ``s is Pipe<int>` cannot look inside the
-  `Shape` value `s`: a value inside an interface keeps its type
-  arguments but not their ranges, and `Pipe<int>` holds a
-  `Channel<int>`, which takes values of exactly its own type``. The
-  value inside may be a `Pipe<int in 0..5>`, whose channel takes no
-  other `int`. Test for a struct with no type arguments, as `struct
-  IntPipe impl Shape` with a `ch: Channel<int>` field, or give the
-  interface a method that does the work. On an interface value such a
-  test was always `false` before. On a value whose type is a type
-  parameter, `x is Pipe<int>` with `x: T`, it was true where a call
-  gives `T` a `Pipe<int>`, and is now this error too: test the value
-  before it becomes generic, or give it an interface method. No
-  consumer project has either.
+  `s is Box<T>`, never narrows and, as before, is not refused for the
+  range a call gives `T`, through however many generic calls: it is
+  true for a `Box<int in 0..200>` where a call gives `T` a ranged
+  `int`, as its marker leaves that range out. A `Pipe<T>`, whose
+  marker keeps the range (item 7), is told apart.
+7. A generic struct's instance whose type argument reaches a
+  `Channel`, a closure, a `GpuBuffer` or a generic interface through
+  its fields, as `Pipe<int>` with `ch: Channel<T>`, is told apart by
+  that argument's ranges too, since its channel takes values of exactly
+  its own type: `s is Pipe<int>` is `false` when `s` holds a
+  `Pipe<int in 0..5>`, `s as Pipe<int>` gives `null`, and `s is
+  Pipe<int in 0..5>` is `true` for it. So is a type argument that is
+  itself one of those: `Box<Channel<int in 0..5>>` is no
+  `Box<Channel<int>>`. The same holds for a test of a value whose type
+  is a type parameter, `x is Pipe<int>` with `x: T`. To accept either,
+  test for each instance, or give the interface a method that does the
+  work.
 
 ## Behaviour change
 

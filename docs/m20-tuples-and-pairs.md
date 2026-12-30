@@ -33,14 +33,14 @@ with its follow-up (`for k, v in m:`, `_` to ignore a part).
    `for (first_t, second_t) in ts:`, where no use of the name in its scope
    is anything else and the file shows how many parts the tuple has
    (`tuple-var-parts`).
-5. Tuple types work wherever a type is written: `List<(String, int)>`,
-   `fn split(s: String) -> (String, String)`.
+5. Tuple types work wherever a type is written: `List<(str, int)>`,
+   `fn split(s: str) -> (str, str)`.
 6. Two tuples compare with `==` when every part does.
 7. A tuple may not hold a `Task<T>` (M18, "Where a task may live").
 8. A tuple has `Order` when every part has `Order`, and is a `Key` when
    every part is a `Key` ([M22](m22-interfaces.md), "Implemented behavior and choices", item 7). It
    compares lexicographically, part by part, left to right, so
-   `pairs.sortedBy(p => p)` and `Map<(String, int), V>` work.
+   `pairs.sortedBy(p => p)` and `Map<(str, int), V>` work.
 
 ## Maps from pairs
 

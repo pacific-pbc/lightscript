@@ -24,6 +24,8 @@
 //! negative and arm64's positive, and V8 may make a NaN quiet. Off CI the
 //! node tests skip when `node` is not on PATH.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/comments.rs"]
 mod comments;
 #[path = "support/lsc_test_compiler.rs"]
@@ -31,18 +33,11 @@ mod lsc_test_compiler;
 #[path = "support/sha256.rs"]
 mod sha256;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 fn lsc(args: &[&str]) -> Output {
     Command::new(lsc_test_compiler::path()).args(args).output().unwrap()
@@ -203,7 +198,7 @@ fn native_functions(dir: &Path) -> String {
 #[test]
 fn every_math_call_gives_the_native_bits_on_node() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = fresh("functions");
@@ -539,7 +534,7 @@ fn float_order_is_the_same_on_every_target() {
         assert!(lines[at + rows + 1].starts_with(" -inf -"), "{}", lines[at + rows + 1]);
     }
     if !node_available() {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
         return;
     }
     for (label, output) in ["node", "poisoned node"].iter().zip(node_outputs(&source, &dir)) {
@@ -602,7 +597,7 @@ fn main():
     // exp(1) is the same in both.
     assert_eq!(rows[4][0], rows[4][1], "{native}");
     if !node_available() {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
         return;
     }
     for (label, output) in ["node", "poisoned node"].iter().zip(node_outputs(&path, &dir)) {
@@ -642,7 +637,7 @@ fn main():
     std::fs::write(&path, &program).unwrap();
     let native = native_output(&path, &dir);
     if !node_available() {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
         return;
     }
     std::fs::write(dir.join("library.mjs"), &js).unwrap();

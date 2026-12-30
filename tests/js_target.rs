@@ -6,6 +6,8 @@
 //! skips with a line where there is none (`LSC_REQUIRE_TSC=1` makes that a
 //! failure).
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 #[path = "support/tsc.rs"]
@@ -548,7 +550,7 @@ pub fn logged[log](label: str) -> str:
     )
     .unwrap();
     let Ok(ran) = Command::new("node").arg(&script).output() else {
-        assert!(std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
+        assert!(!ci::on_ci(), "`node` is not on PATH, and `CI` or `LSC_CI_HOME` is set");
         return;
     };
     assert!(ran.status.success(), "{}", text(&ran.stderr));
@@ -711,7 +713,7 @@ fn a_range_typed_parameter_and_result_are_numbers_unless_switched_off() {
         assert_eq!(wide.contains("($BigInt($v_a) * $BigInt($v_b))"), numbers, "{value:?}: wide:\n{wide}");
         assert!(!wide.contains("$v_a * $v_b + 0"), "{value:?}: a number product in wide:\n{wide}");
         let Ok(run) = Command::new("node").arg(dir.join("main.mjs")).output() else {
-            assert!(std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
+            assert!(!ci::on_ci(), "`node` is not on PATH, and `CI` or `LSC_CI_HOME` is set");
             continue;
         };
         assert_eq!(text(&run.stdout).trim(), "8 12", "{value:?}: {}", text(&run.stderr));
@@ -743,9 +745,9 @@ fn an_arith_step_with_a_mode_is_a_number_when_its_range_fits_unless_switched_off
          fn wrap16(x: uint16, y: uint16) -> uint16:\n  x.add(y, wrap)\n\n\
          fn small(x: int) -> int in 0..10:\n  if x >= 0 and x <= 9: x.add(1, saturate) else: 0\n\n\
          fn main[log]():\n\
-         \x20 _ <= log.out(f'${up(-1)} ${up(9007199254740990)} ${down(-1)} ${down(9007199254740990)}')\n\
-         \x20 _ <= log.out(f'${twice(1000000)} ${chain(1000)} ${sat8(100, 100)} ${sat8(-100, -100)}')\n\
-         \x20 _ <= log.out(f'${wrap16(65535, 2)} ${small(9)} ${small(-5)}')\n",
+         \x20 log(f'${up(-1)} ${up(9007199254740990)} ${down(-1)} ${down(9007199254740990)}')\n\
+         \x20 log(f'${twice(1000000)} ${chain(1000)} ${sat8(100, 100)} ${sat8(-100, -100)}')\n\
+         \x20 log(f'${wrap16(65535, 2)} ${small(9)} ${small(-5)}')\n",
     )
     .unwrap();
     let expected = "0 9007199254740991 -2 9007199254740989\n2000000 1002 127 -128\n1 10 0";
@@ -778,7 +780,7 @@ fn an_arith_step_with_a_mode_is_a_number_when_its_range_fits_unless_switched_off
         let small_step = if numbers { "return $Number(($v_x + 1n));" } else { "return ($v_x + 1n);" };
         assert!(small.contains(small_step), "{value:?}: small:\n{small}");
         let Ok(run) = Command::new("node").arg(dir.join("main.mjs")).output() else {
-            assert!(std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
+            assert!(!ci::on_ci(), "`node` is not on PATH, and `CI` or `LSC_CI_HOME` is set");
             continue;
         };
         assert_eq!(text(&run.stdout).trim(), expected, "{value:?}: {}", text(&run.stderr));
@@ -897,7 +899,7 @@ fn the_json_tapes_offsets_are_numbers_on_node() {
     if let Ok(run) = Command::new("node").arg(dir.join("main.mjs")).output() {
         assert_eq!(text(&run.stdout).trim(), "9", "{}", text(&run.stderr));
     } else {
-        assert!(std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
+        assert!(!ci::on_ci(), "`node` is not on PATH, and `CI` or `LSC_CI_HOME` is set");
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -959,7 +961,7 @@ fn a_coalesce_writes_its_fallback_in_the_values_representation() {
     if let Ok(run) = Command::new("node").arg(dir.join("main.mjs")).output() {
         assert_eq!(text(&run.stdout).trim(), expected, "{}", text(&run.stderr));
     } else {
-        assert!(std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
+        assert!(!ci::on_ci(), "`node` is not on PATH, and `CI` or `LSC_CI_HOME` is set");
     }
     // `LSC_JS_NUMBER_INTS=off` coerces the whole, as before.
     let off = number_ints_build(&dir, &source, false, Some("off"));
@@ -1043,7 +1045,7 @@ fn a_catch_writes_its_fallback_in_the_values_representation() {
     if let Ok(run) = Command::new("node").arg(dir.join("main.mjs")).output() {
         assert_eq!(text(&run.stdout).trim(), expected, "{}", text(&run.stderr));
     } else {
-        assert!(std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
+        assert!(!ci::on_ci(), "`node` is not on PATH, and `CI` or `LSC_CI_HOME` is set");
     }
     // `LSC_JS_NUMBER_INTS=off` coerces the whole, as before.
     let off = number_ints_build(&dir, &source, false, Some("off"));
@@ -1083,8 +1085,8 @@ fn an_exported_range_typed_function_keeps_its_bigint_signature() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// `LSC_JS_NUMBER_INTS=off` writes main's JS byte for byte (the JS number-ints design): the part of the module
-/// after the runtime, for tests/programs/js-number-ints.lsc, is the
+/// `LSC_JS_NUMBER_INTS=off` writes main's JS byte for byte (the JS number-ints design): the part of the
+/// module after the runtime, for tests/programs/js-number-ints.lsc, is the
 /// snapshot tests/js_number_ints_off.mjs.txt, taken with main's compiler at
 /// 4de800da8cdf (before the change). Every number path the program uses is
 /// in it, so a later change that lets one leak past the switch fails here.
@@ -1156,7 +1158,7 @@ fn a_struct_field_is_a_number_unless_an_export_reaches_the_struct() {
         format!("file://{}", dir.join("main.mjs").display())
     );
     let Ok(run) = Command::new("node").args(["--input-type=module", "-e", &script]).output() else {
-        assert!(std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
+        assert!(!ci::on_ci(), "`node` is not on PATH, and `CI` or `LSC_CI_HOME` is set");
         return;
     };
     assert_eq!(text(&run.stdout).trim(), "bigint 5n bigint 3n", "{}", text(&run.stderr));
@@ -1193,7 +1195,7 @@ fn a_waiting_export_of_range_typed_values_keeps_its_bigint_signature() {
         format!("file://{}", dir.join("main.mjs").display())
     );
     let Ok(run) = Command::new("node").args(["--input-type=module", "-e", &script]).output() else {
-        assert!(std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
+        assert!(!ci::on_ci(), "`node` is not on PATH, and `CI` or `LSC_CI_HOME` is set");
         return;
     };
     assert_eq!(text(&run.stdout).trim(), "bigint 42n bigint 10n refused", "{}", text(&run.stderr));
@@ -1330,8 +1332,7 @@ fn a_build_that_wont_ship_checks_a_proven_bytes_index() {
         assert!(!module.contains("$bytesU8($v_b)"), "{name}: a typed-array hoist in:\n{module}");
     }
 
-    if !Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
-        assert!(std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
+    if !ci::node_available() {
         std::fs::remove_dir_all(&dir).unwrap();
         return;
     }

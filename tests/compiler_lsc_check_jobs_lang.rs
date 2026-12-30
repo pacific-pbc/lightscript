@@ -59,6 +59,13 @@
 //! compiler/lsc/check_cache.test.lsc. No valid program reaches the first
 //! four, and the merge checks the last two again for another reason too: a
 //! job that fails is unclean, and a loud one writes no delta to read back.
+//!
+//! 7. `lsc build` with no cache home, or with the build cache off, has no
+//!    store and still checks in jobs, and lowers each module's runs as a
+//!    job of its own (compiler/lsc/lower_cache.lsc, `runsWithoutStore`):
+//!    the programs of tests/check_jobs give the bytes and messages of the
+//!    earlier build, which `LSC_CHECK_JOBS=1` and `LSC_LOWER_CACHE=off`
+//!    give back each for its part, and write nothing to any cache folder.
 
 #[path = "support/check_jobs.rs"]
 mod check_jobs_common;
@@ -197,14 +204,23 @@ fn a_type_written_two_ways_merges() {
 #[test]
 fn kept_apart_errors_match_the_serial_loop_with_jobs() {
     let directory = scratch("kept-apart");
-    let before = top_names(&root());
+    // Run in a private empty working folder so the check that `lsc check` and
+    // `lsc fix --check` do not mutate their working folder never races with
+    // parallel tests touching the shared checkout root.
+    let cwd = directory.join("cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let before = top_names(&cwd);
     let mut failures = Vec::new();
-    for program in ["tests/check_jobs/held-apart/main.lsc", "tests/check_jobs/env-apart/main.lsc"] {
+    let held_path = root().join("tests/check_jobs/held-apart/main.lsc");
+    let env_path = root().join("tests/check_jobs/env-apart/main.lsc");
+    let held = held_path.to_str().unwrap();
+    let env_program = env_path.to_str().unwrap();
+    for program in [held, env_program] {
         for args in [vec!["check", program], vec!["fix", "--check", program]] {
-            let serial = lsc_kept(&args, &directory.join("serial"), "1", "off", false);
+            let serial = lsc_kept_in(&cwd, &args, &directory.join("serial"), "1", "off", false);
             for (jobs, mode) in [("4", "off"), ("16", "off"), ("4", "on")] {
                 let cache = directory.join(format!("jobs-{jobs}-{mode}"));
-                let out = lsc_kept(&args, &cache, jobs, mode, false);
+                let out = lsc_kept_in(&cwd, &args, &cache, jobs, mode, false);
                 if out.status.code() != serial.status.code()
                     || out.stdout != serial.stdout
                     || out.stderr != serial.stderr
@@ -237,13 +253,7 @@ fn kept_apart_errors_match_the_serial_loop_with_jobs() {
     // summary, so the queued runs its drains took are counted in a line of
     // their own. The count can be 0, so this shows the drains are
     // counted into a line, not that runs were dropped.
-    let kept_log = lsc_kept(
-        &["check", "tests/check_jobs/held-apart/main.lsc"],
-        &directory.join("kept-log"),
-        "4",
-        "on",
-        true,
-    );
+    let kept_log = lsc_kept_in(&cwd, &["check", held], &directory.join("kept-log"), "4", "on", true);
     let said = text(&kept_log.stderr);
     if !said
         .lines()
@@ -255,9 +265,9 @@ fn kept_apart_errors_match_the_serial_loop_with_jobs() {
     }
     // A refused check is checked once: the second,
     // serial check, under `verify` alone, writes its cache-log line.
-    let held = "tests/check_jobs/held-apart/main.lsc";
     for (mode, want) in [("off", 0), ("on", 0), ("verify", 1)] {
-        let out = lsc_kept(&["check", held], &directory.join(format!("log-{mode}")), "4", mode, true);
+        let out =
+            lsc_kept_in(&cwd, &["check", held], &directory.join(format!("log-{mode}")), "4", mode, true);
         let again = text(&out.stderr).matches("check refused: checked again serially").count();
         if again != want {
             failures.push(format!(
@@ -266,9 +276,355 @@ fn kept_apart_errors_match_the_serial_loop_with_jobs() {
             ));
         }
     }
-    let after = top_names(&root());
+    let after = top_names(&cwd);
     if before != after {
         failures.push(format!("the checks changed the working folder: {before:?} -> {after:?}"));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// `lsc build` with no cache home, as a sandboxed build action runs it
+/// (no `HOME` and no `XDG_CACHE_HOME`), has no store, and still checks in
+/// jobs and lowers each module's runs as a job of its own: at 4 jobs under
+/// verify its `check jobs:` line names 4 workers and merges runs, and its
+/// log says it lowered without a store. Each kill switch takes back its
+/// part alone: `LSC_CHECK_JOBS=1` leaves no `check jobs:` line, and
+/// `LSC_LOWER_CACHE=off` lowers in jobs of equal size, with no such log
+/// line. Each program of tests/check_jobs built with both switches (the
+/// earlier build), with neither, with each, and with an empty cache home,
+/// gives the same executable byte for byte, prints the same and ends
+/// alike. A build with a cache home and the build cache off
+/// (`LSC_BUILD_CACHE=off`) checks and lowers that way too and writes
+/// nothing into the home, and a build with no home leaves its temporary
+/// folder empty.
+#[test]
+fn a_build_with_no_cache_home_checks_and_lowers_in_jobs() {
+    let directory = scratch("no-home");
+    let mut failures = Vec::new();
+    // Each way's executables under one file name in a folder of its own: a
+    // macOS program's signature names its file.
+    let ways = ["serial", "jobs", "check-serial", "lower-off", "store", "off"];
+    for way in ways {
+        std::fs::create_dir_all(directory.join(format!("exe-{way}"))).unwrap();
+    }
+    // Whether a way checks in jobs, and whether it lowers without a store.
+    let switched = |way: &str| -> (bool, bool) {
+        match way {
+            "serial" => (false, false),
+            "check-serial" => (false, true),
+            "lower-off" => (true, false),
+            _ => (true, true),
+        }
+    };
+    let unstored = |out: &Output| text(&out.stderr).contains("lsc build: lowering without a store: ");
+    for (index, path) in check_jobs_programs().iter().enumerate() {
+        let build = |way: &str| -> Output {
+            let exe = directory.join(format!("exe-{way}/p{index}"));
+            let args = ["build", path.as_str(), "-o", exe.to_str().unwrap()];
+            let cache = directory.join(format!("cache-{way}"));
+            let _ = std::fs::remove_dir_all(&cache);
+            std::fs::create_dir_all(&cache).unwrap();
+            let (checks, lowers) = switched(way);
+            let (jobs, mode) = match way {
+                "store" | "off" => ("4", "on"),
+                _ if checks => ("4", "verify"),
+                _ => ("1", "off"),
+            };
+            let mut command = kept_command(&args, &cache, jobs, mode, way != "store");
+            if way == "off" {
+                command.env("LSC_BUILD_CACHE", "off");
+            } else if way != "store" {
+                command.env_remove("HOME").env_remove("XDG_CACHE_HOME");
+            }
+            if !lowers {
+                command.env("LSC_LOWER_CACHE", "off");
+            }
+            cpu_limit::run_group(&mut command, CHECK_LIMIT)
+                .unwrap_or_else(|error| panic!("lsc {args:?} ({way}) {error}"))
+        };
+        let serial = build("serial");
+        let serial_exe = std::fs::read(directory.join(format!("exe-serial/p{index}"))).ok();
+        for way in ways {
+            let out = if way == "serial" { serial.clone() } else { build(way) };
+            if way != "serial"
+                && (out.status.code() != serial.status.code()
+                    || out.stdout != serial.stdout
+                    || printed(&out) != printed(&serial))
+            {
+                failures.push(format!(
+                    "{path} built {way} differs from the earlier build with no cache home:\n{}\nserial:\n{}",
+                    printed(&out),
+                    printed(&serial)
+                ));
+            }
+            if way == "off" && std::fs::read_dir(directory.join("cache-off")).unwrap().next().is_some() {
+                failures.push(format!("{path} built with the build cache off wrote into its cache home"));
+            }
+            if !serial.status.success() {
+                continue;
+            }
+            let exe = std::fs::read(directory.join(format!("exe-{way}/p{index}"))).ok();
+            if exe.is_none() || exe != serial_exe {
+                failures.push(format!("{path} built {way} gives other bytes than the earlier build"));
+            }
+            if way == "store" {
+                continue;
+            }
+            let (checks, lowers) = switched(way);
+            let line = jobs_line(&out);
+            let merged = line.contains(" by 4 workers")
+                && merged_in(line.split_once(" merged, ").map_or("", |(before, _)| before)) > 0;
+            if checks && !merged {
+                failures.push(format!("{path} built {way} at 4 jobs merged no run: {}", text(&out.stderr)));
+            }
+            if !checks && !line.is_empty() {
+                failures.push(format!("{path} built {way} with LSC_CHECK_JOBS=1 checked in jobs: {line}"));
+            }
+            if unstored(&out) != lowers {
+                let said = if lowers {
+                    "did not lower a store's runs"
+                } else {
+                    "lowered without a store under LSC_LOWER_CACHE=off"
+                };
+                failures.push(format!("{path} built {way} {said}: {}", text(&out.stderr)));
+            }
+        }
+        for way in ["serial", "jobs", "check-serial", "lower-off"] {
+            let tmp = directory.join(format!("cache-{way}-tmp"));
+            if std::fs::read_dir(&tmp).unwrap().next().is_some() {
+                failures
+                    .push(format!("{path} built {way} with no cache home left files in {}", tmp.display()));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// `lsc build` with no store checks in at most 2 jobs unless told a count:
+/// with neither `LSC_CHECK_JOBS`, `LSC_JOBS` nor a host reservation, its
+/// `check jobs:` line names the smaller of 2 and the workers `lsc check`
+/// takes on the same machine (no line where that is 1); `LSC_CHECK_JOBS=6`
+/// gives 6 workers, and `LSC_JOBS=7`, a reservation's `LSC_RESERVED_JOBS=7`
+/// or the older `PICK_JOBS=7` (which an exclusive whole-host claim leaves
+/// while it unsets `LSC_JOBS`) the workers each gives `lsc check`, past the cap;
+/// an invalid reservation (`PICK_JOBS=0`) is as none.
+#[test]
+fn a_build_with_no_store_checks_in_at_most_two_jobs_unless_told() {
+    let directory = scratch("no-home-cap");
+    let program = check_jobs_programs().into_iter().next().unwrap();
+    let exe = directory.join("exe");
+    let workers = |command: &str, set: &[(&str, &str)]| -> usize {
+        let args = if command == "build" {
+            vec!["build", program.as_str(), "-o", exe.to_str().unwrap()]
+        } else {
+            vec!["check", program.as_str()]
+        };
+        let cache = directory.join(format!("cache-{command}-{}", set.len()));
+        let _ = std::fs::remove_dir_all(&cache);
+        std::fs::create_dir_all(&cache).unwrap();
+        let mut run = kept_command(&args, &cache, "4", "on", true);
+        run.env_remove("HOME").env_remove("XDG_CACHE_HOME").env_remove("LSC_CHECK_JOBS");
+        for (name, value) in set {
+            run.env(name, value);
+        }
+        let out = cpu_limit::run_group(&mut run, CHECK_LIMIT)
+            .unwrap_or_else(|error| panic!("lsc {args:?} {set:?} {error}"));
+        assert!(out.status.success(), "lsc {args:?} {set:?} failed:\n{}", printed(&out));
+        let line = jobs_line(&out);
+        if line.is_empty() {
+            return 1;
+        }
+        let count = line.split(" by ").nth(1).and_then(|rest| rest.split(' ').next());
+        count.and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("lsc {args:?} {set:?}: {line}"))
+    };
+    let mut failures = Vec::new();
+    let checked = workers("check", &[]);
+    let built = workers("build", &[]);
+    if built != checked.min(2) {
+        failures.push(format!("a build with no store checked by {built} workers, not min(2, {checked})"));
+    }
+    let told = workers("build", &[("LSC_CHECK_JOBS", "6")]);
+    if told != 6 {
+        failures.push(format!("a build with no store and LSC_CHECK_JOBS=6 checked by {told} workers"));
+    }
+    for name in ["LSC_JOBS", "LSC_RESERVED_JOBS", "PICK_JOBS"] {
+        let given = workers("build", &[(name, "7")]);
+        let given_check = workers("check", &[(name, "7")]);
+        if given != given_check {
+            failures.push(format!(
+                "a build with no store and {name}=7 checked by {given} workers, lsc check by {given_check}"
+            ));
+        }
+    }
+    let invalid = workers("build", &[("PICK_JOBS", "0")]);
+    if invalid != checked.min(2) {
+        failures.push(format!(
+            "a build with no store and PICK_JOBS=0 checked by {invalid} workers, not min(2, {checked})"
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Bare `lsc ... -o` (the raw build form that `lsc test`, `lsc run` and
+/// direct `lsc ... -o` invocations use, covering both the single-path
+/// `build` and multi-path `buildSources` entry points) keeps its check
+/// serial (`noCheckCache`) and lowers each module's runs via
+/// `runsWithoutStore`, just like storeless `lsc build`. Explicit
+/// `--lower-jobs <n>` and `LSC_LOWER_CACHE=off` stay on `lowerJobs`, and
+/// every variant produces byte-for-byte identical ELFs, matching
+/// `lsc build`.
+#[test]
+fn raw_build_lowers_in_jobs_like_storeless_lsc_build() {
+    let directory = scratch("raw-storeless");
+    let mut failures = Vec::new();
+    let unstored = |out: &Output| text(&out.stderr).contains("lsc build: lowering without a store: ");
+
+    // Build a multi-module test directory (covering `--tests --reached-only
+    // --checked-bounds` and both single-path directory and multi-path file
+    // invocations of the raw build form).
+    let proj = directory.join("proj");
+    std::fs::create_dir_all(proj.join("mod_a")).unwrap();
+    std::fs::create_dir_all(proj.join("mod_b")).unwrap();
+    std::fs::create_dir_all(proj.join("mod_c")).unwrap();
+    std::fs::create_dir_all(proj.join("mod_d")).unwrap();
+    std::fs::write(
+        proj.join("mod_a/a.lsc"),
+        "pub fn double(n: int in 0..1000) -> int:\n  n + n\n\npub fn label(n: int in 0..1000) -> str:\n  f'a:${double(n)}'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("mod_b/b.lsc"),
+        "import mod_a\n\npub fn combine(n: int in 0..500) -> str:\n  mod_a.label(n) + \":\" + mod_a.label(n + 1)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("mod_c/c.lsc"),
+        "import mod_b\n\npub fn tag(n: int in 0..500) -> str:\n  \"c:\" + mod_b.combine(n)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("mod_d/d.lsc"),
+        "import mod_c\n\npub fn finish(n: int in 0..500) -> str:\n  \"d:\" + mod_c.tag(n)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("helper.lsc"),
+        "import mod_d\n\nfn summary(n: int in 0..500) -> str:\n  mod_d.finish(n)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("basic.test.lsc"),
+        "error struct CheckErr:\n  message: str\n\nfn checkSummary() -> null | CheckErr:\n  got = summary(7)\n  if got != \"d:c:a:14:a:16\": return CheckErr(message: got)\n  null\n\ndescribe \"raw storeless\":\n  it \"combines modules\":\n    checkSummary()!\n",
+    )
+    .unwrap();
+
+    // Case 1: single-path raw build (`compiler/lsc/build.lsc`) on a test
+    // directory with `--tests --reached-only --checked-bounds`, plus parity
+    // against `lsc build --target x86_64-linux --tests --reached-only --checked-bounds`.
+    // Case 2: multi-path raw build (`compiler/lsc/driver.lsc`, `buildSources`)
+    // passing both root files explicitly.
+    let proj_str = proj.to_string_lossy().into_owned();
+    let helper_str = proj.join("helper.lsc").to_string_lossy().into_owned();
+    let test_str = proj.join("basic.test.lsc").to_string_lossy().into_owned();
+
+    let ways = [
+        // (name, extra_args, lower_env, keep_static_env, expect_unstored)
+        ("serial", &["--lower-jobs", "1"][..], None, None, false),
+        ("default", &[][..], None, None, true),
+        ("lower-verify", &[][..], Some("verify"), None, true),
+        ("lower-off", &[][..], Some("off"), None, false),
+        ("lower-off-unstatic", &[][..], Some("off"), Some("off"), false),
+        ("lower-jobs-2", &["--lower-jobs", "2"][..], None, None, false),
+    ];
+
+    for (case_name, source_args, extra_flags, compare_lsc_build) in [
+        ("dir-tests", vec![proj_str.as_str()], vec!["--tests", "--reached-only", "--checked-bounds"], true),
+        (
+            "multi-path",
+            vec![helper_str.as_str(), test_str.as_str()],
+            vec!["--reached-only", "--checked-bounds"],
+            false,
+        ),
+    ] {
+        let mut serial_bytes: Option<Vec<u8>> = None;
+        for &(way, way_flags, lower_env, keep_static_env, expect_unstored) in &ways {
+            let exe_dir = directory.join(format!("exe-{case_name}-{way}"));
+            std::fs::create_dir_all(&exe_dir).unwrap();
+            let exe = exe_dir.join("out");
+            let exe_str = exe.to_string_lossy().into_owned();
+            let mut args: Vec<&str> = Vec::new();
+            args.extend_from_slice(&extra_flags);
+            args.extend_from_slice(way_flags);
+            args.extend_from_slice(&["--target", "x86_64-linux"]);
+            args.extend_from_slice(&source_args);
+            args.extend_from_slice(&["-o", exe_str.as_str()]);
+
+            let cache = directory.join(format!("cache-{case_name}-{way}"));
+            let _ = std::fs::remove_dir_all(&cache);
+            std::fs::create_dir_all(&cache).unwrap();
+            let mut cmd = kept_command(&args, &cache, "4", "verify", true);
+            cmd.env_remove("HOME").env_remove("XDG_CACHE_HOME");
+            if let Some(val) = lower_env {
+                cmd.env("LSC_LOWER_CACHE", val);
+            }
+            if let Some(val) = keep_static_env {
+                cmd.env("LSC_KEEP_FACTS_STATIC", val);
+            }
+            let out = cpu_limit::run_group(&mut cmd, CHECK_LIMIT)
+                .unwrap_or_else(|error| panic!("lsc {args:?} ({case_name}/{way}) {error}"));
+            if !out.status.success() {
+                failures.push(format!("{case_name}/{way} failed:\n{}", printed(&out)));
+                continue;
+            }
+            let bytes = std::fs::read(&exe).ok();
+            if bytes.is_none() {
+                failures.push(format!("{case_name}/{way} wrote no executable"));
+                continue;
+            }
+            if way == "serial" {
+                serial_bytes = bytes;
+            } else if bytes != serial_bytes {
+                failures.push(format!(
+                    "{case_name}/{way} produced different ELF bytes than serial (`--lower-jobs 1`)"
+                ));
+            }
+            let line = jobs_line(&out);
+            if !line.is_empty() {
+                failures.push(format!("{case_name}/{way}: raw build checked in jobs: {line}"));
+            }
+            if unstored(&out) != expect_unstored {
+                failures.push(format!(
+                    "{case_name}/{way}: unstored={}, expected {expect_unstored}:\n{}",
+                    unstored(&out),
+                    text(&out.stderr)
+                ));
+            }
+        }
+        if compare_lsc_build {
+            let exe_dir = directory.join(format!("exe-{case_name}-lsc-build"));
+            std::fs::create_dir_all(&exe_dir).unwrap();
+            let exe = exe_dir.join("out");
+            let exe_str = exe.to_string_lossy().into_owned();
+            let mut args: Vec<&str> = vec!["build", "--target", "x86_64-linux"];
+            args.extend_from_slice(&extra_flags);
+            args.extend_from_slice(&source_args);
+            args.extend_from_slice(&["-o", exe_str.as_str()]);
+            let cache = directory.join(format!("cache-{case_name}-lsc-build"));
+            let _ = std::fs::remove_dir_all(&cache);
+            std::fs::create_dir_all(&cache).unwrap();
+            let mut cmd = kept_command(&args, &cache, "4", "on", true);
+            cmd.env_remove("HOME").env_remove("XDG_CACHE_HOME");
+            let out = cpu_limit::run_group(&mut cmd, CHECK_LIMIT)
+                .unwrap_or_else(|error| panic!("lsc {args:?} {error}"));
+            if !out.status.success() {
+                failures.push(format!("{case_name}/lsc-build failed:\n{}", printed(&out)));
+            } else {
+                let bytes = std::fs::read(&exe).ok();
+                if bytes != serial_bytes {
+                    failures.push(format!("{case_name}: bare `lsc` ELF bytes differ from `lsc build`"));
+                }
+            }
+        }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
@@ -378,9 +734,14 @@ fn cut_runs_match_the_serial_loop() {
 /// first, so that a write into it shows), no stdin and the other cache
 /// switches cleared; with `log`, the caches log (`LSC_BUILD_CACHE_LOG=1`).
 fn lsc_kept(args: &[&str], cache: &Path, jobs: &str, mode: &str, log: bool) -> Output {
+    lsc_kept_in(&root(), args, cache, jobs, mode, log)
+}
+
+/// `lsc_kept` run with working directory `dir`.
+fn lsc_kept_in(dir: &Path, args: &[&str], cache: &Path, jobs: &str, mode: &str, log: bool) -> Output {
     let _ = std::fs::remove_dir_all(cache);
     std::fs::create_dir_all(cache).unwrap();
-    let mut command = kept_command(args, cache, jobs, mode, log);
+    let mut command = kept_command_in(dir, args, cache, jobs, mode, log);
     cpu_limit::run_group(&mut command, Duration::from_secs(600))
         .unwrap_or_else(|error| panic!("lsc {args:?} ({jobs} jobs, cache {mode}) {error}"))
 }
@@ -391,12 +752,17 @@ fn lsc_kept(args: &[&str], cache: &Path, jobs: &str, mode: &str, log: bool) -> O
 /// cache home `cache`, not in it, since their tests read whether anything
 /// was written into the cache home.
 fn kept_command(args: &[&str], cache: &Path, jobs: &str, mode: &str, log: bool) -> Command {
+    kept_command_in(&root(), args, cache, jobs, mode, log)
+}
+
+/// `kept_command` with working directory `dir`.
+fn kept_command_in(dir: &Path, args: &[&str], cache: &Path, jobs: &str, mode: &str, log: bool) -> Command {
     let tmp = PathBuf::from(format!("{}-tmp", cache.display()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     let mut command = Command::new(lsc());
-    command.current_dir(root()).stdin(Stdio::null()).env_clear().args(args);
-    for (name, value) in check_env(&root(), cache, jobs, log, mode) {
+    command.current_dir(dir).stdin(Stdio::null()).env_clear().args(args);
+    for (name, value) in check_env(dir, cache, jobs, log, mode) {
         let value =
             if name == "TMPDIR" || name == "HOME" { tmp.to_string_lossy().into_owned() } else { value };
         command.env(name, value);
@@ -512,6 +878,204 @@ fn a_missed_run_with_a_store_checks_in_pieces_as_the_serial_loop() {
                 failures.push(format!("{name} under verify at 4 jobs:\n{}", printed(&verified)));
             }
         }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// A folder program whose root module keeps its three files in a row (no
+/// slots, so no file group can cut it: check_cache.lsc,
+/// `checkFileGroupsRows`), with seven functions (`main`, `a1` to `a3`, `b1`
+/// to `b3`), and a module `m` of one file. `three` is `a3`'s body and
+/// `one` `m.g1`'s.
+fn in_row_program(dir: &Path, three: &str, one: &str) {
+    std::fs::create_dir_all(dir.join("m")).unwrap();
+    std::fs::write(
+        dir.join("main.lsc"),
+        "import m\n\nfn main[log]():\n  log(a1() + a2() + a3() + b1() + b2() + b3() + m.g1() + m.g2())\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("a.lsc"),
+        format!("fn a1() -> str:\n  \"one\"\n\nfn a2() -> str:\n  \"two\"\n\nfn a3() -> str:\n  {three}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("b.lsc"),
+        "fn b1() -> str:\n  \"b1\"\n\nfn b2() -> str:\n  \"b2\"\n\nfn b3() -> str:\n  \"b3\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("m/m.lsc"),
+        format!("pub fn g1() -> str:\n  {one}\n\npub fn g2() -> str:\n  \"g2\"\n"),
+    )
+    .unwrap();
+}
+
+/// `lsc_pieces` with each module's floor of functions at 1
+/// (`LSC_TEST_CHECK_GROUP_FLOOR`), so the root module of `in_row_program`
+/// is large enough to cut, and `set` added to the environment.
+fn lsc_in_row(dir: &Path, args: &[&str], cache: &Path, way: &str, set: &[(&str, &str)], log: bool) -> Output {
+    std::fs::create_dir_all(cache).unwrap();
+    std::fs::create_dir_all(cache.join("tmp")).unwrap();
+    let mut command = Command::new(lsc());
+    command.current_dir(dir).stdin(Stdio::null()).env_clear().args(args);
+    for (name, value) in check_env(dir, cache, way, log, "on") {
+        command.env(name, value);
+    }
+    command.env("LSC_CHECK_RUN_MAX", "2").env("LSC_TEST_CHECK_GROUP_FLOOR", "1");
+    for (name, value) in set {
+        command.env(name, value);
+    }
+    cpu_limit::run_group(&mut command, Duration::from_secs(600))
+        .unwrap_or_else(|error| panic!("lsc {args:?} in {} ({way}) {error}", dir.display()))
+}
+
+/// `in_row_program`'s bodies before any edit.
+const THREE_G1: (&str, &str) = ("\"three\"", "\"g1\"");
+
+/// A cold cached build starts its job loop at the first run, and the root
+/// module of a folder program, whose files are in a row, is one long run:
+/// queued whole, that one job bounded the loop (compiler/lsc's 390 files,
+/// 13.5 s of 15.2 s on 15 workers, Dec 24 2026). Now the loop leaves such a run
+/// out of its queue and checks it at its turn in pieces of
+/// `LSC_CHECK_RUN_MAX` functions on the same workers
+/// (`check_cache.lsc`, `checkJobPieced`). At 4 jobs, cold, the build gives
+/// the executable the serial loop and a build without the cache give, and
+/// its log says the run was left out and its pieces all merged, none
+/// checked again; so it does under `verify`, and with
+/// `LSC_CHECK_JOB_PIECES=off`, the kill switch, which leaves nothing out.
+/// The run stays one cache entry, kept after its last piece merged: in the
+/// same cache, a body edit of `m.g1` alone reads the root's run back (a
+/// plain hit, no pieces, nothing left out of the queue) and checks only
+/// `m` again; then a body edit of `a3` reads `m`'s run back and checks the
+/// root again. Each gives the executable a build of the same program
+/// without the cache gives.
+#[test]
+fn a_cold_cached_build_pieces_a_root_module_in_a_row_on_its_workers() {
+    let directory = scratch("in-row-pieces");
+    let mut failures = Vec::new();
+    let left_out = "long runs of modules in a row not queued";
+    let build =
+        |tag: &str, (three, one): (&str, &str), way: &str, set: &[(&str, &str)], log: bool, fresh: bool| {
+            let dir = directory.join(format!("prog-{tag}"));
+            let cache = directory.join(format!("cache-{tag}"));
+            if fresh {
+                let _ = std::fs::remove_dir_all(&dir);
+                let _ = std::fs::remove_dir_all(&cache);
+            }
+            in_row_program(&dir, three, one);
+            let out = dir.join("out");
+            let _ = std::fs::remove_file(&out);
+            let out_arg = out.to_string_lossy().into_owned();
+            let output = lsc_in_row(&dir, &["build", ".", "-o", &out_arg], &cache, way, set, log);
+            let exe = std::fs::read(&out).ok();
+            (output, exe)
+        };
+    let (reference, reference_exe) = build("off", THREE_G1, "off", &[], false, true);
+    assert!(reference.status.success(), "the build without the cache failed:\n{}", printed(&reference));
+    assert!(reference_exe.is_some(), "the build without the cache wrote no executable");
+    let (serial, serial_exe) = build("serial", THREE_G1, "1", &[], true, true);
+    if !serial.status.success() || serial_exe != reference_exe {
+        failures.push(format!(
+            "the serial cold build differs from the build without the cache:\n{}",
+            printed(&serial)
+        ));
+    }
+    for (tag, set) in [
+        ("jobs", vec![]),
+        ("verify", vec![("LSC_CHECK_CACHE", "verify")]),
+        ("off", vec![("LSC_CHECK_JOB_PIECES", "off")]),
+    ] {
+        let (cold, cold_exe) = build(&format!("cold-{tag}"), THREE_G1, "4", &set, true, true);
+        let err = text(&cold.stderr);
+        if !cold.status.success() || cold_exe != reference_exe {
+            failures.push(format!(
+                "{tag}: the cold build at 4 jobs differs from the build without the cache:\n{}",
+                printed(&cold)
+            ));
+            continue;
+        }
+        let jobs = jobs_line(&cold);
+        if !jobs.contains(" 0 checked again") {
+            failures.push(format!("{tag}: the jobs line checked a run again: {jobs}\n{err}"));
+        }
+        let pieces = err.lines().find(|line| line.contains(": check pieces of ")).unwrap_or("");
+        if tag == "off" {
+            if err.contains(left_out) || !pieces.is_empty() {
+                failures.push(format!(
+                    "{tag}: LSC_CHECK_JOB_PIECES=off still left the root to its pieces:\n{err}"
+                ));
+            }
+            continue;
+        }
+        if !err.contains(&format!("check in row: 1 {left_out}")) {
+            failures.push(format!(
+                "{tag}: the log does not say the root's run was left out of the queue:\n{err}"
+            ));
+        }
+        // `... <n> functions in <p> pieces by <w> workers, <m> merged in ...`
+        let count = |after: &str, before: &str| -> Option<usize> {
+            pieces
+                .split(after)
+                .nth(1)
+                .and_then(|rest| rest.split(before).next())
+                .and_then(|n| n.trim().parse().ok())
+        };
+        let cut = count(" functions in ", " pieces");
+        let merged = pieces
+            .split(" workers, ")
+            .nth(1)
+            .and_then(|rest| rest.split(" merged").next())
+            .and_then(|n| n.parse::<usize>().ok());
+        if cut.is_none() || cut < Some(2) || merged != cut || pieces.contains("checked again") {
+            failures.push(format!("{tag}: the root's pieces did not all merge: `{pieces}`\n{err}"));
+        }
+    }
+    // The warm build of an edit of `m.g1`'s body alone, in the cache of the
+    // cold build at 4 jobs: the root's run, kept after its pieces, is read
+    // back.
+    let (m_ref, m_ref_exe) = build("off-m", ("\"three\"", "\"G1\""), "off", &[], false, true);
+    assert!(m_ref.status.success(), "the m-edited build without the cache failed:\n{}", printed(&m_ref));
+    let (m_warm, m_warm_exe) = build("cold-jobs", ("\"three\"", "\"G1\""), "4", &[], true, false);
+    let m_err = text(&m_warm.stderr);
+    let hit_names: Vec<&str> =
+        m_err.lines().filter_map(|line| line.strip_prefix("lsc build: check hit ")).collect();
+    let miss_names: Vec<&str> =
+        m_err.lines().filter_map(|line| line.strip_prefix("lsc build: check miss ")).collect();
+    // The root's plain hit: any run but `m` and the functions past the
+    // modules, read back as an entry (not a kept job).
+    let root_hit =
+        hit_names.iter().any(|name| *name != "m" && !name.starts_with("the ") && !name.contains(": "));
+    if !m_warm.status.success() || m_warm_exe != m_ref_exe {
+        failures.push(format!(
+            "the warm build after the edit of m differs from its build without the cache:\n{}",
+            printed(&m_warm)
+        ));
+    } else if !root_hit
+        || miss_names.iter().any(|name| *name != "m")
+        || m_err.contains(": check pieces of ")
+        || m_err.contains("check in row:")
+    {
+        failures.push(format!(
+            "the warm build after the edit of m did not read the root's run back whole (hits {hit_names:?}, misses {miss_names:?}):\n{m_err}"
+        ));
+    }
+    // The warm build of an edit of `a3`'s body too, in the same cache.
+    let (edited_ref, edited_ref_exe) = build("off-edited", ("\"THREE\"", "\"G1\""), "off", &[], false, true);
+    assert!(
+        edited_ref.status.success(),
+        "the edited build without the cache failed:\n{}",
+        printed(&edited_ref)
+    );
+    let (warm, warm_exe) = build("cold-jobs", ("\"THREE\"", "\"G1\""), "4", &[], true, false);
+    let warm_err = text(&warm.stderr);
+    if !warm.status.success() || warm_exe != edited_ref_exe {
+        failures.push(format!(
+            "the warm build after the edit differs from the edited build without the cache:\n{}",
+            printed(&warm)
+        ));
+    } else if !warm_err.contains("lsc build: check hit ") {
+        failures.push(format!("the warm build after the edit read no run back:\n{warm_err}"));
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
@@ -668,5 +1232,639 @@ fn verify_failures_in_the_loop_log_the_loops_counts() {
                 .push(format!("{hook}: no `check failed in the loop:` line with the loop's counts:\n{err}"));
         }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// In a `--tests` build that has functions ordered after `testMain`'s
+/// synthesized `main` (e.g. struct-spread helpers or json codecs, as in
+/// `compiler/lsc --tests`), `main` lands inside the check-job loop instead of
+/// `ordered.last`. Because `main` calls every `test$k` and reads
+/// `typer.test_returns` written by earlier test runs, queuing `main` to a
+/// worker job is refused at merge whenever any test infers an error return
+/// (`a read of an entry an earlier run wrote`), causing a full serial recheck.
+/// Skipping queuing `testMain`'s `main` (and isolating it in `checkRunsCut`)
+/// avoids the doomed worker job, merges all other runs with `0 checked again`,
+/// and produces byte-identical ELFs across serial, 2-job, 4-job storeless,
+/// and cached `verify` builds.
+#[test]
+fn storeless_test_build_skips_queuing_test_main() {
+    let directory = scratch("storeless-test-main");
+    let proj = directory.join("pkg");
+    std::fs::create_dir_all(proj.join("helper")).unwrap();
+    std::fs::write(
+        proj.join("helper/helper.lsc"),
+        r#"pub struct Boxed:
+  a: int
+  b: int
+
+pub fn bump(x: Boxed) -> Boxed:
+  Boxed(...x, a: x.a.add(1, saturate))
+
+pub fn plusOne(n: int) -> int:
+  n.add(1, saturate)
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("pkg.lsc"),
+        r#"import helper
+
+pub error struct Fail:
+  message: str
+
+pub fn checkEq(got: int, want: int) -> null | Fail:
+  if got != want: return Fail(message: "mismatch")
+  null
+
+pub fn bumped(a: int, b: int) -> int:
+  helper.plusOne(helper.bump(helper.Boxed(a: a, b: b)).a)
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("pkg.test.lsc"),
+        r#"describe "pkg":
+  it "bumps":
+    checkEq(bumped(1, 2), 3)!
+  it "checks":
+    checkEq(bumped(3, 4), 5)!
+"#,
+    )
+    .unwrap();
+    let proj_str = proj.to_string_lossy().into_owned();
+    let mut failures = Vec::new();
+    let mut serial_bytes: Option<Vec<u8>> = None;
+
+    for (tag, cache_mode, check_mode, jobs) in [
+        ("storeless-j1", "off", "off", "1"),
+        ("storeless-j2", "off", "on", "2"),
+        ("storeless-j4", "off", "on", "4"),
+        ("cached-verify-j2", "on", "verify", "2"),
+    ] {
+        let exe_dir = directory.join(format!("out-{tag}"));
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let exe = exe_dir.join("out");
+        let exe_str = exe.to_string_lossy().into_owned();
+        let cache = directory.join(format!("cache-{tag}"));
+        let _ = std::fs::remove_dir_all(&cache);
+        std::fs::create_dir_all(&cache).unwrap();
+
+        let args = [
+            "build",
+            "--target",
+            "x86_64-linux",
+            "--tests",
+            "--reached-only",
+            "--checked-bounds",
+            proj_str.as_str(),
+            "-o",
+            exe_str.as_str(),
+        ];
+        let mut cmd = kept_command(&args, &cache, jobs, check_mode, true);
+        cmd.env("LSC_BUILD_CACHE", cache_mode);
+        cmd.env("LSC_SERVER", "off");
+        if cache_mode == "off" {
+            cmd.env_remove("HOME").env_remove("XDG_CACHE_HOME");
+        }
+        let out = cpu_limit::run_group(&mut cmd, CHECK_LIMIT)
+            .unwrap_or_else(|error| panic!("lsc {args:?} ({tag}) {error}"));
+        if !out.status.success() {
+            failures.push(format!("{tag} failed:\n{}", printed(&out)));
+            continue;
+        }
+        let bytes = std::fs::read(&exe).ok();
+        if bytes.is_none() {
+            failures.push(format!("{tag} wrote no executable"));
+            continue;
+        }
+        if tag == "storeless-j1" {
+            serial_bytes = bytes;
+        } else {
+            if bytes != serial_bytes {
+                failures.push(format!("{tag}: ELF bytes differ from storeless-j1"));
+            }
+            let err = text(&out.stderr);
+            if !err.contains("check test main: 1 run not queued") {
+                failures.push(format!("{tag}: missing `check test main: 1 run not queued`:\n{err}"));
+            }
+            let line = jobs_line(&out);
+            if line.is_empty() {
+                failures.push(format!("{tag}: missing `check jobs:` summary:\n{err}"));
+            } else {
+                if !line.contains(", 0 checked again") {
+                    failures.push(format!("{tag}: expected `0 checked again`, got:\n{line}"));
+                }
+                let merged = line.split(" merged, ").next().map(merged_in).unwrap_or(0);
+                if merged == 0 {
+                    failures.push(format!("{tag}: expected merged > 0, got:\n{line}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// On a warm cached `--tests` build where only the root module's non-test
+/// body changes (while an imported module's run hits between the tests run
+/// and the root non-test run), the root non-test run misses with
+/// `counts.first < 0` and enters the single-run `pieces` loop. With
+/// `LSC_CHECK_RUN_MAX=2`, `checkRunsCut` isolates `testMain`'s `main` into
+/// its own tail piece, workers check and merge every preceding piece, and the
+/// `pieces` log explicitly names the serial tail (`checked serially: a test
+/// build's written main`) with no `checked again` and byte-identical ELFs
+/// against `LSC_CHECK_JOBS=1` (both under `on` and `verify`).
+#[test]
+fn warm_test_build_pieces_skip_queuing_test_main() {
+    let directory = scratch("warm-test-pieces");
+    let mut failures = Vec::new();
+
+    let write_proj = |proj: &Path, body: &str| {
+        std::fs::create_dir_all(proj.join("helper")).unwrap();
+        std::fs::write(
+            proj.join("helper/helper.lsc"),
+            r#"pub struct Boxed:
+  a: int
+  b: int
+
+pub fn bump(x: Boxed) -> Boxed:
+  Boxed(...x, a: x.a.add(1, saturate))
+
+pub fn plusOne(n: int) -> int:
+  n.add(1, saturate)
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("pkg.lsc"),
+            format!(
+                r#"import helper
+
+pub error struct Fail:
+  message: str
+
+pub fn checkEq(got: int, want: int) -> null | Fail:
+  if got != want: return Fail(message: "mismatch")
+  null
+
+pub fn f1() -> int:
+  {body}
+
+pub fn f2() -> int:
+  f1().add(1, saturate)
+
+pub fn f3() -> int:
+  f2().add(1, saturate)
+
+pub fn f4() -> int:
+  f3().add(1, saturate)
+
+pub fn bumped(a: int, b: int) -> int:
+  helper.plusOne(helper.bump(helper.Boxed(a: a, b: b)).a).add(f4(), saturate)
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("pkg.test.lsc"),
+            r#"describe "pkg":
+  it "bumps":
+    checkEq(bumped(1, 2), 7)!
+  it "checks":
+    checkEq(bumped(3, 4), 9)!
+"#,
+        )
+        .unwrap();
+    };
+
+    let mut serial_bytes: Option<Vec<u8>> = None;
+    for (tag, jobs, mode, log) in
+        [("serial", "1", "on", false), ("pieces-on", "4", "on", true), ("pieces-verify", "4", "verify", true)]
+    {
+        let proj = directory.join(format!("proj-{tag}"));
+        let cache = directory.join(format!("cache-{tag}"));
+        let out_dir = directory.join(format!("out-{tag}"));
+        let _ = std::fs::remove_dir_all(&proj);
+        let _ = std::fs::remove_dir_all(&cache);
+        let _ = std::fs::remove_dir_all(&out_dir);
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let exe = out_dir.join("out");
+        let exe_str = exe.to_string_lossy().into_owned();
+        let args = [
+            "build",
+            "--target",
+            "x86_64-linux",
+            "--tests",
+            "--reached-only",
+            "--checked-bounds",
+            ".",
+            "-o",
+            exe_str.as_str(),
+        ];
+
+        write_proj(&proj, "1");
+        let cold = lsc_pieces(&proj, &args, &cache, jobs, "on", false);
+        if !cold.status.success() {
+            failures.push(format!("{tag} cold build failed:\n{}", printed(&cold)));
+            continue;
+        }
+        let _ = std::fs::remove_file(&exe);
+
+        write_proj(&proj, "let v = 1\n  v");
+        let warm = lsc_pieces(&proj, &args, &cache, jobs, mode, log);
+        if !warm.status.success() {
+            failures.push(format!("{tag} warm build failed:\n{}", printed(&warm)));
+            continue;
+        }
+        let bytes = std::fs::read(&exe).ok();
+        if bytes.is_none() {
+            failures.push(format!("{tag} warm build wrote no executable"));
+            continue;
+        }
+        if tag == "serial" {
+            serial_bytes = bytes;
+        } else {
+            if bytes != serial_bytes {
+                failures.push(format!("{tag}: warm ELF bytes differ from serial"));
+            }
+            let err = text(&warm.stderr);
+            let pieces_line = err.lines().find(|line| line.contains(": check pieces of ")).unwrap_or("");
+            if pieces_line.is_empty() {
+                failures.push(format!("{tag}: missing `check pieces of ` log line:\n{err}"));
+            } else {
+                if !pieces_line.contains("checked serially: a test build's written main") {
+                    failures
+                        .push(format!("{tag}: pieces line missing serial test-main reason:\n{pieces_line}"));
+                }
+                if pieces_line.contains("checked again") {
+                    failures
+                        .push(format!("{tag}: pieces line unexpectedly rechecked a piece:\n{pieces_line}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// On a cold cached `--tests` build (`LSC_BUILD_CACHE=on`, `LSC_CHECK_JOBS=2|4`,
+/// `LSC_CHECK_RUN_MAX=2`), the job loop starts immediately (`counts.first >= 0`)
+/// with a full `LSC_CHECK_JOBS` worker pool for 4 later helper runs and skips
+/// queuing the run holding `testMain`'s `main` (`check test main: 1 run not
+/// queued`). That run still enters the `pieces` loop through the shared worker
+/// pool so its sibling functions run in parallel while total live check workers
+/// stay strictly `<= LSC_CHECK_JOBS` (`(M live)`), later runs are fed before
+/// the serial `main` tail (`check test main: fed 4 later runs before serial
+/// check`), only the isolated `main` tail piece runs serially (`checked
+/// serially: a test build's written main`), with zero `checked again` and
+/// byte-identical ELFs vs `LSC_CHECK_JOBS=1` under both `on` and `verify`.
+#[test]
+fn cold_cached_test_build_pieces_siblings_of_test_main() {
+    let directory = scratch("cold-test-pieces");
+    let mut failures = Vec::new();
+
+    let proj = directory.join("proj");
+    let _ = std::fs::remove_dir_all(&proj);
+    for (dir, body) in [
+        (
+            "h1",
+            r#"pub struct Boxed:
+  a: int
+  b: int
+
+pub fn bump(x: Boxed) -> Boxed:
+  Boxed(...x, a: x.a.add(1, saturate))
+"#,
+        ),
+        (
+            "h2",
+            r#"pub fn plusOne(n: int) -> int:
+  n.add(1, saturate)
+"#,
+        ),
+        (
+            "h3",
+            r#"pub fn plusTwo(n: int) -> int:
+  n.add(2, saturate)
+"#,
+        ),
+        (
+            "h4",
+            r#"pub fn plusThree(n: int) -> int:
+  n.add(3, saturate)
+"#,
+        ),
+        (
+            "h5",
+            r#"pub fn plusFour(n: int) -> int:
+  n.add(4, saturate)
+"#,
+        ),
+    ] {
+        std::fs::create_dir_all(proj.join(dir)).unwrap();
+        std::fs::write(proj.join(dir).join(format!("{dir}.lsc")), body).unwrap();
+    }
+    std::fs::write(
+        proj.join("pkg.lsc"),
+        r#"import h1
+import h2
+import h3
+import h4
+import h5
+
+pub error struct Fail:
+  message: str
+
+pub fn checkEq(got: int, want: int) -> null | Fail:
+  if got != want: return Fail(message: "mismatch")
+  null
+
+pub fn f1() -> int:
+  1
+
+pub fn f2() -> int:
+  f1().add(1, saturate)
+
+pub fn f3() -> int:
+  f2().add(1, saturate)
+
+pub fn f4() -> int:
+  f3().add(1, saturate)
+
+pub fn bumped(a: int, b: int) -> int:
+  h5.plusFour(h4.plusThree(h3.plusTwo(h2.plusOne(h1.bump(h1.Boxed(a: a, b: b)).a)))).add(f4(), saturate)
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("pkg.test.lsc"),
+        r#"describe "pkg":
+  it "bumps":
+    checkEq(bumped(1, 2), 16)!
+  it "checks":
+    checkEq(bumped(3, 4), 18)!
+"#,
+    )
+    .unwrap();
+
+    let mut serial_bytes: Option<Vec<u8>> = None;
+    for (tag, jobs, mode, log) in [
+        ("serial", "1", "on", false),
+        ("cold-pieces-j2", "2", "on", true),
+        ("cold-pieces-on", "4", "on", true),
+        ("cold-pieces-verify", "4", "verify", true),
+    ] {
+        let cache = directory.join(format!("cache-{tag}"));
+        let out_dir = directory.join(format!("out-{tag}"));
+        let _ = std::fs::remove_dir_all(&cache);
+        let _ = std::fs::remove_dir_all(&out_dir);
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let exe = out_dir.join("out");
+        let exe_str = exe.to_string_lossy().into_owned();
+        let args = [
+            "build",
+            "--target",
+            "x86_64-linux",
+            "--tests",
+            "--reached-only",
+            "--checked-bounds",
+            ".",
+            "-o",
+            exe_str.as_str(),
+        ];
+
+        let cold = lsc_pieces(&proj, &args, &cache, jobs, mode, log);
+        if !cold.status.success() {
+            failures.push(format!("{tag} cold build failed:\n{}", printed(&cold)));
+            continue;
+        }
+        let bytes = std::fs::read(&exe).ok();
+        if bytes.is_none() {
+            failures.push(format!("{tag} cold build wrote no executable"));
+            continue;
+        }
+        if tag == "serial" {
+            serial_bytes = bytes;
+        } else {
+            if bytes != serial_bytes {
+                failures.push(format!("{tag}: cold ELF bytes differ from serial"));
+            }
+            let err = text(&cold.stderr);
+            if !err.contains("check test main: 1 run not queued") {
+                failures.push(format!("{tag}: missing `check test main: 1 run not queued`:\n{err}"));
+            }
+            let max_jobs: usize = jobs.parse().unwrap();
+            let fed_count = err.lines().find_map(|line| {
+                line.split("check test main: fed ")
+                    .nth(1)
+                    .and_then(|s| s.split(" later runs before serial check of ").next())
+                    .and_then(|s| s.parse::<usize>().ok())
+            });
+            match fed_count {
+                Some(n) if n >= max_jobs => {}
+                _ => failures.push(format!(
+                    "{tag}: expected at least {max_jobs} later runs fed before serial check:\n{err}"
+                )),
+            }
+            let pieces_line = err.lines().find(|line| line.contains(": check pieces of ")).unwrap_or("");
+            if pieces_line.is_empty() {
+                failures.push(format!("{tag}: missing `check pieces of ` log line:\n{err}"));
+            } else {
+                if !pieces_line.contains("checked serially: a test build's written main") {
+                    failures
+                        .push(format!("{tag}: pieces line missing serial test-main reason:\n{pieces_line}"));
+                }
+                if pieces_line.contains("checked again") {
+                    failures
+                        .push(format!("{tag}: pieces line unexpectedly rechecked a piece:\n{pieces_line}"));
+                }
+                let piece_workers = pieces_line
+                    .split(" pieces by ")
+                    .nth(1)
+                    .and_then(|s| s.split(" workers").next())
+                    .and_then(|s| s.parse::<usize>().ok());
+                let live_workers = pieces_line
+                    .split(" ms (")
+                    .nth(1)
+                    .and_then(|s| s.split(" live workers)").next())
+                    .and_then(|s| s.parse::<usize>().ok());
+                match live_workers {
+                    Some(live) if live >= 1 && live <= max_jobs => match piece_workers {
+                        Some(n) if n >= 1 && n <= live => {}
+                        _ => failures
+                            .push(format!("{tag}: expected 1..={live} piece workers in:\n{pieces_line}")),
+                    },
+                    _ => failures.push(format!(
+                        "{tag}: expected 1..={max_jobs} total live check workers in:\n{pieces_line}"
+                    )),
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// On a cold cached `--tests` build where the test-main run is short enough
+/// (`<= run_max`) to run serially without piecing, later runs are still fed to
+/// `job_work` before the serial check of that run starts (not held back until
+/// the next run's turn), verified both on a passing build and on a build whose
+/// serial test-main run fails before the loop ever reaches run 1.
+#[test]
+fn cold_cached_serial_test_main_feeds_later_runs() {
+    let directory = scratch("cold-serial-test-main-feed");
+    let mut failures = Vec::new();
+
+    let proj = directory.join("proj");
+    let _ = std::fs::remove_dir_all(&proj);
+    for (dir, body) in [
+        ("h1", "pub fn a() -> int:\n  1\n"),
+        ("h2", "pub fn b() -> int:\n  2\n"),
+        ("h3", "pub fn c() -> int:\n  3\n"),
+        ("h4", "pub fn d() -> int:\n  4\n"),
+    ] {
+        std::fs::create_dir_all(proj.join(dir)).unwrap();
+        std::fs::write(proj.join(dir).join(format!("{dir}.lsc")), body).unwrap();
+    }
+    std::fs::write(
+        proj.join("pkg.lsc"),
+        r#"import h1
+import h2
+import h3
+import h4
+
+pub error struct Fail:
+  message: str
+
+pub fn checkEq(got: int, want: int) -> null | Fail:
+  if got != want: return Fail(message: "mismatch")
+  null
+
+pub fn sum() -> int:
+  h1.a().add(h2.b(), saturate).add(h3.c(), saturate).add(h4.d(), saturate)
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("pkg.test.lsc"),
+        r#"describe "pkg":
+  it "sums":
+    checkEq(sum(), 10)!
+"#,
+    )
+    .unwrap();
+
+    let mut serial_bytes: Option<Vec<u8>> = None;
+    for (tag, jobs, log) in [("serial", "1", false), ("cold-serial-j2", "2", true)] {
+        let cache = directory.join(format!("cache-{tag}"));
+        let out_dir = directory.join(format!("out-{tag}"));
+        let _ = std::fs::remove_dir_all(&cache);
+        let _ = std::fs::remove_dir_all(&out_dir);
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let exe = out_dir.join("out");
+        let exe_str = exe.to_string_lossy().into_owned();
+        let args = [
+            "build",
+            "--target",
+            "x86_64-linux",
+            "--tests",
+            "--reached-only",
+            "--checked-bounds",
+            ".",
+            "-o",
+            exe_str.as_str(),
+        ];
+        let cold =
+            check_jobs_common::lsc_in_mode(&proj, &args, &cache, jobs, log, Duration::from_secs(600), "on");
+        if !cold.status.success() {
+            failures.push(format!("{tag} build failed:\n{}", printed(&cold)));
+            continue;
+        }
+        let bytes = std::fs::read(&exe).ok();
+        if tag == "serial" {
+            serial_bytes = bytes;
+        } else {
+            if bytes != serial_bytes {
+                failures.push(format!("{tag}: ELF bytes differ from serial"));
+            }
+            let err = text(&cold.stderr);
+            if !err.contains("check test main: 1 run not queued") {
+                failures.push(format!("{tag}: missing `check test main: 1 run not queued`:\n{err}"));
+            }
+            if err.contains(": check pieces of ") {
+                failures.push(format!("{tag}: short test-main run unexpectedly pieced:\n{err}"));
+            }
+            let fed_count = err.lines().find_map(|line| {
+                line.split("check test main: fed ")
+                    .nth(1)
+                    .and_then(|s| s.split(" later runs before serial check of ").next())
+                    .and_then(|s| s.parse::<usize>().ok())
+            });
+            match fed_count {
+                Some(n) if n >= 2 => {
+                    let expected_merged = format!("{n} merged, 0 checked again");
+                    if !err.contains(&expected_merged) {
+                        failures.push(format!("{tag}: expected `{expected_merged}`:\n{err}"));
+                    }
+                }
+                _ => failures.push(format!(
+                    "{tag}: short serial test-main run did not feed >= 2 later runs before serial check:\n{err}"
+                )),
+            }
+        }
+    }
+
+    // Failing serial run 0: prove later runs are fed BEFORE run 0's serial check
+    // runs and fails (so run 1 is never reached, yet the feed already happened).
+    std::fs::write(
+        proj.join("pkg.test.lsc"),
+        r#"describe "pkg":
+  it "fails":
+    checkEq(sum(), "wrong")!
+"#,
+    )
+    .unwrap();
+    let fail_cache = directory.join("cache-fail");
+    let fail_out = directory.join("out-fail");
+    let _ = std::fs::remove_dir_all(&fail_cache);
+    let _ = std::fs::remove_dir_all(&fail_out);
+    std::fs::create_dir_all(&fail_out).unwrap();
+    let fail_exe = fail_out.join("out");
+    let fail_exe_str = fail_exe.to_string_lossy().into_owned();
+    let fail_args = [
+        "build",
+        "--target",
+        "x86_64-linux",
+        "--tests",
+        "--reached-only",
+        "--checked-bounds",
+        ".",
+        "-o",
+        fail_exe_str.as_str(),
+    ];
+    let fail = check_jobs_common::lsc_in_mode(
+        &proj,
+        &fail_args,
+        &fail_cache,
+        "2",
+        true,
+        Duration::from_secs(600),
+        "on",
+    );
+    if fail.status.success() {
+        failures.push("failing serial test-main build unexpectedly succeeded".to_string());
+    } else {
+        let err = text(&fail.stderr);
+        let fed_pos = err.find("check test main: fed ").and_then(|p| {
+            let tail = &err[p + "check test main: fed ".len()..];
+            let n = tail.split(" later runs before serial check of ").next()?.parse::<usize>().ok()?;
+            (n >= 2).then_some(p)
+        });
+        let stop_pos = err.find("check jobs: stopped at run 0");
+        match (fed_pos, stop_pos) {
+            (Some(f), Some(s)) if f < s => {}
+            _ => failures.push(format!(
+                "failing run 0 did not feed later runs before stopping in serial check:\n{err}"
+            )),
+        }
+    }
+
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }

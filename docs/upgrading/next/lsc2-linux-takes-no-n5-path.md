@@ -47,7 +47,7 @@ pr: 1478
    the error its `main` returns, and so do `lsc2 run` and `lsc2 test`,
    which build with it and pass on what it prints. The `  at` lines of
    the error's trace in lsc2's own source follow it, as after any error
-   a `main` returns (errors-carry-a-trace-and-main-prints-it.md):
+   a `main` returns (docs/upgrading/next/errors-carry-a-trace-and-main-prints-it.md):
 
    ```
    CompileError: prog.lsc:2:27: error: lsc has no `int128` to a float yet

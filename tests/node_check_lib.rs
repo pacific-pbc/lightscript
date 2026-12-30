@@ -5,19 +5,14 @@
 //! builds with `lsc build --target node`, as the refusal's help says.
 //! Off CI the node run skips when `node` is not on PATH.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
+use std::process::{Command, Output};
 
 fn lsc(args: &[&str]) -> Output {
     Command::new(lsc_test_compiler::path()).args(args).env("LSC_DIAGNOSTICS_LOG", "off").output().unwrap()

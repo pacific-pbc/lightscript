@@ -78,7 +78,7 @@ regenerate with `tools/generate-runtime.lsc`.
    4. A recursive alias fails separately:
       `` type alias `X` contains itself `` (src/types.rs:1100-1101).
 2. Layout. It is already finite for `List` and `Map` recursion.
-   1. `String`, `Bytes` and `List<T>` are `%lsc.seq = { ptr, i64 }`, and a
+   1. `str`, `Bytes` and `List<T>` are `%lsc.seq = { ptr, i64 }`, and a
       `Map` is one `ptr` (src/codegen.rs:157-186; src/runtime.ll:1-4).
    2. `layout` gives a list (16, 8) and a map (8, 8), and does not look at
       the element type (src/codegen.rs:259-293).
@@ -187,12 +187,12 @@ regenerate with `tools/generate-runtime.lsc`.
    4. `type_name` names `List<...>` and `Name[args]` without expanding
       fields (src/codegen.rs:137).
 8. Equality, hash, print and map keys.
-   1. `==` and `!=` accept integers, floats, `bool`, `String`, `Bytes`
+   1. `==` and `!=` accept integers, floats, `bool`, `str`, `Bytes`
       and tuples of those (src/check.rs:2338-2370;
       src/check/collections.rs:38-51). Any other type reports
       `` cannot compare values of type `T` ``. So structs, lists and maps
       have no `==` today.
-   2. `print` takes `String`, floats, integers and `bool` only
+   2. `print` takes `str`, floats, integers and `bool` only
       (src/codegen.rs:1479-1500). Other types report
       `` cannot print a value of type `T` `` (src/check.rs:2801).
    3. A map key must fit `Key` (src/types.rs:1193-1205). A derived `Key`
@@ -236,10 +236,10 @@ regenerate with `tools/generate-runtime.lsc`.
    `Map<K, V>` value. The path from the definition to itself must pass
    through at least one of these.
    1. `struct Node: children: List<Node>`.
-   2. `struct Dir: entries: Map<String, Dir>`.
-   3. `struct Wrap: kids: List<(String, Wrap)>`, a tuple inside the list.
+   2. `struct Dir: entries: Map<str, Dir>`.
+   3. `struct Wrap: kids: List<(str, Wrap)>`, a tuple inside the list.
    4. `Json` above: a union whose members hold `List<Json>` and
-      `Map<String, Json>`.
+      `Map<str, Json>`.
 2. A cycle with no `List` or `Map` on it stays refused. That covers struct
    fields, tuples, unions and `| null`. The size would be unbounded. The
    diagnostic keeps its current prefix, so tests/errors/recursive-struct.lsc
@@ -340,7 +340,7 @@ regenerate with `tools/generate-runtime.lsc`.
       holds `NaN` is not equal to itself.
    4. A type with a hand-written `equals` compares with it. `==` on that
       type calls the method, and does not look inside the value.
-      1. This matches map keys. `Map<ForeignId, String>` treats two
+      1. This matches map keys. `Map<ForeignId, str>` treats two
          `ForeignId` values with the same `seq` as one key, because the
          hand-written `equals` ignores `note`
          (tests/programs/m22-key-custom.lsc:12-13). `==` gives the same
@@ -580,14 +580,14 @@ regenerate with `tools/generate-runtime.lsc`.
 
    | Program | Point |
    | --- | --- |
-   | `struct Node: name: String; children: List<Node>` | list recursion |
-   | `struct Dir: entries: Map<String, Dir>` | map-value recursion |
+   | `struct Node: name: str; children: List<Node>` | list recursion |
+   | `struct Dir: entries: Map<str, Dir>` | map-value recursion |
    | `Json` as a union of six structs (intro) | union through list and map |
    | `Dept: staff: List<Person>`, `Person: dept: Dept` | mutual recursion |
-   | `struct Tree<T>: value: T; kids: List<Tree<T>>`, used at `int` and `String` | generic, one instance per `T` |
+   | `struct Tree<T>: value: T; kids: List<Tree<T>>`, used at `int` and `str` | generic, one instance per `T` |
    | `struct Swap<A, B>: kids: List<Swap<B, A>>` | generic, two instances |
-   | `struct Wrap: kids: List<(String, Wrap)>` | tuple inside the list |
-   | `Map<String, Node>` in `main` | recursive type as a map value |
+   | `struct Wrap: kids: List<(str, Wrap)>` | tuple inside the list |
+   | `Map<str, Node>` in `main` | recursive type as a map value |
    | `print(a == b)` on two equal and two unequal trees | structural `==` |
    | `print(m1 == m2)` with the same entries in a different insertion order | map `==` ignores order (Open question 4) |
 
@@ -636,7 +636,7 @@ regenerate with `tools/generate-runtime.lsc`.
    3. Equality. `chain(1000000, "x") == chain(1000000, "x")` prints
       `true`. A chain with leaf `"y"` prints `false`. `a == a` prints
       `true`. All under the default `--stack`.
-   4. A 1,000,000-deep `Map<String, Dir>` chain: drop and `==`, as items 1
+   4. A 1,000,000-deep `Map<str, Dir>` chain: drop and `==`, as items 1
       and 3.
    5. A wide tree: one root with 1,000,000 leaf children. Drop and `==`
       stay within the budget. This checks the work-stack bound.
@@ -649,7 +649,7 @@ regenerate with `tools/generate-runtime.lsc`.
    8. A channel. Send `chain(1000000, "x")` into a `Channel<Node>`, then
       drop the channel without a receive. The program exits 0. This covers
       `channel_drop` (Implementation note 4.6).
-   9. Map writes. In a `Map<String, Node>`, set key `"a"` to a
+   9. Map writes. In a `Map<str, Node>`, set key `"a"` to a
       1,000,000-deep chain, then set `"a"` again to a leaf. Then set `"b"`
       to a deep chain and remove it, and let the removed value leave
       scope. The program exits 0. This covers `lsc_map_set` and
@@ -774,10 +774,12 @@ regenerate with `tools/generate-runtime.lsc`.
       more than 4,096 freed buffers off the free list.
    3. `lsc_lock` never parks a task. In the retired src/runtime.ll
       (lines 36-49) it was a pure spin, an `xchg` loop with a relaxed load.
-      Since the lock wait was added (runtime/heap.lsc, `lockWait`), a waiter that finds the
-      lock held spins and then naps the thread, but it still never parks
-      a task, so no drop callback runs while a task that holds the
-      allocator lock is parked.
+      Since the lock wait was added (runtime/heap.lsc, `lockWait`), a waiter
+      that finds it held on Linux or arm64 macOS spins and then naps the
+      thread, unless LSC_LOCK_SPIN=pure. The allocator's own lock
+      (`lsc.allocator_acquire`) spins and naps the same way. Neither parks a
+      task, so no drop callback runs while a task that holds the allocator
+      lock is parked.
    4. The IO drops allocate nothing. `io_handle_drop` closes the descriptor
       on the system worker (`io_close_locked`: `close`, `kevent` or
       `epoll_ctl`, and request completion) and releases one path buffer.
@@ -798,7 +800,7 @@ regenerate with `tools/generate-runtime.lsc`.
       arena reuses it through `lsc_stack_free_list`.
    4. Service, string and process drops call `lsc.release_into` with the
       pending list, rather than ignoring it. `io_handle_drop` ignores it,
-      because it releases only a `String` buffer.
+      because it releases only a `str` buffer.
    5. The `==` walk pushes a cursor frame for every `List` and `Map`, not
       only for those on a cycle. The result is the same, and the code does
       not need a cycle analysis.
@@ -823,7 +825,7 @@ regenerate with `tools/generate-runtime.lsc`.
    12. tests/programs/json-tree.lsc builds the `Json` tree directly, as the
        sketch in Tests item 4 does. The golden runner compiles one file with
        no package, so it cannot import `lsc/json`.
-   13. The 1,000,000-deep `Map<String, Dir>` runtime test builds with
+   13. The 1,000,000-deep `Map<str, Dir>` runtime test builds with
        `--memory 2_gib`. One map level holds three buffers (the map record,
        8 entries and 8 index slots), about 600 bytes, so two live chains
        need about 1.2 GB.
@@ -843,7 +845,7 @@ regenerate with `tools/generate-runtime.lsc`.
    | 1,000 copies of a 1,000,000-deep chain, a write, `==` | 0.14-0.17 s |
    | build 4 chains, 4 deep `==` | 0.31-0.33 s |
    | 1,000,000 leaves in one list: build 3, 2 `==` | 0.21-0.25 s |
-   | 1,000,000-deep `Map<String, Dir>`: build 3, 2 `==` | 0.72 s |
+   | 1,000,000-deep `Map<str, Dir>`: build 3, 2 `==` | 0.72 s |
    | 50 doubled levels of shared `Json`, 3 `==` | 0.07-0.10 s |
    | 1,000 trees of depth 200, 8 tasks / 1 task | 0.35 s / 0.12 s |
 

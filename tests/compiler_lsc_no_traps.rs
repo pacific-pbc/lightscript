@@ -28,7 +28,9 @@
 //! 3. `--plant-trap <kind>`, a switch of lsc's own command line for this
 //!    test only, adds a function that nothing calls and that holds one
 //!    thing of `kind`: a trap instruction, a call of `lsc_sys_exit`,
-//!    exit_group(2) (on macOS, exit(2)), or a kill(2) of SIGABRT. With
+//!    exit_group(2) (on macOS, exit(2)), or a kill(2) of SIGABRT.
+//!    `inline-error` plants nothing: it makes lsc fail where the leaves are
+//!    inlined (`a_planted_inlining_failure_ends_the_build`). With
 //!    `--no-traps` lsc refuses each, for each target; without it, the
 //!    outside scan finds the planted trap instruction in that function.
 
@@ -895,8 +897,8 @@ fn symbols_keeps_the_symbol_table_without_no_traps() {
 /// functions before the program's own in its text (compiler/lsc/units.lsc,
 /// `RuntimeFirst`) under `LSC_RUNTIME_FIRST=on`, so an edit to the program
 /// moves none of them, with inlining on or off (`--inline off`); by
-/// default, and under `off`, the program comes first. Each is built plain and with `--checked-heap`, whose
-/// drops check and heap stop read the code's bounds for the order
+/// default (unset; `off` reads the same, runtime_first.test.lsc), the program comes first. Each is built
+/// plain and with `--checked-heap`, whose drops check and heap stop read the code's bounds for the order
 /// (compiler/lsc/heap.lsc, `StopPlace`), and each runs.
 #[test]
 fn runtime_comes_first_in_x86_64_linux_text() {
@@ -914,9 +916,11 @@ fn runtime_comes_first_in_x86_64_linux_text() {
     let build = |name: &str, first: Option<&str>, inline_off: bool, checked: bool| -> Vec<u8> {
         let out = directory.join(name);
         let mut command = stage_2(&cache);
-        if let Some(value) = first {
-            command.env("LSC_RUNTIME_FIRST", value);
-        }
+        // Unset is the default: clear it, so a caller's own exported value doesn't make the default case.
+        match first {
+            Some(value) => command.env("LSC_RUNTIME_FIRST", value),
+            None => command.env_remove("LSC_RUNTIME_FIRST"),
+        };
         command.args(["--scheduled", "--dev"]);
         if inline_off {
             command.args(["--inline", "off"]);

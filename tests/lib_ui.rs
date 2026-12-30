@@ -1,25 +1,32 @@
-//! The pure LightScript `lsc/ui` package, the views of frontend M6, natively
+//! The pure LightScript `lsc/ui` package's frontend view values, natively
 //! and on node, plain and under tests/golden_node.rs's poisoned prelude: its
 //! own test program, lib/ui/tests/main.lsc, diffs.lsc, layers.lsc, roving.lsc,
 //! redraw.lsc (`ui.diffAt`, `ui.diffAtMany`), components.lsc, parts.lsc,
-//! routes.lsc, slots.lsc, seen.lsc, firstpaint.lsc and remount.lsc, the keyed
+//! routes.lsc, slots.lsc, slotbind.lsc, seen.lsc, firstpaint.lsc and remount.lsc, the keyed
 //! diff's 500-row budget, lib/ui/tests/bench, and the same 500 rows as
 //! components, lib/ui/tests/partsbench; that no package but lsc/ui implements
 //! `ui.Instance`; `ui.html`'s second check alone,
 //! tests/lib_ui_paint.test.lsc.in; the diff's one walk for its open layers'
-//! paths, lib/ui/tests/paths.test.lsc.in; and that lib/ui/builders.lsc is what
+//! paths, lib/ui/tests/paths.test.lsc.in; the two phases of `ui.phased`,
+//! lib/ui/tests/phased.test.lsc.in; and that lib/ui/builders.lsc is what
 //! tools/ui-builders.lsc writes, and makes the old builders' nodes,
-//! lib/ui/tests/builders; and U6's acceptance, lib/ui/tests/sidebar and
+//! lib/ui/tests/builders; and fluent-builder acceptance, lib/ui/tests/sidebar and
 //! lib/ui/tests/composer: the dom-views fixture's sidebar and composer, as the fixture
 //! writes them, render as their attribute-list forms do; how many block-builder
 //! calls one function holds against the inliner's budget; and that a void tag's
 //! block holds no items.
 
+#[path = "support/ci.rs"]
+mod ci;
 mod cpu_limit;
+
+#[path = "support/style_values.rs"]
+mod style_values;
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -41,14 +48,6 @@ fn succeeded(output: Output) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -101,7 +100,7 @@ fn yardstick_cpu() -> Duration {
 fn a_bench_past_its_limit_is_judged_by_the_yardstick() {
     assert_eq!(within_budget(Duration::from_millis(10), Duration::from_secs(1), 1.0), (true, String::new()));
     if !node_available() {
-        eprintln!("skipping the yardstick: `node` is not on PATH");
+        eprintln!("skipping the yardstick: `node` does not run here");
         return;
     }
     let (within, said) = within_budget(Duration::from_secs(1), Duration::ZERO, 1000.0);
@@ -153,10 +152,20 @@ fn lsc_ui_renders_and_refuses_the_same_trees_on_native_and_node() {
     std::fs::write(directory.join("parts.lsc"), include_str!("../lib/ui/tests/parts.lsc")).unwrap();
     std::fs::write(directory.join("routes.lsc"), include_str!("../lib/ui/tests/routes.lsc")).unwrap();
     std::fs::write(directory.join("slots.lsc"), include_str!("../lib/ui/tests/slots.lsc")).unwrap();
+    std::fs::write(directory.join("slotbind.lsc"), include_str!("../lib/ui/tests/slotbind.lsc")).unwrap();
     std::fs::write(directory.join("seen.lsc"), include_str!("../lib/ui/tests/seen.lsc")).unwrap();
     std::fs::write(directory.join("firstpaint.lsc"), include_str!("../lib/ui/tests/firstpaint.lsc")).unwrap();
     std::fs::write(directory.join("remount.lsc"), include_str!("../lib/ui/tests/remount.lsc")).unwrap();
     std::fs::write(directory.join("drags.lsc"), include_str!("../lib/ui/tests/drags.lsc")).unwrap();
+    std::fs::write(directory.join("fields.lsc"), include_str!("../lib/ui/tests/fields.lsc")).unwrap();
+    std::fs::write(directory.join("files.lsc"), include_str!("../lib/ui/tests/files.lsc")).unwrap();
+    std::fs::write(directory.join("visibles.lsc"), include_str!("../lib/ui/tests/visibles.lsc")).unwrap();
+    std::fs::write(directory.join("pointers.lsc"), include_str!("../lib/ui/tests/pointers.lsc")).unwrap();
+    std::fs::write(directory.join("islands.lsc"), include_str!("../lib/ui/tests/islands.lsc")).unwrap();
+    std::fs::write(directory.join("maptrees.lsc"), include_str!("../lib/ui/tests/maptrees.lsc")).unwrap();
+    std::fs::write(directory.join("carets.lsc"), include_str!("../lib/ui/tests/carets.lsc")).unwrap();
+    std::fs::write(directory.join("selection.lsc"), include_str!("../lib/ui/tests/selection.lsc")).unwrap();
+    std::fs::write(directory.join("firstfield.lsc"), include_str!("../lib/ui/tests/firstfield.lsc")).unwrap();
     succeeded(invoke(&directory, &["pkg", "lock", "."]));
     let native = succeeded(invoke(&directory, &["run", "--dev", "."]));
     assert_eq!(
@@ -168,13 +177,16 @@ fn lsc_ui_renders_and_refuses_the_same_trees_on_native_and_node() {
          native fields: min, max, pattern, enterkeyhint, month and password, autocomplete as the standard writes it; credential fields hold no value and only on a server's page\n\
          urls: declared paths, stars, hosts and images pass; javascript:, undeclared and odd URLs fail; save and new-tab links\n\
          forms: a native POST goes only to a declared post path; cross-origin, undeclared and GET forms fail; form fields only in posting forms\n\
-         files: a file picker in a multipart posting form, its accept, capture and multiple, and no value; none in a mounted page\n\
+         files: a file picker in a multipart posting form, its accept, capture and multiple, and no value; none in a mounted page without on_files\n\
+         form attributes: name, autocomplete on or off and novalidate, drawn, refused where they don't fit and patched in place when mounted\n\
+         mounted files: on_files and its records, files_edit's patches, and what a mounted file input refuses\n\
          form json: edited fields only, checkboxes, lists, numbers, repeats and empty required fields\n\
          styles: allowed forms pass; escapes, quotes, comments and other functions fail\n\
          elements: tags, attributes and nesting outside the allowlists fail\n\
          key checks: repeated and mixed keys fail\n\
          errors: every problem, each with its place\n\
          copy: ui.onCopy on a button only, at most 65,536 UTF-16 units, its text in its listen patch\n\
+         key copy: ui.onKeyCopy on any element but a field's, a chord with Ctrl, Meta or Mod, at most 65,536 UTF-16 units, chord and text in its listen patch\n\
          patches: one per change, none for an unchanged view or a new message\n\
          keyed: the fewest moves, and kept rows keep their ids\n\
          controls: values after options, key bindings by key, children where none may be\n\
@@ -183,9 +195,13 @@ fn lsc_ui_renders_and_refuses_the_same_trees_on_native_and_node() {
          random trees: 300 renders, 176 refused in part, each patched to the mounted tree\n\
          layer checks passed\n\
          lift checks passed\n\
+         named frame checks passed\n\
          anchor checks passed\n\
          flow checks passed\n\
          manual checks passed\n\
+         page sheet checks passed\n\
+         lock sheet checks passed\n\
+         exit checks passed\n\
          hint checks passed\n\
          layer diffs passed\n\
          layer order: several open layers, nested, side by side and shut, in tree order, with ui.check's problems\n\
@@ -194,20 +210,43 @@ fn lsc_ui_renders_and_refuses_the_same_trees_on_native_and_node() {
          redraw many: several subtrees in one patch list give the whole-page diff, with nested, repeated and missing paths as documented\n\
          roving checks passed\n\
          switches: a button with role, state and name; hand-made switches without them fail\n\
-         components: steps, outs in order, named reads, mounts, props changes, replies and stops\n\
+         components: steps, outs in order, named reads, uploads, mounts, props changes, replies and stops\n\
          component ids: each instance's own, its references in its own view, scoped forms no view can write, the root's as before\n\
          parts: placements mount, keep state, skip, move and unmount in tree order, with their problems\n\
          routes: records and replies through the tree, outs in order, redrawn alone, refused changes undone\n\
          slots: kids drawn in the slot, their events and instances the parent's, redrawn when they change\n\
+         slotBind: direct element binding, multi-port slotEach, mapTree, precedence, dual events, lifted kids and fail-closed checks\n\
          seen: every instance with its place, props, state, pending effects and dropped replies; replay rebuilds them\n\
-         first paint: components drawn as inline, ids scoped by mount, kids in slots, no effect run, refused as the browser refuses, a print of its instances, a combobox with no list in the paint written plain\n\
+         first paint: components drawn as inline, ids scoped by mount, kids in slots, no effect run, refused as the browser refuses, a print of its instances, a combobox with no list in the paint written plain, a declared image path the same in the paint and the first render\n\
          remount: a page drawn again from nothing keeps every instance, asks for nothing, and goes on\n\
          punctuation keys: bound outside fields, refused with Shift+ or on a field, as letters, Space and AltGr are\n\
+         animation end: ui.onAnimationEnd on any element, a word name, one to an element, its name in its listen patch\n\
+         painted: ui.onPainted on any HTML element, refused on an svg, a word token, one to an element, its token in its listen patch\n\
+         box size: ui.onBoxSize on any HTML element, refused on an svg or with a value, one to an element, and ui.boxSizeRecord decodes subpixel sizes\n\
+         first field: focusFirstField's listen and unlisten patches, refused on an svg or with a value, nothing in the HTML; focusFirstFieldIn in Ran.focus as *<mount>-<id> in order, with no request id, ending a pending effect of its name\n\
+         image load: ui.img on_load, two messages, only an img, their listen and unlisten patches\n\
+         scroll seam: scroll metrics, an end anchor with its threshold, an intent that reruns on a new request\n\
+         observe: a computed length and landed items, their listen patches, decoders and refusals\n\
+         consume takes Escape and Enter only\n\
+         page keys: a body-only binding on a nested node; keys that never fire, Consume+ and a second Page+ are refused\n\
+         paste listens on fields only\n\
+         pointer listeners, capture and records\n\
+         form: names a form id on a button only\n\
          drags: the drag label's events, its first paint and listen patches, and each refusal\n\
+         visible cases passed\n\
+         fields: read_only, on_focus and on_blur on input, textarea and dateInput, readonly apart from disabled, in the paint and the diff, and the focus and blur events with the field's value\n\
+         indeterminate: a checkbox's property, nothing in the first paint, a patch on every render, and refused on anything but a checkbox\n\
+         islands: ids of their own in any messages, own state, no outs, keyed moves, no slot, placedIn or placedForm, scopes above stop at them\n\
+         map trees: an edit reaches a placement's kids, which keeps its state and events; post-order, once a node; readers, slotEach and islands kept; a placement's attributes checked again; a key written in them moves the node's key\n\
+         color: a native color input, #rrggbb in the paint and the diff, refused written another way\n\
+         optgroup: titled option groups in a select, the chosen option selected in its group, refused outside a select or with no label\n\
+         carets: an input record's selection in UTF-8 bytes as the membrane gives it, its direction (forward when empty), input type and composing, from the app's view, an instance's and an instance's kids; null and \"\" without one or with half of one\n\
+         selection: a field's selection: as a range patch before its value patch on every render, in bytes, the end first when backward, an end before the start at the start; nothing without a value, nothing in the HTML, a hand-built range not refused\n\
+         refused links: htmlDisablingRefusedLinks disables bad hrefs with aria-disabled and reports them in tree order while keeping ui.html strict\n\
          ui cases passed\n"
     );
     if !node_available() {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
         return;
     }
     let script = directory.join("program.mjs");
@@ -291,9 +330,9 @@ fn lsc_ui_builders_make_the_nodes_of_the_old_builders() {
     std::fs::write(directory.join("main.lsc"), include_str!("../lib/ui/tests/builders/main.lsc")).unwrap();
     succeeded(invoke(&directory, &["pkg", "lock", "."]));
     let native = succeeded(invoke(&directory, &["run", "--dev", "."]));
-    assert_eq!(native, "builders: 23 cases, each the node of its old call\n");
+    assert_eq!(native, "builders: 24 cases, each the node of its old call\n");
     if !node_available() {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
         return;
     }
     let script = directory.join("builders.mjs");
@@ -342,7 +381,7 @@ fn lsc_ui_renders_the_doc_s_sidebar_as_the_attribute_list_form_does() {
     let native = succeeded(invoke(&directory, &["run", "--dev", "."]));
     assert_eq!(native, "sidebar: 10 states, the same nodes and HTML as the attribute-list form\n");
     if !node_available() {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
         return;
     }
     let script = directory.join("sidebar.mjs");
@@ -402,9 +441,9 @@ fn a_function_holds_256_block_builder_calls() {
     }
 }
 
-/// A void tag's block holds no children: its receiver, `ui.NoKids`, has no methods, so a
-/// `.` item there is refused with help that says the block holds no items,
-/// whether the tag is a `Kids` method in another block or a top-level
+/// A void tag's block holds no children: its receiver, `ui.NoKids`, has no
+/// methods, so a `.` item there is refused with help that says the block holds
+/// no items, whether the tag is a `Kids` method in another block or a top-level
 /// builder, though lsc/ui has functions of the items' names.
 #[test]
 fn a_void_tag_s_block_holds_no_items() {
@@ -473,8 +512,8 @@ fn doc_composer() -> String {
 /// `composerUpdate` gives each kind of event the step its arm should:
 /// natively, and on node byte for byte, plain and poisoned. When lsc/ui's
 /// API changes on purpose so the fixture's text no longer compiles, change the
-/// fixture's code block (tests/fixtures/lib_ui/dom-views.md) and view/composer.lsc together, with a line in the
-/// fixture saying why; the same goes for the sidebar's test above.
+/// fixture's code block (tests/fixtures/lib_ui/dom-views.md) and view/composer.lsc together, with a
+/// line in the fixture saying why; the same goes for the sidebar's test above.
 #[test]
 fn lsc_ui_renders_the_doc_s_composer_as_the_attribute_list_form_does() {
     let package = root().join("lib/ui/tests/composer");
@@ -500,7 +539,7 @@ fn lsc_ui_renders_the_doc_s_composer_as_the_attribute_list_form_does() {
          composerUpdate: 10 events, each the step its arm gives\n"
     );
     if !node_available() {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
         return;
     }
     let script = directory.join("composer.mjs");
@@ -531,7 +570,7 @@ fn lsc_ui_renders_the_doc_s_composer_as_the_attribute_list_form_does() {
 #[test]
 fn lsc_ui_diffs_a_500_row_sidebar_on_node() {
     if !node_available() {
-        eprintln!("skipping the 500-row diff: `node` is not on PATH");
+        eprintln!("skipping the 500-row diff: `node` does not run here");
         return;
     }
     let directory = scratch("bench");
@@ -658,6 +697,45 @@ fn main() -> int:
   0
 ";
 
+/// `ui.Quiet`, the messages of a `ui.island`'s component, has no value
+/// another package can build: its one field is lsc/ui's private
+/// `QuietNever`. So an island's component has no out to send its parent,
+/// which is what lets `ui.island` place it in messages that are not
+/// `Equal`.
+#[test]
+fn lsc_ui_quiet_is_built_only_by_lsc_ui() {
+    let directory = scratch("quiet");
+    let library = root().join("lib/ui");
+    std::fs::write(
+        directory.join("package.lsc"),
+        format!(
+            "Package(\n  name: \"lsc/ui_quiet\"\n  version: \"0.1.0\"\n  capabilities: []\n  \
+             deps: [Dep(name: \"ui\", path: \"{}\")]\n)\n",
+            library.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(directory.join("main.lsc"), QUIET).unwrap();
+    let _ = invoke(&directory, &["pkg", "lock", "."]);
+    let output = invoke(&directory, &["check", "."]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "an outside `ui.Quiet` checked:\n{stderr}");
+    assert!(
+        stderr.contains("`QuietNever` in module `lsc/ui` is not `pub`"),
+        "an outside `ui.Quiet` was refused, but not for naming lsc/ui's private `QuietNever`:\n{stderr}"
+    );
+}
+
+const QUIET: &str = "\
+// A package outside lsc/ui that builds a ui.Quiet, to send it from an island.
+import ui
+
+fn main() -> int:
+  q = ui.Quiet(never: ui.QuietNever(never: true))
+  _ = q
+  0
+";
+
 /// `ui.html`'s second check alone: it checks
 /// the mounted tree a render passed again, as plain nodes, so a problem a
 /// path in the diff drops is refused rather than written. The test file,
@@ -675,7 +753,7 @@ fn lsc_ui_html_checks_again_what_a_render_passed() {
     copy_package(&root().join("lib/json"), &directory.join("json"));
     std::fs::write(copy.join("html.test.lsc"), include_str!("lib_ui_paint.test.lsc.in")).unwrap();
     let out = succeeded(invoke(&directory, &["test", "ui"]));
-    assert!(out.contains("3 passed, 0 failed"), "{out}");
+    assert!(out.contains("4 passed, 0 failed"), "{out}");
 }
 
 /// The diff's one walk for the paths of all the open layers a render sends
@@ -695,6 +773,24 @@ fn lsc_ui_finds_layer_paths_in_one_walk_as_it_did_in_one_per_layer() {
     std::fs::write(copy.join("paths.test.lsc"), include_str!("../lib/ui/tests/paths.test.lsc.in")).unwrap();
     let out = succeeded(invoke(&directory, &["test", "ui"]));
     assert!(out.contains("7 passed, 0 failed"), "{out}");
+}
+
+/// Whether a placement is an island comes from its way alone
+/// (lib/ui/part.lsc, `KidWay.takesKids`, `Part.placedByIsland`): `partOf`
+/// takes no island flag, so a `NoKidsWay` instance is an island and a
+/// `WithKidsWay` one is not. `partOf` and `Part` are private, so the test
+/// file, lib/ui/tests/way.test.lsc.in, runs in a copy of lib/ui as the
+/// ones above do.
+#[test]
+fn lsc_ui_an_island_is_what_its_way_says() {
+    let directory = scratch("way");
+    let copy = directory.join("ui");
+    copy_package(&root().join("lib/ui"), &copy);
+    // lsc/ui depends on lsc/json (`../json`, lib/ui/fields.lsc).
+    copy_package(&root().join("lib/json"), &directory.join("json"));
+    std::fs::write(copy.join("way.test.lsc"), include_str!("../lib/ui/tests/way.test.lsc.in")).unwrap();
+    let out = succeeded(invoke(&directory, &["test", "ui"]));
+    assert!(out.contains("2 passed, 0 failed"), "{out}");
 }
 
 /// The control a label around it names for `ui.check`'s hint name rule
@@ -734,19 +830,23 @@ fn copy_package(from: &Path, to: &Path) {
 
 /// The 500-row bench with rows as components (the parts bench),
 /// lib/ui/tests/partsbench: on node, one row's props changed (the view built
-/// and diffed), one row's own update through `ui.route`, and the same view
-/// again, on plain rows and on rows with a checkbox each. Its budget is 5 ms
-/// for each by the clock, which this prints but, as for the plain bench above,
-/// does not check: the bound is on the node process's CPU time
+/// and diffed), one row's own update through `ui.route`, the same view again,
+/// and the first two keyed rows swapped (a `move`), on plain rows and on rows
+/// with a checkbox each, plus two placement cases on 500 plain component rows
+/// inside a named `"overlay"` frame with a mounted named lift (one row moved
+/// and a second named lift inserted ahead of the mounted one). Its budget is
+/// 5 ms for each by the clock, which this prints but, as for the plain bench
+/// above, does not check: the bound is on the node process's CPU time
 /// (`PARTS_BENCH_LIMIT`, and past it `PARTS_BENCH_RATIO` times the
 /// yardstick's). It checks each list's patches, and that every checkbox's
 /// checked state is sent again in each. The "nothing changed" diff only skips
 /// each row and sends its states again, so its median on checkbox rows less
-/// that on plain rows is what the 500 re-sent states cost; it prints that too.
+/// that on plain rows is what the 500 re-sent states cost; it prints that too,
+/// along with the lifted-vs-unlifted row-move medians.
 #[test]
 fn lsc_ui_diffs_500_rows_as_components_on_node() {
     if !node_available() {
-        eprintln!("skipping the 500 rows as components: `node` is not on PATH");
+        eprintln!("skipping the 500 rows as components: `node` does not run here");
         return;
     }
     let directory = scratch("partsbench");
@@ -772,9 +872,13 @@ fn lsc_ui_diffs_500_rows_as_components_on_node() {
         "plain rows, one row's props changed: text 1375 \"Chat 250, round 119\" | states 0",
         "plain rows, one row's own update: attr 1373 class=\"row\" | states 0",
         "plain rows, nothing changed: none | states 0",
+        "plain rows, one row moved: move 2746 into 2 before 2741 | states 0",
         "checkbox rows, one row's props changed: text 1624 \"Chat 250, round 119\" | states 500",
         "checkbox rows, one row's own update: attr 1622 class=\"row\" | states 500",
         "checkbox rows, nothing changed: none | states 500",
+        "checkbox rows, one row moved: move 3245 into 2 before 3239 | states 500",
+        "lifted rows, one row moved: move 2751 into 7 before 2746 | states 0",
+        "lifted rows, lift inserted: create 2761 div; createText 2760 \"\"; create 2759 aside; createText 2758 \"First\"; insert 2758 into 2759 before 0; insert 2759 into 1 before 0; insert 2760 into 2761 before 0; insert 2761 into 2 before 3; move 2759 into 1 before 5 | states 0",
     ] {
         assert!(lines.contains(&want), "no line {want:?} in:\n{out}");
     }
@@ -788,33 +892,47 @@ fn lsc_ui_diffs_500_rows_as_components_on_node() {
     };
     let plain = median("plain rows unchanged_us median ");
     let boxes = median("checkbox rows unchanged_us median ");
+    let plain_move = median("plain rows move_us median ");
+    let lifted_move = median("lifted rows move_us median ");
+    let lifted_toggle = median("lifted rows lift_toggle_us median ");
     eprintln!(
         "the 500 re-sent checked states: {} us by the clock (checkbox rows' unchanged diff, {boxes} us, \
          less plain rows', {plain} us)",
         boxes.saturating_sub(plain)
+    );
+    eprintln!(
+        "named-lift placement overhead: {} us by the clock (lifted rows' move, {lifted_move} us, \
+         less plain rows' move, {plain_move} us; lift toggle {lifted_toggle} us)",
+        lifted_move.saturating_sub(plain_move)
     );
     let (within, yardstick) = within_budget(cpu, PARTS_BENCH_LIMIT, PARTS_BENCH_RATIO);
     assert!(
         within,
         "the 500 rows as components took {cpu:?} of CPU time on node, past {PARTS_BENCH_LIMIT:?}\
          {yardstick}: are its diffs or routes slow? (medians by the clock: props {} and {} us, route {} \
-         and {} us)",
+         and {} us, move {plain_move} and {} us, lifted move {lifted_move} us, lift toggle {lifted_toggle} us)",
         median("plain rows props_us median "),
         median("checkbox rows props_us median "),
         median("plain rows route_us median "),
-        median("checkbox rows route_us median ")
+        median("checkbox rows route_us median "),
+        median("checkbox rows move_us median ")
     );
 }
 
-/// The CPU time that the parts bench's node process may take: two mounts
-/// of 500 instances, then 720 rounds, each a view built and diffed, a
-/// route, or a diff of the same view. On a CI host, loaded, on Nov 7, it
-/// took 2.1 s, with medians of 1.3 to 2.0 ms each; before `withParts` took
-/// its map by reference, each round copied the map once per node and the
-/// run took 10.4 s. So this is three times today's. A slower or
-/// busier box stretches CPU time too, so past this the bench is judged by
-/// `YARDSTICK` instead (`within_budget`, `PARTS_BENCH_RATIO`), as the
-/// plain bench is.
+/// The CPU time that the parts bench's node process may take: three mounts
+/// of 500 instances, then 1,200 rounds (four cases of 120 each for plain and
+/// checkbox rows: a view built and diffed, a route, a diff of the same view,
+/// or a moved row; plus two cases of 120 each with a named lift mounted: a
+/// moved row and a second named lift toggled ahead of the mounted one). On a
+/// CI host, loaded, on Nov 7 (when the bench had 720 rounds), it took 2.1 s,
+/// with medians of 1.3 to 2.0 ms each; before `withParts` took its map by
+/// reference, each round copied the map once per node and the run took 10.4 s.
+/// After avoiding empty `degraded` maps, unchanged-`Part` spreads, `waitingIn`
+/// walks without waiting inboxes, repeated `resend` walks, and `plainOf`
+/// copies in `reconcileFrames` (Dec 20, 1,200 rounds), it stays well within
+/// 6 s (~3 to 4x the yardstick). A slower or busier box stretches CPU time
+/// too, so past this the bench is judged by `YARDSTICK` instead
+/// (`within_budget`, `PARTS_BENCH_RATIO`), as the plain bench is.
 const PARTS_BENCH_LIMIT: Duration = Duration::from_secs(6);
 
 /// How many times `YARDSTICK`'s CPU time the parts bench may take once it
@@ -889,4 +1007,184 @@ fn the_membrane_reads_autocomplete_by_check_lsc_s_grammar() {
     );
     assert_eq!(hints, js_names(&membrane, "$mAutofillHints"), "the contact hints differ");
     assert!(lsc_list(&check, "autofillField").len() > 40, "check.lsc's field list was not read");
+}
+
+fn lsc_eq_names(source: &str, function: &str) -> std::collections::BTreeSet<String> {
+    let start =
+        source.find(&format!("fn {function}(")).unwrap_or_else(|| panic!("check.lsc has no {function}"));
+    let after = &source[start..];
+    let body = after[1..].find("\nfn ").map_or(after, |end| &after[..end + 1]);
+    let mut out = std::collections::BTreeSet::new();
+    let mut rest = body;
+    while let Some(pos) = rest.find("name == \"") {
+        let from = pos + "name == \"".len();
+        let tail = &rest[from..];
+        let close = tail.find('"').unwrap();
+        out.insert(tail[..close].to_string());
+        rest = &tail[close + 1..];
+    }
+    out
+}
+
+#[test]
+fn the_membrane_allows_the_same_style_properties_as_check_lsc() {
+    let check = std::fs::read_to_string(root().join("lib/ui/check.lsc")).unwrap();
+    let membrane = std::fs::read_to_string(root().join("compiler/lsc/carried/jsgen-runtime-dom.js")).unwrap();
+    let insets = lsc_eq_names(&check, "insetProperty");
+    assert_eq!(insets, js_names(&membrane, "$mInsets"), "the inset property names differ");
+    let mut props = lsc_eq_names(&check, "stylePropertyOk");
+    assert!(
+        check.contains("if insetProperty(name): return true"),
+        "stylePropertyOk no longer delegates to insetProperty"
+    );
+    props.extend(insets.iter().cloned());
+    assert_eq!(props, js_names(&membrane, "$mStyleProps"), "the allowed style property names differ");
+    assert!(props.len() > 40, "check.lsc's style property list was not read");
+    assert!(props.contains("object-fit"), "object-fit missing from stylePropertyOk");
+    assert!(props.contains("object-position"), "object-position missing from stylePropertyOk");
+
+    let inline = lsc_eq_names(&check, "inlineStylePropertyOk");
+    let inline_list =
+        ["object-fit", "object-position", "color", "background-color", "border-color", "opacity"];
+    let want_inline: std::collections::BTreeSet<String> = inline_list.iter().map(|s| s.to_string()).collect();
+    assert_eq!(inline, want_inline, "inlineStylePropertyOk changed unexpectedly");
+    assert!(inline.is_subset(&props), "inlineStylePropertyOk must be a subset of stylePropertyOk");
+}
+
+/// The shared style-value table (tests/dom_membrane/style-values.txt), each
+/// row judged by check (check.lsc's own style rules). The dom_membrane test
+/// runs the same rows through the browser membrane, so a value one engine
+/// takes and the other refuses fails one of the two: the membrane's value
+/// grammars cannot drift from check.lsc's on any row of the table. It calls
+/// lib/ui's own functions
+/// from inside the package, so it runs in a copy of lib/ui, as the
+/// labelable test above does.
+const STYLE_VALUES_TEST: &str = r#"
+// The shared style-value parity table (tests/dom_membrane/style-values.txt),
+// written in by tests/lib_ui.rs: each row judged by `check` (check.lsc's own
+// style rules); the dom_membrane test judges the same rows by the membrane. A
+// value one engine takes and the other refuses fails one of the two.
+error struct Mismatch:
+  message: str
+
+fn expectEqual(got: str, want: str) -> null | Mismatch:
+  if got != want: return Mismatch(message: f'got "${got}", want "${want}"')
+  null
+
+fn one(p: str, v: str) -> Node<int>:
+  Node(tag: "div", key: null, attrs: [style(p, v)], children: [], text: "")
+
+fn verdict(p: str, v: str) -> str:
+  result = check(one(p, v), noGrants("app"))
+  if result is RenderError: return "refused"
+  "ok"
+
+describe "the shared style value table":
+  it "judges each row as check.lsc's grammars do":
+    rows: List<List<str>> = [/*ROWS*/]
+    let bad = ""
+    for row in rows:
+      p = row.get(0) ?: ""
+      v = row.get(1) ?: ""
+      want = if (row.get(2) ?: "") == "1": "ok" else: "refused"
+      got = verdict(p, v)
+      if got != want: now bad = bad + f'${p} "${v}": ${got}, want ${want}; '
+    expectEqual(bad, "")!
+"#;
+
+#[test]
+fn check_lsc_judges_style_values_as_the_shared_table_says() {
+    let directory = scratch("stylevalues");
+    let copy = directory.join("ui");
+    copy_package(&root().join("lib/ui"), &copy);
+    copy_package(&root().join("lib/json"), &directory.join("json"));
+    let mut rows = String::new();
+    for row in style_values::read() {
+        rows.push_str(&format!("\n  [\"{}\", \"{}\", \"{}\"],", row.property, row.value, u8::from(row.ok)));
+    }
+    std::fs::write(copy.join("stylevalues.test.lsc"), STYLE_VALUES_TEST.replace("/*ROWS*/", &rows)).unwrap();
+    let out = succeeded(invoke(&directory, &["test", "ui"]));
+    assert!(out.contains("1 passed, 0 failed"), "{out}");
+}
+
+/// lib/ui/tests/islandonly: a page whose one component is a `ui.island`, as
+/// pui2-docs-data's JsonTree "Quiet" island is. Built for node, its bundle
+/// holds neither of the kids code's struct names, `Kid` and `WithKidsWay`
+/// (lib/ui/part.lsc, `KidWay`), and does hold `NoKidsWay`: an island takes
+/// no kids and carries none of the kids code. The checks are struct names
+/// because lsc keeps those as words in a node bundle and not function or
+/// method names (`kidNode`, `withKids`, `kidSwap` appear in neither form).
+/// As a control, the same component placed with `ui.component(..., [])`
+/// holds both names, so neither absence check is vacuous. The island also
+/// runs, mounting the page. It prints both bundles' sizes.
+#[test]
+fn lsc_ui_an_island_carries_no_kid_code() {
+    let directory = scratch("islandonly");
+    let library = root().join("lib/ui");
+    let manifest = include_str!("../lib/ui/tests/islandonly/package.lsc")
+        .replace("path: \"../..\"", &format!("path: \"{}\"", library.display()));
+    std::fs::write(directory.join("package.lsc"), manifest).unwrap();
+    std::fs::write(directory.join("main.lsc"), include_str!("../lib/ui/tests/islandonly/main.lsc")).unwrap();
+    succeeded(invoke(&directory, &["pkg", "lock", "."]));
+    let script = directory.join("islandonly.mjs");
+    succeeded(invoke(
+        &directory,
+        &["build", "--target", "node", "--main", ".", "-o", script.to_str().unwrap()],
+    ));
+    let bundle = std::fs::read_to_string(&script).unwrap();
+    eprintln!("islandonly bundle: {} bytes", bundle.len());
+    let names: std::collections::BTreeSet<&str> =
+        bundle.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).collect();
+    // The kids code's struct names: the island's bundle holds none of them,
+    // and the `ui.component` control below holds every one.
+    let kid_code = ["Kid", "WithKidsWay"];
+    for name in kid_code {
+        assert!(!names.contains(name), "the island's bundle holds `{name}`");
+    }
+    assert!(names.contains("NoKidsWay"), "the island's bundle lacks `NoKidsWay`");
+    let control = directory.join("control");
+    std::fs::create_dir_all(&control).unwrap();
+    std::fs::copy(directory.join("package.lsc"), control.join("package.lsc")).unwrap();
+    let placed = include_str!("../lib/ui/tests/islandonly/main.lsc")
+        .replace(
+            "ui.island(Toggle(label: \"Quiet\"), [ui.key(\"q\")])",
+            "ui.component(Toggle(label: \"Quiet\"), [ui.key(\"q\")], [])",
+        )
+        .replace("ui.Quiet", "Msg");
+    assert!(placed.contains("ui.component(Toggle"), "the control's placement was not rewritten");
+    std::fs::write(control.join("main.lsc"), placed).unwrap();
+    succeeded(invoke(&control, &["pkg", "lock", "."]));
+    let controlled = control.join("control.mjs");
+    succeeded(invoke(
+        &control,
+        &["build", "--target", "node", "--main", ".", "-o", controlled.to_str().unwrap()],
+    ));
+    let control_bundle = std::fs::read_to_string(&controlled).unwrap();
+    eprintln!("islandonly control (ui.component) bundle: {} bytes", control_bundle.len());
+    let held: std::collections::BTreeSet<&str> =
+        control_bundle.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).collect();
+    for name in kid_code {
+        assert!(held.contains(name), "the ui.component control's bundle lacks `{name}`");
+    }
+    if !node_available() {
+        eprintln!("skipping the island's run: `node` does not run here");
+        return;
+    }
+    let out = succeeded(Command::new("node").arg(&script).current_dir(&directory).output().unwrap());
+    assert!(out.contains("mount "), "the island did not mount: {out}");
+}
+
+/// The two explicit input-metadata phases use the enclosing render phase,
+/// including html's placed-component diff path. Private helper/check/diff
+/// assertions run as LightScript in a copied package; this is not browser
+/// mount or typed-value carry-over evidence.
+#[test]
+fn lsc_ui_phased_input_metadata_uses_the_enclosing_render_phase() {
+    let directory = scratch("phased");
+    let copy = directory.join("ui");
+    copy_package(&root().join("lib/ui"), &copy);
+    copy_package(&root().join("lib/json"), &directory.join("json"));
+    std::fs::write(copy.join("phased.test.lsc"), include_str!("../lib/ui/tests/phased.test.lsc.in")).unwrap();
+    let out = succeeded(invoke(&directory, &["test", "ui"]));
+    assert!(out.contains("14 passed, 0 failed"), "{out}");
 }

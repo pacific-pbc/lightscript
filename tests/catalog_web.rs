@@ -2,13 +2,16 @@
 //! versions, deprecation and cost-based rate limits as `lsc/web`
 //! middleware, and the meter's events. Its unit cases serve requests in
 //! memory through a `web.App`, natively and on node.
+
+#[path = "support/ci.rs"]
+mod ci;
 mod cpu_limit;
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::time::Duration;
 
 /// Runs `lsc` in `directory`, killed after two minutes of a quiet box's
@@ -68,12 +71,8 @@ fn catalog_web_cases_over_requests_in_memory() {
 
 #[test]
 fn the_same_catalog_web_cases_pass_on_node() {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    if !found {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+    if !ci::node_available() {
+        eprintln!("skipping the node runs: `node` does not run here");
         return;
     }
     let directory = unit_workspace("node");

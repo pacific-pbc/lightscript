@@ -9,8 +9,10 @@ pr: 30527
 1. What changed. `lsc check`, `lsc run`, `lsc build` and `lsc test` stop on
    JSON built by hand, in any file that is no test or fixture: a `+` chain
    with a JSON key literal in it, `"{\"id\":" + json.quote(id) + "}"` or a
-   key built as `"\"id\":" + ...`, and a template with a key and an
-   interpolation, `f'"id":${id}'`. A library may mark its hand-written helpers with
+   key built as `",\"id\":" + json.quote(id)`, and a template with a key and an
+   interpolation, `f'{"id": ${id}}'`, where a literal of the expression
+   opens with `{` or `[` and a key, or it calls `json.quote`
+   (docs/upgrading/next/hand-json-flags-only-json-shaped-text.md). A library may mark its hand-written helpers with
    `@prefer("<what to use instead>", rule: "hand-json")` (a new
    annotation, on a function); the error names the replacement of the
    `@prefer` function the expression calls, else `json.encode<T> (a @wire
@@ -25,9 +27,11 @@ pr: 30527
    `target` or `node_modules` folder below the checkout's root (build
    output and copies, such as a test's program under target/tmp).
    A deliberate hand writer takes `// allow: hand-json: <reason>` on the
-   line above the expression's first line, at that line's indentation; a
-   bare allow, an empty reason, `hand-json` in a column-1 `// allow:` list,
-   and an allow with no hand-built JSON on the line below are errors.
+   line above the first line of its statement or expression, at that line's
+   indentation; the allow covers that statement or expression across its
+   wrapped lines. A bare allow, an empty reason, `hand-json` in a column-1
+   `// allow:` list, and an allow with no hand-built JSON in the statement
+   below it are errors.
    Existing sites are not allowed one by one: each repo keeps
    `lsc-baselines.txt` at its root, a `hand-json <path> <count>` line per
    file, sorted (any check may use the same file, through baselines.lsc),
@@ -40,8 +44,9 @@ pr: 30527
    `<path>:<line>:<col>: warning: hand-json: ...`, so one file off its line
    fails the check and tests of its own folder (and
    `lsc fix --write-baseline hand-json --check`), not every program that
-   imports it. An allow line's errors stay errors in every file. `lsc fix --write-baseline hand-json` writes the lines from the tree
-   and only lowers or removes them (`--initial` writes the first lines).
+   imports it. An allow line's errors stay errors in every file. `lsc fix --write-baseline hand-json` writes the lines from the tree's
+   `.lsc` files outside hidden folders, `target` and `node_modules`, and
+   only lowers or removes them (`--initial` writes the first lines).
    `--baselines <path>` gives the file for every
    module under its folder, with no walk, where a build has no `.git`.
    The error stops every command that checks a program: `lsc check`, `run`,

@@ -429,11 +429,12 @@ fn isCountStar(ast: Ast, e: int) -> bool:
   schema.foldName(ast.name(ast.kid(e, 0))) == "count"
 
 // Whether `e` has a function call or a subquery (EP_HasFunc, EP_Subquery):
-// LIKE, GLOB and CURRENT_TIME are calls in SQLite's tree.
+// LIKE, GLOB, ->, ->> and CURRENT_TIME are calls in SQLite's tree.
 fn complexExpr(ast: Ast, e: int) -> bool:
   if e < 0: return false
   k = ast.kind(e)
   if k == parse.nkFunction() or k == parse.nkLike() or k == parse.nkCtime(): return true
+  if parse.ptrName(ast, e) != null: return true
   if (
     k == parse.nkSubquery()
     or k == parse.nkExists()
@@ -1971,7 +1972,7 @@ fn exprDataType(mut g: G, e: int) -> int:
     | k == parse.nkString(): 2
     | k == parse.nkBlob(): 4
     | k == parse.nkBinary() and ast.flags(e) == parse.opConcat(): 6
-    | k == parse.nkVariable() or k == parse.nkFunction(): 7
+    | k == parse.nkVariable() or k == parse.nkFunction() or parse.ptrName(ast, e) != null: 7
     | (
       k == parse.nkColumn()
       or k == parse.nkSubquery()
@@ -2823,7 +2824,8 @@ fn whereLoops(
 
 // What a core asks of its loops (sqlite3Select's call of sqlite3WhereBegin):
 // the ORDER BY, and with DISTINCT the result columns, as plan.OrderTerm; an
-// aggregate query asks for neither. With them, the columns of each table
+// aggregate query asks for neither here; groups() asks its loops for the
+// GROUP BY keys' order itself. With them, the columns of each table
 // that any part of the core reads; and a constant LIMIT (SF_FixedLimit),
 // which only a query with no aggregate passes on.
 fn wantOf(
@@ -2857,9 +2859,9 @@ fn wantOf(
           useAliases(mut g, d, was)
           return coll
         now result.push(orderTerm(mut g, sources, rc, rc.expr, coll, 0, all))
-  mut used: List<int> = []
+  mut used = ColumnUses(sources: sources, masks: [], columns: [], exact: ast.kid(node, 3) >= 0)
   for src in sources:
-    now used.push(0)
+    now used.masks.push(0)
   for rc in cols:
     if rc.expr >= 0:
       useExpr(mut g, rc.expr, d, mut used)
@@ -2885,7 +2887,8 @@ fn wantOf(
     result: result
     distinct: distinct and not is_agg
     n_result: cols.length()
-    col_used: used
+    col_used: used.masks
+    group_columns: used.columns
     limit: if is_agg: -1 else: fixed
   )
 
@@ -3210,9 +3213,9 @@ fn tableColumn(mut g: G, e: int) -> ColRef | null | GenError:
   if r is ColRef: return r
   null
 
-// GROUP BY: each row's keys and its tables' columns go into a sorter by
-// the keys; then the sorted rows are read back with the tables' columns in
-// registers, a group ending wherever the keys change (OP_Compare).
+// GROUP BY consumes the planner's proven key order, or sorts the keys and
+// only query-referenced columns. Held rows keep the ordinary register layout;
+// the sorter payload is compact and is scattered back to those registers.
 fn groups(
   mut g: G
   sources: List<Source>
@@ -3224,70 +3227,32 @@ fn groups(
 ) -> null | GenError:
   d = depth(g)
   nk = keys.length()
-  let width = 0
-  for src in sources:
-    now width = width.add(1, saturate).add(src.table.columns.length(), saturate)
+  n = sources.length()
+  all = if n >= 64: -1 else: 1.shiftLeft(n, wrap).sub(1, wrap)
   mut colls: List<int> = []
   mut flags: List<int> = []
-  // A key may name a result column by its alias, whose collation it has.
+  mut order: List<plan.OrderTerm> = []
   useAliases(mut g, d, true)
   for key in keys:
     c = exprCollation(mut g, key)
     if c is GenError:
       useAliases(mut g, d, false)
       return c
-    now colls.push(if c.code >= 0: c.code else: value.collBinary())
+    coll = if c.code >= 0: c.code else: value.collBinary()
+    now colls.push(coll)
     now flags.push(0)
+    now order.push(orderTerm(mut g, sources, null, key, coll, 0, all))
   useAliases(mut g, d, false)
   info = record.KeyInfo(colls: colls, sort_flags: flags)
-  gs = newCursor(mut g)
-  emit(mut g, ops.opSorterOpen(), gs, nk.add(width, saturate), 0, ops.P4Key(v: info), 0)
-  // Pass 1: into the sorter.
-  scanned = newLabel(mut g)
-  loops = whereLoops(mut g, sources, where, scanned, want)!
-  explainTemp(mut g, "GROUP BY")
-  kb = newRegs(mut g, nk.add(width, saturate))
-  useAliases(mut g, d, true)
-  let i = 0
-  for key in keys:
-    made = expr(mut g, key, kb.add(i, saturate))
-    if made is GenError:
-      useAliases(mut g, d, false)
-      return made
-    now i = i.add(1, saturate)
-  useAliases(mut g, d, false)
-  let at = kb.add(nk, saturate)
-  for src in sources:
-    op(mut g, ops.opRowid(), src.cursor, at, 0)
-    let c = 0
-    while c < src.table.columns.length():
-      emitColumn(mut g, src, c, at.add(1, saturate).add(schema.storageOf(src.table, c), saturate))!
-      now c = c.add(1, saturate)
-    now at = at.add(1, saturate).add(src.table.columns.length(), saturate)
-  rec = newReg(mut g)
-  op(mut g, ops.opMakeRecord(), kb, nk.add(width, saturate), rec)
-  op(mut g, ops.opSorterInsert(), gs, rec, 0)
-  closeLoops(mut g, loops)
-  place(mut g, scanned)
-  // Pass 2: the groups. From here the tables' columns are in registers.
-  row = newRegs(mut g, width)
-  mut held: List<Source> = []
-  let off = 0
-  for src in sources:
-    now held.push(
-      Source(
-        name: src.name
-        table: src.table
-        cursor: src.cursor
-        regs: row.add(off, saturate)
-        aliased: src.aliased
-        late: src.late
-        enames: src.enames
-        temp_view: src.temp_view
-      )
-    )
-    now off = off.add(1, saturate).add(src.table.columns.length(), saturate)
-  setSources(mut g, d, held)
+  group_want = Want(
+    order: order
+    result: []
+    distinct: false
+    n_result: 0
+    col_used: want.col_used
+    group_columns: want.group_columns
+    limit: -1
+  )
   prev = newRegs(mut g, nk)
   cur = newRegs(mut g, nk)
   cmp = newReg(mut g)
@@ -3301,18 +3266,80 @@ fn groups(
   reset = newLabel(mut g)
   op(mut g, ops.opInteger(), 0, used, 0)
   op(mut g, ops.opInteger(), 0, first, 0)
-  now i = 0
+  let i = 0
   while i < nk:
     op(mut g, ops.opNull(), 0, prev.add(i, saturate), 0)
     now i = i.add(1, saturate)
   op(mut g, ops.opGosub(), r_reset, reset, 0)
+  gs = newCursor(mut g)
+  sorter_at = emit(
+    mut g
+    ops.opSorterOpen()
+    gs
+    nk.add(want.group_columns.length(), saturate)
+    0
+    ops.P4Key(v: info)
+    0
+  )
+  scanned = newLabel(mut g)
+  loops = whereLoops(mut g, sources, where, scanned, group_want)!
+  streaming = nk < 64 and loops.n_ob_sat == nk
+  let top = -1
   end = newLabel(mut g)
-  op(mut g, ops.opSorterSort(), gs, end, 0)
-  top = addr(g)
-  now i = 0
-  while i < nk:
-    op(mut g, ops.opColumn(), gs, i, cur.add(i, saturate))
-    now i = i.add(1, saturate)
+  let mut held = sources
+  mut targets: List<int> = []
+  if not streaming:
+    explainTemp(mut g, "GROUP BY")
+    kb = newRegs(mut g, nk.add(want.group_columns.length(), saturate))
+    groupKeys(mut g, keys, kb)!
+    now i = 0
+    for c in want.group_columns:
+      src = sources.get(c.source) ?: return fail("internal error: no source")
+      emitColumn(mut g, src, c.column, kb.add(nk, saturate).add(i, saturate))!
+      now i = i.add(1, saturate)
+    rec = newReg(mut g)
+    op(mut g, ops.opMakeRecord(), kb, nk.add(want.group_columns.length(), saturate), rec)
+    op(mut g, ops.opSorterInsert(), gs, rec, 0)
+    closeLoops(mut g, loops)
+    place(mut g, scanned)
+    now held = []
+    let source_at = 0
+    for src in sources:
+      row = newRegs(mut g, src.table.columns.length().add(1, saturate))
+      mut retained: List<int> = []
+      for c in want.group_columns:
+        if c.source == source_at: now retained.push(c.column)
+      now held.push(
+        Source(
+          name: src.name
+          table: src.table
+          cursor: src.cursor
+          regs: row
+          aliased: src.aliased
+          late: src.late
+          enames: src.enames
+          temp_view: src.temp_view
+          held_columns: retained
+        )
+      )
+      now source_at = source_at.add(1, saturate)
+    for c in want.group_columns:
+      src = held.get(c.source) ?: return fail("internal error: no source")
+      target = if c.column < 0 or c.column == src.table.rowid_alias:
+        src.regs
+      else:
+        src.regs.add(1, saturate).add(schema.storageOf(src.table, c.column), saturate)
+      now targets.push(target)
+    setSources(mut g, d, held)
+    op(mut g, ops.opSorterSort(), gs, end, 0)
+    now top = addr(g)
+    now i = 0
+    while i < nk:
+      op(mut g, ops.opColumn(), gs, i, cur.add(i, saturate))
+      now i = i.add(1, saturate)
+  else:
+    noop(mut g, sorter_at)
+    groupKeys(mut g, keys, cur)!
   emit(mut g, ops.opCompare(), prev, cur, cmp, ops.P4Key(v: info), 0)
   same = newLabel(mut g)
   op(mut g, ops.opIfNot(), cmp, same, 1)
@@ -3322,18 +3349,21 @@ fn groups(
   op(mut g, ops.opInteger(), 0, first, 0)
   place(mut g, same)
   now i = 0
-  while i < width:
-    op(mut g, ops.opColumn(), gs, nk.add(i, saturate), row.add(i, saturate))
+  for target in targets:
+    op(mut g, ops.opColumn(), gs, nk.add(i, saturate), target)
     now i = i.add(1, saturate)
   hit = aggSteps(mut g, d)!
   copyFirst(mut g, first, hit, r_fill, fill)
   op(mut g, ops.opInteger(), 1, used, 0)
-  op(mut g, ops.opSorterNext(), gs, top, 0)
-  place(mut g, end)
+  if streaming:
+    closeLoops(mut g, loops)
+    place(mut g, scanned)
+  else:
+    op(mut g, ops.opSorterNext(), gs, top, 0)
+    place(mut g, end)
   op(mut g, ops.opGosub(), r_out, emit_row, 0)
   after = newLabel(mut g)
   op(mut g, ops.opGoto(), 0, after, 0)
-  // The subroutine that shows a finished group, if there was one.
   place(mut g, emit_row)
   none = newLabel(mut g)
   op(mut g, ops.opIfNot(), used, none, 1)
@@ -3345,6 +3375,19 @@ fn groups(
   aggSubroutines(mut g, held, r_fill, fill, r_reset, reset)!
   place(mut g, after)
   setSources(mut g, d, sources)
+  null
+
+fn groupKeys(mut g: G, keys: List<int>, base: int) -> null | GenError:
+  d = depth(g)
+  was = useAliases(mut g, d, true)
+  let i = 0
+  for key in keys:
+    made = expr(mut g, key, base.add(i, saturate))
+    if made is GenError:
+      useAliases(mut g, d, was)
+      return made
+    now i = i.add(1, saturate)
+  useAliases(mut g, d, was)
   null
 
 fn dropAggs(mut g: G, d: int):
@@ -3606,11 +3649,32 @@ fn refMask(mut g: G, e: int, target: int, all: int) -> int:
     now m = m.bitOr(refMask(mut g, kid, target, all))
   m
 
+// Exact reads alongside the planner's intentionally lossy 64-bit masks.
+// GROUP BY retains these columns, including rowids, not the mask's superset.
+struct ReadColumn:
+  source: int
+  column: int
+
+struct ColumnUses:
+  sources: List<Source>
+  masks: List<int>
+  columns: List<ReadColumn>
+  exact: bool
+
+fn maskColumns(mut used: ColumnUses, s: int, mask: int):
+  if s >= 0 and s < used.masks.length(): now used.masks[s] = mask
+
+fn keepColumn(mut used: ColumnUses, s: int, c: int):
+  if not used.exact: return
+  for old in used.columns:
+    if old.source == s and old.column == c: return
+  now used.columns.push(ReadColumn(source: s, column: c))
+
 // The columns of each table of the scope `target` that expression `e`
 // reads (SrcItem.colUsed), as bits added to `used`: bit 63 for the 64th
 // column on; the rowid and its alias add none. A subquery's names count
 // where they resolve; a part this can't follow (WITH) counts every column.
-fn useExpr(mut g: G, e: int, target: int, mut used: List<int>):
+fn useExpr(mut g: G, e: int, target: int, mut used: ColumnUses):
   if e < 0: return
   ast = g.ast
   k = ast.kind(e)
@@ -3637,26 +3701,32 @@ fn useExpr(mut g: G, e: int, target: int, mut used: List<int>):
 
 // A generated column's read counts as a read of every column
 // (sqlite3ExprColUsed).
-fn useColumn(mut used: List<int>, s: int, c: int, t: schema.Table):
+fn useColumn(mut used: ColumnUses, s: int, c: int, t: schema.Table):
+  keepColumn(mut used, s, if c == t.rowid_alias: -1 else: c)
   if c < 0 or c == t.rowid_alias: return
   col = t.columns.get(c)
   if col is schema.Column and col.generated > 0:
     n = t.columns.length()
-    put(
+    maskColumns(
       mut used
       s,
-      (used.get(s) ?: 0).bitOr(if n >= 64: -1 else: 1.shiftLeft(n, wrap).sub(1, wrap))
+      (used.masks.get(s) ?: 0).bitOr(if n >= 64: -1 else: 1.shiftLeft(n, wrap).sub(1, wrap))
     )
     return
-  put(mut used, s, (used.get(s) ?: 0).bitOr(1.shiftLeft(c.min(63), wrap)))
+  maskColumns(mut used, s, (used.masks.get(s) ?: 0).bitOr(1.shiftLeft(c.min(63), wrap)))
 
-fn useAll(mut used: List<int>):
+fn useAll(mut used: ColumnUses):
   let i = 0
-  while i < used.length():
-    put(mut used, i, -1)
+  for src in used.sources:
+    maskColumns(mut used, i, -1)
+    keepColumn(mut used, i, -1)
+    let c = 0
+    while c < src.table.columns.length():
+      keepColumn(mut used, i, if c == src.table.rowid_alias: -1 else: c)
+      now c = c.add(1, saturate)
     now i = i.add(1, saturate)
 
-fn useSelect(mut g: G, sel: int, target: int, mut used: List<int>):
+fn useSelect(mut g: G, sel: int, target: int, mut used: ColumnUses):
   if sel < 0: return
   if g.ast.kid(sel, 0) >= 0:
     useAll(mut used)
@@ -3666,7 +3736,7 @@ fn useSelect(mut g: G, sel: int, target: int, mut used: List<int>):
   now g.ref_depth = saved
 
 // useSelect of a WITH table's query, as cteMask.
-fn useCte(mut g: G, hit: CteHit, target: int, mut used: List<int>):
+fn useCte(mut g: G, hit: CteHit, target: int, mut used: ColumnUses):
   saved = cteEnter(mut g, hit, "")
   sel = g.ast.kid(hit.cte, 2)
   shape = recShape(g, sel, cteName(g, hit))
@@ -3676,7 +3746,7 @@ fn useCte(mut g: G, hit: CteHit, target: int, mut used: List<int>):
     useAll(mut used)
   cteLeave(mut g, saved)
 
-fn useBody(mut g: G, body: int, target: int, mut used: List<int>):
+fn useBody(mut g: G, body: int, target: int, mut used: ColumnUses):
   ast = g.ast
   k = ast.kind(body)
   if k == parse.nkCompound():
@@ -3713,14 +3783,12 @@ fn useBody(mut g: G, body: int, target: int, mut used: List<int>):
     useExpr(mut g, ast.kid(body, slot), target, mut used)
   popScope(mut g)
 
-// sqlite3ExprIsConstant: no column, at any depth; no subquery; and no
-// function that isn't deterministic. Codegen asks this at each level of a
-// nested call, so each node's answer is kept (memoFor) where it took no
-// lookup, and where no quoted name, true or false lies below, the walks
-// visit each node of a tree a bounded number of times (constmemo_test
-// counts them), as SQLite's one walk with EP_ flags does. The root is tested column-first, then the tree's determinism, then
-// the walk below; that order decides the cases in which lookupName
-// runs.
+// sqlite3ExprIsConstant: no column, at any depth; no subquery; and no function that isn't
+// deterministic. Codegen asks this at each level of a nested call, so each node's answer is kept
+// (memoFor) where it took no lookup, and where no quoted name, true or false lies below, the walks
+// visit each node of a tree a bounded number of times (constmemo_test counts them), as SQLite's one
+// walk with EP_ flags does. The root is tested column-first, then the tree's determinism, then the
+// walk below; that order decides the cases in which lookupName runs.
 fn constantExpr(mut g: G, e: int) -> bool:
   if e < 0: return true
   memoFor(mut g)
@@ -3986,31 +4054,14 @@ fn canSubtype(g: G, e: int) -> bool:
     or k == parse.nkLike()
     or k == parse.nkCtime()
   )
-  if k == parse.nkBinary():
-    if ast.flags(e) == parse.opPtr(): return true
-    now walk = ast.flags(e) == parse.opPtr2()
+  pn = parse.ptrName(ast, e)
+  if pn is str:
+    f = func.find(pn, 2)
+    if f is func.FuncRef and func.canReturnSubtype(f): return true
+    now walk = true
   if k == parse.nkFunction():
-    name = schema.foldName(ast.name(ast.kid(e, 0)))
-    if [
-      "json"
-      "json_array"
-      "jsonb_array"
-      "json_array_insert"
-      "json_extract"
-      "json_insert"
-      "json_object"
-      "jsonb_object"
-      "json_patch"
-      "json_quote"
-      "json_remove"
-      "json_replace"
-      "json_set"
-      "json_group_array"
-      "jsonb_group_array"
-      "json_group_object"
-      "jsonb_group_object"
-    ].contains(name):
-      return true
+    f = findFunction(g, e)
+    if f is func.FuncRef and func.canReturnSubtype(f): return true
     now walk = true
   if not walk: return false
   for kid in ast.kidsFrom(e, 0):
@@ -4472,57 +4523,23 @@ fn valuesRunsIn(ast: Ast, rows: List<int>, right: bool, in_view: bool) -> List<i
   out
 
 fn constantRow(ast: Ast, row: int, no_is: bool) -> bool:
-  for e in ast.kidsFrom(row, 0):
-    if not parsedConst(ast, e, no_is): return false
-  true
+  parse.astConstantRow(ast, row, no_is)
 
 // exprListIsNoAffinity: constant, and no value is a CAST, under any COLLATE.
 fn noAffinityRow(ast: Ast, row: int) -> bool:
-  if not constantRow(ast, row, false): return false
-  for e in ast.kidsFrom(row, 0):
-    let p = e
-    while ast.kind(p) == parse.nkCollate():
-      now p = ast.kid(p, 0)
-    if ast.kind(p) == parse.nkCast(): return false
-  true
+  parse.astNoAffinityRow(ast, row)
 
 // sqlite3ExprIsConstant on the tree as parsed (exprNodeIsConstant): no
 // column, subquery or RAISE; `true` and `false`, unquoted, are values; a
 // function is constant if it is a deterministic scalar that takes that many
-// arguments. With `no_is`, IS and IS NOT are not, unless of NULL, which
-// parse.y makes ISNULL and NOTNULL.
+// arguments, all of them constant, with no FILTER or OVER (EP_WinFunc in
+// exprNodeIsConstant; ORDER BY sits on pLeft and is pruned by
+// exprNodeIsConstantFunction); REGEXP, for which SQLite's library registers
+// no function, and MATCH, whose built-in (sqlite3_overload_function) is not
+// deterministic, are not. With `no_is`, IS and IS NOT are not, unless of
+// NULL, which parse.y makes ISNULL and NOTNULL.
 fn parsedConst(ast: Ast, e: int, no_is: bool) -> bool:
-  if e < 0: return true
-  k = ast.kind(e)
-  if k == parse.nkColumn():
-    word = schema.foldName(ast.span(e))
-    return ast.count(e) == 1 and (word == "true" or word == "false")
-  if (
-    k == parse.nkSubquery()
-    or k == parse.nkExists()
-    or k == parse.nkInSelect()
-    or k == parse.nkInTable()
-    or k == parse.nkRaise()
-  ):
-    return false
-  if k == parse.nkFunction():
-    args = ast.kid(e, 1)
-    f = func.find(ast.name(ast.kid(e, 0)), if args >= 0: ast.count(args) else: 0)
-    if f is func.FuncError: return false
-    if func.isAggregate(f) or not func.deterministic(f): return false
-    return parsedConst(ast, args, no_is)
-  if no_is and k == parse.nkBinary():
-    o = ast.flags(e)
-    is_op = (
-      o == parse.opIs()
-      or o == parse.opIsNot()
-      or o == parse.opIsDistinct()
-      or o == parse.opIsNotDistinct()
-    )
-    if is_op and ast.kind(ast.kid(e, 1)) != parse.nkNull(): return false
-  for kid in ast.kidsFrom(e, 0):
-    if not parsedConst(ast, kid, no_is): return false
-  true
+  parse.parsedConst(ast, e, no_is)
 
 // A compound's ORDER BY (resolveCompoundOrderBy): each term names a result
 // column by number, by an AS alias of the leftmost core, or as an

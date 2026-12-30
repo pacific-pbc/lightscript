@@ -39,7 +39,10 @@ use shared_lsc::{cpu_limit, lsc_stage_2, lsc_unbound};
 
 /// The table of the files lsc carries that lsc2 reads from the working
 /// directory, with the sha256 of each, which lsc2 holds such a file to.
+/// Its index lives at `CARRIED` and its per-package hash shards live under
+/// `CARRIED_SHARDS`.
 const CARRIED: &str = "compiler/lsc/carried.lsc";
+const CARRIED_SHARDS: &str = "compiler/lsc/carried_shards";
 
 /// How much CPU time one check of one file may take, unless `SLOW_FILES`
 /// gives it more, on a quiet box: a loaded one stretches it, up to 5 times
@@ -1043,13 +1046,17 @@ fn lsc_keeps_must_use_paths_apart_by_their_value() {
 /// CI's derived-files check reads the same rules (`derivedCarriedFrom`).
 /// lsc's copies in compiler/lsc/carried/ were src/'s files, which the
 /// R-day freeze keeps as the Rust lsc's until they are deleted.
-/// A CI test pins the shape of everything from `fn
-/// carried_files` below up to `fn the_carried_table_holds`, so
-/// `carried_table` and that test's doc comment and `#[test]` line too,
-/// comments included (but this function's fixed list and
-/// `carried_table`'s head text): a change there makes it refuse until
-/// CI's `derivedCarriedShapeSha` is set to the hash
-/// that test prints for the new shape.
+/// A CI test (the CI repository's `tools/ci/test_carried.lsc`) pins the shape
+/// of everything from `fn carried_files` below up to `fn
+/// the_carried_table_holds`, so the `carried_shard_*` helpers
+/// (`carried_shard_pkg`, `carried_shard_is_plain_pkg`, `carried_shard_hex`,
+/// `carried_shard_file`, `carried_shard_fn`, `carried_shard_files`) and
+/// that test's doc comment and `#[test]` line too, comments included (but
+/// not this function's fixed list or `carried_shard_files`'s `carried.lsc`
+/// head literal): a change there makes it refuse until the CI repository's
+/// `derivedCarriedShardedShapeSha` is updated to the sha256 of
+/// `derivedCarriedShape` for the new shape (along with `shardedN7` in
+/// `tools/ci/carriedfixture/fixture.lsc`).
 fn carried_files() -> Vec<String> {
     fn collect(dir: &Path, relative: &str, out: &mut Vec<String>) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -1110,33 +1117,144 @@ fn carried_files() -> Vec<String> {
     files
 }
 
-/// The text `CARRIED` should hold for the files as they are.
-fn carried_table() -> String {
-    let mut text = String::from(
-        "// The files lsc carries that lsc2 reads from its home (home.lsc), each
-// with the sha256 of its text: the hidden modules and library namespaces
-// in compiler/lsc/carried/ (modules.lsc, `hiddenModules`), the `host`
-// module's parsers, compiler/lsc/env_host_parse.lsc, the node runtime
-// beside them (js.lsc), runtime/unicode-tables.lsc and lib/'s files. lsc2 uses one only where its text is the one lsc carries.
-// tests/compiler_lsc_n7.rs writes this file and holds it to the files:
-// do not edit it by hand.
+/// The top-level package name under `lib/` for `path`, or `None` for files
+/// outside `lib/<pkg>/...` (which belong in `core.lsc`, including top-level
+/// `lib/*.lsc` files such as `lib/test_every_package_lowers.lsc`).
+fn carried_shard_pkg(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("lib/")?;
+    let (pkg, _) = rest.split_once('/')?;
+    Some(pkg)
+}
+
+/// Whether `pkg` is a plain snake_case identifier (`^[a-z][a-z0-9]*(_[a-z][a-z0-9]*)*$`),
+/// whose PascalCase encoding is injective and free of underscores.
+fn carried_shard_is_plain_pkg(pkg: &str) -> bool {
+    !pkg.is_empty()
+        && pkg.split('_').all(|part| {
+            let b = part.as_bytes();
+            !b.is_empty()
+                && b[0].is_ascii_lowercase()
+                && b[1..].iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        })
+}
+
+/// Lowercase hex encoding of `pkg`'s UTF-8 bytes, used for non-plain package
+/// directory names so filenames and function names stay collision-free.
+fn carried_shard_hex(pkg: &str) -> String {
+    let mut out = String::with_capacity(pkg.len() * 2);
+    for byte in pkg.as_bytes() {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// The repository-relative shard file path for `lib/<pkg>/`. Plain names map
+/// to `compiler/lsc/carried_shards/lib_<pkg>.lsc`; any other name maps to
+/// `compiler/lsc/carried_shards/lib__<hex>.lsc`, disjoint from `core.lsc` and
+/// every plain name.
+fn carried_shard_file(pkg: &str) -> String {
+    if carried_shard_is_plain_pkg(pkg) {
+        format!("{CARRIED_SHARDS}/lib_{pkg}.lsc")
+    } else {
+        format!("{CARRIED_SHARDS}/lib__{}.lsc", carried_shard_hex(pkg))
+    }
+}
+
+/// The exported camelCase function name in `carried_shards` for `lib/<pkg>/`.
+/// Plain names map to `carriedLib<PascalCase(pkg)>` (index 10 is `A`..`Z`);
+/// any other name maps to `carriedLib0<hex>` (index 10 is `0`), disjoint from
+/// every plain name and free of underscores (passing `naming.lsc`).
+fn carried_shard_fn(pkg: &str) -> String {
+    if carried_shard_is_plain_pkg(pkg) {
+        let mut out = String::from("carriedLib");
+        for part in pkg.split('_') {
+            let b = part.as_bytes();
+            out.push((b[0] - b'a' + b'A') as char);
+            out.push_str(&part[1..]);
+        }
+        out
+    } else {
+        format!("carriedLib0{}", carried_shard_hex(pkg))
+    }
+}
+
+/// Every carried manifest file (`CARRIED` and every shard under
+/// `CARRIED_SHARDS`) as `(rel_path, content)` pairs in byte order of
+/// `rel_path`.
+fn carried_shard_files() -> Vec<(String, String)> {
+    let mut index = String::from(
+        "// The files lsc carries that lsc2 reads from its home (home.lsc), each with the sha256 of its text:
+// the hidden modules and library namespaces in compiler/lsc/carried/ (modules.lsc,
+// `hiddenModules`), the `host` module's parsers, compiler/lsc/env_host_parse.lsc, the node runtime
+// beside them (js.lsc), runtime/unicode-tables.lsc and lib/'s files. lsc2 uses one only where its
+// text is the one lsc carries. The entries live in compiler/lsc/carried_shards/;
+// tests/compiler_lsc_n7.rs writes this file and its shards and holds them to the files:
+// do not edit them by hand.
+
+import carried_shards
 
 // A file lsc carries.
-struct CarriedFile:
-  path: str
-  sha256: str
+type CarriedFile = carried_shards.CarriedFile
 
 // The files lsc carries, in byte order of path.
 fn carriedFiles() -> List<CarriedFile>:
-  [
+  shards: List<List<CarriedFile>> = [
+    carried_shards.carriedCore()
 ",
     );
+    let mut core: Vec<(String, String)> = Vec::new();
+    let mut libs: std::collections::BTreeMap<String, Vec<(String, String)>> =
+        std::collections::BTreeMap::new();
     for path in carried_files() {
         let bytes = std::fs::read(root().join(&path)).unwrap();
         let sha256 = sha256::hex(&sha256::digest(&bytes));
-        text += &format!("    CarriedFile(\n      path: \"{path}\"\n      sha256: \"{sha256}\"\n    )\n");
+        if let Some(pkg) = carried_shard_pkg(&path) {
+            libs.entry(pkg.to_string()).or_default().push((path, sha256));
+        } else {
+            core.push((path, sha256));
+        }
     }
-    text + "  ]\n"
+    for pkg in libs.keys() {
+        let func = carried_shard_fn(pkg);
+        index += &format!("    carried_shards.{func}()\n");
+    }
+    index += "  ]\n  mut out: List<CarriedFile> = []\n  for shard in shards:\n    for file in shard:\n      now out.push(file)\n  out.sortedBy(file => file.path)\n";
+
+    let mut core_text = String::from(
+        "// Core files lsc carries outside lib/<package>/: hidden modules and library namespaces in\n\
+         // compiler/lsc/carried/, compiler/lsc/env_host_parse.lsc, the node runtime beside them,\n\
+         // runtime/unicode-tables.lsc and top-level lib/ files. tests/compiler_lsc_n7.rs writes this file\n\
+         // and holds it to the files: do not edit it by hand.\n\n\
+         // A file lsc carries.\n\
+         pub struct CarriedFile:\n  path: str\n  sha256: str\n\n\
+         // The non-package files lsc carries, in byte order of path.\n\
+         pub fn carriedCore() -> List<CarriedFile>:\n  [\n",
+    );
+    for (path, sha256) in &core {
+        core_text +=
+            &format!("    CarriedFile(\n      path: \"{path}\"\n      sha256: \"{sha256}\"\n    )\n");
+    }
+    core_text += "  ]\n";
+
+    let mut out = Vec::with_capacity(2 + libs.len());
+    out.push((CARRIED.to_string(), index));
+    out.push((format!("{CARRIED_SHARDS}/core.lsc"), core_text));
+    for (pkg, entries) in &libs {
+        let func = carried_shard_fn(pkg);
+        let mut text = format!(
+            "// Carried files of lib/{pkg}/ (do not edit by hand).\n\n\
+             // tests/compiler_lsc_n7.rs writes this file and holds it to the files, in byte order of path.\n\
+             pub fn {func}() -> List<CarriedFile>:\n  [\n"
+        );
+        for (path, sha256) in entries {
+            text += &format!("    CarriedFile(\n      path: \"{path}\"\n      sha256: \"{sha256}\"\n    )\n");
+        }
+        text += "  ]\n";
+        out.push((carried_shard_file(pkg), text));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 /// lsc2's table of the files lsc carries is up to date. With
@@ -1148,18 +1266,83 @@ fn the_carried_table_holds_the_files_lsc_carries() {
     // compare instead of write. It goes once the merge tooling sets
     // `LSC_WRITE_CARRIED`. This note sits in the body, and the doc comment
     // above keeps its text, because CI pins the shape of everything up to
-    // this function's name (`derivedCarriedShapeSha`): a change there would
+    // this function's name (`derivedCarriedShardedShapeSha`): a change there would
     // move the pin.
-    let want = carried_table();
+    let want = carried_shard_files();
+    let shard_dir = root().join(CARRIED_SHARDS);
+    let expected_shards: std::collections::BTreeSet<&str> =
+        want.iter().filter_map(|(rel, _)| rel.strip_prefix(&format!("{CARRIED_SHARDS}/"))).collect();
     if std::env::var_os("LSC_WRITE_CARRIED").is_some() || std::env::var_os("LSC2_WRITE_CARRIED").is_some() {
-        std::fs::write(root().join(CARRIED), &want).unwrap();
+        std::fs::create_dir_all(&shard_dir).unwrap();
+        for (rel, text) in &want {
+            std::fs::write(root().join(rel), text).unwrap();
+        }
+        if let Ok(entries) = std::fs::read_dir(&shard_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.ends_with(".lsc") && !expected_shards.contains(name.as_str()) {
+                    std::fs::remove_file(entry.path()).unwrap();
+                }
+            }
+        }
     }
-    let got = std::fs::read_to_string(root().join(CARRIED)).unwrap();
+    let mut diffs = Vec::new();
+    for (rel, text) in &want {
+        match std::fs::read_to_string(root().join(rel)) {
+            Ok(got) if got == *text => {}
+            Ok(_) => diffs.push(format!("{rel} differs")),
+            Err(err) => diffs.push(format!("{rel} unreadable ({err})")),
+        }
+    }
+    match std::fs::read_dir(&shard_dir) {
+        Ok(entries) => {
+            let mut extra: Vec<String> = entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().to_string())
+                .filter(|name| !expected_shards.contains(name.as_str()))
+                .collect();
+            extra.sort();
+            for name in extra {
+                diffs.push(format!("{CARRIED_SHARDS}/{name} is unexpected"));
+            }
+        }
+        Err(err) => diffs.push(format!("{CARRIED_SHARDS} unreadable ({err})")),
+    }
     assert!(
-        got == want,
-        "{CARRIED} does not hold the files lsc carries as they are; write it with \
-         `LSC_WRITE_CARRIED=1 cargo test --release --test compiler_lsc_n7 carried_table`"
+        diffs.is_empty(),
+        "{CARRIED} and {CARRIED_SHARDS}/ do not hold the files lsc carries as they are ({}); \
+         write them with `LSC_WRITE_CARRIED=1 cargo test --release --test compiler_lsc_n7 carried_table`",
+        diffs.join(", ")
     );
+}
+
+#[test]
+fn carried_shard_naming_is_injective_and_camel_case() {
+    assert_eq!(carried_shard_pkg("compiler/lsc/carried/ed25519.lsc"), None);
+    assert_eq!(carried_shard_pkg("runtime/unicode-tables.lsc"), None);
+    assert_eq!(carried_shard_pkg("lib/test_every_package_lowers.lsc"), None);
+    assert_eq!(carried_shard_pkg("lib/json/json.lsc"), Some("json"));
+    assert_eq!(carried_shard_pkg("lib/sqlite/vm/exec.lsc"), Some("sqlite"));
+    assert_eq!(carried_shard_pkg("lib/icons/LICENSE"), Some("icons"));
+
+    assert_eq!(carried_shard_file("json"), "compiler/lsc/carried_shards/lib_json.lsc");
+    assert_eq!(carried_shard_fn("json"), "carriedLibJson");
+    assert_eq!(carried_shard_file("catalog_server"), "compiler/lsc/carried_shards/lib_catalog_server.lsc");
+    assert_eq!(carried_shard_fn("catalog_server"), "carriedLibCatalogServer");
+    assert_eq!(carried_shard_file("sha256"), "compiler/lsc/carried_shards/lib_sha256.lsc");
+    assert_eq!(carried_shard_fn("sha256"), "carriedLibSha256");
+
+    let cases = ["ab", "a_b", "a_1", "a1", "foo-bar", "foo_bar", "foo__bar", "FooBar", "x_61", "0bad"];
+    let mut files = std::collections::BTreeSet::new();
+    let mut funcs = std::collections::BTreeSet::new();
+    for pkg in cases {
+        let f = carried_shard_file(pkg);
+        let g = carried_shard_fn(pkg);
+        assert!(f != format!("{CARRIED_SHARDS}/core.lsc"), "{pkg}: collides with core.lsc");
+        assert!(!g.contains('_'), "{pkg}: function name {g} contains underscore");
+        assert!(files.insert(f.clone()), "{pkg}: duplicate file {f}");
+        assert!(funcs.insert(g.clone()), "{pkg}: duplicate fn {g}");
+    }
 }
 
 /// src/ is gone. The Rust lsc's frozen copies of the files lsc carries went with it:
@@ -1368,16 +1551,15 @@ fn lsc_links_proc_output() {
     let _ = std::fs::remove_dir_all(&directory);
 }
 
-/// Node has no `group:` or `killGroup()` yet, so the Rust lsc linked
-/// `proc.output`'s module with `group: call.group` read as `group: false`
-/// and `killGroup` as `kill` into a program none of whose calls groups
-/// (src/modules.rs, `proc_output_source`), and refused a call that groups
-/// before any code (src/jsgen.rs, `refuse_grouped_output`). lsc does both
-/// (compiler/lsc/modules.lsc, `hiddenSource`; compiler/lsc/js.lsc,
-/// `jsFlaggedOutput`): it builds the probe's node module, and for a call
-/// with `group: true` it fails with lsc's error, at the operand, which
-/// checks with no error. Its comparison of the probe's module with lsc's,
-/// byte for byte, went with the Rust lsc.
+/// Node has no `group:` or `killGroup()` yet: `lsc` links `proc.output`'s
+/// hidden module unchanged across all programs, handles its forwarded fields
+/// and unreachable `killGroup`/`killTree`/`waitTree` calls in node codegen
+/// (`compiler/lsc/js_gen.lsc`, `isHiddenProcOutput`), and refuses a user call
+/// that groups at the call (`compiler/lsc/js.lsc`, `jsFlaggedOutput`). It
+/// builds the probe's node module, and for a call with `group: true` it fails
+/// with lsc's error, at the operand, which checks with no error. Its
+/// comparison of the probe's module with lsc's, byte for byte, went with the
+/// Rust lsc.
 #[test]
 fn lsc_links_proc_output_for_node_as_lsc_does() {
     let probe = "tests/compiler_lsc_n7/probes/proc-output.lsc";
@@ -2228,7 +2410,7 @@ fn lsc_reads_packages_as_lsc_does() {
                     "app/package.lsc",
                     "Package(\n  name: \"demo/app\"\n  version: \"0.1.0\"\n  capabilities: [log]\n  deps: [Dep(name: \"util\", path: \"../util\", grant: [log])]\n)\n",
                 ),
-                ("app/main.lsc", "import util\n\nfn main[log]():\n  await util.say()\n"),
+                ("app/main.lsc", "import util\n\nfn main[log]():\n  util.say()\n"),
                 (
                     "util/package.lsc",
                     "Package(name: \"demo/util\", version: \"0.1.0\", capabilities: [log])\n",

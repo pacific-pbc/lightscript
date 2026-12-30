@@ -23,9 +23,13 @@ The compiler has one name now, `lsc`, so the words it prints use it.
       error`, where it ended `or leave it unset for lsc2`. A switch
       refusal names the compiler `lsc` too: `is not a mode of lsc's check
       cache`, where it read `lsc2's`.
-   6. Nothing else moves: the `compiler/lsc` directory, cache keys, the
-      `LSC_COMPILER=lsc2` switch and release tag names stay as they are for
-      now.
+   6. Cache keys stay as they are for now (`compiler/lsc2/` has since moved
+      to `compiler/lsc/` in
+      docs/upgrading/next/the-compiler-lives-in-compiler-lsc.md, `lsc2-`
+      release tags left `lsc update` and `lsc release-for` in
+      docs/upgrading/next/the-old-name-lsc2-leaves-lsc-update-and-release-for.md,
+      and `LSC_COMPILER=lsc2` is dropped in
+      docs/upgrading/next/lsc-compiler-drops-lsc2.md).
 2. Who it hits. A script or test that matches the old text, such as
    `[lsc2 gap]`, `lsc2 has no` or `lsc2 stands aside`.
 3. The fix. Match the new text: write `lsc` where the old text had

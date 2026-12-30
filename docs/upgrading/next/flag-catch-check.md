@@ -14,7 +14,8 @@ pr: 31868
    own misread, so its `catch` turned a renamed flag into the fallback,
    silently. The checker finds the getters by their linked names: a
    method of your own with the same name is no site, and
-   `flags.values(...) catch` is none. There is no allow comment. Existing
+   `flags.values(...) catch` is none, except `catch G()` with the values'
+   own type (docs/upgrading/next/flag-catch-wide-sites.md). There is no allow comment. Existing
    sites are counted, a `flag-catch <path> <count>` line per file in the
    repo's `lsc-baselines.txt` (baselines.lsc, as hand-json's): more sites
    than the line errors at each, fewer errors once ("stale baseline").

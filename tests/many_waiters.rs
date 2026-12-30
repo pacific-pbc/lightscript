@@ -26,6 +26,8 @@
 //! baseline is slow the case passes as inconclusive (see `BASELINE_MS_MOST`).
 //! It prints how late the probe's sleep came back.
 
+#[path = "support/cpus.rs"]
+mod cpus;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
@@ -150,27 +152,6 @@ fn ticks_per_second() -> i64 {
         .unwrap_or(100)
 }
 
-/// The first `n` CPUs this process may use, from /proc/self/status's
-/// `Cpus_allowed_list`, as a list for `taskset -c`; fewer where it has fewer,
-/// and None where it cannot read them.
-fn first_cpus(n: usize) -> Option<String> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let list = status.lines().find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?.trim().to_string();
-    let mut cpus = Vec::new();
-    for part in list.split(',') {
-        let (lo, hi) = match part.split_once('-') {
-            Some((lo, hi)) => (lo.parse::<usize>().ok()?, hi.parse::<usize>().ok()?),
-            None => (part.parse::<usize>().ok()?, part.parse::<usize>().ok()?),
-        };
-        for cpu in lo..=hi {
-            if cpus.len() < n {
-                cpus.push(cpu.to_string());
-            }
-        }
-    }
-    if cpus.is_empty() { None } else { Some(cpus.join(",")) }
-}
-
 /// 12,000 waiters on 64 workers pinned to 4 CPUs, run twice: first with the
 /// hand-off off (`LSC_SHARE_STARTED=0`), the baseline, then with it on.
 ///
@@ -205,9 +186,8 @@ const SLACK_MS: i64 = 120000;
 /// Runs the program pinned to `pinned` with the hand-off on or off; its
 /// output line and CPU ms, or None where it was killed after `secs`.
 fn waiters(exe: &Path, pinned: &str, sharing: bool, secs: u64) -> Option<(String, i64)> {
-    let mut cmd = Command::new("taskset");
-    cmd.args(["-c", pinned, exe.to_str().unwrap(), "12000", "20", "250", "5000", "0", "5000"])
-        .env("LSC_CPU_WORKERS", "64");
+    let mut cmd = cpus::pinned(Some(pinned), exe);
+    cmd.args(["12000", "20", "250", "5000", "0", "5000"]).env("LSC_CPU_WORKERS", "64");
     if !sharing {
         cmd.env("LSC_SHARE_STARTED", "0");
     }
@@ -237,11 +217,11 @@ fn many_waiters_that_wake_in_bursts_do_not_spin_the_pool() {
         .output()
         .unwrap();
     assert!(built.status.success(), "build: {}", text(&built.stderr));
-    let Some(pinned) = first_cpus(PINNED_CPUS) else {
+    let Some(pinned) = cpus::first_cpus(PINNED_CPUS) else {
         eprintln!("skipped: cannot read Cpus_allowed_list");
         return;
     };
-    if Command::new("taskset").arg("-V").output().is_err() {
+    if !cpus::taskset_starts() {
         eprintln!("skipped: no taskset");
         return;
     }

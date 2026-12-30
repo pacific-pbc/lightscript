@@ -966,9 +966,10 @@ fn renames_another_modules_type_argument() {
 /// a file whose folder holds a `.lsc` file
 /// whose name is not UTF-8, which lsc2 would read as U+FFFD, and that
 /// folder itself as the source. lsc rewrites a stand-aside as its error
-/// only where `LSC_TEST_COMPILER` is unset and neither `LSC_FRONT_DOOR=off`
-/// nor its old name, `LSC_COMPILER=lsc2`, turns the front door off
-/// (compiler/lsc/front.lsc, `asideIsError`), so this test unsets all three.
+/// only where `LSC_TEST_COMPILER` is unset and `LSC_FRONT_DOOR=off`
+/// does not turn the front door off (compiler/lsc/front.lsc,
+/// `asideIsError`); a set `LSC_COMPILER` other than `lsc` stops lsc
+/// before any work, so this test unsets all three.
 #[cfg(unix)]
 #[test]
 fn a_later_sources_stand_aside_names_that_source() {
@@ -1310,7 +1311,7 @@ const WARNED: &str = "fn shown[log, clock](n: int in 0..10):
   log(m)
 
 fn main[log, clock]():
-  await shown(2)
+  shown(2)
 ";
 
 #[test]
@@ -1347,7 +1348,7 @@ const WARNED_ITEM: &str = "fn us[log, clock]():
   log(1)
 
 fn main[log, clock]():
-  await us()
+  us()
 ";
 
 #[test]
@@ -1359,7 +1360,7 @@ fn renames_a_short_function_name_in_a_program_with_a_warning() {
     let out = w.rename(&["us", "them", "main.lsc"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(w.read("main.lsc").contains("fn them[log, clock]():"), "{}", w.read("main.lsc"));
-    assert!(w.read("main.lsc").contains("await them()"), "{}", w.read("main.lsc"));
+    assert!(w.read("main.lsc").contains("  them()"), "{}", w.read("main.lsc"));
     w.runs("main.lsc", "1\n");
 }
 
@@ -1371,7 +1372,7 @@ const WARNED_IT: &str = "fn shown[log, clock](n: int in 0..10):
   log(it)
 
 fn main[log, clock]():
-  await shown(2)
+  shown(2)
 ";
 
 #[test]
@@ -1399,7 +1400,7 @@ fn other() -> int:
 
 fn main[log, clock]():
   log(other())
-  await shown()
+  shown()
 ";
 
 #[test]
@@ -1522,4 +1523,505 @@ fn renames_in_a_program_with_a_reader_or_a_prompt() {
         assert!(main.contains("log(shown("), "{name}: {main}");
         w.runs("main.lsc", &stdout(&before));
     }
+}
+
+/// Renaming struct fields appearing before and after an index step in a
+/// chained `index-assign` (`now self.entries[p].next = n`).
+#[test]
+fn renames_fields_in_chained_index_assign() {
+    let source = "struct Entry:
+  mut next: int
+
+struct Table:
+  mut entries: List<Entry>
+
+  fn link(mut self, p: int, n: int):
+    if p >= 0 and p < self.entries.length():
+      now self.entries[p].next = n
+
+fn main[log]():
+  mut t = Table(entries: [Entry(next: 0), Entry(next: 0)])
+  now t.link(0, 7)
+  if 0 < t.entries.length():
+    log(t.entries[0].next)
+";
+    let w = Workspace::new("chained-index-assign", &[("main.lsc", source)]);
+    w.runs("main.lsc", "7\n");
+    let out = w.rename(&["Entry.next", "after", "main.lsc"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let main = w.read("main.lsc");
+    assert!(main.contains("now self.entries[p].after = n"), "{main}");
+    assert!(main.contains("log(t.entries[0].after)"), "{main}");
+    w.runs("main.lsc", "7\n");
+    let out2 = w.rename(&["Table.entries", "slots", "main.lsc"]);
+    assert!(out2.status.success(), "{}", stderr(&out2));
+    let main2 = w.read("main.lsc");
+    assert!(main2.contains("now self.slots[p].after = n"), "{main2}");
+    w.runs("main.lsc", "7\n");
+}
+
+/// Multi-root layout: `app/main.lsc` owns `app/worker/mailwake.lsc` as an
+/// internal subfolder module, while standalone `fn main` tests in `app/suite/`
+/// load `../worker` via `app/suite/deps.lsc`.
+const MULTI_ROOT_MAILWAKE: &str = "pub struct MailWakeSeen:
+  owner_mail: int
+
+pub fn directMailFromOwnerOrPerson(s: MailWakeSeen) -> int:
+  s.owner_mail
+";
+
+const MULTI_ROOT_MAIN: &str = "import worker
+import ext
+
+fn main[log]():
+  seen = worker.MailWakeSeen(owner_mail: ext.base())
+  log(worker.directMailFromOwnerOrPerson(seen))
+";
+
+const MULTI_ROOT_EXT_MAIN: &str = "pub fn base() -> int:
+  10
+";
+
+const MULTI_ROOT_EXT_SUITE: &str = "pub fn offset() -> int:
+  5
+";
+
+const MULTI_ROOT_DEPS: &str = "[
+  Dep(name: \"worker\", path: \"../worker\")
+  Dep(name: \"ext\", path: \"../ext_suite\")
+]
+";
+
+const MULTI_ROOT_TEST_TICK: &str = "import worker
+import ext
+
+fn main[log]():
+  seen = worker.MailWakeSeen(owner_mail: ext.offset())
+  log(worker.directMailFromOwnerOrPerson(seen))
+";
+
+const MULTI_ROOT_TEST_WAKE: &str = "import worker
+
+fn main[log]():
+  seen = worker.MailWakeSeen(owner_mail: 7)
+  log(worker.directMailFromOwnerOrPerson(seen))
+";
+
+fn multi_root_workspace(name: &str) -> Workspace {
+    Workspace::new(
+        name,
+        &[
+            ("app/worker/mailwake.lsc", MULTI_ROOT_MAILWAKE),
+            ("app/main.lsc", MULTI_ROOT_MAIN),
+            ("ext_main/ext.lsc", MULTI_ROOT_EXT_MAIN),
+            ("app/ext_suite/ext.lsc", MULTI_ROOT_EXT_SUITE),
+            ("app/suite/deps.lsc", MULTI_ROOT_DEPS),
+            ("app/suite/test_tick.lsc", MULTI_ROOT_TEST_TICK),
+            ("app/suite/test_wake.lsc", MULTI_ROOT_TEST_WAKE),
+        ],
+    )
+}
+
+#[test]
+fn refuses_dependency_symbol_with_actionable_help() {
+    let w = multi_root_workspace("dep-help");
+
+    // Function path from a caller root that imports `worker` via deps.lsc.
+    let out =
+        w.rename(&["worker.directMailFromOwnerOrPerson", "hourCapPassingMail", "app/suite/test_tick.lsc"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("is declared in dependency `worker`, which this program imports rather than owns"),
+        "{err}"
+    );
+    assert!(err.contains("--also app/suite/test_tick.lsc"), "{err}");
+    assert!(err.contains("--own worker"), "{err}");
+
+    // Struct field path from the same caller root.
+    let field_err = w.rename(&["worker.MailWakeSeen.owner_mail", "passing_mail", "app/suite/test_tick.lsc"]);
+    assert!(!field_err.status.success());
+    let ferr = stderr(&field_err);
+    assert!(ferr.contains("is declared in dependency `worker`"), "{ferr}");
+    assert!(ferr.contains("--own worker"), "{ferr}");
+
+    // Place target at a caller use site in test_tick.lsc (line 6: `worker.directMailFromOwnerOrPerson`).
+    let use_err =
+        w.rename(&["app/suite/test_tick.lsc:6:14", "hourCapPassingMail", "app/suite/test_tick.lsc"]);
+    assert!(!use_err.status.success());
+    let uerr = stderr(&use_err);
+    assert!(uerr.contains("is declared in dependency `worker`"), "{uerr}");
+    assert!(uerr.contains("--own worker"), "{uerr}");
+
+    // Place target at the declaration inside the dependency.
+    let decl_err =
+        w.rename(&["app/worker/mailwake.lsc:4:8", "hourCapPassingMail", "app/suite/test_tick.lsc"]);
+    assert!(!decl_err.status.success());
+    let derr = stderr(&decl_err);
+    assert!(derr.contains("is declared in dependency `worker`"), "{derr}");
+
+    // Built-in `lsc` dependency cannot be written.
+    let std_w = Workspace::new(
+        "dep-builtin",
+        &[("main.lsc", "import lsc/testing.{expect}\n\nfn main():\n  _ = expect(true, \"ok\")\n")],
+    );
+    let std_err = std_w.rename(&["main.lsc:4:7", "check", "main.lsc"]);
+    assert!(!std_err.status.success());
+    let serr = stderr(&std_err);
+    assert!(serr.contains("cannot write"), "{serr}");
+}
+
+#[test]
+fn renames_from_owning_program_with_also_importers() {
+    let w = multi_root_workspace("also-owner");
+
+    // Primary program uses `--dep ext=ext_main`, which collides with
+    // `app/suite/deps.lsc`'s `Dep(name: "ext", path: "../ext_suite")`:
+    // `--also` loads each suite test with its own `deps.lsc` first.
+    let out = w.rename(&[
+        "--dep",
+        "ext=ext_main",
+        "--also",
+        "app/suite/test_tick.lsc",
+        "--also",
+        "app/suite/test_wake.lsc",
+        "worker.directMailFromOwnerOrPerson",
+        "hourCapPassingMail",
+        "app/main.lsc",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        !stdout(&out).contains("not part of the program renamed"),
+        "all importers were passed via --also:\n{}",
+        stdout(&out)
+    );
+
+    // Rename the struct field atomically across all three programs too.
+    let out2 = w.rename(&[
+        "--dep",
+        "ext=ext_main",
+        "--also",
+        "app/suite/test_tick.lsc",
+        "--also",
+        "app/suite/test_wake.lsc",
+        "worker.MailWakeSeen.owner_mail",
+        "passing_mail",
+        "app/main.lsc",
+    ]);
+    assert!(out2.status.success(), "{}", stderr(&out2));
+
+    assert!(w.read("app/worker/mailwake.lsc").contains("pub fn hourCapPassingMail("));
+    assert!(w.read("app/worker/mailwake.lsc").contains("  passing_mail: int"));
+    assert!(w.read("app/main.lsc").contains("worker.hourCapPassingMail(seen)"));
+    assert!(w.read("app/main.lsc").contains("MailWakeSeen(passing_mail:"));
+    assert!(w.read("app/suite/test_tick.lsc").contains("worker.hourCapPassingMail(seen)"));
+    assert!(w.read("app/suite/test_tick.lsc").contains("MailWakeSeen(passing_mail:"));
+    assert!(w.read("app/suite/test_wake.lsc").contains("worker.hourCapPassingMail(seen)"));
+    assert!(w.read("app/suite/test_wake.lsc").contains("MailWakeSeen(passing_mail:"));
+
+    let run_main = w.lsc(&["run", "--dep", "ext=ext_main", "app/main.lsc"]);
+    assert!(run_main.status.success(), "{}", stderr(&run_main));
+    assert_eq!(stdout(&run_main), "10\n");
+    w.runs("app/suite/test_tick.lsc", "5\n");
+    w.runs("app/suite/test_wake.lsc", "7\n");
+}
+
+#[test]
+fn renames_local_dep_from_caller_root_with_own_and_also() {
+    let w = multi_root_workspace("own-and-also");
+
+    // Without `--also app/main.lsc`, `--own worker` warns about `app/main.lsc`
+    // in the dependency's holding folder so callers never silently break the owner.
+    let warn_only = w.rename(&[
+        "--check",
+        "--own",
+        "worker",
+        "--also",
+        "app/suite/test_wake.lsc",
+        "worker.directMailFromOwnerOrPerson",
+        "hourCapPassingMail",
+        "app/suite/test_tick.lsc",
+    ]);
+    assert!(warn_only.status.success(), "{}", stderr(&warn_only));
+    let warn_out = stdout(&warn_only);
+    assert!(
+        warn_out.contains(
+            "app/main.lsc: says `directMailFromOwnerOrPerson`, but is not part of the program renamed"
+        ),
+        "missing unreached-owner note:\n{warn_out}"
+    );
+    assert!(
+        !warn_out.contains("test_wake.lsc: says"),
+        "sibling renamed via --also should not emit an unreached-file note:\n{warn_out}"
+    );
+
+    // Passing `--also app/main.lsc` alongside `--own worker` (where `app/deps.lsc`
+    // lets `app/main.lsc` resolve its own `ext` dep cleanly) updates all three programs
+    // atomically with no unreached-file note, and all three run.
+    let w_all = Workspace::new(
+        "own-and-also-with-owner",
+        &[
+            ("app/worker/mailwake.lsc", MULTI_ROOT_MAILWAKE),
+            ("app/main.lsc", MULTI_ROOT_MAIN),
+            ("app/deps.lsc", "[Dep(name: \"ext\", path: \"../ext_main\")]\n"),
+            ("ext_main/ext.lsc", MULTI_ROOT_EXT_MAIN),
+            ("app/ext_suite/ext.lsc", MULTI_ROOT_EXT_SUITE),
+            ("app/suite/deps.lsc", MULTI_ROOT_DEPS),
+            ("app/suite/test_tick.lsc", MULTI_ROOT_TEST_TICK),
+            ("app/suite/test_wake.lsc", MULTI_ROOT_TEST_WAKE),
+        ],
+    );
+
+    let out = w_all.rename(&[
+        "--own",
+        "worker",
+        "--also",
+        "app/suite/test_wake.lsc",
+        "--also",
+        "app/main.lsc",
+        "worker.directMailFromOwnerOrPerson",
+        "hourCapPassingMail",
+        "app/suite/test_tick.lsc",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        !stdout(&out).contains("not part of the program renamed"),
+        "all three programs were included:\n{}",
+        stdout(&out)
+    );
+
+    let out2 = w_all.rename(&[
+        "--own",
+        "worker",
+        "--also",
+        "app/suite/test_wake.lsc",
+        "--also",
+        "app/main.lsc",
+        "worker.MailWakeSeen.owner_mail",
+        "passing_mail",
+        "app/suite/test_tick.lsc",
+    ]);
+    assert!(out2.status.success(), "{}", stderr(&out2));
+
+    assert!(w_all.read("app/worker/mailwake.lsc").contains("pub fn hourCapPassingMail("));
+    assert!(w_all.read("app/worker/mailwake.lsc").contains("  passing_mail: int"));
+    assert!(w_all.read("app/main.lsc").contains("worker.hourCapPassingMail(seen)"));
+    assert!(w_all.read("app/main.lsc").contains("MailWakeSeen(passing_mail:"));
+    assert!(w_all.read("app/suite/test_tick.lsc").contains("worker.hourCapPassingMail(seen)"));
+    assert!(w_all.read("app/suite/test_wake.lsc").contains("worker.hourCapPassingMail(seen)"));
+    w_all.runs("app/main.lsc", "10\n");
+    w_all.runs("app/suite/test_tick.lsc", "5\n");
+    w_all.runs("app/suite/test_wake.lsc", "7\n");
+}
+
+#[test]
+fn renames_package_path_dep_with_own_alias_check_and_json() {
+    let w = Workspace::new(
+        "own-pkg-alias",
+        &[
+            ("pk/package.lsc", PKG_MANIFEST),
+            ("pk/package.lock", PKG_LOCK),
+            ("pk/pk.lsc", PKG_SOURCE),
+            (
+                "caller/package.lsc",
+                "Package(\n  name: \"demo/caller\"\n  version: \"0.1.0\"\n  capabilities: [log]\n  deps: [Dep(name: \"pk\", path: \"../pk\")]\n)\n",
+            ),
+            (
+                "caller/package.lock",
+                "# package.lock: written by lsc pkg; do not edit\n\ndemo/pk path ../pk\n  tree   sha256:0000000000000000000000000000000000000000000000000000000000000000\n  caps   -\n",
+            ),
+            ("caller/main.lsc", "import pk\n\nfn main[log]():\n  log(pk.double(6))\n"),
+        ],
+    );
+
+    // `--check --json` plans the edits across both the owned path dep and the caller without writing.
+    let plan = w.rename(&["--check", "--json", "--own", "pk", "pk.double", "twice", "caller"]);
+    assert!(plan.status.success(), "{}", stderr(&plan));
+    let json = stdout(&plan);
+    assert!(json.contains("\"written\": false"), "{json}");
+    assert!(json.contains("\"twice\""), "{json}");
+    assert!(w.read("pk/pk.lsc").contains("pub fn double("), "check must write nothing");
+
+    // Apply the rename using the local alias `pk`.
+    let out = w.rename(&["--own", "pk", "pk.double", "twice", "caller"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(w.read("pk/pk.lsc").contains("pub fn twice("));
+    assert!(w.read("caller/main.lsc").contains("pk.twice(6)"));
+    w.runs("caller", "12\n");
+}
+
+#[test]
+fn refuses_invalid_own_flags() {
+    let w = multi_root_workspace("own-invalid");
+
+    // Unknown dependency name.
+    let missing = w.rename(&[
+        "--own",
+        "nope",
+        "worker.directMailFromOwnerOrPerson",
+        "hourCapPassingMail",
+        "app/suite/test_tick.lsc",
+    ]);
+    assert!(!missing.status.success());
+    assert!(stderr(&missing).contains("has no dependency named `nope`"), "{}", stderr(&missing));
+
+    // Unimported dependency (`ext` is in deps.lsc, but `test_wake.lsc` doesn't import it).
+    let unimported = w.rename(&[
+        "--own",
+        "ext",
+        "worker.directMailFromOwnerOrPerson",
+        "hourCapPassingMail",
+        "app/suite/test_wake.lsc",
+    ]);
+    assert!(!unimported.status.success());
+    assert!(stderr(&unimported).contains("does not import `ext`"), "{}", stderr(&unimported));
+
+    // Duplicate `--own`.
+    let dup = w.rename(&[
+        "--own",
+        "worker",
+        "--own",
+        "worker",
+        "worker.directMailFromOwnerOrPerson",
+        "hourCapPassingMail",
+        "app/suite/test_tick.lsc",
+    ]);
+    assert!(!dup.status.success());
+    assert!(stderr(&dup).contains("given twice"), "{}", stderr(&dup));
+
+    // Built-in `lsc` package cannot be owned (by package key `lsc` or module path `lsc/testing`).
+    let std_w = Workspace::new(
+        "own-builtin",
+        &[("main.lsc", "import lsc/testing.{expect}\n\nfn main():\n  _ = expect(true, \"ok\")\n")],
+    );
+    for builtin_name in ["lsc", "lsc/testing"] {
+        let builtin = std_w.rename(&["--own", builtin_name, "main.lsc:4:7", "check", "main.lsc"]);
+        assert!(!builtin.status.success());
+        assert!(
+            stderr(&builtin).contains("not a local path dependency"),
+            "{builtin_name}: {}",
+            stderr(&builtin)
+        );
+    }
+
+    // `--` is not a flag of `lsc refactor rename` and is refused cleanly.
+    let dashdash = w.rename(&["--", "worker.directMailFromOwnerOrPerson", "hourCapPassingMail"]);
+    assert!(!dashdash.status.success());
+    assert!(stderr(&dashdash).contains("`--` is not a flag"), "{}", stderr(&dashdash));
+}
+
+#[test]
+fn also_refusal_is_atomic_and_skips_unrelated_programs() {
+    let w = Workspace::new(
+        "also-atomic",
+        &[
+            ("mod/lib.lsc", "pub fn alpha() -> int:\n  1\n"),
+            ("app/deps.lsc", "[Dep(name: \"lib\", path: \"../mod\")]\n"),
+            ("app/main.lsc", "import lib\n\nfn main[log]():\n  log(lib.alpha())\n"),
+            // Clash ONLY in `--also`: `app/clashing.lsc` imports `alpha` bare and already defines `gamma`.
+            (
+                "app/clashing.lsc",
+                "import lib.{alpha}\n\nfn gamma() -> int:\n  2\n\nfn main[log]():\n  log(alpha().add(gamma(), saturate))\n",
+            ),
+            // Unrelated: does not import `lib`.
+            ("app/unrelated.lsc", "fn main[log]():\n  log(99)\n"),
+        ],
+    );
+
+    // Clash in `--also` refuses the rename and leaves every file untouched.
+    let clash =
+        w.rename(&["--own", "lib", "--also", "app/clashing.lsc", "lib.alpha", "gamma", "app/main.lsc"]);
+    assert!(!clash.status.success());
+    let cerr = stderr(&clash);
+    assert!(cerr.contains("app/clashing.lsc"), "{cerr}");
+    assert!(w.read("mod/lib.lsc").contains("pub fn alpha()"), "must write nothing on --also refusal");
+    assert!(w.read("app/main.lsc").contains("lib.alpha()"), "must write nothing on --also refusal");
+    assert!(
+        w.read("app/clashing.lsc").contains("import lib.{alpha}"),
+        "must write nothing on --also refusal"
+    );
+
+    // Missing `--also` refuses and writes nothing.
+    let missing =
+        w.rename(&["--own", "lib", "--also", "app/does_not_exist.lsc", "lib.alpha", "gamma", "app/main.lsc"]);
+    assert!(!missing.status.success());
+    assert!(w.read("mod/lib.lsc").contains("pub fn alpha()"), "must write nothing on missing --also");
+
+    // Unrelated `--also` + duplicate `--also` + `--also` matching primary succeed,
+    // and the skipped unrelated `--also` is reported with a note.
+    let ok = w.rename(&[
+        "--own",
+        "lib",
+        "--also",
+        "app/unrelated.lsc",
+        "--also",
+        "app/unrelated.lsc",
+        "--also",
+        "app/main.lsc",
+        "lib.alpha",
+        "gamma",
+        "app/main.lsc",
+    ]);
+    assert!(ok.status.success(), "{}", stderr(&ok));
+    assert!(
+        stdout(&ok).contains("`--also app/unrelated.lsc`: does not load mod/lib.lsc, so it is not renamed"),
+        "skipped --also must emit a note:\n{}",
+        stdout(&ok)
+    );
+    assert!(w.read("mod/lib.lsc").contains("pub fn gamma()"));
+    assert!(w.read("app/main.lsc").contains("lib.gamma()"));
+    w.runs("app/main.lsc", "1\n");
+    w.runs("app/unrelated.lsc", "99\n");
+}
+
+/// Primary program using `--dep` renaming across an `--also` `package.lsc`
+/// program: `directoryManifest` forbids mixing `--dep` with `package.lsc`,
+/// so `rfLoadAlso` loads the `package.lsc` program with `deps = []`.
+#[test]
+fn renames_dep_program_with_also_package_manifest() {
+    let w = Workspace::new(
+        "dep-with-also-pkg",
+        &[
+            ("ext/ext.lsc", "pub fn bonus() -> int:\n  4\n"),
+            ("pk/package.lsc", PKG_MANIFEST),
+            ("pk/package.lock", PKG_LOCK),
+            ("pk/pk.lsc", PKG_SOURCE),
+            (
+                "app/main.lsc",
+                "import pk\nimport ext\n\nfn main[log]():\n  log(pk.double(3).add(ext.bonus(), saturate))\n",
+            ),
+            (
+                "consumer/package.lsc",
+                "Package(\n  name: \"demo/consumer\"\n  version: \"0.1.0\"\n  capabilities: [log]\n  deps: [Dep(name: \"pk\", path: \"../pk\")]\n)\n",
+            ),
+            (
+                "consumer/package.lock",
+                "# package.lock: written by lsc pkg; do not edit\n\ndemo/pk path ../pk\n  tree   sha256:0000000000000000000000000000000000000000000000000000000000000000\n  caps   -\n",
+            ),
+            ("consumer/main.lsc", "import pk\n\nfn main[log]():\n  log(pk.double(5))\n"),
+        ],
+    );
+
+    let out = w.rename(&[
+        "--dep",
+        "pk=pk",
+        "--dep",
+        "ext=ext",
+        "--own",
+        "pk",
+        "--also",
+        "consumer",
+        "pk.double",
+        "twice",
+        "app/main.lsc",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(w.read("pk/pk.lsc").contains("pub fn twice("));
+    assert!(w.read("app/main.lsc").contains("pk.twice(3)"));
+    assert!(w.read("consumer/main.lsc").contains("pk.twice(5)"));
+
+    let run_app = w.lsc(&["run", "--dep", "pk=pk", "--dep", "ext=ext", "app/main.lsc"]);
+    assert!(run_app.status.success(), "{}", stderr(&run_app));
+    assert_eq!(stdout(&run_app), "10\n");
+    w.runs("consumer", "10\n");
 }

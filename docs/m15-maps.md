@@ -21,9 +21,9 @@ tentative, like the rest of the prerequisites; it can be overruled.
    removing a key keeps the order of the rest. `for k in m:` visits the
    keys in that order.
 8. `get`, `has`, `now m[k] = v` and `remove` take expected O(1) time.
-9. As for lists, a changing call needs a `mut` binding or a field of one:
-   `now p.ages.remove(k)` changes the field in place (Nov 4 2026). An index write, `now p.ages[k] = v`, still
-   takes a binding.
+9. As for lists, a changing call or index write needs a `mut` binding or
+   a field of one: `now p.ages.remove(k)` and `now p.ages[k] = v` both
+   change the field in place (Nov 4 2026; index writes Dec 18 2026).
 10. Memory comes from the budget (M4); an allocation beyond it ends the
     process with SIGKILL, as `push` does.
 11. `m.lookup(k)` (stdlib S1-07) yields `V | End`: the value, or `End`

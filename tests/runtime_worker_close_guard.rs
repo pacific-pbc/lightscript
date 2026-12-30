@@ -10,8 +10,8 @@
 //! `closeKept` and `closeLeft`).
 //!
 //! The test builds its program with an lsc home whose runtime/io.lsc, in
-//! each close it makes through `lsc.io.close` (`closeHeld`), takes the
-//! guard, writes one byte to the file it closes, and holds the guard for
+//! each close it makes through `lsc.io.close_result` (`closeResult`), takes
+//! the guard, writes one byte to the file it closes, and holds the guard for
 //! 400 ms, as a slow close(2) would: a writing handle's close, on an I/O
 //! thread. On one CPU worker, each kind of worker close runs on its own,
 //! each while a fresh holder holds the guard, once the program sees the
@@ -44,7 +44,7 @@ use std::time::Duration;
 use shared_lsc::cpu_limit;
 
 const PROGRAM: &str = r#"// The guard holder: a writing handle's close, on an I/O thread, which the
-// test's `closeHeld` makes hold the guard 400 ms, first writing one byte
+// test's `closeResult` makes hold the guard 400 ms, first writing one byte
 // to the file it closes, so the size says the guard is held.
 fn holder[fs](path: str) -> int:
   file <= fs.open(path, write: true, create: true)
@@ -147,11 +147,14 @@ fn main[fs, clock, log, task]() -> null | IoError:
   null
 "#;
 
-/// `closeHeld` in the test's copy of runtime/io.lsc: the guard taken, one
-/// byte written to the file being closed (the program's sign that the
-/// guard is held), then the guard held 400 ms by CLOCK_MONOTONIC before
-/// the close.
-const SLOW_CLOSE: &str = "fn closeHeld(fd: int32, device: uint64, inode: uint64) -> int:
+/// `closeResult` in the test's copy of runtime/io.lsc, which a writing
+/// handle's close on an I/O thread makes (runtime/files.lsc, `closeWork`):
+/// the guard taken, one byte written to the file being closed (the
+/// program's sign that the guard is held), then the guard held 400 ms by
+/// CLOCK_MONOTONIC before the close. A waited close handed to an I/O
+/// thread (case 1) goes through it too: its byte goes nowhere, since that
+/// descriptor only reads, and it holds the guard after the case's ticker.
+const SLOW_CLOSE: &str = "fn closeResult(fd: int32, device: uint64, inode: uint64) -> int:
   lock(lockGuard())
   mark = rt.scratch(uint8, 1)
   mark.store(uint8, 33)
@@ -176,13 +179,13 @@ fn scratch(name: &str) -> PathBuf {
 
 /// lsc at `bin/lsc` in a home under `directory` (`runtime_home`,
 /// tests/support/patched_runtime.rs) whose runtime/ is a copy of this
-/// checkout's, with `closeHeld` holding the guard (`SLOW_CLOSE`).
+/// checkout's, with `closeResult` holding the guard (`SLOW_CLOSE`).
 fn compiler(directory: &Path) -> PathBuf {
     patched_runtime::runtime_home(&directory.join("home"), |runtime| {
         let io = runtime.join("io.lsc");
         let text = std::fs::read_to_string(&io).unwrap();
-        let from = "fn closeHeld(fd: int32, device: uint64, inode: uint64) -> int:\n  lock(lockGuard())\n";
-        assert_eq!(text.matches(from).count(), 1, "io.lsc has no single closeHeld");
+        let from = "fn closeResult(fd: int32, device: uint64, inode: uint64) -> int:\n  lock(lockGuard())\n";
+        assert_eq!(text.matches(from).count(), 1, "io.lsc has no single closeResult");
         std::fs::write(&io, text.replacen(from, SLOW_CLOSE, 1)).unwrap();
     })
 }
@@ -211,7 +214,7 @@ fn a_close_on_the_worker_waits_for_the_guard_on_an_io_thread() {
     assert!(ran.status.success(), "{out}{}", String::from_utf8_lossy(&ran.stderr));
     let lines: Vec<&str> = out.lines().collect();
     // Each case runs while a fresh holder holds the guard, from the
-    // program's sight of it (the byte its `closeHeld` writes) until about
+    // program's sight of it (the byte its `closeResult` writes) until about
     // 400 ms later; the ticker runs 250 ms of that, every 5 ms. A worker
     // that spun on the guard in that case's close would run no tick until
     // the guard was let go, after the ticker's end: one tick at most.

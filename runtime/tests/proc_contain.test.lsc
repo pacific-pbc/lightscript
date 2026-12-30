@@ -1,0 +1,1082 @@
+// Public containment contract, run natively on Linux and Darwin arm64.
+// Linux qualification needs delegated cgroup v2; absence is a failure,
+// not an unnoticed fallback. Darwin qualification starts outside tracked
+// containment so the nesting test can exercise both dormant Mach slots.
+// The raw-exec parser fixture invokes this bundle's finite sleeper case;
+// no separately built helper or environment-path setup is required.
+// Separately compiled proc-only entry coverage lives in the Rust suite.
+// Escape helpers are finite (three seconds), even when a regression lets
+// one survive. Each owns fresh marker paths and never signals a scanned PID.
+// targets: native
+import lsc/testing.{expect, TestFailure}
+
+fn pcDarwin[proc]() waits -> bool | IoError:
+  got <= proc.output("/usr/bin/uname", args: ["-s"], timeout_ms: 5000)
+  got!.stdout.textLossy().trim() == "Darwin"
+
+fn pcPython[fs]() waits -> str | null:
+  for path in ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"]:
+    exists <= fs.exists(path)
+    if (exists catch false): return path
+  null
+
+fn pcAppears[fs, clock](path: str) waits -> bool:
+  let i = 0
+  while i < 500:
+    got <= fs.exists(path)
+    if (got catch false): return true
+    await clock.sleepMs(10)
+    now i = i.add(1, saturate)
+  false
+
+it "contain false has no backend and no tree" [proc]:
+  mode: proc.Contain = false
+  started <= proc.start("/usr/bin/true", args: [], contain: mode)
+  p = started!
+  _ <= p.wait()
+  killed = now p.killTree(force: true)
+  settled <= p.waitTree(timeout_ms: 100)
+  expect(p.containKind is null, "uncontained children have no containment backend")!
+  expect(killed is UnsupportedError, "an uncontained child has no killable tree")!
+  expect(settled is UnsupportedError, "an uncontained child has no tree to settle")!
+  if killed is UnsupportedError:
+    expect(
+      killed.message.contains("contain: .tracked")
+      "the no-tree error names the tracked opt-in"
+    )!
+
+it "strict contain remains cgroup only and names tracked on Darwin" [proc]:
+  darwin <= pcDarwin()
+  mode: proc.Contain = true
+  started <= proc.start("/usr/bin/true", args: [], contain: mode)
+  if darwin!:
+    expect(started is UnsupportedError, "strict macOS containment refuses before starting a child")!
+    if started is UnsupportedError:
+      expect(
+        started.message.contains("contain: .tracked")
+        "the strict macOS refusal names the tracked opt-in"
+      )!
+    return null
+  p = started!
+  _ <= p.wait()
+  settled <= p.waitTree(timeout_ms: 5000)
+  expect(settled is null, "the tracked tree settled successfully")!
+  expect(p.containKind == "cgroup", "strict Linux containment retains its cgroup backend")!
+
+it "tracked contain forwards a Contain value and retains its backend after wait" [proc]:
+  darwin <= pcDarwin()
+  mode: proc.Contain = .tracked
+  started <= proc.start("/usr/bin/true", args: [], contain: mode)
+  p = started!
+  expected = if darwin!: "macos-tracked" else: "cgroup"
+  expect(
+    p.containKind == expected
+    "the process reports the selected backend before and after wait"
+  )!
+  waited <= p.wait(timeout_ms: 5000)
+  settled <= p.waitTree(timeout_ms: 5000)
+  expect(waited == 0, "the contained direct child exited successfully")!
+  expect(settled is null, "the tracked tree settled successfully")!
+  expect(
+    p.containKind == expected
+    "the process reports the selected backend before and after wait"
+  )!
+  killed_again = now p.killTree(force: true)
+  expect(killed_again is null, "a settled tree can be killed again")!
+
+it "tracked output forwards its mode and refuses positive stop grace" [proc]:
+  mode: proc.Contain = .tracked
+  out <= proc.output("/usr/bin/true", args: [], timeout_ms: 5000, contain: mode)
+  expect(out!.status == 0, "the contained output child exited successfully")!
+  refused <= proc.start("/usr/bin/true", args: [], contain: mode, stop_grace_ms: 1)
+  expect(refused is UnsupportedError, "positive stop grace is refused with containment")!
+  output_refused <= proc.output(
+    "/usr/bin/true"
+    args: []
+    timeout_ms: 5000
+    contain: mode
+    stop_grace_ms: 1
+  )
+  expect(output_refused is UnsupportedError, "contained output refuses positive stop grace too")!
+
+// A direct child forks. The descendant starts a session, or double-forks
+// and loses its middle creator. Ready is written only by the final member.
+// It writes escaped only if it survives for three seconds.
+fn pcScript() -> str:
+  (
+    "import os,sys,time\n"
+    + "mode,ready,escaped=sys.argv[1:]\n"
+    + "pid=os.fork()\n"
+    + "if pid == 0:\n"
+    + "  os.setsid()\n"
+    + "  if mode == 'double' and os.fork() != 0: os._exit(0)\n"
+    + "  open(ready,'w').close()\n"
+    + "  time.sleep(3)\n"
+    + "  open(escaped,'w').close()\n"
+    + "  os._exit(0)\n"
+    + "os.waitpid(pid,0)\n"
+  )
+
+fn pcEscape[proc, fs, clock](mode: str) waits -> null | IoError | TestFailure:
+  py <= pcPython()
+  expect(py is str, "python3 is required for fork/setsid containment coverage")!
+  if py is null: return null
+  made <= fs.makeTempDir("lsc-tracked-escape-")
+  dir = made!
+  ready = dir + "/ready"
+  escaped = dir + "/escaped"
+  started <= proc.start(py, args: ["-c", pcScript(), mode, ready, escaped], contain: .tracked)
+  p = started!
+  up <= pcAppears(ready)
+  // In double-fork mode the direct child exits before the orphan is killed.
+  let direct: int | IoError = 0
+  if mode == "double":
+    waited <= p.wait(timeout_ms: 5000)
+    now direct = waited
+  killed = now p.killTree(force: true)
+  settled <= p.waitTree(timeout_ms: 5000)
+  _ <= p.wait(timeout_ms: 5000)
+  await clock.sleepMs(3200)
+  survived <= fs.exists(escaped)
+  _ <= fs.removeTree(dir)
+  expect(up, "the detached descendant started")!
+  expect(direct == 0, "the middle creator exited before the sweep")!
+  expect(killed is null, "killTree succeeded")!
+  expect(settled is null, "the detached tree settled")!
+  expect(not (survived catch true), "a detached descendant outlived killTree")!
+
+it "tracked kill reaches a setsid grandchild" [proc, fs, clock]:
+  await pcEscape("setsid")!
+
+it "tracked kill reaches a double fork orphan after its creator exits" [proc, fs, clock]:
+  await pcEscape("double")!
+
+it "tracked waitTree waits for a detached member and ignores the exited child" [proc, fs, clock]:
+  py <= pcPython()
+  expect(py is str, "python3 is required for fork/setsid containment coverage")!
+  if py is null: return null
+  made <= fs.makeTempDir("lsc-tracked-wait-")
+  dir = made!
+  started <= proc.start(
+    py
+    args: ["-c", pcScript(), "double", dir + "/ready", dir + "/ended"]
+    contain: .tracked
+  )
+  p = started!
+  up <= pcAppears(dir + "/ready")
+  _ <= p.wait(timeout_ms: 5000)
+  early <= p.waitTree(timeout_ms: 30)
+  ended <= p.waitTree(timeout_ms: 5000)
+  again <= p.waitTree(timeout_ms: 100)
+  marker <= fs.exists(dir + "/ended")
+  _ <= fs.removeTree(dir)
+  expect(up, "the detached fixture reached readiness")!
+  expect(early is TimedOutError, "the detached member was not falsely settled")!
+  expect(ended is null and again is null, "settlement is retained")!
+  expect(marker catch false, "the detached member exited naturally")!
+
+it "tracked output ends an orphan before returning" [proc, fs, clock]:
+  py <= pcPython()
+  expect(py is str, "python3 is required for fork/setsid containment coverage")!
+  if py is null: return null
+  made <= fs.makeTempDir("lsc-tracked-output-")
+  dir = made!
+  // The orphan closes output so the direct child's exit finishes capture;
+  // proc.output must still kill and settle it, not just close its pipes.
+  script = pcScript().replace("  time.sleep(3)", "  os.close(1)\n  os.close(2)\n  time.sleep(3)")
+  out <= proc.output(
+    py
+    args: ["-c", script, "double", dir + "/ready", dir + "/escaped"]
+    timeout_ms: 5000
+    contain: .tracked
+  )
+  await clock.sleepMs(3200)
+  escaped <= fs.exists(dir + "/escaped")
+  _ <= fs.removeTree(dir)
+  expect(out!.status == 0, "the contained output child exited successfully")!
+  expect(not (escaped catch true), "proc.output left a detached orphan running")!
+
+fn pcStopHold[proc, fs, clock](py: str, dir: str, mode: str) waits -> null | IoError:
+  started <= proc.start(
+    py
+    args: ["-c", pcScript(), mode, dir + "/ready", dir + "/escaped"]
+    contain: .tracked
+  )
+  p = started!
+  _ <= p.wait()
+  // Keep the Process across a stop even when the direct child has exited.
+  _ <= fs.writeText(dir + "/held", "")
+  await clock.sleepMs(10000)
+  _ <= p.wait()
+  null
+
+fn pcStopped[proc, fs, clock, task](mode: str) waits -> null | IoError | TestFailure:
+  py <= pcPython()
+  expect(py is str, "python3 is required for fork/setsid containment coverage")!
+  if py is null: return null
+  made <= fs.makeTempDir("lsc-tracked-stop-")
+  dir = made!
+  holder = task pcStopHold(py, dir, mode)
+  up <= pcAppears(dir + "/ready")
+  let held = true
+  if mode == "double":
+    got <= pcAppears(dir + "/held")
+    now held = got
+  cancelled <= holder.cancel()
+  await clock.sleepMs(3200)
+  escaped <= fs.exists(dir + "/escaped")
+  _ <= fs.removeTree(dir)
+  expect(up, "the detached fixture reached readiness")!
+  expect(cancelled is CancelledError, "stopping the holder task reports cancellation")!
+  expect(held, "the direct child exited while its Process was still held")!
+  expect(not (escaped catch true), "task stop left a tracked descendant running")!
+
+it "stopping a task kills its tracked detached descendants" [proc, fs, clock, task]:
+  await pcStopped("setsid")!
+
+it "stopping a task kills a tracked orphan after its direct child exited" [proc, fs, clock, task]:
+  await pcStopped("double")!
+
+it "tracked TERM reaches a detached member" [proc, fs, clock]:
+  py <= pcPython()
+  expect(py is str, "python3 is required for fork/setsid containment coverage")!
+  if py is null: return null
+  made <= fs.makeTempDir("lsc-tracked-term-")
+  dir = made!
+  finite = pcScript().replace(
+    "  time.sleep(3)\n  open(escaped,'w').close()"
+    "  time.sleep(3)\n  os._exit(42)"
+  )
+  script = finite.replace(
+    "  open(ready,'w').close()"
+    "  import signal\n  def term(sig,frame):\n    open(escaped,'w').close()\n    os._exit(0)\n  signal.signal(signal.SIGTERM,term)\n  open(ready,'w').close()"
+  )
+  started <= proc.start(
+    py
+    args: ["-c", script, "setsid", dir + "/ready", dir + "/term"]
+    contain: .tracked
+  )
+  p = started!
+  up <= pcAppears(dir + "/ready")
+  sent = now p.killTree()
+  settled <= p.waitTree(timeout_ms: 5000)
+  // Always force cleanup even if the cooperative TERM path regresses.
+  forced = now p.killTree(force: true)
+  _ <= p.waitTree(timeout_ms: 5000)
+  _ <= p.wait(timeout_ms: 5000)
+  caught <= fs.exists(dir + "/term")
+  _ <= fs.removeTree(dir)
+  expect(up, "the detached fixture reached readiness")!
+  expect(sent is null and forced is null, "TERM and final forced cleanup succeeded")!
+  expect(settled is null, "the tracked tree settled successfully")!
+  expect(caught catch false, "the detached member did not receive TERM")!
+
+it "Darwin tracked token survives a LightScript spawn with env empty" [args, env, proc]:
+  darwin <= pcDarwin()
+  if not darwin!: return null
+  child = env.get("LSC_PC_ENV_CHILD") catch null
+  if child is str:
+    out <= proc.output("/usr/bin/env", args: [], env: [], timeout_ms: 5000)
+    expect(
+      out!.stdout.textLossy().contains("__LSC_CONTAIN=")
+      "the empty-environment spawn retained its containment token"
+    )!
+    return null
+  own = args.executable()
+  expect(own is str, "the test executable path is available for the child run")!
+  if own is null: return null
+  started <= proc.start(
+    own
+    args: ["--name", "Darwin tracked token survives a LightScript spawn with env empty"]
+    env: ["LSC_PC_ENV_CHILD=1"]
+    contain: .tracked
+  )
+  p = started!
+  status <= p.wait(timeout_ms: 15000)
+  settled <= p.waitTree(timeout_ms: 5000)
+  expect(status == 0, "the contained LightScript child preserved the token")!
+  expect(settled is null, "the tracked tree settled successfully")!
+
+it "Darwin tracked nesting uses two slots and refuses a third" [args, env, proc]:
+  darwin <= pcDarwin()
+  if not darwin!: return null
+  depth = env.get("LSC_PC_DEPTH") catch null
+  if depth == "2":
+    refused <= proc.start("/usr/bin/true", args: [], contain: .tracked)
+    expect(refused is UnsupportedError, "a third level must fail closed")!
+    return null
+  own = args.executable()
+  expect(own is str, "the test executable path is available for the child run")!
+  if own is null: return null
+  next = if depth == "1": "2" else: "1"
+  started <= proc.start(
+    own
+    args: ["--name", "Darwin tracked nesting uses two slots and refuses a third"]
+    env: ["LSC_PC_DEPTH=" + next]
+    contain: .tracked
+  )
+  p = started!
+  status <= p.wait(timeout_ms: 20000)
+  settled <= p.waitTree(timeout_ms: 5000)
+  expect(status == 0, "both supported nesting levels must succeed")!
+  expect(settled is null, "the tracked tree settled successfully")!
+
+fn pcPlain[proc]() waits -> null | IoError:
+  started <= proc.start("/bin/sleep", args: ["2"])
+  p = started!
+  _ <= p.wait(timeout_ms: 5000)
+  null
+
+fn pcTrackedRounds[proc]() waits -> null | IoError | TestFailure:
+  let i = 0
+  while i < 16:
+    started <= proc.start("/usr/bin/true", args: [], contain: .tracked)
+    p = started!
+    settled <= p.waitTree(timeout_ms: 1000)
+    _ <= p.wait(timeout_ms: 5000)
+    expect(settled is null, "an uncontained concurrent fork inherited a tracked right")!
+    now i = i.add(1, saturate)
+  null
+
+it "Darwin concurrent plain spawns do not retain tracked rights" [proc, task]:
+  darwin <= pcDarwin()
+  if not darwin!: return null
+  a = task pcPlain()
+  b = task pcPlain()
+  c = task pcPlain()
+  d = task pcPlain()
+  e = task pcPlain()
+  f = task pcPlain()
+  g = task pcPlain()
+  h = task pcPlain()
+  rounds = task pcTrackedRounds()
+  r <= rounds
+  ra <= a
+  rb <= b
+  rc <= c
+  rd <= d
+  re <= e
+  rf <= f
+  rg <= g
+  rh <= h
+  // First drain every task, then propagate errors. A ! before the last
+  // await could otherwise return while a sibling remains outstanding.
+  r!
+  ra!
+  rb!
+  rc!
+  rd!
+  re!
+  rf!
+  rg!
+  rh!
+
+// Raw execve is intentional: Python's os.execve rejects an empty argv[0].
+// Its single envp entry is the token, so a parser that skips zero padding
+// across the entire argument list cannot accidentally find a later entry.
+// The final orphan clears both dormant exception slots before exec; its
+// creators exit before the explicit sweep. Earlier transient lineage
+// sampling can also observe it, so this public test is not proof that only
+// Layer 3 (and no previously sampled Layer 2 identity) found the member.
+// Our ad-hoc signed sleeper preserves that exec layout without depending
+// on an external executable's code-signing policy. A separate live probe
+// observed /bin/sleep's environment on this host, so OS environment
+// visibility is not an established cause of the earlier fixture failure.
+// Live Darwin probes confirmed that reparenting followed by exec preserves
+// p_uniqueid but resets p_puniqueid to init's 1 and increments pidversion.
+// An unsampled orphan then fails Layer 3's strict creator >= root filter,
+// even with its token present. Path B must recover this adopted orphan
+// using the live-init identity and original-parent-version guards. Keep
+// the early timeout and subsequent kill assertions strict.
+fn pcEmptyArgvScript() -> str:
+  (
+    "import ctypes,os,signal,sys\n"
+    + "libc=ctypes.CDLL(None,use_errno=True)\n"
+    + "libc.task_set_exception_ports.argtypes=[ctypes.c_uint,ctypes.c_uint,ctypes.c_uint,ctypes.c_int,ctypes.c_int]\n"
+    + "libc.execve.argtypes=[ctypes.c_char_p,ctypes.POINTER(ctypes.c_char_p),ctypes.POINTER(ctypes.c_char_p)]\n"
+    + "token=os.environ['__LSC_CONTAIN'].encode()\n"
+    + "argv=(ctypes.c_char_p*4)(b'',b'--name',os.fsencode(sys.argv[2]),None)\n"
+    + "envp=(ctypes.c_char_p*2)(b'__LSC_CONTAIN='+token,None)\n"
+    + "rd,wr=os.pipe()\n"
+    + "go_rd,go_wr=os.pipe()\n"
+    + "os.set_inheritable(wr,False)\n"
+    + "pid=os.fork()\n"
+    + "if pid == 0:\n"
+    + "  os.close(rd)\n"
+    + "  os.close(go_wr)\n"
+    + "  os.setsid()\n"
+    + "  if os.fork() != 0: os._exit(0)\n"
+    + "  signal.alarm(5)\n"
+    + "  if os.read(go_rd,1) != b'G' or os.getppid() != 1: os._exit(74)\n"
+    + "  os.close(go_rd)\n"
+    + "  signal.alarm(0)\n"
+    + "  task=ctypes.c_uint.in_dll(libc,'mach_task_self_').value\n"
+    + "  if libc.task_set_exception_ports(task,16|512,0,1,6) != 0: os._exit(71)\n"
+    + "  os.write(wr,b'R')\n"
+    + "  libc.execve(os.fsencode(sys.argv[1]),argv,envp)\n"
+    + "  os.write(wr,b'F')\n"
+    + "  os._exit(72)\n"
+    + "os.close(wr)\n"
+    + "os.close(go_rd)\n"
+    + "os.waitpid(pid,0)\n"
+    + "os.write(go_wr,b'G')\n"
+    + "os.close(go_wr)\n"
+    + "data=b''\n"
+    + "while True:\n"
+    + "  part=os.read(rd,16)\n"
+    + "  if not part: break\n"
+    + "  data+=part\n"
+    + "os.close(rd)\n"
+    + "sys.exit(0 if data == b'R' else 73)\n"
+  )
+
+it "Darwin finite empty argv parser sleeper" [clock]:
+  await clock.sleepMs(3000)
+
+it "Darwin tracked orphan with empty argv zero and token first stays visible" [args, proc, fs]:
+  darwin <= pcDarwin()
+  if not darwin!: return null
+  own = args.executable()
+  expect(own is str, "the runtime test executable path is available for raw exec")!
+  if own is null: return null
+  py <= pcPython()
+  expect(py is str, "python3 is required for the raw execve containment fixture")!
+  if py is null: return null
+  started <= proc.start(
+    py
+    args: ["-c", pcEmptyArgvScript(), own, "Darwin finite empty argv parser sleeper"]
+    contain: .tracked
+  )
+  p = started!
+  direct <= p.wait(timeout_ms: 5000)
+  early <= p.waitTree(timeout_ms: 30)
+  killed = now p.killTree(force: true)
+  settled <= p.waitTree(timeout_ms: 1000)
+  expect(direct == 0, "the orphan exec handshake or dormant-slot clear failed")!
+  early_detail = if early is IoError: early.message else: "settled"
+  expect(
+    early is TimedOutError
+    "a live adopted-then-exec orphan was missed; waitTree: " + early_detail
+  )!
+  expect(killed is null and settled is null, "the orphan was killed and its tree settled")!
+
+// Copying a token is not enough to join another tree. All processes here
+// are ours, bounded, same-UID, and started without tracked containment.
+// The old server and sibling start before the tracked root; the new server
+// starts afterwards. Servers stay alive while their children exec with the
+// copied token. The sibling execs in place, preserving its pre-root uniqueid.
+fn pcTokenOutsiderScript() -> str:
+  (
+    "import os,sys,time\n"
+    + "mode,tokenfile,ready,release,finished=sys.argv[1:]\n"
+    + "deadline=time.monotonic()+10\n"
+    + "while not os.path.exists(tokenfile) and time.monotonic() < deadline: time.sleep(0.005)\n"
+    + "if not os.path.exists(tokenfile): sys.exit(75)\n"
+    + "token=open(tokenfile).read()\n"
+    + "code=\"import os,sys,time; ready,release,finished=sys.argv[1:]; open(ready,'w').close(); deadline=time.monotonic()+10\\nwhile not os.path.exists(release) and time.monotonic() < deadline: time.sleep(0.005)\\nif not os.path.exists(release): sys.exit(76)\\nopen(finished,'w').close()\"\n"
+    + "if mode == 'server':\n"
+    + "  pid=os.fork()\n"
+    + "  if pid != 0:\n"
+    + "    _,status=os.waitpid(pid,0)\n"
+    + "    sys.exit(0 if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0 else 77)\n"
+    + "os.execve(sys.executable,[sys.executable,'-c',code,ready,release,finished],{'__LSC_CONTAIN':token})\n"
+  )
+
+fn pcTokenRootScript() -> str:
+  (
+    "import os,sys,time\n"
+    + "open(sys.argv[1]+'.tmp','w').write(os.environ['__LSC_CONTAIN'])\n"
+    + "os.replace(sys.argv[1]+'.tmp',sys.argv[1])\n"
+    + "time.sleep(10)\n"
+  )
+
+it "Darwin tracked token rejects live older and newer servers and a preexisting sibling" [
+  proc
+  fs
+  clock
+]:
+  darwin <= pcDarwin()
+  if not darwin!: return null
+  py <= pcPython()
+  expect(py is str, "python3 is required for copied-token exclusion coverage")!
+  if py is null: return null
+  made <= fs.makeTempDir("lsc-tracked-outsiders-")
+  dir = made!
+  tokenfile = dir + "/token"
+  old_started <= proc.start(
+    py
+    args: [
+      "-c"
+      pcTokenOutsiderScript()
+      "server"
+      tokenfile
+      dir + "/old-ready"
+      dir + "/release"
+      dir + "/old-finished"
+    ]
+  )
+  old = old_started!
+  sibling_started <= proc.start(
+    py
+    args: [
+      "-c"
+      pcTokenOutsiderScript()
+      "sibling"
+      tokenfile
+      dir + "/sibling-ready"
+      dir + "/release"
+      dir + "/sibling-finished"
+    ]
+  )
+  sibling = sibling_started!
+  root_started <= proc.start(py, args: ["-c", pcTokenRootScript(), tokenfile], contain: .tracked)
+  root = root_started!
+  published <= pcAppears(tokenfile)
+  new_started <= proc.start(
+    py
+    args: [
+      "-c"
+      pcTokenOutsiderScript()
+      "server"
+      tokenfile
+      dir + "/new-ready"
+      dir + "/release"
+      dir + "/new-finished"
+    ]
+  )
+  newer = new_started!
+  old_ready <= pcAppears(dir + "/old-ready")
+  sibling_ready <= pcAppears(dir + "/sibling-ready")
+  new_ready <= pcAppears(dir + "/new-ready")
+  killed = now root.killTree(force: true)
+  settled <= root.waitTree(timeout_ms: 1000)
+  _ <= root.wait(timeout_ms: 5000)
+  released <= fs.writeText(dir + "/release", "")
+  old_status <= old.wait(timeout_ms: 5000)
+  sibling_status <= sibling.wait(timeout_ms: 5000)
+  new_status <= newer.wait(timeout_ms: 5000)
+  old_finished <= fs.exists(dir + "/old-finished")
+  sibling_finished <= fs.exists(dir + "/sibling-finished")
+  new_finished <= fs.exists(dir + "/new-finished")
+  _ <= fs.removeTree(dir)
+  expect(
+    published and old_ready and sibling_ready and new_ready
+    "all copied-token outsiders reached readiness"
+  )!
+  expect(
+    killed is null and settled is null
+    "outsiders neither delayed settlement nor joined killTree"
+  )!
+  expect(released is null, "the outsider release handshake succeeded")!
+  expect(
+    old_status == 0 and (old_finished catch false)
+    "a token-bearing child of a live older server was killed"
+  )!
+  expect(
+    new_status == 0 and (new_finished catch false)
+    "a token-bearing child of a live newer server was killed"
+  )!
+  expect(
+    sibling_status == 0 and (sibling_finished catch false)
+    "a preexisting token-bearing sibling was killed"
+  )!
+
+// Deliberately dropping the last inherited send right makes NO_SENDERS
+// possible while PID enumeration races with a rapidly exiting fork chain.
+// The terminal member's marker must precede settlement. This is bounded
+// race stress, not a deterministic injection between individual syscalls.
+fn pcClearedForkScript() -> str:
+  (
+    "import ctypes,os,sys,time\n"
+    + "libc=ctypes.CDLL(None,use_errno=True)\n"
+    + "libc.task_set_exception_ports.argtypes=[ctypes.c_uint,ctypes.c_uint,ctypes.c_uint,ctypes.c_int,ctypes.c_int]\n"
+    + "task=ctypes.c_uint.in_dll(libc,'mach_task_self_').value\n"
+    + "if libc.task_set_exception_ports(task,16|512,0,1,6) != 0: sys.exit(74)\n"
+    + "for depth in range(8):\n"
+    + "  if os.fork() != 0: os._exit(0)\n"
+    + "os.setsid()\n"
+    + "time.sleep(0.2)\n"
+    + "open(sys.argv[1],'w').close()\n"
+    + "os._exit(0)\n"
+  )
+
+it "Darwin no senders does not settle a cleared port fork chain early" [proc, fs, clock]:
+  darwin <= pcDarwin()
+  if not darwin!: return null
+  py <= pcPython()
+  expect(py is str, "python3 is required for the cleared-port fork fixture")!
+  if py is null: return null
+  let i = 0
+  while i < 8:
+    made <= fs.makeTempDir("lsc-tracked-no-senders-")
+    dir = made!
+    ended = dir + "/ended"
+    started <= proc.start(py, args: ["-c", pcClearedForkScript(), ended], contain: .tracked)
+    p = started!
+    // Start waiting immediately, rather than first waiting for the direct
+    // child's exit: that is the enumeration/zombie transition under stress.
+    settled <= p.waitTree(timeout_ms: 5000)
+    direct <= p.wait(timeout_ms: 5000)
+    marker <= fs.exists(ended)
+    forced = now p.killTree(force: true)
+    _ <= p.waitTree(timeout_ms: 5000)
+    // If settlement was early, give the finite terminal member a chance
+    // to finish before removing its directory and returning the failure.
+    if not (marker catch false):
+      _ <= pcAppears(ended)
+    _ <= fs.removeTree(dir)
+    expect(direct == 0, "clearing the dormant slots failed")!
+    expect(
+      settled is null and forced is null
+      "the cleared-port fork tree settled and cleanup succeeded"
+    )!
+    expect(
+      marker catch false
+      "NO_SENDERS plus an incomplete PID walk falsely settled a live member"
+    )!
+    now i = i.add(1, saturate)
+
+it "Darwin zero timeout polls a freshly exited tracked child" [proc]:
+  darwin <= pcDarwin()
+  if not darwin!: return null
+  let attempts = 0
+  let immediate = 0
+  while attempts < 8:
+    started <= proc.start("/usr/bin/true", args: [], contain: .tracked)
+    p = started!
+    direct <= p.wait(timeout_ms: 5000)
+    // No sleep or prior positive waitTree: already-queued notifications
+    // must be drained by this poll, not just by the dedicated thread.
+    polled <= p.waitTree(timeout_ms: 0)
+    if polled is null: now immediate = immediate.add(1, saturate)
+    settled <= p.waitTree(timeout_ms: 5000)
+    expect(direct == 0 and settled is null, "the direct child exited and its tree settled")!
+    expect(
+      polled is null or polled is TimedOutError
+      "a zero poll either settles or reports an inconclusive timeout"
+    )!
+    now attempts = attempts.add(1, saturate)
+  // Each empty check needs two stable snapshots; unrelated newer-process
+  // churn can legitimately make an individual zero poll inconclusive.
+  expect(
+    immediate > 0
+    "all eight fresh zero polls were inconclusive; check notification draining and host churn"
+  )!
+
+// A short wait deadline makes the old worker-blocking implementation fail
+// finitely: its sole CPU worker cannot run the sibling killer/canceller
+// until the wait times out. The child itself is finite even after failure.
+fn pcWaitForTree(p: Process) waits -> null | IoError:
+  got <= p.waitTree(timeout_ms: 500)
+  got
+
+fn pcDelayedKill[clock](p: Process) waits -> null | IoError:
+  await clock.sleepMs(20)
+  now p.killTree(force: true)
+
+fn pcOneWorker[args, env, proc](name: str) waits -> bool | IoError | TestFailure:
+  if (env.get("LSC_CPU_WORKERS") catch null) == "1": return true
+  own = args.executable()
+  expect(own is str, "the test executable path is available for the child run")!
+  if own is null: return false
+  out <= proc.output(own, args: ["--name", name], env: ["LSC_CPU_WORKERS=1"], timeout_ms: 20000)
+  got = out!
+  expect(got.status == 0, got.stdout.textLossy() + got.stderr.textLossy())!
+  false
+
+it "tracked waitTree yields one CPU worker to sibling kill and cancellation" [
+  args
+  env
+  proc
+  clock
+  task
+]:
+  in_place <= pcOneWorker("tracked waitTree yields one CPU worker to sibling kill and cancellation")
+  if not in_place!: return null
+  started <= proc.start("/bin/sleep", args: ["3"], contain: .tracked)
+  p = started!
+  waiting = task pcWaitForTree(p)
+  killer = task pcDelayedKill(p)
+  settled <= waiting
+  killed <= killer
+  _ <= p.wait(timeout_ms: 5000)
+  expect(killed is null, "the sibling killed the tracked tree successfully")!
+  expect(settled is null, "waitTree occupied the only CPU worker, blocking the sibling kill")!
+
+  second <= proc.start("/bin/sleep", args: ["3"], contain: .tracked)
+  q = second!
+  cancelling = task pcWaitForTree(q)
+  await clock.sleepMs(20)
+  cancelled <= cancelling.cancel()
+  forced = now q.killTree(force: true)
+  ended <= q.waitTree(timeout_ms: 5000)
+  _ <= q.wait(timeout_ms: 5000)
+  expect(
+    forced is null and ended is null
+    "cleanup after cancelling the waiter killed and settled its tree"
+  )!
+  expect(
+    cancelled is CancelledError
+    "waitTree occupied the only CPU worker, blocking cancellation"
+  )!
+
+  third <= proc.start("/bin/sleep", args: ["0.1"], contain: .tracked)
+  r = third!
+  a = task pcWaitForTree(r)
+  b = task pcWaitForTree(r)
+  ra <= a
+  rb <= b
+  _ <= r.wait(timeout_ms: 5000)
+  expect(ra is null and rb is null, "each concurrent waiter needs its own settlement wakeup")!
+
+fn pcFiniteMarkerScript() -> str:
+  (
+    "import os,sys,time\n"
+    + "ready,escaped=sys.argv[1:]\n"
+    + "open(ready,'w').close()\n"
+    + "time.sleep(3)\n"
+    + "open(escaped,'w').close()\n"
+  )
+
+fn pcLabelStart[proc](py: str, words: List<str>, mode: str) waits -> Process | IoError:
+  if mode == "group":
+    started <= proc.start(py, args: words, group: true, contain: .tracked)
+    return started
+  if mode == "session":
+    started <= proc.start(py, args: words, session: true, contain: .tracked)
+    return started
+  if mode == "detach":
+    started <= proc.start(py, args: words, detach: true, contain: .tracked)
+    return started
+  started <= proc.start(py, args: words, pty: proc.Pty(rows: 24, cols: 80), contain: .tracked)
+  started
+
+it "Darwin tracked containment composes with group session detach and pty" [proc, fs, clock]:
+  darwin <= pcDarwin()
+  if not darwin!: return null
+  py <= pcPython()
+  expect(py is str, "python3 is required for tracked label composition")!
+  if py is null: return null
+  for mode in ["group", "session", "detach", "pty"]:
+    made <= fs.makeTempDir("lsc-tracked-label-")
+    dir = made!
+    started <= pcLabelStart(
+      py,
+      ["-c", pcFiniteMarkerScript(), dir + "/ready", dir + "/escaped"]
+      mode
+    )
+    p = started!
+    up <= pcAppears(dir + "/ready")
+    killed = now p.killTree(force: true)
+    settled <= p.waitTree(timeout_ms: 1000)
+    // Detached children deliberately have no direct wait operation.
+    if mode != "detach":
+      _ <= p.wait(timeout_ms: 5000)
+    await clock.sleepMs(3200)
+    escaped <= fs.exists(dir + "/escaped")
+    _ <= fs.removeTree(dir)
+    expect(up, "the " + mode + " child reached readiness")!
+    expect(p.containKind == "macos-tracked", "the " + mode + " child selected tracked containment")!
+    expect(killed is null and settled is null, "the " + mode + " tree did not settle after kill")!
+    expect(not (escaped catch true), "the " + mode + " child survived killTree")!
+
+it "Darwin tracked positive stop grace starts neither start nor output child" [proc, fs, clock]:
+  darwin <= pcDarwin()
+  if not darwin!: return null
+  py <= pcPython()
+  expect(py is str, "python3 is required for the refused-start marker")!
+  if py is null: return null
+  made <= fs.makeTempDir("lsc-tracked-grace-")
+  dir = made!
+  script = "import sys; open(sys.argv[1],'w').close()"
+  refused <= proc.start(
+    py
+    args: ["-c", script, dir + "/start"]
+    contain: .tracked
+    stop_grace_ms: 1
+  )
+  if refused is Process: _ <= refused.wait(timeout_ms: 5000)
+  output_refused <= proc.output(
+    py
+    args: ["-c", script, dir + "/output"]
+    contain: .tracked
+    stop_grace_ms: 1
+    timeout_ms: 5000
+  )
+  await clock.sleepMs(100)
+  start_marker <= fs.exists(dir + "/start")
+  output_marker <= fs.exists(dir + "/output")
+  _ <= fs.removeTree(dir)
+  expect(
+    refused is UnsupportedError and output_refused is UnsupportedError
+    "positive tracked stop grace must be rejected"
+  )!
+  expect(
+    not (start_marker catch true) and not (output_marker catch true)
+    "a rejected stop-grace call started its child"
+  )!
+
+it "Darwin tracked kill reaches a nested group wrapper and sleeper" [args, env, proc, fs, clock]:
+  darwin <= pcDarwin()
+  if not darwin!: return null
+  py <= pcPython()
+  expect(py is str, "python3 is required for the nested group fixture")!
+  if py is null: return null
+  nested = env.get("LSC_PC_NESTED_GROUP_DIR") catch null
+  if nested is str:
+    started <= proc.start(
+      py
+      args: ["-c", pcFiniteMarkerScript(), nested + "/ready", nested + "/escaped"]
+      group: true
+    )
+    child = started!
+    status <= child.wait(timeout_ms: 5000)
+    expect(status == 0, "the finite nested group child exited successfully")!
+    return null
+  own = args.executable()
+  expect(own is str, "the runtime test executable path is available")!
+  if own is null: return null
+  made <= fs.makeTempDir("lsc-tracked-nested-group-")
+  dir = made!
+  started <= proc.start(
+    own
+    args: ["--name", "Darwin tracked kill reaches a nested group wrapper and sleeper"]
+    env: ["LSC_PC_NESTED_GROUP_DIR=" + dir]
+    group: true
+    contain: .tracked
+  )
+  p = started!
+  up <= pcAppears(dir + "/ready")
+  killed = now p.killTree(force: true)
+  settled <= p.waitTree(timeout_ms: 1000)
+  _ <= p.wait(timeout_ms: 5000)
+  await clock.sleepMs(3200)
+  escaped <= fs.exists(dir + "/escaped")
+  _ <= fs.removeTree(dir)
+  expect(
+    up and killed is null and settled is null
+    "the nested group tree did not start and settle cleanly"
+  )!
+  expect(not (escaped catch true), "the nested group sleeper survived killTree")!
+
+it "Darwin tracked tree and group kills compose in both orders after the direct child dies" [
+  proc
+  fs
+  clock
+]:
+  darwin <= pcDarwin()
+  if not darwin!: return null
+  py <= pcPython()
+  expect(py is str, "python3 is required for kill-order coverage")!
+  if py is null: return null
+  script = pcScript().replace("  os.setsid()", "  os.setpgid(0,0)")
+  for mode in ["tree-group", "child-tree", "group-tree"]:
+    made <= fs.makeTempDir("lsc-tracked-kill-order-")
+    dir = made!
+    started <= proc.start(
+      py
+      args: ["-c", script, "setsid", dir + "/ready", dir + "/escaped"]
+      group: true
+      contain: .tracked
+    )
+    p = started!
+    up <= pcAppears(dir + "/ready")
+    if mode == "child-tree":
+      now p.kill(force: true)
+      _ <= p.wait(timeout_ms: 5000)
+    if mode == "group-tree":
+      now p.killGroup(force: true)
+      _ <= p.wait(timeout_ms: 5000)
+    killed = now p.killTree(force: true)
+    if mode == "tree-group": now p.killGroup(force: true)
+    settled <= p.waitTree(timeout_ms: 1000)
+    _ <= p.wait(timeout_ms: 5000)
+    await clock.sleepMs(3200)
+    escaped <= fs.exists(dir + "/escaped")
+    _ <= fs.removeTree(dir)
+    expect(up and killed is null and settled is null, "kill order " + mode + " did not settle")!
+    expect(not (escaped catch true), "kill order " + mode + " left a nested group alive")!
+
+fn pcHopGrandchildScript() -> str:
+  (
+    "import os,sys,time\n"
+    + "if '__LSC_CONTAIN' not in os.environ: sys.exit(75)\n"
+    + "open(sys.argv[1],'w').close()\n"
+    + "time.sleep(3)\n"
+    + "open(sys.argv[2],'w').close()\n"
+  )
+
+it "Darwin tracked LightScript hop exits before killing its empty-env grandchild" [
+  args
+  env
+  proc
+  fs
+  clock
+]:
+  darwin <= pcDarwin()
+  if not darwin!: return null
+  py <= pcPython()
+  expect(py is str, "python3 is required for the exited LightScript hop")!
+  if py is null: return null
+  hop = env.get("LSC_PC_HOP_DIR") catch null
+  if hop is str:
+    started <= proc.start(
+      py
+      args: ["-c", pcHopGrandchildScript(), hop + "/ready", hop + "/escaped"]
+      env: []
+      inherit: false
+    )
+    child = started!
+    up <= pcAppears(hop + "/ready")
+    expect(
+      up and child.containKind is null
+      "the default-uncontained grandchild retained the automatic token"
+    )!
+    // Deliberately release, without waiting or stopping this finite child.
+    return null
+  empty <= proc.output("/usr/bin/env", args: [], env: [], inherit: false, timeout_ms: 5000)
+  outside = empty!
+  expect(
+    outside.status == 0 and outside.stdout.textLossy() == ""
+    "an outside uncontained env: [] must remain completely empty"
+  )!
+  own = args.executable()
+  expect(own is str, "the runtime test executable path is available")!
+  if own is null: return null
+  made <= fs.makeTempDir("lsc-tracked-hop-")
+  dir = made!
+  started <= proc.start(
+    own
+    args: ["--name", "Darwin tracked LightScript hop exits before killing its empty-env grandchild"]
+    env: ["LSC_PC_HOP_DIR=" + dir]
+    contain: .tracked
+  )
+  p = started!
+  up <= pcAppears(dir + "/ready")
+  direct <= p.wait(timeout_ms: 10000)
+  early <= p.waitTree(timeout_ms: 30)
+  killed = now p.killTree(force: true)
+  settled <= p.waitTree(timeout_ms: 1000)
+  await clock.sleepMs(3200)
+  escaped <= fs.exists(dir + "/escaped")
+  _ <= fs.removeTree(dir)
+  expect(
+    up and direct == 0
+    "the LightScript hop must exit before the parent kills its grandchild"
+  )!
+  expect(early is TimedOutError, "the exited hop's live grandchild falsely settled")!
+  expect(
+    killed is null and settled is null
+    "the exited hop's tracked tree did not settle after kill"
+  )!
+  expect(not (escaped catch true), "the empty-env grandchild outlived killTree")!
+
+fn pcCrashScript() -> str:
+  (
+    "import os,resource,signal,sys\n"
+    + "resource.setrlimit(resource.RLIMIT_CORE,(0,0))\n"
+    + "signal.alarm(3)\n"
+    + "sig=getattr(signal,sys.argv[1])\n"
+    + "signal.signal(sig,signal.SIG_DFL)\n"
+    + "os.kill(os.getpid(),sig)\n"
+  )
+
+it "Darwin tracked SIGSEGV and SIGABRT children settle without hanging" [proc, fs]:
+  darwin <= pcDarwin()
+  if not darwin!: return null
+  py <= pcPython()
+  expect(py is str, "python3 is required for the crash fixture")!
+  if py is null: return null
+  for name in ["SIGSEGV", "SIGABRT"]:
+    started <= proc.start(py, args: ["-c", pcCrashScript(), name], contain: .tracked)
+    p = started!
+    status <= p.wait(timeout_ms: 5000)
+    settled <= p.waitTree(timeout_ms: 1000)
+    forced = now p.killTree(force: true)
+    _ <= p.waitTree(timeout_ms: 5000)
+    expected = if name == "SIGSEGV": 139 else: 134
+    expect(status == expected, "the " + name + " fixture terminated with its requested signal")!
+    expect(settled is null and forced is null, "the " + name + " tree did not settle cleanly")!
+
+fn pcTermThenForceCase[proc, clock](
+  program: str
+  args: List<str>
+  iterations: int
+) waits -> null | IoError | TestFailure:
+  let i = 0
+  while i < iterations:
+    started <= proc.start(program, args: args, contain: .tracked)
+    p = started!
+    await clock.sleepMs(10)
+    termed = now p.killTree()
+    forced = now p.killTree(force: true)
+    forced_again = now p.killTree(force: true)
+    settled <= p.waitTree(timeout_ms: 5000)
+    _ <= p.wait(timeout_ms: 5000)
+    expect(termed is null, "initial killTree(SIGTERM) succeeded")!
+    expect(forced is null, "immediate killTree(force: true) succeeded during exit teardown")!
+    expect(forced_again is null, "repeated killTree(force: true) succeeded")!
+    expect(settled is null, "the tracked tree settled after SIGTERM then SIGKILL")!
+    now i = i.add(1, saturate)
+  null
+
+it "tracked killTree followed immediately by forced killTree succeeds across exiting children" [
+  proc
+  clock
+]:
+  await pcTermThenForceCase("/bin/sleep", ["30"], 30)!
+  await pcTermThenForceCase("/bin/sh", ["-c", "sleep 30"], 15)!
+  await pcTermThenForceCase("/bin/sh", ["-c", "trap 'exit 0' TERM; sleep 30"], 15)!
+
+fn pcTermResistantGrandchildScript() -> str:
+  (
+    "import os,signal,sys,time\n"
+    + "ready,escaped=sys.argv[1:]\n"
+    + "pid=os.fork()\n"
+    + "if pid == 0:\n"
+    + "  os.setsid()\n"
+    + "  signal.signal(signal.SIGTERM,signal.SIG_IGN)\n"
+    + "  open(ready,'w').close()\n"
+    + "  time.sleep(3)\n"
+    + "  open(escaped,'w').close()\n"
+    + "  os._exit(0)\n"
+    + "os.waitpid(pid,0)\n"
+  )
+
+it "tracked killTree then immediate forced killTree still kills a TERM-ignoring detached grandchild" [
+  proc
+  fs
+  clock
+]:
+  py <= pcPython()
+  expect(py is str, "python3 is required for the TERM-ignoring grandchild fixture")!
+  if py is null: return null
+  made <= fs.makeTempDir("lsc-tracked-term-kill-")
+  dir = made!
+  ready = dir + "/ready"
+  escaped = dir + "/escaped"
+  started <= proc.start(
+    py
+    args: ["-c", pcTermResistantGrandchildScript(), ready, escaped]
+    contain: .tracked
+  )
+  p = started!
+  up <= pcAppears(ready)
+  termed = now p.killTree()
+  forced = now p.killTree(force: true)
+  settled <= p.waitTree(timeout_ms: 5000)
+  _ <= p.wait(timeout_ms: 5000)
+  await clock.sleepMs(3200)
+  survived <= fs.exists(escaped)
+  _ <= fs.removeTree(dir)
+  expect(up, "the TERM-ignoring detached grandchild started")!
+  expect(termed is null, "initial killTree(SIGTERM) succeeded")!
+  expect(
+    forced is null
+    "immediate killTree(force: true) succeeded while direct child was exiting"
+  )!
+  expect(settled is null, "the tracked tree settled after forced killTree")!
+  expect(
+    not (survived catch true)
+    "the TERM-ignoring detached grandchild was killed by forced killTree"
+  )!

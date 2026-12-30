@@ -62,14 +62,15 @@ pub struct Held {
 
 impl Held {
     /// Stops `pid`'s signal thread. `None` when this machine refuses ptrace
-    /// (EPERM) and `CI` is not set; on CI that fails instead.
+    /// (EPERM) and neither `CI` nor `LSC_CI_HOME` is set and non-empty; on CI
+    /// that fails instead.
     pub fn hold(pid: u32) -> Option<Held> {
         let tid = signal_thread(pid);
         // SAFETY: ptrace(2) with integer arguments; no memory is passed.
         if unsafe { ptrace(PTRACE_SEIZE, tid, 0usize, 0usize) } != 0 {
             let error = std::io::Error::last_os_error();
             assert!(
-                error.raw_os_error() == Some(1) && std::env::var_os("CI").is_none(),
+                error.raw_os_error() == Some(1) && !crate::ci::on_ci(),
                 "PTRACE_SEIZE of {pid}'s signal thread {tid}: {error}"
             );
             eprintln!("this machine refuses ptrace ({error}): the signal thread runs freely");

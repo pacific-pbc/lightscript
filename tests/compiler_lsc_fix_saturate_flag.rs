@@ -2,8 +2,8 @@
 //! `saturate` at the plain counter's step and at three more shapes, each
 //! its own rule, and makes no other rewrite. Plain `lsc fix` and `lsc
 //! migrate` leave every new shape as an error (tests/m21_fix_saturate.rs
-//! pins plain `lsc fix`'s own output). Each near miss of the overflow rule keeps its error under the flag too, a program that compiles is not
-//! changed, one run settles a chain across shapes, and each edit is an
+//! pins plain `lsc fix`'s own output). Each near miss of the overflow rule keeps its error under the flag
+//! too, a program that compiles is not changed, one run settles a chain across shapes, and each edit is an
 //! `edit` record in the diagnostics log.
 
 #[path = "support/lsc_test_compiler.rs"]

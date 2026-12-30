@@ -1,0 +1,477 @@
+// lsc/web's whole-request read deadline. A drip client sends a request
+// one byte at a time: each gap is far inside lsc/http's 30 s
+// `read_timeout_ms`, so every read passes, but the request takes longer
+// in all than the connection's deadline. `next` must give up at the
+// deadline with a 408, not hand the request on when the last byte lands.
+// The function that calls `next` holds `clock` and nothing else (no
+// `task`): the deadline needs only `clock`. Without `clock`, `next`
+// reads as before.
+//
+// lsc test lib/web/deadline/test_request_deadline.lsc
+// targets: native
+
+import http
+import web
+
+error struct RequestDeadlineFailure:
+  message: str
+
+fn requestCheck(ok: bool, what: str) -> null | RequestDeadlineFailure:
+  if ok: null else: RequestDeadlineFailure(message: what)
+
+// 27 bytes: one every 500 ms is 13 s of gaps (26 of them).
+fn dripRequest() -> Bytes:
+  "GET / HTTP/1.1\r\nHost: a\r\n\r\n".bytes()
+
+// A head sent whole (48 bytes) and a body of 20 bytes to drip after it.
+fn bodyRequest() -> Bytes:
+  "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 20\r\n\r\n01234567890123456789".bytes()
+
+// Sends the first `whole` bytes of `request` at once, then the rest one
+// byte every `gap_ms`, stopping at the first failed write (the server
+// closed); then reads what came back until the server closes or 5 s pass
+// with nothing.
+fn dripClient[clock](
+  s: Stream
+  request: Bytes
+  whole: int in 0..1000
+  gap_ms: int in 0..10000
+) waits -> Bytes:
+  let i = 0
+  if whole > 0:
+    head = request.slice(0, whole.min(request.length())) ?: Bytes()
+    wrote <= s.write(head, timeout_ms: 5000)
+    if wrote is null: now i = head.length()
+  while i < request.length():
+    if i > 0: await clock.sleepMs(gap_ms)
+    piece = request.slice(i, i + 1) ?: Bytes()
+    wrote <= s.write(piece, timeout_ms: 5000)
+    if wrote is IoError: break
+    now i = i + 1
+  mut answer = Bytes()
+  while true:
+    got <= s.read(max: 65536, timeout_ms: 5000)
+    if got is Bytes: now answer.append(got) else: break
+  answer
+
+// One connection over loopback: the accepted side and the client side.
+struct Pair:
+  server: Stream
+  client: Stream
+
+fn loopbackPair[net, listen]() waits -> Pair | IoError:
+  listener <= listen.tcp(Port(0))
+  l = listener!
+  connected <= net.connect("127.0.0.1", l.port(), timeout_ms: 5000)
+  if connected is IoError:
+    now l.close()
+    return connected
+  accepted <= l.accept(timeout_ms: 5000)
+  now l.close()
+  if accepted is IoError:
+    now connected.close()
+    return accepted
+  Pair(server: accepted, client: connected)
+
+// What one `next` gave: whether a request, how long it took, `ended`.
+struct Served:
+  request: bool
+  ms: int
+  ended: str
+
+// `next` from a function that holds `clock` alone.
+fn nextHoldingClock[clock](mut conn: web.Connection) waits -> Served:
+  started = clock.monoMs()
+  got <= now conn.next()
+  Served(request: got is web.Request, ms: clock.monoMs().sub(started, saturate), ended: conn.ended)
+
+// `next` from a function that holds no capability.
+fn nextHoldingNothing(mut conn: web.Connection) waits -> bool:
+  got <= now conn.next()
+  got is web.Request
+
+// A case's outcome: what `next` gave and what the client read.
+struct Outcome:
+  served: Served
+  answer: Bytes
+
+// Runs a drip client against a connection from `limits` and `timeout`
+// (the default when `default_deadline`), and `next` holding `clock`.
+fn dripCase[net, listen, clock, task](
+  request: Bytes
+  whole: int in 0..1000
+  gap_ms: int in 0..10000
+  read_ms: int in 1..60000
+  timeout: int in 1..86400000 | null
+  default_deadline: bool
+) waits -> Outcome | IoError:
+  pair <= loopbackPair()!
+  limits = http.RequestLimits(...http.requestLimits(), read_timeout_ms: read_ms)
+  mut conn = if default_deadline:
+    web.connection(pair.server)
+  else:
+    web.connectionWith(pair.server, limits, request_timeout_ms: timeout)
+  client = task dripClient(pair.client, request, whole, gap_ms)
+  served <= nextHoldingClock(mut conn)
+  now conn.close()
+  now pair.server.close()
+  answer <= client
+  now pair.client.close()
+  Outcome(served: served, answer: answer)
+
+// A client for the reader's other paths: writes `first`; when
+// `wait_for` is not "", reads until the answer holds it, then writes
+// `rest`; then hangs up (`hang_up`) or reads until the server closes or
+// 5 s pass with nothing.
+fn pathClient(s: Stream, first: Bytes, wait_for: str, rest: Bytes, hang_up: bool) waits -> Bytes:
+  mut answer = Bytes()
+  wrote <= s.write(first, timeout_ms: 5000)
+  if wrote is IoError: return answer
+  if wait_for != "":
+    want = wait_for.bytes()
+    while not answer.contains(want):
+      got <= s.read(max: 65536, timeout_ms: 5000)
+      if got is Bytes: now answer.append(got) else: return answer
+    sent <= s.write(rest, timeout_ms: 5000)
+    if sent is IoError: return answer
+  if hang_up:
+    let t = s
+    now t.close()
+    return answer
+  while true:
+    got <= s.read(max: 65536, timeout_ms: 5000)
+    if got is Bytes: now answer.append(got) else: break
+  answer
+
+// What `next` gave, called up to `most` times: each request as
+// `<method> <target> <body>`, and `ended` after the last.
+struct ReadBack:
+  requests: List<str>
+  ended: str
+
+// Up to `most` requests from `next` held by a function that holds
+// `clock` alone, so each goes through lsc/web's deadline reader.
+fn readHoldingClock[clock](mut conn: web.Connection, most: int in 1..10) waits -> ReadBack:
+  mut seen: List<str> = []
+  let i = 0
+  while i < most:
+    got <= now conn.next()
+    if got is web.Request:
+      now seen.push(got.method + " " + got.target + " " + got.body.textLossy())
+    else:
+      break
+    now i = i + 1
+  ReadBack(requests: seen, ended: conn.ended)
+
+struct PathOutcome:
+  read: ReadBack
+  answer: Bytes
+
+// Runs `pathClient` against a connection with the default 10 s deadline,
+// `body_bytes` and a per-read timeout of `read_ms`, read by
+// `readHoldingClock`.
+fn pathCase[net, listen, clock, task](
+  first: Bytes
+  wait_for: str
+  rest: Bytes
+  hang_up: bool
+  most: int in 1..10
+  body_bytes: int in 1..1048576
+  read_ms: int in 1..60000 = 5000
+) waits -> PathOutcome | IoError:
+  pair <= loopbackPair()!
+  limits = http.RequestLimits(
+    ...http.requestLimits()
+    read_timeout_ms: read_ms
+    body_bytes: body_bytes
+  )
+  mut conn = web.connectionWith(pair.server, limits)
+  client = task pathClient(pair.client, first, wait_for, rest, hang_up)
+  got <= readHoldingClock(mut conn, most)
+  now conn.close()
+  now pair.server.close()
+  answer <= client
+  now pair.client.close()
+  PathOutcome(read: got, answer: answer)
+
+fn listed(xs: List<str>) -> str:
+  xs.map(x => "[" + x + "]").join(" ")
+
+fn is408(answer: Bytes) -> bool:
+  answer.startsWith("HTTP/1.1 408 ".bytes())
+
+fn shown(answer: Bytes) -> str:
+  answer.textLossy().takeChars(40)
+
+fn main[net, listen, clock, task]() waits -> null | IoError | RequestDeadlineFailure:
+  // A whole request is served at once, under the default deadline.
+  whole <= dripCase(dripRequest(), 1000, 0, 30000, null, true)!
+  requestCheck(whole.served.request, f'a whole request was not served: "${whole.served.ended}"')!
+  requestCheck(whole.served.ms < 5000, f'a whole request took ${whole.served.ms} ms')!
+
+  // The default 10 s deadline cuts a 13 s drip, holding `clock` alone.
+  drip <= dripCase(dripRequest(), 0, 500, 30000, null, true)!
+  requestCheck(
+    not drip.served.request
+    f'next gave the drip request after ${drip.served.ms} ms, past the 10000 ms deadline'
+  )!
+  requestCheck(
+    drip.served.ms >= 9500 and drip.served.ms < 12000
+    f'next gave up after ${drip.served.ms} ms, not at 10000'
+  )!
+  requestCheck(
+    drip.served.ended.startsWith("refused: 408")
+    f'ended is "${drip.served.ended}", not a 408'
+  )!
+  requestCheck(is408(drip.answer), f'the client got "${shown(drip.answer)}", not a 408')!
+  requestCheck(
+    drip.answer.textLossy().contains("\"code\":\"request_timeout\"")
+    f'the 408 is not the lsc/web request_timeout problem: "${drip.answer.textLossy()}"'
+  )!
+
+  // An idle connection (no byte sent) ends at the per-read timeout, as
+  // before: no 408, though the deadline is shorter than that timeout.
+  idle <= dripCase(Bytes(), 0, 0, 1000, 500, false)!
+  requestCheck(not idle.served.request, "an idle connection gave a request")!
+  requestCheck(
+    idle.served.ended.startsWith("read: ")
+    f'an idle connection ended "${idle.served.ended}", not at its read'
+  )!
+  requestCheck(idle.answer.length() == 0, f'an idle client got "${shown(idle.answer)}"')!
+
+  // A custom deadline cuts a 2.6 s drip at 1 s.
+  custom <= dripCase(dripRequest(), 0, 100, 30000, 1000, false)!
+  requestCheck(
+    not custom.served.request and custom.served.ms >= 900 and custom.served.ms < 2500
+    f'a 1000 ms deadline gave ${custom.served.request} after ${custom.served.ms} ms'
+  )!
+  requestCheck(is408(custom.answer), f'the client got "${shown(custom.answer)}", not a 408')!
+
+  // The deadline covers the body: a whole head, then a body dripping.
+  body <= dripCase(bodyRequest(), 48, 100, 30000, 1000, false)!
+  requestCheck(
+    not body.served.request and body.served.ms >= 900 and body.served.ms < 2500
+    f'a dripping body gave ${body.served.request} after ${body.served.ms} ms'
+  )!
+  requestCheck(is408(body.answer), f'the client got "${shown(body.answer)}", not a 408')!
+
+  // `request_timeout_ms: null` (the kill switch) serves the 13 s drip the
+  // default cuts.
+  off <= dripCase(dripRequest(), 0, 500, 30000, null, false)!
+  requestCheck(
+    off.served.request
+    f'with no deadline the drip was not served: "${off.served.ended}"'
+  )!
+
+  // The deadline reader's other paths, each with `next` holding `clock`
+  // (so each request goes through it, not through `http.readRequest`).
+  // A body sent whole is served with that body.
+  posted <= pathCase(
+    "POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello".bytes()
+    ""
+    Bytes()
+    false
+    1
+    1048576
+  )!
+  requestCheck(
+    posted.read.requests == ["POST /up hello"]
+    f'a whole POST gave ${listed(posted.read.requests)}, ended "${posted.read.ended}"'
+  )!
+
+  // Three pipelined requests on one kept-alive connection: the second
+  // starts in the bytes read past a bodiless head, the third in those
+  // read past a body.
+  piped <= pathCase(
+    "GET /a HTTP/1.1\r\nHost: a\r\n\r\nPOST /b HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nhiGET /c HTTP/1.1\r\nHost: a\r\n\r\n".bytes()
+    ""
+    Bytes()
+    false
+    3
+    1048576
+  )!
+  requestCheck(
+    piped.read.requests == ["GET /a ", "POST /b hi", "GET /c "]
+    f'three pipelined requests gave ${listed(piped.read.requests)}, ended "${piped.read.ended}"'
+  )!
+
+  // A chunked body.
+  chunked <= pathCase(
+    "POST /c HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".bytes()
+    ""
+    Bytes()
+    false
+    1
+    1048576
+  )!
+  requestCheck(
+    chunked.read.requests == ["POST /c hello world"]
+    f'a chunked body gave ${listed(chunked.read.requests)}, ended "${chunked.read.ended}"'
+  )!
+
+  // `Expect: 100-continue`: the client waits for the 100, then sends
+  // the body, which is served.
+  expect <= pathCase(
+    "POST /e HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n".bytes()
+    "HTTP/1.1 100 Continue\r\n\r\n"
+    "hello".bytes()
+    false
+    1
+    1048576
+  )!
+  requestCheck(
+    expect.read.requests == ["POST /e hello"]
+    f'a 100-continue POST gave ${listed(expect.read.requests)}, ended "${expect.read.ended}"'
+  )!
+  requestCheck(
+    expect.answer.startsWith("HTTP/1.1 100 Continue\r\n\r\n".bytes())
+    f'the 100-continue client got "${shown(expect.answer)}"'
+  )!
+
+  // A body over `body_bytes` (its head alone sent, so no unread bytes
+  // reset the socket): lsc/web's own 413, with the limit, passed through
+  // once and not answered again by the `refused` hook.
+  large <= pathCase(
+    "POST /l HTTP/1.1\r\nHost: a\r\nContent-Length: 20\r\n\r\n".bytes()
+    ""
+    Bytes()
+    false
+    1
+    5
+  )!
+  requestCheck(
+    large.read.requests.length() == 0 and large.read.ended.startsWith("refused: 413")
+    f'a body over the limit gave ${listed(large.read.requests)}, ended "${large.read.ended}"'
+  )!
+  large_text = large.answer.textLossy()
+  is413 = large_text.startsWith("HTTP/1.1 413 ")
+  with_limit = large_text.contains("\"code\":\"content_too_large\",\"limit\":5}")
+  requestCheck(is413 and with_limit, f'a body over the limit got "${large_text}"')!
+
+  // A client that hangs up inside the body, and one that hangs up inside
+  // the head: each a 400.
+  cut_body <= pathCase(
+    "POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 20\r\n\r\nhello".bytes()
+    ""
+    Bytes()
+    true
+    1
+    1048576
+  )!
+  requestCheck(
+    cut_body.read.requests.length() == 0 and cut_body.read.ended.startsWith("refused: 400")
+    f'a close inside the body gave ${listed(cut_body.read.requests)}, ended "${cut_body.read.ended}"'
+  )!
+  cut_head <= pathCase("GET / HTTP/1.1\r\nHo".bytes(), "", Bytes(), true, 1, 1048576)!
+  requestCheck(
+    cut_head.read.requests.length() == 0 and cut_head.read.ended.startsWith("refused: 400")
+    f'a close inside the head gave ${listed(cut_head.read.requests)}, ended "${cut_head.read.ended}"'
+  )!
+
+  // A client that stalls inside the head, with time left on the
+  // deadline, ends at the per-read timeout as on main: `read: ...`, no
+  // 408, nothing written.
+  stalled <= pathCase("GET / HTTP/1.1\r\nHo".bytes(), "", Bytes(), false, 1, 1048576, read_ms: 500)!
+  requestCheck(
+    stalled.read.requests.length() == 0 and stalled.read.ended.startsWith("read: ")
+    f'a stalled head gave ${listed(stalled.read.requests)}, ended "${stalled.read.ended}"'
+  )!
+  requestCheck(stalled.answer.length() == 0, f'a stalled client got "${shown(stalled.answer)}"')!
+
+  // A chunk size that is not hex: the body reader's own 400.
+  bad_chunk <= pathCase(
+    "POST /c HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n".bytes()
+    ""
+    Bytes()
+    false
+    1
+    1048576
+  )!
+  requestCheck(
+    bad_chunk.read.requests.length() == 0 and bad_chunk.read.ended.startsWith("refused: 400")
+    f'a bad chunk size gave ${listed(bad_chunk.read.requests)}, ended "${bad_chunk.read.ended}"'
+  )!
+  requestCheck(
+    bad_chunk.answer.startsWith("HTTP/1.1 400 ".bytes())
+    f'a bad chunk size got "${shown(bad_chunk.answer)}"'
+  )!
+
+  // A request line the head parser refuses: its 400, through the hook.
+  bad_head <= pathCase("BAD\r\n\r\n".bytes(), "", Bytes(), false, 1, 1048576)!
+  requestCheck(
+    bad_head.read.requests.length() == 0 and bad_head.read.ended.startsWith("refused: 400")
+    f'a bad request line gave ${listed(bad_head.read.requests)}, ended "${bad_head.read.ended}"'
+  )!
+  requestCheck(
+    bad_head.answer.startsWith("HTTP/1.1 400 ".bytes())
+    f'a bad request line got "${shown(bad_head.answer)}"'
+  )!
+  requestCheck(
+    bad_head.answer.textLossy().contains("\"code\":\"malformed_request\"")
+    f'the 400 is not the lsc/web malformed_request problem: "${bad_head.answer.textLossy()}"'
+  )!
+
+  // A client that hangs up before its first byte: no request, `ended`
+  // "" (closed before a request began), as on main.
+  gone <= pathCase(Bytes(), "", Bytes(), true, 1, 1048576)!
+  requestCheck(
+    gone.read.requests.length() == 0 and gone.read.ended == ""
+    f'a client gone before its first byte gave ${listed(gone.read.requests)}, ended "${gone.read.ended}"'
+  )!
+
+  // A chunk size over `body_bytes`, then nothing (notedb's
+  // raw.chunked.oversize: 0x200000 bytes over the default 1 MiB): the 413
+  // comes at the size line, at once, not the 408 at the 10 s deadline.
+  // The per-read timeout is 30 s, so only the 413 can end it early.
+  oversize_started = clock.monoMs()
+  oversize <= pathCase(
+    "POST /o HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n200000\r\n".bytes()
+    ""
+    Bytes()
+    false
+    1
+    1048576
+    read_ms: 30000
+  )!
+  oversize_ms = clock.monoMs().sub(oversize_started, saturate)
+  requestCheck(
+    oversize.read.requests.length() == 0 and oversize.read.ended.startsWith("refused: 413")
+    f'a chunk size over the limit gave ${listed(oversize.read.requests)}, ended "${oversize.read.ended}" after ${oversize_ms} ms'
+  )!
+  requestCheck(
+    oversize.answer.startsWith("HTTP/1.1 413 ".bytes())
+    f'a chunk size over the limit got "${shown(oversize.answer)}"'
+  )!
+  requestCheck(oversize_ms < 1000, f'a chunk size over the limit took ${oversize_ms} ms to refuse')!
+
+  // Chunks whose total passes the limit: the second size line takes 3
+  // read bytes past a 5-byte limit, refused before its data arrives.
+  total_started = clock.monoMs()
+  total <= pathCase(
+    "POST /t HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n123\r\n4\r\n".bytes()
+    ""
+    Bytes()
+    false
+    1
+    5
+    read_ms: 30000
+  )!
+  total_ms = clock.monoMs().sub(total_started, saturate)
+  requestCheck(
+    total.read.ended.startsWith("refused: 413") and total.answer.startsWith("HTTP/1.1 413 ".bytes())
+    f'chunks over the limit ended "${total.read.ended}", got "${shown(total.answer)}" after ${total_ms} ms'
+  )!
+  requestCheck(total_ms < 1000, f'chunks over the limit took ${total_ms} ms to refuse')!
+
+  // Without `clock`, `next` reads as before: a 1000 ms deadline does not
+  // cut a 2.6 s drip.
+  pair <= loopbackPair()!
+  mut conn = web.connectionWith(pair.server, http.requestLimits(), request_timeout_ms: 1000)
+  client = task dripClient(pair.client, dripRequest(), 0, 100)
+  served <= nextHoldingNothing(mut conn)
+  now conn.close()
+  now pair.server.close()
+  _ <= client
+  now pair.client.close()
+  requestCheck(served, f'without clock the drip was not served: "${conn.ended}"')!
+  null

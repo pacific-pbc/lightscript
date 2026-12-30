@@ -22,8 +22,8 @@ pr: 22877
    under /sys/fs/cgroup. Reads are unchanged: `env.limits()` and the
    scheduler still read the cgroup's limits, and `fs.read` still reads
    the files. A cgroup2 mount elsewhere is not left out. With
-   `HOME` and `XDG_CACHE_HOME` both unset, a start with `fs_write` and
-   without `proc` used to get writes everywhere; now entries directly
+   `HOME` and `XDG_CACHE_HOME` both unset, a start with `fs_write`,
+   without `proc` and without the switch, used to get writes everywhere; now entries directly
    in `/`, `/sys` and `/sys/fs` are refused, which matters only to a
    child run as root.
 3. What to do. Nothing, unless a confined program without `proc`

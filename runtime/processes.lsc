@@ -42,6 +42,21 @@ fn spawnStepBegin()
 @extern("lsc.exec_step_end")
 fn spawnStepEnd()
 
+// runtime/heap.lsc's: a Linux start's clone counts itself until its
+// child has closed what it does not keep and executed, or has failed and
+// been reaped, so a write of a program can wait for the children that may
+// hold a copy of its descriptor (`spawnDrain`, Linux's ETXTBSY).
+@extern("lsc.spawn_count")
+fn spawnCount() -> int
+
+@extern("lsc.spawn_uncount")
+fn spawnUncount(bucket: int)
+
+// runtime/heap.lsc's count of the starts whose child's close
+// (`closeInheritedInChild`) failed, which says so once on stderr.
+@extern("lsc.spawn_close_failed")
+fn spawnCloseFailed()
+
 // runtime/linux.lsc's, for `contain:`: a child born in a cgroup, a signal
 // by pidfd, and the calls that make, read and list a cgroup's folder.
 @extern("lsc.process_clone_into")
@@ -253,16 +268,16 @@ fn emptySignals(set: Addr) -> int32:
 // (`sandboxChild`) come after the file actions, so they see its final
 // stdin, stdout and stderr, and before the mask and execve; a step that
 // fails fails the start, and no program runs. Their pass, which marks
-// every descriptor above 2 close-on-exec, leaves `secret_fd:`'s open
+// every descriptor above 2 close-on-exec, leaves `secret_fd:`'s and the `pipes:` ends open
 // (`confineInChild`).
 //
 // On macOS the steps run in a forked child (`spawn` below), which then,
 // after the file actions and before the child's own settings, marks
 // every descriptor above 2 close-on-exec, as the C's
 // POSIX_SPAWN_CLOEXEC_DEFAULT did: the child has one thread, so no
-// descriptor that another thread opens can slip past the pass. The one
-// descriptor above 2 a child keeps, `secret_fd:`'s, is placed after the
-// pass (`childSettings`).
+// descriptor that another thread opens can slip past the pass. The
+// descriptors above 2 a child keeps, `secret_fd:`'s and the `pipes:` ends,
+// are placed after the pass (`childSettings`, `childPipes`).
 fn spawnSteps(job: Addr) -> int:
   attributes = job.offset(16).load(Addr)
   flags = attributes.load(int32)
@@ -321,10 +336,108 @@ fn spawnSteps(job: Addr) -> int:
   if set < 0: return set
   confined = confineInChild(job)
   if confined < 0: return confined
+  if not confinedChild(job):
+    piped = childPipes(job.offset(64).load(Addr))
+    if piped < 0: return piped
+  // The close's report, at 44 (`spawn` reads it): the one word this
+  // child writes in its parent's memory besides a failed step's code.
+  job.offset(44).storeVolatile(int32, closeInheritedInChild(job))
   mask = if flags.bitAnd(8) != 0: attributes.offset(16) else: job.offset(48)
   kernelSignalMask(setMaskHow(), mask, rt.null())
   if seatbeltJob(job): return seatbeltExecute(job)
   systemExecute(job.load(Addr), job.offset(24).load(Addr), job.offset(32).load(Addr))
+
+// The child's close, just before its execve, of every descriptor above
+// 2 it does not keep: on Linux, so that when the kernel wakes the
+// starting thread (CLONE_VFORK, at the exec, before the exec's own
+// close-on-exec pass) the child holds no copy of a file this process
+// has open for writing, and a write of a program that drains the starts
+// (runtime/heap.lsc, `spawnDrain`) can return knowing none does.
+// close_range(2) with no flags closes for real, and the last reference's
+// release runs on the return from the call, while the starting thread
+// still waits.
+// It keeps the descriptors the start places: each file action's target
+// (a dup2's or an open's), `secret_fd:`'s, each `pipes:` target and
+// `image:`'s memfd, which the child executes as /proc/self/fd/<n>
+// (bit 16 of the settings, at 20). It closes each run between them and
+// everything above the last, one close_range each, finding the next kept
+// descriptor by a pass over the job: no array, nothing allocated, no
+// errno, nothing written outside the child's stack, with every signal
+// still blocked. It runs after the file actions, the settings, the pipes
+// and `confine:`'s steps (runtime/sandbox.lsc, `sandboxChild`), which
+// need their sources and Landlock's path descriptors; `confine:`'s
+// seccomp filter refuses no close_range.
+// The parent marked every descriptor above 2 close-on-exec before the
+// clone (`closeOnExecAbove`), so this closes what the execve would
+// close, and also, as the C's closefrom did, one that foreign code
+// opened without O_CLOEXEC between that pass and the clone.
+// Where close_range is missing (ENOSYS, Linux before 5.9) or refused
+// (EPERM from an outer seccomp policy), the child closes nothing and its
+// execve's close-on-exec pass does it as before: there the window from
+// the exec's wake to that pass stays open, and an exec of a program just
+// written can still meet ETXTBSY. On macOS nothing: no start counts
+// itself there.
+// Its report, which `spawnSteps` stores at the job's 44 for `spawn`: 1
+// where every close_range succeeded, 2 where one failed (the child goes
+// on to its execve all the same, and the parent counts it,
+// runtime/heap.lsc's `spawnCloseFailed`). A child that never stores it
+// leaves `spawnChild`'s 3 there: it died before its close, and `spawn`
+// waits for its end.
+@target("linux-x86_64", "linux-arm64")
+fn closeInheritedInChild(job: Addr) -> int32:
+  let low = 3
+  let next = keptFrom(job, low)
+  while next >= 0:
+    if next > low and childCloseRange(low, next.sub(1, wrap)) < 0: return int32(2)
+    now low = next.add(1, wrap)
+    now next = keptFrom(job, low)
+  if childCloseRange(low, 4294967295) < 0: return int32(2)
+  int32(1)
+
+@target("macos-arm64")
+fn closeInheritedInChild(job: Addr) -> int32:
+  int32(1)
+
+// close_range(2) of `first` to `last` with no flags, for
+// `closeInheritedInChild`: 0, or a negated error number.
+@target("linux-x86_64", "linux-arm64")
+fn childCloseRange(first: int, last: int) -> int:
+  systemCloseRange(first.to(uint32, wrap), last.to(uint32, wrap), 0)
+
+// The lowest descriptor from `low` up that the child keeps
+// (`closeInheritedInChild`), or -1.
+@target("linux-x86_64", "linux-arm64")
+fn keptFrom(job: Addr, low: int) -> int:
+  let best = -1
+  actions = job.offset(8).load(Addr)
+  let index = 0
+  while index < actions.load(int):
+    record = actions.offset(index.mul(24, wrap).add(8, wrap))
+    kind = record.load(int32)
+    // A dup2's target (1), which is its source where the two are one; an
+    // open's (3).
+    if kind == 1:
+      now best = lowerKept(best, int(record.offset(8).load(int32)), low)
+    if kind == 3: now best = lowerKept(best, int(record.offset(4).load(int32)), low)
+    now index = index.add(1, wrap)
+  settings = job.offset(64).load(Addr)
+  if settings.isNull(): return best
+  given = settings.load(int32)
+  if given.bitAnd(8) != 0: now best = lowerKept(best, int(settings.offset(16).load(int32)), low)
+  if given.bitAnd(16) != 0: now best = lowerKept(best, int(settings.offset(20).load(int32)), low)
+  data = settings.offset(24).load(Addr)
+  if data.isNull(): return best
+  let row = 0
+  while row < data.load(int):
+    now best = lowerKept(best, data.offset(row.mul(32, wrap).add(16, wrap)).load(int), low)
+    now row = row.add(1, wrap)
+  best
+
+// `best` or `fd`, whichever is the lower one from `low` up (-1 for none).
+fn lowerKept(best: int, fd: int, low: int) -> int:
+  if fd < low: return best
+  if best < 0 or fd < best: return fd
+  best
 
 // The last signal, SIGSTOP, and SIG_SETMASK: Linux's 64, 19 and 2;
 // macOS's 31, 17 and 3 (xnu's bsd/sys/signal.h).
@@ -401,7 +514,8 @@ fn confineInChild(job: Addr) -> int:
   given = not settings.isNull() and settings.load(int32).bitAnd(8) != 0
   secret = if given: settings.offset(12).load(int32) else: int32(-1)
   secret_fd = if given: settings.offset(16).load(int32) else: int32(-1)
-  stepped = sandboxChild(block, secret, secret_fd)
+  stepped = sandboxChild(block, secret, secret_fd, settings)
+  if stepped <= -16384: return stepped
   if stepped < 0: return stepped.sub(4096, wrap)
   0
 
@@ -537,11 +651,13 @@ fn seatbeltRefusal(code: int32) -> int:
 // `tied:`, bit 2 `pty:`, bit 3 `secret_fd:`), 4 the nice value (int32),
 // 8 this process's pid as it started the child (int32, for `tied:`), 12
 // the secret pipe's read end and 16 the descriptor the child gets it as
-// (int32 each, for `secret_fd:`). Null for none. Each step is a system
+// (int32 each, for `secret_fd:`), 24 the extra-pipe table (Addr). Null
+// for none. Each step is a system
 // call alone, on both systems, since the child of a Linux start shares
 // this process's memory until it executes. 0, or a failed step's negated
 // error number, 16384 plus 256 times the step's number higher
-// (`settingFailed`): 1 `nice:`, 2 `tied:`, 4 `pty:`, 5 `secret_fd:`. (3
+// (`settingFailed`): 1 `nice:`, 2 `tied:`, 4 `pty:`, 5 `secret_fd:`,
+// 6 `pipes:` (`childPipes`). (3
 // is the tie thread's own failure in this process, `tieStart`.)
 //
 // With `pty:` the child leads a session of its own (POSIX_SPAWN_SETSID,
@@ -704,8 +820,8 @@ fn tieAnswered() -> Addr:
   rt.global(int32, 1, "lsc.io.tie_answered")
 
 // futex(2) on a word of this process (runtime/linux.lsc): the wait while
-// `word` holds `expected`, with no deadline here, and the wake of up to
-// `count` waiters.
+// `word` holds `expected`, until `deadline` (an absolute CLOCK_MONOTONIC
+// time, or null for none), and the wake of up to `count` waiters.
 @extern("lsc_sys_futex_wait")
 @target("linux-x86_64", "linux-arm64")
 fn tieFutexWait(word: Addr, expected: int32, deadline: Addr) -> int
@@ -817,6 +933,13 @@ fn spawnTied(
 
 @target("linux-x86_64", "linux-arm64")
 fn spawnChild(job: Addr) -> Addr:
+  // 3 at 44, "began", before any step: `spawn` waits for the end of a
+  // child that began and never stored its close's report (1 or 2,
+  // `spawnSteps`). Where the parent never sees the word move from 0, the
+  // child did not share its memory (QEMU's user mode runs a CLONE_VFORK
+  // clone as a fork, and the parent goes on at once) or died before its
+  // first store, and `spawn` does not wait.
+  job.offset(44).storeVolatile(int32, 3)
   job.offset(40).storeVolatile(int32, 0.sub(spawnSteps(job), wrap).to(int32, wrap))
   rt.null()
 
@@ -834,7 +957,8 @@ fn spawnKind(number: int) -> int:
 // failed step. Every signal stays blocked from before the clone until the
 // child has its own actions, and the child runs on a stack in this frame,
 // as the C library's does: this thread waits until the child has executed
-// or ended (CLONE_VFORK). A child that failed is reaped here. With
+// or ended (CLONE_VFORK). A child that failed is reaped here, and one
+// killed before its close (`closeInheritedInChild`) is waited for. With
 // `contain:`, `group` is the open folder of the cgroup the child is born
 // in (clone3, `processCloneInto`), and a refusal of the clone itself
 // comes back 8192 higher (`containCloneFailure`); else it is -1, and the
@@ -862,10 +986,19 @@ fn spawn(
   every = rt.frame(uint64, 1)
   fillSignals(every)
   kernelSignalMask(2, every, job.offset(48))
-  // The child's frames, spawnSteps' and the system calls', take under 1 KiB.
+  // The child's frames, spawnSteps' and the system calls', take under 2 KiB
+  // (the Landlock path's, the deepest: 1,592 bytes on x86-64 and 1,920 on
+  // arm64, measured from each function's prologue). The close before the
+  // execve (`closeInheritedInChild` and `keptFrom`, `childCloseRange`
+  // inlined) takes 624 and 752, measured the same way.
   stack = rt.scratch(uint64, 512)
   top = rt.address(stack.offset(4096).word().bitAnd(18446744073709551600))
   let child = 0
+  // The clone counts itself for a write of a program (runtime/heap.lsc,
+  // `spawnDrain`): until the child's own close before its execve
+  // (`closeInheritedInChild`) it holds a copy of every descriptor, one
+  // open for writing included.
+  bucket = spawnCount()
   // The clone is one step that `proc.exec` waits for (runtime/heap.lsc,
   // `execStepBegin`): an exec's `secret_fd:` descriptor exists, without
   // close-on-exec, only while the exec holds (`execNow`), so no child
@@ -882,31 +1015,96 @@ fn spawn(
   spawnStepEnd()
   kernelSignalMask(2, job.offset(48), rt.null())
   if child < 0:
+    spawnUncount(bucket)
     clone_error = 0.sub(child, wrap).to(int32, wrap)
     return if cgroup_dir >= 0: clone_error.add(8192, wrap) else: clone_error
   code = job.offset(40).loadVolatile(int32)
   if code != 0:
     status = rt.frame(int32, 1)
     systemWait(child.to(int32, wrap), status, 0)
+    // Only after the reap: a child that failed a step exits, and its exit
+    // wakes this thread (exit_mm) before it closes its files
+    // (exit_files), so until the reap it may still hold a copy of a
+    // descriptor open for writing.
+    spawnUncount(bucket)
     return code
+  // No failed step: the child executed, or died before it could (a
+  // SIGKILL, which no blocked mask stops, during its steps). Its close's
+  // report (at 44, `closeInheritedInChild`) tells them apart:
+  // - 1: it closed what it does not keep before its execve, and the
+  //   kernel wakes this thread at the exec, before the exec's own
+  //   close-on-exec pass, so it holds no copy now;
+  // - 2: its close_range failed (ENOSYS or EPERM), so it holds its copies
+  //   until that pass; counted (runtime/heap.lsc, `spawnCloseFailed`),
+  //   and the window stays open there, as on a kernel without
+  //   close_range;
+  // - 3: it began its steps (`spawnChild`) and never reached its close.
+  //   Its exit woke this thread at exit_mm, before exit_files, so it may
+  //   still hold a copy of a descriptor open for writing: it stops
+  //   counting only once it has ended (`awaitChildEnd`). The start returns
+  //   its pid as for any child that ends at once, and the reaper reads its
+  //   status;
+  // - 0: this thread never saw the child's memory: under QEMU's user mode,
+  //   whose CLONE_VFORK is a fork, the child still runs its steps and may
+  //   run for as long as its program does, so a wait for its end would
+  //   hold the start (and a caller that reads its pipes) that long. It
+  //   stops counting at once, as before the report; so does a child killed
+  //   before its first store.
+  report = job.offset(44).loadVolatile(int32)
+  if report == 3: awaitChildEnd(child.to(int32, wrap))
+  spawnUncount(bucket)
   pid.store(int32, child.to(int32, wrap))
+  // After the uncount: its first count's line on stderr can wait on a
+  // full pipe, and no drain should wait on that.
+  if report == 2:
+    spawnCloseFailed()
   int32(0)
+
+// Waits until the start's child `child` has ended, its files closed,
+// leaving it a zombie for the reaper: waitid's WEXITED (4) and WNOWAIT
+// (0x1000000), no WNOHANG. EINTR waits again; any other failure (ECHILD,
+// a reaper that took it first) means it is gone already. In `spawn` a
+// wait by pid, not by pidfd, is safe: `spawn` publishes the pid only after
+// this wait, the runtime waits only by a child's own pid (never -1), and
+// SIGCHLD is at its default (a program started with it ignored has it put
+// back at start: runtime/tasks.lsc, `defaultChildSignal`), so nothing
+// reaps the child and frees its pid for reuse while this waits. Left
+// ignored, the kernel would reap the child itself: this wait would last
+// until the child ended and then fail (ECHILD), and so would every later
+// wait for it. `attachTestPause`, a test hook, waits after the pid is
+// published, where a reaper may take the child first.
+@target("linux-x86_64", "linux-arm64")
+fn awaitChildEnd(child: int32):
+  info = rt.frame(uint64, 16)
+  while systemWaitId(child, info, 16777220) == interrupted():
+    continue
 
 // macOS `spawn`'s report pipe (`ends`, both close-on-exec): where the
 // start gives `secret_fd:` and the write end has that very number, the
 // child's dup2 of the secret onto it (`childSettings`) would replace the
 // end the child reports a failed step on, and a failed exec would look
-// like a start. Only then does the write end move, to 10 or above
-// (F_DUPFD_CLOEXEC from 10), its original closed; every other start
+// like a start. A `pipes:` target can collide the same way. On either
+// collision the write end moves above the highest pipe target (at least
+// 10, F_DUPFD_CLOEXEC), its original closed; every other start
 // keeps the pipe as pipe(2) made it. The read end can stay: the child's
 // copy of it is the one the dup2 would replace, and the child never reads
 // it. 0, or a negated error number with both ends closed.
 @target("macos-arm64")
 fn spawnPipeAbove(ends: Addr, settings: Addr) -> int:
-  if settings.isNull() or settings.load(int32).bitAnd(8) == 0: return 0
+  if settings.isNull(): return 0
   writing = ends.offset(4).load(int32)
-  if writing != settings.offset(16).load(int32): return 0
-  moved = systemFcntl(writing, duplicateAbove(), 10)
+  let collision = settings.load(int32).bitAnd(8) != 0 and writing == settings.offset(16).load(int32)
+  let above = 10
+  extra = settings.offset(24).load(Addr)
+  if not extra.isNull():
+    let i = 0
+    while i < extra.load(int):
+      fd = extra.offset(i.mul(32, wrap).add(16, wrap)).load(int)
+      if fd == int(writing): now collision = true
+      now above = above.max(fd.add(1, wrap))
+      now i = i.add(1, wrap)
+  if not collision: return 0
+  moved = systemFcntl(writing, duplicateAbove(), above)
   systemClose(writing)
   if moved < 0:
     systemClose(ends.load(int32))
@@ -973,13 +1171,24 @@ fn spawn(
   // The parent ends the step; the child, whose copy of the count nobody
   // reads, only executes or exits.
   spawnStepBegin()
-  child = processFork()
-  if child == 0:
-    failure = rt.frame(int32, 1)
-    failure.store(int32, 0.sub(spawnSteps(job), wrap).to(int32, wrap))
-    systemWrite(ends.offset(4).load(int32), failure, 4)
-    systemExit(127)
+  tracking = if settings.isNull(): rt.null() else: settings.offset(32).load(Addr)
+  previous = rt.frame(uint32, 4)
+  swapped = macContainSwapBegin(tracking, previous)
+  let child = int(-1)
+  if swapped == 0:
+    now child = processFork()
+    if child == 0:
+      failure = rt.frame(int32, 1)
+      failure.store(int32, 0.sub(spawnSteps(job), wrap).to(int32, wrap))
+      systemWrite(ends.offset(4).load(int32), failure, 4)
+      systemExit(127)
+    macContainSwapEnd(tracking, previous)
   spawnStepEnd()
+  if swapped != 0:
+    kernelSignalMask(setMaskHow(), job.offset(48), rt.null())
+    systemClose(ends.load(int32))
+    systemClose(ends.offset(4).load(int32))
+    return swapped
   kernelSignalMask(setMaskHow(), job.offset(48), rt.null())
   systemClose(ends.offset(4).load(int32))
   if child < 0:
@@ -1112,7 +1321,7 @@ fn parentEnvironment() -> Addr:
 fn children() -> Addr:
   rt.global(Addr, 1, "lsc.io.children")
 
-// A child (the C's IoChild), 120 bytes, with no drop: 0 the pid (int32), 4
+// A child (the C's IoChild), 144 bytes, with no drop: 0 the pid (int32), 4
 // done (int32: 0 running, 1 exited, -1 lost), 8 the status, 16 its own
 // buffer, 24 the next child, 32 detached (int32), 36 whether it leads a
 // process group (int32: `group:`, or the new session of `detach:`,
@@ -1139,15 +1348,21 @@ fn children() -> Addr:
 // and 104 the request its task served when it started (uint64,
 // `lsc_task_held_request`): a service's runner kills at a stop only the
 // children of the request it serves then; and 112 whether its exit watch
-// has fired (int32, `exitDue`). The folder and its path change only under
+// has fired (int32, `exitDue`); and, for draining dropped child-to-parent
+// pipes while a `stop_grace_ms:` grace runs (`graceAdoptLocked`), 120, 124
+// and 128 three inline descriptors (int32 each, -1 for none) and 136 a
+// linked list of 16-byte overflow nodes (`0: next: Addr, 8: fd: int32`) for
+// any further `pipes:` descriptors (null for none). The folder and its path change only under
 // the lock, so a stopping task's kill (`stopKill`) never reaches a folder
 // its release closed (`containRelease`). A child that leads a group, or
 // was started contained, and is not detached stays on the list after its
 // exit, with done 1, until its Process is released (`reapLeader`,
 // `reapContained`); every other child leaves the list at its reap.
 //
-// A process (the C's IoProcess), 40 bytes: 0 the child's buffer, then its
-// three streams' handles, then `p.pty`'s. The reaper holds the child,
+// A process (the C's IoProcess), 64 bytes: 0 the child's buffer, then its
+// three streams' handles, then `p.pty`'s, then the extra-pipe table at 40.
+// Its spawn-captured identity is a nullable String at 48 (buffer, length).
+// The reaper holds the child,
 // never the process. Dropping the last Process releases its stream
 // references; each pipe end closes when its last Stream reference is
 // released, so a child such as /bin/cat sees its input end once nothing
@@ -1157,10 +1372,13 @@ fn processDrop(data: Addr, length: uint64, pending_list: Addr):
   while index < 4:
     rt.releaseInto(data.offset(index.add(1, wrap).mul(8, wrap)).load(Addr), pending_list)
     now index = index.add(1, wrap)
+  rt.releaseInto(data.offset(40).load(Addr), pending_list)
+  rt.releaseInto(data.offset(48).load(Addr), pending_list)
   // A containment that nothing runs in goes with its Process
   // (`containRelease`).
   child = rt.data(data.load(Addr))
-  if not child.offset(72).load(Addr).isNull(): workerCall(rt.function(containRelease), child)
+  if not child.offset(72).load(Addr).isNull() or not child.offset(144).load(Addr).isNull():
+    workerCall(rt.function(containRelease), child)
   // A child that has ended, or whose task is stopping, loses its exit
   // watch with this Process (`releaseWatch`).
   releaseWatch(child)
@@ -1182,9 +1400,12 @@ fn childOf(process: Addr) -> Addr:
 // Process's release (`processDrop`, `releaseWatch`) or at the reap
 // (`releaseReaped`), whichever comes first.
 @target("linux-x86_64", "linux-arm64")
-fn watchExit(pid: int32) -> int32:
+fn watchExit(identity: Addr, pid: int32) -> int32:
   opened = systemPidOpen(pid, 0)
   if opened < 0: return -1
+  // Snapshot before publication using the same pidfd the exit watch owns.
+  // Capture failure leaves null but never discards a usable exit watch.
+  spawnIdentity(identity, opened)
   fd = opened.to(int32, wrap)
   if register(fd, false): return fd
   systemClose(fd)
@@ -1192,9 +1413,17 @@ fn watchExit(pid: int32) -> int32:
 
 // macOS has no pidfd, so no exit watch: the readiness thread
 // (runtime/streams.lsc) reaps the child on a pass of its 10 ms tick. kqueue's
-// EVFILT_PROC could wake it at the exit instead.
+// EVFILT_PROC could wake it at the exit instead. The identity is read by
+// pid (runtime/io.lsc, `spawnIdentityPid`): under the lock and before the
+// child is on the list, it is still this program's child, live or a
+// zombie, so the pid is still its own.
 @target("macos-arm64")
-fn watchExit(pid: int32) -> int32:
+fn watchExit(identity: Addr, pid: int32) -> int32:
+  if spawnIdentityTestNone() == 0:
+    spawnIdentityPid(identity, pid)
+  else:
+    identity.store(Addr, rt.null())
+    identity.offset(8).store(int, 0)
   -1
 
 // At a Process's release (`processDrop`, on any thread, outside the
@@ -1212,7 +1441,10 @@ fn watchExit(pid: int32) -> int32:
 // is never another process's while the pass asks for it. Any other
 // released child keeps its watch until its reap, as before: one that runs
 // on (`docs/reference.md`: releasing a Process never stops a child) is
-// never tried with a wait4 on every pass.
+// never tried with a wait4 on every pass. The close itself runs under the
+// lock (as `closeWatch` and `closeLocked` do), so a release that loses the
+// race to `releaseReaped`'s `closeWatch` never returns while the readiness
+// thread's `close(2)` is still in flight.
 fn releaseWatch(child: Addr):
   lock(guard())
   handle = child.offset(48).load(Addr)
@@ -1226,32 +1458,33 @@ fn releaseWatch(child: Addr):
       and taskHeldRequest(handle) == child.offset(104).load(uint64)
     )
   )
-  let fd = int32(-1)
   if ended or stopping:
-    now fd = child.offset(60).load(int32)
+    fd = child.offset(60).load(int32)
     if fd >= 0:
       unregister(fd)
       child.offset(60).store(int32, -1)
+      systemClose(fd)
   unlock(guard())
-  if fd >= 0: systemClose(fd)
 
 // The exit watch of a reaped or released child, closed; called outside
 // the lock, which it takes. Its interest leaves the set first, as the
 // readiness thread's table of interests records (runtime/streams.lsc,
 // `setInterest`): a watch whose child was reaped before its event was
 // seen, or released while running, still has one, and a later descriptor
-// given the same number must not inherit it. The descriptor is read and
-// cleared under the lock, so the release (`processDrop`, on any thread)
-// and the reap (`releaseReaped`, on the readiness thread) close it once
-// between them, whichever comes first.
+// given the same number must not inherit it. The descriptor is read,
+// cleared and closed under the lock, so the release (`processDrop`, on any
+// thread) and the reap (`releaseReaped`, on the readiness thread) close it
+// once between them, whichever comes first, and the loser never returns
+// while the winner's `close(2)` is still in flight.
 fn closeWatch(child: Addr):
   lock(guard())
   fd = child.offset(60).load(int32)
   if fd >= 0:
     unregister(fd)
     child.offset(60).store(int32, -1)
+    watchCloseTestPause()
+    systemClose(fd)
   unlock(guard())
-  if fd >= 0: systemClose(fd)
 
 // Under the lock, on the readiness thread: each child that has ended is
 // taken off the list with its status; the list of them comes back, for
@@ -1285,6 +1518,7 @@ fn reapChildren(held: Addr, time: uint64, clocked: bool, events: Addr, count: in
       now link = child.offset(24)
       continue
     child.offset(56).store(int32, 1)
+    closeGracePipesLocked(child)
     link.store(Addr, child.offset(24).load(Addr))
     child.offset(24).store(Addr, reaped)
     now reaped = child
@@ -1540,9 +1774,12 @@ fn killStopping(time: uint64, clocked: bool):
     // or after the grace's end (80); an end of 0 (no clock) means the next
     // pass, so it counts as 1, already past.
     if child.offset(56).load(int32) == 2:
+      drainGracePipesLocked(child)
       ends = child.offset(80).load(uint64)
       due = if ends == 0: uint64(1) else: ends
       if nearest == 0 or due < nearest: now nearest = due
+    else:
+      closeGracePipesLocked(child)
     now child = child.offset(24).load(Addr)
   nearestGrace().store(uint64, nearest, relaxed)
 
@@ -1591,15 +1828,11 @@ fn stopKill(child: Addr, time: uint64, clocked: bool):
     if clocked and time < child.offset(80).load(uint64): return
     child.offset(56).store(int32, 1)
     graceSignal(child, 9)
+    closeGracePipesLocked(child)
     return
-  if (
-    child.offset(56).load(int32) == 0
-    and child.offset(32).load(int32) == 0
-    and taskHeldStopping(child.offset(48).load(Addr)) != 0
-    and taskHeldRequest(child.offset(48).load(Addr)) == child.offset(104).load(uint64)
-  ):
-    grace = child.offset(88).load(int32)
-    if grace > 0 and child.offset(68).load(int32) == 0:
+  if stopDueLocked(child):
+    if graceStopDueLocked(child):
+      grace = child.offset(88).load(int32)
       child.offset(56).store(int32, 2)
       termed = child.offset(96).load(uint64)
       if termed != 0:
@@ -1634,6 +1867,7 @@ fn stopKill(child: Addr, time: uint64, clocked: bool):
           uint64(0)
       )
       return
+    if macContainStopLocked(child): return
     child.offset(56).store(int32, 1)
     dir = child.offset(64).load(int32)
     if dir >= 0: treeKillForced(dir)
@@ -1733,6 +1967,144 @@ fn staleTestEvents(events: Addr, count: int) -> int:
 fn staleTestEvents(events: Addr, count: int) -> int:
   count
 
+// Under the lock: whether `child` has not yet been stopped (56 == 0) and is
+// due a stop because its task was asked to stop on the request that started
+// it (`stopKill`, `graceStopDueLocked`).
+fn stopDueLocked(child: Addr) -> bool:
+  handle = child.offset(48).load(Addr)
+  (
+    child.offset(56).load(int32) == 0
+    and child.offset(32).load(int32) == 0
+    and not handle.isNull()
+    and taskHeldStopping(handle) != 0
+    and taskHeldRequest(handle) == child.offset(104).load(uint64)
+  )
+
+// Under the lock: whether `child` is due to start a positive
+// `stop_grace_ms:` grace (`stopKill`, `graceActiveLocked`).
+fn graceStopDueLocked(child: Addr) -> bool:
+  stopDueLocked(child) and child.offset(88).load(int32) > 0 and child.offset(68).load(int32) == 0
+
+// Under the lock: whether `child` is actively stopping with a positive
+// `stop_grace_ms:` grace (either already in its grace, or about to enter it
+// on the next pass because its task was asked to stop), and may still have a
+// live process writing to its pipes.
+fn graceActiveLocked(child: Addr) -> bool:
+  if child.offset(56).load(int32) == 2: return true
+  if child.offset(4).load(int32) != 0 and child.offset(36).load(int32) == 0: return false
+  graceStopDueLocked(child)
+
+// Under the lock: drains and discards up to 64 KiB from an adopted
+// nonblocking pipe or pty descriptor during a `stop_grace_ms:` grace, so a
+// stopping child neither dies by SIGPIPE nor stays blocked on a full pipe
+// buffer (reads up to 64 KiB per 10 ms pass). Returns `fd` while the writer
+// end may still be open, or -1 after closing `fd` on EOF or error.
+fn drainGraceFd(fd: int32) -> int32:
+  if fd < 0: return -1
+  scratch = rt.scratch(uint64, 512)
+  let reads = 0
+  while reads < 16:
+    got = systemRead(fd, scratch, 4096)
+    if got > 0:
+      now reads = reads.add(1, wrap)
+    elif got == again():
+      return fd
+    elif got == interrupted():
+      now reads = reads.add(1, wrap)
+    else:
+      systemClose(fd)
+      return -1
+  fd
+
+// Under the lock: stores an adopted descriptor in one of `child`'s three
+// inline slots or, if all three are occupied (extra `pipes:`), prepends a
+// 16-byte overflow node. Returns true if stored, or false on OOM.
+fn storeGraceFdLocked(child: Addr, fd: int32) -> bool:
+  let slot = 0
+  while slot < 3:
+    cell = child.offset(120.add(slot.mul(4, wrap), wrap))
+    if cell.load(int32) < 0:
+      cell.store(int32, fd)
+      return true
+    now slot = slot.add(1, wrap)
+  node = rt.alloc(16, rt.null())
+  if node.isNull(): return false
+  data = rt.data(node)
+  data.store(Addr, child.offset(136).load(Addr))
+  data.offset(8).store(int32, fd)
+  data.offset(12).store(int32, 0)
+  child.offset(136).store(Addr, node)
+  true
+
+// Under the lock, from `handleDrop` (`dropCloseCall`): when the last
+// reference to a child-to-parent pipe or pty Stream is dropped while its
+// child is stopping within a positive `stop_grace_ms:` grace, transfers the
+// descriptor to `child` to drain until EOF or the grace's end instead of
+// closing it under the child's SIGTERM handler. Returns true if `handle`
+// was handled (adopted, or already closed on EOF), false so `dropCloseCall`
+// closes it normally via `closeLocked`.
+fn graceAdoptLocked(handle: Addr) -> bool:
+  child_buffer = handle.offset(56).load(Addr)
+  if child_buffer.isNull(): return false
+  fd = handle.load(int32)
+  if fd < 0: return false
+  child = rt.data(child_buffer)
+  if not graceActiveLocked(child): return false
+  handle.store(int32, -1)
+  unregister(fd)
+  kept = drainGraceFd(fd)
+  if kept < 0: return true
+  if storeGraceFdLocked(child, kept): return true
+  systemClose(kept)
+  true
+
+// Under the lock: drains each adopted grace pipe on `child`, closing any
+// whose writer end reached EOF.
+fn drainGracePipesLocked(child: Addr):
+  let slot = 0
+  while slot < 3:
+    cell = child.offset(120.add(slot.mul(4, wrap), wrap))
+    fd = cell.load(int32)
+    if fd >= 0: cell.store(int32, drainGraceFd(fd))
+    now slot = slot.add(1, wrap)
+  let link = child.offset(136)
+  while not link.load(Addr).isNull():
+    node = link.load(Addr)
+    data = rt.data(node)
+    fd = drainGraceFd(data.offset(8).load(int32))
+    if fd < 0:
+      link.store(Addr, data.load(Addr))
+      rt.release(node)
+    else:
+      now link = data
+
+// Under the lock: closes and releases every adopted grace pipe on `child`.
+fn closeGracePipesLocked(child: Addr):
+  let slot = 0
+  while slot < 3:
+    cell = child.offset(120.add(slot.mul(4, wrap), wrap))
+    fd = cell.load(int32)
+    if fd >= 0:
+      cell.store(int32, -1)
+      systemClose(fd)
+    now slot = slot.add(1, wrap)
+  let at = child.offset(136).load(Addr)
+  child.offset(136).store(Addr, rt.null())
+  while not at.isNull():
+    data = rt.data(at)
+    next = data.load(Addr)
+    fd = data.offset(8).load(int32)
+    if fd >= 0: systemClose(fd)
+    rt.release(at)
+    now at = next
+
+// Associates a child-to-parent pipe or pty Stream with `child_buffer` when
+// `stop_grace_ms:` is positive, so `handleDrop` can hand its descriptor to
+// the child for draining during the grace (`graceAdoptLocked`).
+fn markGraceStream(stream: Addr, child_buffer: Addr):
+  retain(child_buffer)
+  rt.data(stream).offset(56).store(Addr, child_buffer)
+
 // Under the lock: `signal` to the child, or to the group it leads, while
 // its pid is still this process's (`stopKill`).
 fn graceSignal(child: Addr, signal: int32):
@@ -1779,9 +2151,12 @@ fn settleGraces():
       if child.offset(56).load(int32) == 2:
         if graceOver(child, info):
           child.offset(56).store(int32, 1)
+          closeGracePipesLocked(child)
         else:
           stopKill(child, time, clocked)
-          if child.offset(56).load(int32) == 2: now waiting = true
+          if child.offset(56).load(int32) == 2:
+            drainGracePipesLocked(child)
+            now waiting = true
       now child = child.offset(24).load(Addr)
     unlock(guard())
     now first = false
@@ -1846,6 +2221,7 @@ fn groupEmpty(group: int) -> bool:
 // running is waited out first (`settleGraces`).
 fn releaseChildren():
   settleGraces()
+  drainDarwinContainReaper()
   lock(guard())
   let child = children().load(Addr)
   children().store(Addr, rt.null())
@@ -1855,6 +2231,7 @@ fn releaseChildren():
   let at = child
   while not at.isNull():
     at.offset(56).store(int32, 1)
+    closeGracePipesLocked(at)
     now at = at.offset(24).load(Addr)
   unlock(guard())
   while not child.isNull():
@@ -1904,9 +2281,10 @@ fn waitAttempt(request: Addr, time: uint64) -> int32:
 // `secret_fd:`'s descriptor (int32) and 160 the address of `secret:`'s
 // Bytes value, read only when bit 4 of 124 is set (`secretSettings`), and
 // 168 the address of `confine:`'s packed String (`confineBits`), whose
-// paths runtime/sandbox.lsc's `confinePaths` reads, read only where 116 is
+// paths runtime/sandbox.lsc's `confineText` reads, read only where 116 is
 // not 0, and 176 the address of `image:`'s Bytes value, read only when bit
-// 5 of 124 is set (`imageSettings`). The packet is a zeroed frame, so a
+// 5 of 124 is set (`imageSettings`), and 184 the packed extra-pipe list
+// (`pipes:`), null when absent. The packet is a zeroed frame, so a
 // start without one of these labels has none of it. Every start export
 // here makes 24 words, and so does `lsc_process_exec`, which sets no bit
 // of 124 but bit 4.
@@ -1929,6 +2307,230 @@ fn startPacket(
 // A list's elements, or null for an empty list.
 fn elements(list: Addr) -> Addr:
   if list.offset(8).load(int) == 0: rt.null() else: rt.data(list.load(Addr))
+
+// Extra pipes are packed fd/direction pairs. The owned table keeps raw
+// ends until spawn succeeds, then holds the parent's Stream references.
+fn pipesValid(out: Addr, packed: Addr, start: Addr) -> bool:
+  if packed.isNull(): return true
+  count = packed.offset(8).load(int)
+  if count < 0 or count % 2 != 0:
+    pipeInvalid(out, 0, 0, 7)
+    return false
+  values = elements(packed)
+  let index = 0
+  while index < count:
+    fd = values.offset(index.mul(8, wrap)).load(int)
+    direction = values.offset(index.add(1, wrap).mul(8, wrap)).load(int)
+    if fd < 3 or fd > 255:
+      pipeInvalid(out, 0, fd, 0)
+      return false
+    if direction < 0 or direction > 1:
+      pipeInvalid(out, 0, fd, 6)
+      return false
+    if start.offset(124).load(int32).bitAnd(16) != 0 and fd == int(start.offset(156).load(int32)):
+      pipeInvalid(out, 0, fd, 2)
+      return false
+    let earlier = 0
+    while earlier < index:
+      if values.offset(earlier.mul(8, wrap)).load(int) == fd:
+        pipeInvalid(out, 0, fd, 1)
+        return false
+      now earlier = earlier.add(2, wrap)
+    now index = index.add(2, wrap)
+  true
+
+fn pipesAbove(packed: Addr) -> int:
+  let above = 10
+  if packed.isNull(): return above
+  values = elements(packed)
+  let index = 0
+  while index < packed.offset(8).load(int):
+    fd = values.offset(index.mul(8, wrap)).load(int)
+    if fd >= above: now above = fd.add(1, wrap)
+    now index = index.add(2, wrap)
+  above
+
+fn extraPipesDrop(data: Addr, length: uint64, pending_list: Addr):
+  let index = 0
+  while index < data.load(int):
+    row = data.offset(index.mul(32, wrap).add(16, wrap))
+    if row.offset(16).load(int32) >= 0: systemClose(row.offset(16).load(int32))
+    if row.offset(20).load(int32) >= 0: systemClose(row.offset(20).load(int32))
+    rt.releaseInto(row.offset(24).load(Addr), pending_list)
+    now index = index.add(1, wrap)
+
+fn makeChildPipes(packed: Addr) -> Addr:
+  if packed.isNull() or packed.offset(8).load(int) == 0: return rt.null()
+  count = packed.offset(8).load(int) / 2
+  buffer = taskMust(
+    rt.alloc(count.mul(32, wrap).add(16, wrap).to(uint64, wrap), rt.drop(extraPipesDrop))
+  )
+  data = rt.data(buffer)
+  data.store(int, count)
+  data.offset(8).store(int, 0)
+  let index = 0
+  while index < count:
+    row = data.offset(index.mul(32, wrap).add(16, wrap))
+    row.offset(16).store(int32, -1)
+    row.offset(20).store(int32, -1)
+    row.offset(24).store(Addr, rt.null())
+    now index = index.add(1, wrap)
+  values = elements(packed)
+  above = pipesAbove(packed)
+  pair = rt.frame(int32, 2)
+  now index = 0
+  while index < count:
+    row = data.offset(index.mul(32, wrap).add(16, wrap))
+    row.store(int, values.offset(index.mul(16, wrap)).load(int))
+    direction = values.offset(index.mul(16, wrap).add(8, wrap)).load(int)
+    row.offset(8).store(int, direction)
+    piped = systemPipe(pair, closeOnExec())
+    if piped != 0:
+      data.offset(8).store(int, piped)
+      return buffer
+    let end = 0
+    while end < 2:
+      original = pair.offset(end.mul(4, wrap)).load(int32)
+      moved = systemFcntl(original, duplicateAbove(), above)
+      systemClose(original)
+      pair.offset(end.mul(4, wrap)).store(int32, if moved < 0: -1 else: moved.to(int32, wrap))
+      if moved < 0 and data.offset(8).load(int) == 0: data.offset(8).store(int, moved)
+      now end = end.add(1, wrap)
+    child_at = if direction == 0: 0 else: 4
+    parent_at = if direction == 0: 4 else: 0
+    child_fd = pair.offset(child_at).load(int32)
+    parent_fd = pair.offset(parent_at).load(int32)
+    row.offset(16).store(int32, child_fd)
+    row.offset(20).store(int32, parent_fd)
+    if data.offset(8).load(int) != 0: return buffer
+    child_flags = systemFcntl(child_fd, 2, 1)
+    parent_flags = if child_flags < 0: child_flags else: childPipeFlags(parent_fd)
+    if parent_flags < 0:
+      data.offset(8).store(int, parent_flags)
+      return buffer
+    now index = index.add(1, wrap)
+  buffer
+
+// Set parent-end flags without losing the actual failing syscall's errno.
+fn childPipeFlags(fd: int32) -> int:
+  flags = systemFcntl(fd, 3, 0)
+  if flags < 0: return flags
+  changed = systemFcntl(fd, 4, flags.bitOr(fileNonBlocking()))
+  if changed < 0: return changed
+  systemFcntl(fd, 2, 1)
+
+// Called after the inherited-descriptor CLOEXEC pass and before exec.
+// Sources are above every target, so mapping is independent of fd order.
+fn childPipes(settings: Addr) -> int:
+  if settings.isNull(): return 0
+  data = settings.offset(24).load(Addr)
+  if data.isNull(): return 0
+  let index = 0
+  while index < data.load(int):
+    row = data.offset(index.mul(32, wrap).add(16, wrap))
+    placed = systemDuplicate(row.offset(16).load(int32), row.load(int).to(int32, wrap), 0)
+    // 16384 + 256 * 6: a pipe-placement setting failure on either path.
+    if placed < 0:
+      return placed.sub(17920, wrap)
+    now index = index.add(1, wrap)
+  0
+
+// A declaration/accessor failure names only the descriptor and its rule,
+// never arguments, environment or secret bytes. The same contract is on Node.
+fn pipeInvalid(out: Addr, operation: int, fd: int, reason: int):
+  message = rt.tryAlloc(256, rt.null())
+  if message.isNull():
+    fail(out, outOfMemoryText())
+    return
+  data = rt.data(message)
+  let at = 0
+  if operation == 0:
+    now at = putBytes(data, at, rt.external(uint8, 18, "lsc.io.pipe_declaration"), 18)
+  else:
+    if operation == 1:
+      now at = putBytes(data, at, rt.external(uint8, 9, "lsc.io.pipe_reader"), 9)
+    else:
+      now at = putBytes(data, at, rt.external(uint8, 9, "lsc.io.pipe_writer"), 9)
+    now at = putPipeNumber(data, at, fd)
+    if reason == 5:
+      now at = putBytes(data, at, rt.external(uint8, 37, "lsc.io.pipe_missing"), 37)
+    else:
+      now at = putBytes(data, at, rt.external(uint8, 14, "lsc.io.pipe_accessor"), 14)
+  now at = putPipeNumber(data, at, fd)
+  if reason == 0:
+    now at = putBytes(data, at, rt.external(uint8, 18, "lsc.io.pipe_rule_0"), 18)
+  elif reason == 1:
+    now at = putBytes(data, at, rt.external(uint8, 18, "lsc.io.pipe_rule_1"), 18)
+  elif reason == 2:
+    now at = putBytes(data, at, rt.external(uint8, 19, "lsc.io.pipe_rule_2"), 19)
+  elif reason == 3:
+    now at = putBytes(data, at, rt.external(uint8, 40, "lsc.io.pipe_rule_3"), 40)
+  elif reason == 4:
+    now at = putBytes(data, at, rt.external(uint8, 41, "lsc.io.pipe_rule_4"), 41)
+  elif reason == 6:
+    now at = putBytes(data, at, rt.external(uint8, 25, "lsc.io.pipe_rule_6"), 25)
+  elif reason == 7:
+    now at = putBytes(data, at, rt.external(uint8, 28, "lsc.io.pipe_rule_7"), 28)
+  if reason == 3 or reason == 4:
+    now at = putPipeNumber(data, at, fd)
+    data.offset(at).store(uint8, 41)
+    now at = at.add(1, wrap)
+  rt.setLength(message, at.to(uint64, wrap))
+  clear(out)
+  out.store(uint64, 1)
+  out.offset(16).store(int, 11)
+  out.offset(24).store(Addr, message)
+  out.offset(32).store(int, at)
+
+// Unlike putDecimal, accepts every signed descriptor, including int's minimum.
+fn putPipeNumber(out: Addr, at: int, value: int) -> int:
+  let end = at
+  if value < 0:
+    out.offset(end).store(uint8, 45)
+    now end = end.add(1, wrap)
+  let digits = 1
+  let rest = value / 10
+  while rest != 0:
+    now digits = digits.add(1, wrap)
+    now rest = rest / 10
+  let left = value
+  let index = digits
+  while index > 0:
+    now index = index.sub(1, wrap)
+    next = left / 10
+    digit = left.sub(next.mul(10, wrap), wrap)
+    positive = if digit < 0: 0.sub(digit, wrap) else: digit
+    out.offset(end.add(index, wrap)).store(uint8, positive.add(48, wrap).to(uint8, wrap))
+    now left = next
+  end.add(digits, wrap)
+
+fn processPipeEnd(out: Addr, handle: Addr, fd: int, direction: int):
+  operation = if direction == 1: 1 else: 2
+  buffer = rt.data(handle).offset(40).load(Addr)
+  if not buffer.isNull():
+    data = rt.data(buffer)
+    let index = 0
+    while index < data.load(int):
+      row = data.offset(index.mul(32, wrap).add(16, wrap))
+      if row.load(int) == fd:
+        if row.offset(8).load(int) != direction:
+          pipeInvalid(out, operation, fd, if direction == 1: 3 else: 4)
+          return
+        stream = row.offset(24).load(Addr)
+        clear(out)
+        retain(stream)
+        out.offset(8).store(Addr, stream)
+        return
+      now index = index.add(1, wrap)
+  pipeInvalid(out, operation, fd, 5)
+
+@export("lsc_process_pipe_reader")
+fn processPipeReader(out: Addr, handle: Addr, fd: int):
+  processPipeEnd(out, handle, fd, 1)
+
+@export("lsc_process_pipe_writer")
+fn processPipeWriter(out: Addr, handle: Addr, fd: int):
+  processPipeEnd(out, handle, fd, 0)
 
 // The `length` bytes of the NUL-ended `text`.
 fn lengthOf(text: Addr) -> int:
@@ -2370,8 +2972,6 @@ fn confineFailure(out: Addr, given: Addr, code: int):
     startFailure(out, given, rt.external(uint8, 209, "lsc.io.proc_confine_landlock"), 209, 10)
   elif code == -1001:
     startFailure(out, given, rt.external(uint8, 164, "lsc.io.proc_confine_seccomp"), 164, 10)
-  elif code == -1002:
-    startFailure(out, given, rt.external(uint8, 206, "lsc.io.proc_confine_system"), 206, 10)
   elif code == -1003:
     // runtime/sandbox.lsc, `keepOutInvalid`: of kind `invalid` (11).
     startFailure(out, given, rt.external(uint8, 206, "lsc.io.proc_confine_keep_out"), 206, 11)
@@ -2437,6 +3037,10 @@ fn confineFailure(out: Addr, given: Addr, code: int):
 fn settingFailed(out: Addr, given: Addr, code: int):
   number = code.bitAnd(255)
   kind = spawnKind(number)
+  // 6 `pipes:`: the child could not place a declared pipe end.
+  if code / 256 == 6:
+    childPipeFailure(out, given, 0.sub(number, wrap))
+    return
   // 5 `secret_fd:`: the child could not take the secret's descriptor
   // (`childSettings`); nothing ran.
   if code / 256 == 5:
@@ -2499,6 +3103,11 @@ fn takeStream(stream: Addr, held: Addr, kind_at: Addr) -> int:
     return -9
   copy = systemFcntl(fd, duplicateAbove(), 3)
   if copy >= 0 and kind != 2:
+    // An inherited Stream's flags go back as the parent left them, so the
+    // child gets the mode it would have had (runtime/streams.lsc,
+    // `inheritedFlags`).
+    if inheritedStream(handle):
+      inheritedRestore(fd)
     kind_at.store(int32, kind)
     held.store(int32, fd)
     unregister(fd)
@@ -2558,6 +3167,10 @@ fn giveStream(stream: Addr, held: int32, kind: int32, started: bool):
     unlock(guard())
     systemClose(held)
     return
+  // An inherited Stream back from a start that failed: its flags, which
+  // `takeStream` put back, are saved again for its close.
+  if kind == 0 and handle.offset(48).load(uint64).bitAnd(inheritedMark()) != 0:
+    inheritedSave(held, flags)
   handle.store(int32, held)
   handle.offset(4).store(int32, kind)
   unlock(guard())
@@ -2615,8 +3228,9 @@ fn resolveRelative(relative: Addr, out: Addr) -> bool:
   out.offset(n).store(uint8, 0)
   true
 
-// Every descriptor above 2 close-on-exec, so the child gets only its own
-// 0 to 2: close_range with CLOSE_RANGE_CLOEXEC (4), or, before Linux 5.11,
+// Every descriptor above 2 close-on-exec, before placing the explicitly
+// inherited secret and pipe ends: close_range with CLOSE_RANGE_CLOEXEC (4),
+// or, before Linux 5.11,
 // each entry of /proc/self/fd. An error but one closed meanwhile (EBADF)
 // fails the start.
 @target("macos-arm64")
@@ -2708,6 +3322,8 @@ fn startCall(start: Addr):
   name = rt.scratch(uint64, 512)
   folder = rt.scratch(uint64, 512)
   given_path = start.offset(8).load(Addr)
+  packed_pipes = start.offset(184).load(Addr)
+  if not pipesValid(out, packed_pipes, start): return
   given_word = given_path.offset(8).load(int)
   cap = start.offset(32).load(Addr)
   // `path` holds the path to run, `name` the text as given, for the
@@ -2770,7 +3386,7 @@ fn startCall(start: Addr):
     startFailure(out, given_path, rt.external(uint8, 93, "lsc.io.proc_grace_detached"), 93, 11)
     return
   if grace > 0 and start.offset(120).load(int32) != 0:
-    startFailure(out, given_path, rt.external(uint8, 122, "lsc.io.proc_grace_contain"), 122, 10)
+    startFailure(out, given_path, rt.external(uint8, 145, "lsc.io.proc_grace_contain"), 145, 10)
     return
   // `secret:` and `secret_fd:` (bit 4 of 124, `processStartSettings` and
   // `processExec`): the address of the secret's 16-byte Bytes value at 160
@@ -2950,6 +3566,19 @@ fn startCall(start: Addr):
     now env_buffer = cut
     now environment = if cut.isNull(): rt.null() else: rt.data(cut)
     now env_count = kept.load(int)
+  // Runtime-only ancestry is not an env capability: preserve only valid
+  // opaque containment markers, even with env: [].
+  contain_marker = rt.frame(uint8, 160)
+  contain_marker_size = macContainEnvironment(
+    environment
+    env_count
+    start.offset(120).load(int32)
+    contain_marker
+  )
+  if contain_marker_size < 0:
+    rt.release(env_buffer)
+    containFailure(out, given_path, -10, rt.null())
+    return
   // argv, then envp, then their texts, in one buffer. A start from an
   // image by a path (not a bare name) gives the child one more entry,
   // last: "LSC_IMAGE_PATH=" and that path, absolute, which the child's
@@ -2958,9 +3587,13 @@ fn startCall(start: Addr):
   // after `confine:`'s cut, as the start's own, never this process's.
   image_named = image_given and not bare
   image_length = if image_named: lengthOf(path) else: 0
-  env_slots = if image_named: env_count.add(1, wrap) else: env_count
+  env_slots = env_count.add(
+    if image_named: 1 else: 0
+    wrap
+  ).add(if contain_marker_size > 0: 1 else: 0, wrap)
   let bytes = count.add(env_slots, wrap).add(3, wrap).mul(8, wrap)
   if image_named: now bytes = bytes.add(image_length, wrap).add(16, wrap)
+  if contain_marker_size > 0: now bytes = bytes.add(contain_marker_size, wrap).add(1, wrap)
   let list = 0
   while list < 2:
     values = if list == 0: arguments else: environment
@@ -3001,10 +3634,10 @@ fn startCall(start: Addr):
     now next = next.offset(size.add(1, wrap))
     now index = index.add(1, wrap)
   now index = 0
+  let env_written = 0
   while index < env_count:
     item = environment.offset(index.mul(16, wrap))
     size = textLength(item.offset(8).load(int))
-    envp.offset(index.mul(8, wrap)).store(Addr, next)
     if not textOf(item, next, size.add(1, wrap)):
       rt.release(argv_buffer)
       rt.release(env_buffer)
@@ -3018,13 +3651,23 @@ fn startCall(start: Addr):
       rt.release(env_buffer)
       failure(out, false)
       return
+    if contain_marker_size <= 0 or not macContainName(next, size):
+      envp.offset(env_written.mul(8, wrap)).store(Addr, next)
+      now env_written = env_written.add(1, wrap)
     now next = next.offset(size.add(1, wrap))
     now index = index.add(1, wrap)
+  if contain_marker_size > 0:
+    envp.offset(env_written.mul(8, wrap)).store(Addr, next)
+    rt.copy(next, contain_marker, contain_marker_size.add(1, wrap).to(uint64, wrap))
+    now next = next.offset(contain_marker_size.add(1, wrap))
+    now env_written = env_written.add(1, wrap)
   if image_named:
-    envp.offset(env_count.mul(8, wrap)).store(Addr, next)
+    envp.offset(env_written.mul(8, wrap)).store(Addr, next)
     rt.copy(next, imageVariable(), 15)
     rt.copy(next.offset(15), path, image_length.to(uint64, wrap))
     next.offset(image_length.add(15, wrap)).store(uint8, 0)
+    now env_written = env_written.add(1, wrap)
+  envp.offset(env_written.mul(8, wrap)).store(Addr, rt.null())
   // envp holds copies: the merged list is no longer needed.
   rt.release(env_buffer)
   // proc.exec: the program runs in this process's place (`execNow`):
@@ -3342,11 +3985,18 @@ fn startCall(start: Addr):
   // (`containMake`) for the clone to start the child in, its path in a
   // buffer of its own that the child's record keeps. A system that can't
   // hold the tree fails the start before anything runs.
-  contain = start.offset(120).load(int32) != 0
+  contain_mode = start.offset(120).load(int32)
+  contain = contain_mode != 0
+  let mac_contain = rt.null()
   let contain_code = 0
   let cgroup_dir = int32(-1)
   let cgroup_path = rt.null()
-  if not failed and contain:
+  if not failed and contain and macContainPlatform():
+    made = rt.frame(Addr, 1)
+    now contain_code = macContainPrepare(contain_mode, contain_marker, contain_marker_size, made)
+    now mac_contain = made.load(Addr)
+    now failed = contain_code != 0
+  if not failed and contain and not macContainPlatform():
     now cgroup_path = rt.tryAlloc(4096, rt.null())
     if cgroup_path.isNull():
       now contain_code = -6
@@ -3413,21 +4063,39 @@ fn startCall(start: Addr):
       now failed = true
     else:
       now image_fd = filed.to(int32, wrap)
+      if not packed_pipes.isNull() and packed_pipes.offset(8).load(int) > 0:
+        moved = systemFcntl(image_fd, duplicateAbove(), pipesAbove(packed_pipes))
+        systemClose(image_fd)
+        now image_fd = if moved < 0: int32(-1) else: moved.to(int32, wrap)
+        if moved < 0:
+          now failed = true
+          now image_code = moved
       imagePath(image_fd, run_path)
   executed = if image_fd >= 0: run_path else: path
   pid = rt.frame(int32, 1)
   // The child's own settings (`childSettings`), or none.
-  settings = rt.frame(int32, 5)
+  extra_buffer = if not failed: makeChildPipes(packed_pipes) else: rt.null()
+  extra = if extra_buffer.isNull(): rt.null() else: rt.data(extra_buffer)
+  pipes_code = if extra.isNull(): 0 else: extra.offset(8).load(int)
+  if pipes_code != 0: now failed = true
+  settings = rt.frame(uint64, 5)
+  settings.offset(24).store(Addr, extra)
+  settings.offset(32).store(Addr, mac_contain)
   // Bit 0 `nice:` and bit 1 `tied:` as the packet has them, bit 2 `pty:`
   // (the packet's bit 3; its bit 2, `stop_grace_ms:`, is no setting of
   // the child's) and bit 3 `secret_fd:` (the packet's bit 4).
   let child_settings = given_settings.bitAnd(3).bitOr(if pty: int32(4) else: int32(0))
   if secret_given: now child_settings = child_settings.bitOr(8)
+  // Bit 16: `image:`'s memfd at 20, which the child keeps open
+  // (`closeInheritedInChild`).
+  if image_fd >= 0:
+    now child_settings = child_settings.bitOr(16)
   settings.store(int32, child_settings)
   settings.offset(4).store(int32, nice)
   settings.offset(8).store(int32, tiedSelfPid().to(int32, wrap))
   settings.offset(12).store(int32, secret_read)
   settings.offset(16).store(int32, secret_fd)
+  settings.offset(20).store(int32, image_fd)
   // The spawn result, `spawn`'s or `spawnTied`'s: 0, an errno, or an
   // encoded setting, containment or confinement failure, a code 4096
   // (confine), 8192 (clone) or 16384 (a setting or `tieStart`) higher.
@@ -3459,7 +4127,10 @@ fn startCall(start: Addr):
         envp
         if confined: block else: rt.null()
         cgroup_dir
-        if child_settings != 0: settings else: rt.null()
+        if child_settings != 0 or not extra.isNull() or not mac_contain.isNull():
+          settings
+        else:
+          rt.null()
       )
     // Where the profile can't apply, `best_effort` starts the child
     // unconfined, as on Linux, and `proc.sandboxWarnings` says so; without
@@ -3475,6 +4146,16 @@ fn startCall(start: Addr):
     systemPoll(rt.null(), 0, busyPauseMs(busy_tries))
     now busy_tries = busy_tries.add(1, wrap)
   now failed = failed or spawn_error != 0
+  if not mac_contain.isNull():
+    if not failed:
+      now contain_code = macContainFinish(mac_contain, pid.load(int32))
+      now failed = contain_code != 0
+    macContainDropSend(mac_contain)
+    if failed:
+      macContainRelease(mac_contain)
+      now mac_contain = rt.null()
+  if spawn_error == 32769 or spawn_error == 32770:
+    now contain_code = (if spawn_error == 32769: -9 else: -11)
   // The child has its own copy of the secret's read end, or none started.
   if secret_read >= 0:
     systemClose(secret_read)
@@ -3512,6 +4193,7 @@ fn startCall(start: Addr):
     if descriptor(files, index) >= 0: closeFile(descriptor(files, index))
     now index = index.add(1, wrap)
   if failed:
+    rt.release(extra_buffer)
     now index = 0
     while index < 6:
       if descriptor(ends, index) >= 0: systemClose(descriptor(ends, index))
@@ -3519,6 +4201,10 @@ fn startCall(start: Addr):
     if master >= 0: systemClose(master)
     if confine_code != 0:
       confineFailure(out, given_path, confine_code)
+      return
+    if pipes_code != 0:
+      rt.release(cgroup_path)
+      childPipeFailure(out, given_path, pipes_code)
       return
     // `secret_fd:`'s pipe could not be made or filled; nothing ran.
     if secret_code != 0:
@@ -3591,19 +4277,99 @@ fn startCall(start: Addr):
     ):
       now failed = true
     now index = index.add(1, wrap)
-  buffer = taskMust(rt.alloc(40, rt.function(processDrop)))
+  if not extra.isNull():
+    now index = 0
+    while index < extra.load(int):
+      row = extra.offset(index.mul(32, wrap).add(16, wrap))
+      systemClose(row.offset(16).load(int32))
+      row.offset(16).store(int32, -1)
+      parent_fd = row.offset(20).load(int32)
+      row.offset(24).store(Addr, newHandle(parent_fd, 0))
+      row.offset(20).store(int32, -1)
+      now index = index.add(1, wrap)
+  buffer = taskMust(rt.alloc(64, rt.drop(processDrop)))
   process = rt.data(buffer)
-  child_buffer = taskMust(rt.alloc(120, rt.null()))
+  process.offset(40).store(Addr, extra_buffer)
+  process.offset(48).store(Addr, rt.null())
+  process.offset(56).store(int, 0)
+  // A `pty:` child leads its own session, and so its group, which the
+  // Process holds as `group:`'s does (`reapLeader`).
+  child_buffer = childNew(
+    pid.load(int32)
+    detached
+    detached or group or pty
+    terminal
+    cgroup_dir
+    cgroup_path
+    grace
+  )
   child = rt.data(child_buffer)
-  child.store(int32, pid.load(int32))
+  child.offset(144).store(Addr, mac_contain)
+  if not mac_contain.isNull(): child.offset(68).store(int32, 2)
+  process.store(Addr, child_buffer)
+  now index = 0
+  while index < 3:
+    kind = if descriptor(files, index) >= 0: redirected() else: 0
+    parent_fd = descriptor(ends, parentEnd(index))
+    stream = newHandle(parent_fd, kind)
+    if grace > 0 and index > 0 and kind == 0 and parent_fd >= 0:
+      markGraceStream(stream, child_buffer)
+    process.offset(index.add(1, wrap).mul(8, wrap)).store(Addr, stream)
+    now index = index.add(1, wrap)
+  // `p.pty`, the terminal's master, nonblocking from its open; without
+  // `pty:` a Stream with no descriptor, which reads the end at once, as a
+  // redirected one does.
+  pty_stream = if master >= 0: newHandle(master, ptyMaster()) else: newHandle(-1, redirected())
+  if grace > 0 and master >= 0: markGraceStream(pty_stream, child_buffer)
+  process.offset(32).store(Addr, pty_stream)
+  if grace > 0 and not extra.isNull():
+    now index = 0
+    while index < extra.load(int):
+      row = extra.offset(index.mul(32, wrap).add(16, wrap))
+      if row.offset(8).load(int) == 1 and not row.offset(24).load(Addr).isNull():
+        markGraceStream(row.offset(24).load(Addr), child_buffer)
+      now index = index.add(1, wrap)
+  childPublish(process, child, detached)
+  if failed:
+    // A pipe end that could not be made nonblocking: the child is TERMed;
+    // a contained child's whole tree, which it may have started from its
+    // first instruction, is killed instead, so its release finds it
+    // ending (`containRelease`, `leftoverSweep`). Where the containment's
+    // cgroup.kill can't be opened or written, its members are killed by
+    // pidfd alone (`treeKillLate`).
+    if not mac_contain.isNull():
+      macTreeSignal(mac_contain, 9, true)
+    elif cgroup_dir >= 0:
+      treeKillLate(cgroup_dir)
+    else:
+      systemKill(int(pid.load(int32)), 15)
+    rt.release(buffer)
+    failure(out, false)
+    return
+  clear(out)
+  out.offset(8).store(Addr, buffer)
+
+// A new child record (the layout at `children`) for `pid`, which the task
+// that started it holds until the reap, with no exit watch yet: its
+// buffer, which holds itself at 16 (`startCall`, `forkProcess`).
+fn childNew(
+  pid: int32
+  detached: bool
+  leader: bool
+  terminal: bool
+  cgroup_dir: int32
+  cgroup_path: Addr
+  grace: int32
+) -> Addr:
+  child_buffer = taskMust(rt.alloc(152, rt.null()))
+  child = rt.data(child_buffer)
+  child.store(int32, pid)
   child.offset(4).store(int32, 0)
   child.offset(8).store(int, 0)
   child.offset(16).store(Addr, child_buffer)
   child.offset(24).store(Addr, rt.null())
   child.offset(32).store(int32, if detached: 1 else: 0)
-  // A `pty:` child leads its own session, and so its group, which the
-  // Process holds as `group:`'s does (`reapLeader`).
-  child.offset(36).store(int32, if detached or group or pty: 1 else: 0)
+  child.offset(36).store(int32, if leader: 1 else: 0)
   child.offset(40).store(int32, if terminal: 1 else: 0)
   // Not released yet: `rt.alloc` gives memory back uncleared, and a stale
   // 1 here would reap a held group leader early (`reapLeader`).
@@ -3621,48 +4387,240 @@ fn startCall(start: Addr):
   child.offset(80).store(uint64, 0)
   child.offset(88).store(int32, grace)
   child.offset(96).store(uint64, 0)
-  process.store(Addr, child_buffer)
-  now index = 0
-  while index < 3:
-    kind = if descriptor(files, index) >= 0: redirected() else: 0
-    stream = newHandle(descriptor(ends, parentEnd(index)), kind)
-    process.offset(index.add(1, wrap).mul(8, wrap)).store(Addr, stream)
-    now index = index.add(1, wrap)
-  // `p.pty`, the terminal's master, nonblocking from its open; without
-  // `pty:` a Stream with no descriptor, which reads the end at once, as a
-  // redirected one does.
-  process.offset(
-    32
-  ).store(Addr, if master >= 0: newHandle(master, ptyMaster()) else: newHandle(-1, redirected()))
+  // Adopted grace-pipe drain slots (`graceAdoptLocked`).
+  child.offset(120).store(int32, -1)
+  child.offset(124).store(int32, -1)
+  child.offset(128).store(int32, -1)
+  child.offset(132).store(int32, 0)
+  child.offset(136).store(Addr, rt.null())
+  child.offset(144).store(Addr, rt.null())
+  child_buffer
+
+// `child` (`childNew`) joins the reaper's list for `process`, its
+// Process, with its exit watch and identity (`startCall`, `forkProcess`).
+fn childPublish(process: Addr, child: Addr, detached: bool):
   // The reaper's own reference: reaping never holds the streams open.
-  retain(child_buffer)
+  retain(child.offset(16).load(Addr))
   lock(guard())
   initialize()
   if not detached: schedulerActivity(1)
+  // Capture under the reaper lock before publication: even an immediate
+  // exit is still our unreaped child, never a replacement at its pid.
+  exit_watch = watchExit(process.offset(48), child.load(int32))
+  identity_test_fd = spawnIdentityTestHold(child.load(int32))
   child.offset(24).store(Addr, children().load(Addr))
   children().store(Addr, child)
-  child.offset(60).store(int32, watchExit(child.load(int32)))
+  child.offset(60).store(int32, exit_watch)
   // A child is reaped, and its task's handle let go, on passes, so a
   // quiet wait (runtime/streams.lsc, `quietPass`) ends for it.
   quiet_wake = quietEnd()
   unlock(guard())
   if quiet_wake >= 0: deadlineWake(quiet_wake)
-  if failed:
-    // A pipe end that could not be made nonblocking: the child is TERMed;
-    // a contained child's whole tree, which it may have started from its
-    // first instruction, is killed instead, so its release finds it
-    // ending (`containRelease`, `leftoverSweep`). Where the containment's
-    // cgroup.kill can't be opened or written, its members are killed by
-    // pidfd alone (`treeKillLate`).
-    if cgroup_dir >= 0:
-      treeKillLate(cgroup_dir)
-    else:
-      systemKill(int(pid.load(int32)), 15)
-    rt.release(buffer)
-    failure(out, false)
+  spawnIdentityTestReap(identity_test_fd)
+
+// ---------------------------------------------------------------------
+// `proc.fork()` (docs/reference.md, "Processes", item 14): a copy of
+// this process, which goes on from the call with `null`, while the call
+// here gives its `Process`. runtime/tasks.lsc parks the forking task and
+// makes the fork on the scheduler's supervisor once every other thread
+// is known to hold no lock (`lsc_task_fork`, `forkServe`); this unit's
+// part is its own threads and locks: `forkHold` parks the readiness
+// thread at the top of its loop and takes the I/O lock, the sleeps' lock
+// and both print mutexes, so neither the signal thread, a polling worker,
+// the sleep warning's thread nor the cleanup thread is inside one
+// (`forkCall` blocks every signal on the supervisor, so no handler runs
+// there); `forkCall` makes the fork, and in the child gives this unit a
+// state of its own (`forkChildCore`). The child is tied: it ends by
+// SIGKILL when the parent's supervisor, the main thread, does, as a
+// `tied:` start's child does. Linux only.
+
+// runtime/tasks.lsc's.
+@extern("lsc_task_fork")
+@target("linux-x86_64", "linux-arm64")
+fn taskFork(packet: Addr)
+
+// runtime/linux.lsc's.
+@extern("lsc_sys_fork")
+@target("linux-x86_64", "linux-arm64")
+fn systemFork() -> int
+
+// runtime/io.lsc's: 1 while a `FileHandle.lock` range is held.
+@extern("lsc.io.record_locks_held")
+@target("linux-x86_64", "linux-arm64")
+fn recordLocksHeld() -> int32
+
+@extern("lsc.fork_alone")
+@target("linux-x86_64", "linux-arm64")
+fn forkAlone() -> int32
+
+// `proc.fork()`: an `IoResult` whose handle is the child's `Process`
+// (no pipes: its streams read their end at once), tag 2 (null) in the
+// child, or the refusal: a narrowed `proc` (the narrowing's refusal); the
+// call off a task, another live task, a child process not yet reaped, an
+// I/O request pending outside a task or a locked byte range,
+// `FileHandle.lock` (`InvalidError`); threads that
+// did not settle within 5 s (`TimedOutError`); a program that links the
+// C library's threads (`UnsupportedError`); or fork(2)'s own error. The
+// packet is runtime/tasks.lsc's (`lsc_task_fork`), then this unit's: 56
+// the supervisor's mask before the fork, 64 the full set, 72 this
+// process's pid.
+@export("lsc_process_fork")
+@target("linux-x86_64", "linux-arm64")
+fn forkStart(out: Addr, cap: Addr):
+  clear(out)
+  if not cap.isNull():
+    failure(out, true)
     return
+  packet = rt.frame(uint64, 10)
+  packet.store(Addr, rt.function(forkHold))
+  packet.offset(8).store(Addr, rt.function(forkRelease))
+  packet.offset(16).store(Addr, rt.function(forkCall))
+  packet.offset(40).store(int, 0)
+  taskFork(packet)
+  result = packet.offset(40).load(int)
+  if result == 0:
+    out.store(uint64, 2)
+  elif result > 0:
+    forkProcess(out, result.to(int32, wrap))
+  elif result == -1001:
+    inheritedFail(out, 11, rt.external(uint8, 80, "lsc.io.fork_tasks"), 80, rt.null())
+  elif result == -1002:
+    inheritedFail(out, 11, rt.external(uint8, 86, "lsc.io.fork_children"), 86, rt.null())
+  elif result == -1003:
+    inheritedFail(out, 11, rt.external(uint8, 51, "lsc.io.fork_pending"), 51, rt.null())
+  elif result == -1004:
+    inheritedFail(out, 13, rt.external(uint8, 58, "lsc.io.fork_settle"), 58, rt.null())
+  elif result == -1005:
+    inheritedFail(out, 10, rt.external(uint8, 72, "lsc.io.fork_library"), 72, rt.null())
+  elif result == -1006:
+    inheritedFail(out, 11, rt.external(uint8, 24, "lsc.io.fork_task"), 24, rt.null())
+  elif result == -1007:
+    inheritedFail(out, 11, rt.external(uint8, 92, "lsc.io.fork_ranges"), 92, rt.null())
+  else:
+    osFailure(out, result)
+
+// macOS: no fork, as a `proc.start` there forks only to execve at once
+// (`spawn`).
+@export("lsc_process_fork")
+@target("macos-arm64")
+fn forkStart(out: Addr, cap: Addr):
+  clear(out)
+  if not cap.isNull():
+    failure(out, true)
+    return
+  inheritedFail(out, 10, rt.external(uint8, 86, "lsc.io.fork_macos"), 86, rt.null())
+
+// The parent's `Process` for the child `pid`, waited as a start's is,
+// with no pipes.
+@target("linux-x86_64", "linux-arm64")
+fn forkProcess(out: Addr, pid: int32):
+  buffer = taskMust(rt.alloc(64, rt.drop(processDrop)))
+  process = rt.data(buffer)
+  process.offset(40).store(Addr, rt.null())
+  process.offset(48).store(Addr, rt.null())
+  process.offset(56).store(int, 0)
+  child_buffer = childNew(pid, false, false, false, int32(-1), rt.null(), int32(0))
+  process.store(Addr, child_buffer)
+  let index = 0
+  while index < 4:
+    process.offset(index.add(1, wrap).mul(8, wrap)).store(Addr, newHandle(-1, redirected()))
+    now index = index.add(1, wrap)
+  childPublish(process, rt.data(child_buffer), false)
   clear(out)
   out.offset(8).store(Addr, buffer)
+
+// The supervisor's hold, without the scheduler's mutex: 1 with the
+// readiness thread parked and this unit's locks taken; 0, with nothing
+// held, when one was busy, for the supervisor to try again; or a refusal
+// (`forkStart`). A started child not yet reaped refuses (-1002): the
+// child's copy of the list and of that child's `Process` would name the
+// parent's child, so its `wait` would get no exit and its `kill` would hit
+// its sibling. A pending request or a filed sleep refuses (-1003): the
+// child's copy would wait on the parent's readiness set, which the child
+// does not have, so nothing in the child would complete it.
+@target("linux-x86_64", "linux-arm64")
+fn forkHold(packet: Addr) -> int:
+  if forkAlone() == 0: return -1005
+  if not readinessPause(): return 0
+  lock(guard())
+  let refusal = 0
+  if not children().load(Addr).isNull():
+    now refusal = -1002
+  elif not pending().load(Addr).isNull():
+    now refusal = -1003
+  elif recordLocksHeld() != 0:
+    now refusal = -1007
+  if refusal != 0 or not sleepGuard().compareSwap(int32, 0, 1, acquire):
+    unlock(guard())
+    readinessResume()
+    return refusal
+  if not sleepers().load(Addr).isNull():
+    unlock(sleepGuard())
+    unlock(guard())
+    readinessResume()
+    return -1003
+  if printTrylock(1) == 0:
+    unlock(sleepGuard())
+    unlock(guard())
+    readinessResume()
+    return 0
+  if printTrylock(2) == 0:
+    printUnlockAttempt(1)
+    unlock(sleepGuard())
+    unlock(guard())
+    readinessResume()
+    return 0
+  1
+
+// What `forkHold` took goes back, in each process after the fork, or
+// when the supervisor does not fork after all.
+@target("linux-x86_64", "linux-arm64")
+fn forkRelease(packet: Addr):
+  printUnlockAttempt(2)
+  printUnlockAttempt(1)
+  unlock(sleepGuard())
+  unlock(guard())
+  readinessResume()
+
+// The fork, on the supervisor, holding the scheduler's mutex and what
+// `forkHold` took, with every signal blocked across it: a handler that
+// ran in the child before its pipes were its own would write to the
+// parent's. The child, tied to this process, gets this unit's state of
+// its own (`forkChildCore`); both release the locks and restore the mask.
+// The pid, 0 in the child, or a negated errno.
+@target("linux-x86_64", "linux-arm64")
+fn forkCall(packet: Addr) -> int:
+  saved = packet.offset(56)
+  every = packet.offset(64)
+  fillSignals(every)
+  signalMaskChange(blockHow(), every, saved)
+  packet.offset(72).store(int, tiedSelfPid())
+  pid = systemFork()
+  if pid == 0:
+    // PR_SET_PDEATHSIG (1), SIGKILL; then the parent's pid, in case it
+    // ended before the setting.
+    systemProcessControl(1, 9, 0, 0, 0)
+    if tiedParentPid() != packet.offset(72).load(int): systemKill(tiedSelfPid(), 9)
+    forkChildCore()
+  forkRelease(packet)
+  signalMaskChange(setMaskHow(), saved, rt.null())
+  pid
+
+// In the child, with one thread and every lock of this unit held: the
+// readiness set, the wake pipe and the poll break, the signal and cleanup
+// pipes and their threads, the exit cleanups and the tie thread were the
+// parent's (runtime/streams.lsc, `forkStreamsChild`; signals.lsc,
+// `forkSignalsChild`; cleanups.lsc, `forkCleanupsChild`). The tie thread
+// starts again at the child's first `tied:` start.
+@target("linux-x86_64", "linux-arm64")
+fn forkChildCore():
+  forkStreamsChild()
+  forkSignalsChild()
+  forkCleanupsChild()
+  tieState().store(int32, 0)
+  tieAsked().store(int32, 0)
+  tieAnswered().store(int32, 0)
+  tieLock().store(int32, 0)
 
 @export("lsc_process_start")
 fn processStart(out: Addr, path: Addr, arguments: Addr, environment: Addr, cap: Addr):
@@ -3875,7 +4833,8 @@ fn imagePath(fd: int32, out: Addr):
 
 // An `image:` file that could not be made, filled, sealed or read back the
 // same (`imageFile`'s error `code`): nothing ran. EACCES is
-// `vm.memfd_noexec` 2's refusal of an executable memfd (`imageNoExec`).
+// `vm.memfd_noexec` 2's refusal of an executable memfd, or a sandbox's
+// (`imageNoExec`).
 fn imageFileFailure(out: Addr, given: Addr, code: int):
   if code == -13: return imageNoExec(out, given)
   startFailure(
@@ -3887,9 +4846,12 @@ fn imageFileFailure(out: Addr, given: Addr, code: int):
   )
 
 // The system refused to make or execute an executable memfd: the
-// `vm.memfd_noexec` setting, named (kind `permission`, 3).
+// `vm.memfd_noexec` setting or a sandbox's policy on this process, as
+// Bazel's linux-sandbox gives EACCES on a host whose `vm.memfd_noexec` is 0
+// (kind `permission`, 3). lsc run starts by path on it (compiler/lsc/run.lsc,
+// `imageNoExecWords`), so its words up to the parenthesis stay as they are.
 fn imageNoExec(out: Addr, given: Addr):
-  startFailure(out, given, rt.external(uint8, 120, "lsc.io.proc_image_noexec"), 120, 3)
+  startFailure(out, given, rt.external(uint8, 140, "lsc.io.proc_image_noexec"), 140, 3)
 
 // A start from an image whose exec failed with `code`. ENOENT (2) is not
 // the file, which is this process's to hold, but what it names: an ELF
@@ -3905,11 +4867,21 @@ fn imageSpawnFailure(out: Addr, given: Addr, folder: Addr, cwd: bool, code: int3
   if code == 2:
     startFailure(out, given, rt.external(uint8, 55, "lsc.io.proc_image_noent"), 55, kind)
     return
-  // EACCES: no rule can refuse the memfd (Landlock holds no exec of it),
-  // so it is `vm.memfd_noexec`'s seal, or a noexec mount of its own.
+  // EACCES: no rule of ours can refuse the memfd (Landlock holds no exec of
+  // it), so it is `vm.memfd_noexec`'s seal, a noexec mount of its own, or a
+  // sandbox's policy on this process (Bazel's linux-sandbox).
   if code == 13:
     return imageNoExec(out, given)
   startErrno(out, given, code, kind)
+
+// Extra pipes failed before spawn or during child placement. Preserve both
+// the syscall's actual errno kind and its number in the diagnostic.
+fn childPipeFailure(out: Addr, given: Addr, code: int):
+  number = 0.sub(code, wrap)
+  cause = rt.scratch(uint8, 96)
+  rt.copy(cause, rt.external(uint8, 63, "lsc.io.proc_pipes_failed"), 63)
+  length = putDecimal(cause, 63, number)
+  startFailure(out, given, cause, length, spawnKind(number))
 
 // A `secret_fd:` pipe that could not be made or filled (`secretPipe`'s
 // error `code`): nothing ran.
@@ -3966,6 +4938,22 @@ fn execHoldSteps()
 @extern("lsc.exec_let_go")
 fn execLetGo()
 
+// runtime/heap.lsc's count of this process's execve(2) calls, odd while
+// one runs, which a thread start that Linux refuses meanwhile waits on.
+@extern("lsc.exec_calls")
+fn execCalls() -> Addr
+
+// The wake, after a failed execve(2) has made the count even again, of
+// every thread start sleeping on it (runtime/linux.lsc, `threadCreate`).
+// macOS has no such wait.
+@target("linux-x86_64", "linux-arm64")
+fn execCallsWake():
+  tieFutexWake(execCalls(), 2147483647)
+
+@target("macos-arm64")
+fn execCallsWake():
+  return
+
 // `stdio.readSecret`'s one-at-a-time slot (runtime/heap.lsc).
 @extern("lsc.secret_busy")
 fn secretBusy() -> Addr
@@ -3994,9 +4982,13 @@ fn secretExecHook() -> Addr
 // process started with ignored, and SIGPIPE and SIGCHLD at their defaults
 // always (the runtime ignores SIGPIPE); `default_signals:` (`asked`) takes
 // one this process started with ignored to its default too; no signal
-// blocked; and the standard descriptors in the file status modes
+// blocked; the standard descriptors in the file status modes
 // (`O_NONBLOCK`) they had when this program started (runtime/streams.lsc,
-// `stdioRestore`). The exec itself resets every captured signal. While
+// `stdioRestore`); and each descriptor `stdio.inherited` took and still
+// holds, which closes at the exec, in the modes it had when this program
+// started (`inheritedFlags`), for whoever else holds its pipe, put back
+// before the standard ones (the order matters only if the parent changed
+// a shared mode after start). The exec itself resets every captured signal. While
 // another thread still runs in the instant before the exec, a SIGPIPE it
 // causes ends the process, as for Rust's `Command::exec`.
 //
@@ -4098,11 +5090,31 @@ fn execNow(
         if signalAction(number, standard, saved.offset(int(number).mul(32, wrap))) == 0:
           now changed = changed.bitOr(signalBit(number))
     now number = number.add(1, wrap)
+  // First each `stdio.inherited` descriptor still held: the flags it had
+  // when this program started (runtime/streams.lsc, `inheritedFlags`), as a close would
+  // put back, since its open file description may outlive this process
+  // in another holder (`{ prog 9<&0 </dev/null; cat; }`). The new program
+  // does not get the descriptor (close-on-exec). The flags now are kept,
+  // and the saved ones stay saved, for when the exec fails. Before the
+  // standard descriptors: both put back start flags, so the order matters
+  // only if the parent changed a shared mode after this program started
+  // (`9<&0`); then descriptor 0's start mode wins.
+  inherited_modes = rt.frame(int32, 10)
+  let index = int32(3)
+  while index < 10:
+    taken_flags = inheritedFlags().offset(int(index).mul(4, wrap)).load(int32, acquire)
+    let now_flags = -1
+    if taken_flags > 0: now now_flags = systemFcntl(index, 3, 0)
+    inherited_modes.offset(
+      int(index).mul(4, wrap)
+    ).store(int32, if now_flags < 0: -1 else: now_flags.to(int32, wrap))
+    if now_flags >= 0: systemFcntl(index, 4, int(taken_flags).sub(1, wrap))
+    now index = index.add(1, wrap)
   // The standard descriptors' modes now, every one read before any
   // changes, since two may share one open file (a terminal, `2>&1`); then
   // the modes they had when the program started.
   modes = rt.frame(int32, 4)
-  let index = int32(0)
+  now index = 0
   while index < 3:
     copy = restoreFd(index).load(int32)
     let now_mode = -1
@@ -4132,11 +5144,19 @@ fn execNow(
   if secret_read >= 0:
     moved = secretPlace(secret_read, secret_fd)
     if moved < 0: now secret_failed = moved else: now placed = true
-  if secret_failed == 0: now result = systemExecute(path, argv, envp)
-  // Only when the exec failed: the signal mask, the standard descriptors'
-  // modes and the signal actions changed above go back, in reverse order;
-  // secret-read terminal settings restored above stay restored.
-  // `secret_fd`, which was free, is free again, and the read end closes.
+  // The count goes odd for the call and even again only when it fails
+  // (`lsc.exec_calls`): a thread that Linux refuses meanwhile waits for it,
+  // and is woken here.
+  if secret_failed == 0:
+    execCalls().add(int, 1, acquireRelease)
+    now result = systemExecute(path, argv, envp)
+    execCalls().add(int, 1, acquireRelease)
+    execCallsWake()
+  // Only when the exec failed: the signal mask, the standard and inherited
+  // descriptors' modes and the signal actions changed above go back, in
+  // reverse order; secret-read terminal settings restored above stay
+  // restored. `secret_fd`, which was free, is free again, and the read end
+  // closes.
   if secret_read >= 0:
     if placed: systemClose(secret_fd)
     systemClose(secret_read)
@@ -4147,6 +5167,11 @@ fn execNow(
     mode = modes.offset(int(index).mul(4, wrap)).load(int32)
     copy = restoreFd(index).load(int32)
     if mode >= 0 and copy >= 0: systemFcntl(copy, 4, int(mode))
+  now index = 10
+  while index > 3:
+    now index = index.sub(1, wrap)
+    inherited_mode = inherited_modes.offset(int(index).mul(4, wrap)).load(int32)
+    if inherited_mode >= 0: systemFcntl(index, 4, int(inherited_mode))
   now number = 1
   while number <= lastSignal():
     if changed.bitAnd(signalBit(number)) != 0:
@@ -4432,7 +5457,7 @@ fn processStartContained(
   if not grants.isNull():
     packet.offset(116).store(int32, confineBits(grants))
     packet.offset(168).store(Addr, grants)
-  packet.offset(120).store(int32, if contain != 0: 1 else: 0)
+  packet.offset(120).store(int32, contain)
   systemCall(rt.function(startCall), packet)
 
 // proc.start with any of its labelled settings:
@@ -4491,7 +5516,7 @@ fn processStartSettings(
   if not grants.isNull():
     packet.offset(116).store(int32, confineBits(grants))
     packet.offset(168).store(Addr, grants)
-  packet.offset(120).store(int32, if contain != 0: 1 else: 0)
+  packet.offset(120).store(int32, contain)
   if nice_given != 0:
     packet.offset(124).store(int32, 1)
     // A value outside int32 is outside -20..19 too: it is kept out of
@@ -4519,6 +5544,84 @@ fn processStartSettings(
   imageSettings(packet, image)
   systemCall(rt.function(startCall), packet)
 
+@export("lsc_process_start_pipes")
+fn processStartPipes(
+  out: Addr
+  path: Addr
+  arguments: Addr
+  environment: Addr
+  cap: Addr
+  detached: int32
+  inherit: int32
+  unset: Addr
+  cwd: Addr
+  stdin_file: Addr
+  stdout_file: Addr
+  stderr_file: Addr
+  append: int32
+  group: int32
+  read_cap: Addr
+  write_cap: Addr
+  terminal: int32
+  grants: Addr
+  contain: int32
+  nice_given: int32
+  nice: int
+  tied: int32
+  grace: int
+  pty: int
+  secret: Addr
+  secret_fd: int
+  image: Addr
+  pipes: Addr
+  env_cap: Addr
+):
+  packet = rt.frame(uint64, 24)
+  packet.offset(128).store(Addr, env_cap)
+  startPacket(packet, out, path, arguments, environment, cap, detached)
+  packet.offset(44).store(int32, inheritMode(inherit))
+  packet.offset(48).store(Addr, unset)
+  packet.offset(56).store(Addr, cwd)
+  packet.offset(64).store(Addr, stdin_file)
+  packet.offset(72).store(Addr, stdout_file)
+  packet.offset(80).store(Addr, stderr_file)
+  packet.offset(88).store(int32, if append != 0: 1 else: 0)
+  packet.offset(92).store(int32, group.bitAnd(31))
+  packet.offset(96).store(Addr, read_cap)
+  packet.offset(104).store(Addr, write_cap)
+  packet.offset(112).store(int32, if terminal != 0: 1 else: 0)
+  if not grants.isNull():
+    packet.offset(116).store(int32, confineBits(grants))
+    packet.offset(168).store(Addr, grants)
+  packet.offset(120).store(int32, contain)
+  if nice_given != 0:
+    packet.offset(124).store(int32, 1)
+    // A value outside int32 is outside -20..19 too: it is kept out of
+    // range, never wrapped into it.
+    packet.offset(
+      136
+    ).store(int32, if nice < -20 or nice > 19: int32(-21) else: nice.to(int32, wrap))
+  if tied != 0: packet.offset(124).store(int32, packet.offset(124).load(int32).bitOr(2))
+  // `stop_grace_ms:`, given whenever it is not 0. A value outside int32
+  // is outside 0..600000 too: it is kept out of range, never wrapped into
+  // it.
+  if grace != 0:
+    packet.offset(124).store(int32, packet.offset(124).load(int32).bitOr(4))
+    packet.offset(
+      144
+    ).store(int32, if grace < 0 or grace > 600000: int32(-1) else: grace.to(int32, wrap))
+  // `pty:`'s size as the linker packed it (carried/proc_grants.lsc,
+  // `ptyBits`: rows times 65536 plus cols), 0 for none; bit 3 of the
+  // settings, rows at 148 and cols at 152.
+  if pty != 0:
+    packet.offset(124).store(int32, packet.offset(124).load(int32).bitOr(8))
+    packet.offset(148).store(int32, (pty / 65536).to(int32, wrap))
+    packet.offset(152).store(int32, (pty % 65536).to(int32, wrap))
+  secretSettings(packet, secret, secret_fd)
+  imageSettings(packet, image)
+  packet.offset(184).store(Addr, pipes)
+  systemCall(rt.function(startCall), packet)
+
 // `secret:` and `secret_fd:` (`processStartSettings`, `processExec`):
 // the secret's Bytes value, null for none, and its descriptor; bit 4 of
 // the settings, the descriptor at 156 and the value's address at 160. A
@@ -4538,6 +5641,41 @@ fn imageSettings(packet: Addr, image: Addr):
   if image.isNull(): return
   packet.offset(124).store(int32, packet.offset(124).load(int32).bitOr(32))
   packet.offset(176).store(Addr, image)
+
+// Captured in runtime/io.lsc while this child is still unpublished to
+// the reaper. Unsupported systems and capture errors leave a null String;
+// neither changes the successful spawn into an error.
+@extern("lsc.io.spawn_identity")
+fn spawnIdentity(out: Addr, fd: int)
+
+@extern("lsc.io.spawn_identity_test_hold")
+fn spawnIdentityTestHold(pid: int32) -> int
+
+// macOS's capture, by pid (runtime/io.lsc), and the kqueue a held
+// process's handle watches its exit on (`processHeldQueue`).
+@extern("lsc.io.spawn_identity_pid")
+@target("macos-arm64")
+fn spawnIdentityPid(out: Addr, pid: int32)
+
+@extern("lsc.io.spawn_identity_test_none")
+@target("macos-arm64")
+fn spawnIdentityTestNone() -> int
+
+@extern("lsc.io.held_queue")
+@target("macos-arm64")
+fn heldQueue(pid: int, own: int) -> int
+
+@extern("lsc.io.spawn_identity_test_reap")
+fn spawnIdentityTestReap(fd: int)
+
+// An immutable snapshot, retained on this exact Process through its wait.
+@export("lsc_process_identity")
+fn processIdentity(out: Addr, handle: Addr):
+  value = rt.data(handle).offset(48)
+  buffer = value.load(Addr)
+  retain(buffer)
+  out.store(Addr, buffer)
+  out.offset(8).store(int, value.offset(8).load(int))
 
 @export("lsc_process_stream")
 fn processStream(handle: Addr, index: int32) -> Addr:
@@ -5491,6 +6629,13 @@ fn processClose(handle: Addr):
   while index < 4:
     streamClose(process.offset(index.add(1, wrap).mul(8, wrap)).load(Addr))
     now index = index.add(1, wrap)
+  extra = process.offset(40).load(Addr)
+  if not extra.isNull():
+    data = rt.data(extra)
+    now index = 0
+    while index < data.load(int):
+      streamClose(data.offset(index.mul(32, wrap).add(40, wrap)).load(Addr))
+      now index = index.add(1, wrap)
 
 // ---------------------------------------------------------------------
 // `contain:`. On Linux the child starts in a cgroup v2 of its own,
@@ -5835,11 +6980,45 @@ fn containFailure(out: Addr, given: Addr, code: int, path: Addr):
   elif code == -6:
     fail(out, outOfMemoryText())
   elif code == -7:
-    startFailure(out, given, rt.external(uint8, 259, "lsc.io.proc_contain_mac"), 259, 10)
+    startFailure(out, given, rt.external(uint8, 251, "lsc.io.proc_contain_mac"), 251, 10)
   elif code == -8:
     startFailure(out, given, rt.external(uint8, 141, "lsc.io.proc_contain_outside"), 141, 10)
+  elif code == -9:
+    startFailure(out, given, rt.external(uint8, 139, "lsc.io.proc_contain_depth"), 139, 10)
+  elif code == -10:
+    startFailure(out, given, rt.external(uint8, 108, "lsc.io.proc_contain_probe"), 108, 10)
+  elif code == -11:
+    startFailure(out, given, rt.external(uint8, 87, "lsc.io.proc_contain_start"), 87, 10)
+  elif code == -12:
+    startFailure(out, given, rt.external(uint8, 101, "lsc.io.proc_contain_probe_list"), 101, 10)
+  elif code == -13:
+    startFailure(out, given, rt.external(uint8, 105, "lsc.io.proc_contain_probe_state"), 105, 10)
+  elif code == -14:
+    startFailure(out, given, rt.external(uint8, 118, "lsc.io.proc_contain_probe_unique"), 118, 10)
+  elif code == -15:
+    startFailure(out, given, rt.external(uint8, 97, "lsc.io.proc_contain_probe_args"), 97, 10)
+  elif code <= -103 and code >= -255:
+    containProbeStageFailure(out, given, code)
   else:
     startFailure(out, given, rt.external(uint8, 48, "lsc.io.proc_contain_made"), 48, 0)
+
+// Append only a fixed stage number, never an argv/environment/Mach
+// payload. 3..15 map to containAbiCheck's checks, 16 fork, 17 wait,
+// 18 malformed/unexpected status, 128+signal a scratch-child signal.
+// Failure remains UnsupportedError and no requested child was started.
+fn containProbeStageFailure(out: Addr, given: Addr, code: int):
+  cause = rt.tryAlloc(160, rt.null())
+  if cause.isNull():
+    fail(out, outOfMemoryText())
+    return
+  data = rt.data(cause)
+  rt.copy(data, rt.external(uint8, 108, "lsc.io.proc_contain_probe"), 108)
+  at = putBytes(data, 108, rt.external(uint8, 23, "lsc.io.proc_contain_probe_stage"), 23)
+  stage = if code <= -129: 0.sub(code, wrap) else: 0.sub(code.add(100, wrap), wrap)
+  after = decimalInto(data, at, stage)
+  total = putBytes(data, after, rt.external(uint8, 1, "lsc.io.proc_contain_probe_stage_end"), 1)
+  startFailure(out, given, data, total, 10)
+  rt.release(cause)
 
 // `proc.start "<path>": contain: <folder> is not writable by this user,
 // ...`, of kind `unsupported`.
@@ -6024,17 +7203,17 @@ fn controllingTerminal() -> uint32:
 // `killTree` or `waitTree` on a child started without `contain: true`:
 // an error of kind `unsupported`.
 fn containNone(out: Addr):
-  buffer = rt.tryAlloc(64, rt.null())
+  buffer = rt.tryAlloc(87, rt.null())
   if buffer.isNull():
     fail(out, outOfMemoryText())
     return
-  rt.copy(rt.data(buffer), rt.external(uint8, 64, "lsc.io.proc_contain_none"), 64)
-  rt.setLength(buffer, 64)
+  rt.copy(rt.data(buffer), rt.external(uint8, 87, "lsc.io.proc_contain_none"), 87)
+  rt.setLength(buffer, 87)
   clear(out)
   out.store(uint64, 1)
   out.offset(16).store(int, 10)
   out.offset(24).store(Addr, buffer)
-  out.offset(32).store(int, 64)
+  out.offset(32).store(int, 87)
 
 // All of the open file `fd`, from its start, in a buffer of its own: the
 // buffer at `into`, its length at `into` + 8. 0, or a negated error
@@ -6470,7 +7649,13 @@ fn treeKillCall(packet: Addr):
 fn treeKillCall(packet: Addr):
   out = packet.load(Addr)
   clear(out)
-  containNone(out)
+  handle = childOf(packet.offset(8).load(Addr)).offset(144).load(Addr)
+  if handle.isNull():
+    containNone(out)
+    return
+  force = packet.offset(16).load(int32) != 0
+  result = macTreeSignal(handle, if force: int32(9) else: int32(15), force)
+  if result < 0: osFailure(out, result)
 
 // `now p.killTree(force: f)`. With `force`, SIGKILL to every process in the
 // child's containment at once, by its cgroup.kill, then by pidfd to each
@@ -6526,6 +7711,7 @@ fn treeEventsOpen(child: Addr) -> int:
 // on after a timeout. The readiness thread checks the deadline on each
 // pass, so the wait ends within one 10 ms tick of it.
 @export("lsc_process_tree_wait")
+@target("linux-x86_64", "linux-arm64")
 fn processTreeWait(out: Addr, handle: Addr, milliseconds: int):
   clear(out)
   opened = treeEventsOpen(childOf(handle))
@@ -6756,9 +7942,19 @@ fn containExitSweep():
 
 @target("macos-arm64")
 fn containRelease(child: Addr):
-  path = child.offset(72).load(Addr)
-  child.offset(72).store(Addr, rt.null())
-  rt.release(path)
+  lock(guard())
+  stopping = stopDueLocked(child)
+  if stopping: child.offset(56).store(int32, 1)
+  handle = child.offset(144).load(Addr)
+  child.offset(144).store(Addr, rt.null())
+  unlock(guard())
+  if not handle.isNull():
+    if stopping:
+      macTreeSignal(handle, 9, true)
+      lock(guard())
+      graceSignal(child, 9)
+      unlock(guard())
+    macContainRelease(handle)
 
 // `proc.attach(p)`'s pidfd of the child of `process`, opened under the
 // lock, so the reaper (`reapChildren`) can't reap the child and let
@@ -6781,6 +7977,30 @@ fn processPidfd(process: Addr) -> int:
     attachTestPause(child)
     now opened = systemPidOpen(child.load(int32), 0)
     attachTestCheck(opened)
+  unlock(guard())
+  opened
+
+// macOS's `processPidfd`: under the lock,
+// for a child not yet reaped (the same test), a kqueue that watches its
+// exit (runtime/io.lsc, `heldQueue`, as its own child: a zombie's queue is
+// made already ended). Where `p.identity` is null, `identity` gets one
+// read under the same lock (`spawnIdentityPid`), else stays null. The
+// descriptor; -1000 for a child already reaped or lost; or a negated
+// errno.
+@export("lsc_process_held_queue")
+@target("macos-arm64")
+fn processHeldQueue(process: Addr, identity: Addr) -> int:
+  identity.store(Addr, rt.null())
+  identity.offset(8).store(int, 0)
+  child = childOf(process)
+  lock(guard())
+  done = child.offset(4).load(int32)
+  leader = child.offset(36).load(int32) != 0 and child.offset(32).load(int32) == 0
+  let opened = -1000
+  if done == 0 or (done == 1 and leader):
+    now opened = heldQueue(int(child.load(int32)), 1)
+    if opened >= 0 and rt.data(process).offset(48).load(Addr).isNull():
+      spawnIdentityPid(identity, child.load(int32))
   unlock(guard())
   opened
 
@@ -6826,19 +8046,23 @@ fn attachTestOn() -> bool:
   )
   not attachTestEnvironment(name).isNull()
 
-// Under the lock, before the open: the kill, the wait for the zombie and
-// the pause.
+// Under the lock, before the open: the kill, the wait for the zombie, a
+// check that it has ended (98 if not) and the pause.
 @target("linux-x86_64", "linux-arm64")
 fn attachTestPause(child: Addr):
   if not attachTestOn(): return
   pid = child.load(int32)
   systemKill(int(pid), 9)
+  // Until it has ended, leaving it a zombie (`awaitChildEnd`); a reaper
+  // that took it first, without the lock, goes on to the pause.
+  awaitChildEnd(pid)
+  // It has ended: a zombie (waitid's WNOHANG peek gives its pid) or
+  // reaped already (ECHILD). One still running means that wait returned
+  // early, and the program ends with status 98 (tests/proc_attach.rs).
   info = rt.frame(uint64, 16)
-  // WEXITED (4) | WNOWAIT (0x1000000), no WNOHANG: until it has ended,
-  // leaving it a zombie. EINTR waits again; any other failure (a reaper
-  // that took it, without the lock) goes on to the pause.
-  while systemWaitId(pid, info, 16777220) == interrupted():
-    continue
+  info.offset(infoPid()).store(int32, 0)
+  if systemWaitId(pid, info, exitPeek()) == 0 and info.offset(infoPid()).load(int32) == 0:
+    attachTestExit(98)
   start = attachTestNow()
   if start <= 0: return
   until = start.add(500000000, wrap)
@@ -6857,3 +8081,1812 @@ fn attachTestPause(child: Addr):
 fn attachTestCheck(opened: int):
   if opened >= 0 or not attachTestOn(): return
   attachTestExit(97)
+
+// Test hook for the `closeWatch`/`releaseWatch` race (tests/cancellation.rs,
+// `cancel_waits_for_a_reaped_childs_watch_close`): in a build with
+// `--test-clock-hook` and `LSC_TEST_WATCH_CLOSE_PAUSE` set, `closeWatch`
+// pauses 500 ms after clearing `child.offset(60)` to -1 and before
+// `systemClose(fd)`. Because `closeWatch` holds `guard()` across the pause
+// and close, a concurrent `releaseWatch` (from `h.cancel()` -> `processDrop`)
+// blocks on `guard()` until `systemClose(fd)` completes. If `systemClose(fd)`
+// were outside `guard()`, `releaseWatch` would see -1 and return while the
+// pidfd was still open. Builds without `--test-clock-hook` have
+// `lsc.test_clock_hook == 0` and never read the variable.
+@target("linux-x86_64", "linux-arm64")
+fn watchCloseTestOn() -> bool:
+  if rt.setting(int, "lsc.test_clock_hook") == 0: return false
+  name = rt.table(
+    uint8,
+    [
+      76
+      83
+      67
+      95
+      84
+      69
+      83
+      84
+      95
+      87
+      65
+      84
+      67
+      72
+      95
+      67
+      76
+      79
+      83
+      69
+      95
+      80
+      65
+      85
+      83
+      69
+      0
+    ]
+  )
+  not attachTestEnvironment(name).isNull()
+
+@target("linux-x86_64", "linux-arm64")
+fn watchCloseTestPause():
+  if not watchCloseTestOn(): return
+  start = attachTestNow()
+  if start <= 0: return
+  until = start.add(500000000, wrap)
+  deadline = rt.frame(uint64, 2)
+  deadline.store(uint64, (until / 1000000000).to(uint64, wrap))
+  deadline.offset(8).store(uint64, (until % 1000000000).to(uint64, wrap))
+  word = rt.frame(int32, 1)
+  word.store(int32, 0)
+  while tieFutexWait(word, 0, deadline) != -110:
+    if attachTestNow() >= until: return
+
+@target("macos-arm64")
+fn watchCloseTestPause():
+  pass
+
+// 18MENT: Darwin starts share a read lock unless they temporarily install
+// a dormant exception port. Writers announce before waiting so a busy
+// stream of ordinary spawns cannot starve a tracked start. The atomic
+// reader count is the fast path; uncontained forks never serialize.
+@extern("lsc_sys_ulock_wait")
+@target("macos-arm64")
+fn macSpawnWordWait(operation: uint32, address: Addr, value: uint64, timeout: uint32) -> int
+
+@extern("lsc_sys_ulock_wake")
+@target("macos-arm64")
+fn macSpawnWordWake(operation: uint32, address: Addr, value: uint64) -> int
+
+@target("macos-arm64")
+fn macSpawnRwLock() -> Addr:
+  rt.global(int32, 3, "lsc.io.mac_spawn_rwlock")
+
+@target("macos-arm64")
+fn macSpawnLock(write: bool):
+  state = macSpawnRwLock()
+  if write: state.offset(4).add(int32, 1, acquire)
+  while true:
+    sequence = state.offset(8).load(uint32, acquire)
+    seen = state.load(int32, acquire)
+    if write:
+      if state.compareSwap(int32, 0, -1, acquire):
+        state.offset(4).add(int32, -1, release)
+        return
+    elif seen >= 0 and state.offset(4).load(int32, acquire) == 0:
+      if state.compareSwap(int32, seen, seen.add(1, wrap), acquire): return
+    // Wait on a generation, not the count: a full writer cycle between
+    // checking and sleeping must not strand a reader on an ABA zero.
+    macSpawnWordWait(1, state.offset(8), sequence.to(uint64, wrap), 0)
+
+@target("macos-arm64")
+fn macSpawnUnlock(write: bool):
+  state = macSpawnRwLock()
+  if write: state.store(int32, 0, release) else: state.add(int32, -1, release)
+  state.offset(8).add(uint32, 1, release)
+  macSpawnWordWake(257, state.offset(8), 0)
+
+@extern("lsc.darwin.contain_exception_get")
+@target("macos-arm64")
+fn macExceptionGet(mask: int, tuple: Addr) -> int
+
+@extern("lsc.darwin.contain_exception_set")
+@target("macos-arm64")
+fn macExceptionSet(tuple: Addr) -> int
+
+@extern("lsc.darwin.contain_port_create")
+@target("macos-arm64")
+fn macPortCreate(out: Addr) -> int
+
+@extern("lsc.darwin.contain_port_drop_send")
+@target("macos-arm64")
+fn macPortDropSend(port: int) -> int
+
+@extern("lsc.darwin.contain_port_destroy")
+@target("macos-arm64")
+fn macPortDestroy(port: int) -> int
+
+@extern("lsc.darwin.contain_port_notify")
+@target("macos-arm64")
+fn macPortNotify(port: int) -> int
+
+@extern("lsc.darwin.contain_probe")
+@target("macos-arm64")
+fn macContainVisibilityProbe() -> int
+
+@extern("lsc.darwin.contain_abi_check")
+@target("macos-arm64")
+fn macContainAbiCheck() -> int
+
+@extern("lsc.mutex_lock")
+@target("macos-arm64")
+fn macProbeLock(mutex: Addr)
+
+@extern("lsc.mutex_unlock")
+@target("macos-arm64")
+fn macProbeUnlock(mutex: Addr)
+
+// A future XNU ABI change must kill only this scratch fork, never the
+// caller. In particular a guarded kobject MIG call can raise EXC_GUARD
+// (SIGKILL). Cache only a genuine pass or failure, not slot exhaustion.
+@target("macos-arm64")
+fn macContainProbe() -> int:
+  probe = rt.global(int32, 2, "lsc.io.mac_contain_probe")
+  macProbeLock(probe)
+  seen = probe.offset(4).load(int32)
+  if seen != 0:
+    macProbeUnlock(probe)
+    return if seen == 1: 0 else: int(seen)
+  visibility = macContainVisibilityProbe()
+  if visibility < 0:
+    // The raw probe names the failed check as -1 .. -4; retain the
+    // resulting public diagnostic across subsequent starts too.
+    code = if visibility >= -4: visibility.sub(11, wrap) else: -10
+    probe.offset(4).store(int32, code.to(int32, wrap))
+    macProbeUnlock(probe)
+    return code
+  every = rt.frame(uint64, 1)
+  prior = rt.frame(uint64, 1)
+  fillSignals(every)
+  kernelSignalMask(setMaskHow(), every, prior)
+  spawnStepBegin()
+  macSpawnLock(false)
+  pid = processFork()
+  if pid == 0:
+    result = macContainAbiCheck()
+    // 0 passes, 2 means both nesting slots are busy, 3..15 are the
+    // raw helper's fixed ABI stages. Never expose arbitrary return bits
+    // through exit status, and never turn an unknown result into success.
+    exit_code = if result == 0:
+      0
+    elif result == 1000:
+      2
+    elif result >= 3 and result <= 15:
+      result
+    else:
+      1
+    systemExit(exit_code.to(int32, wrap))
+  macSpawnUnlock(false)
+  spawnStepEnd()
+  kernelSignalMask(setMaskHow(), prior, rt.null())
+  status = rt.frame(int32, 1)
+  let waited = int(-1)
+  if pid > 0:
+    now waited = systemWait(pid.to(int32, wrap), status, 0)
+    while waited == interrupted():
+      now waited = systemWait(pid.to(int32, wrap), status, 0)
+  // Fixed detail protocol, separate from visibility errors -12..-15:
+  // -(100+stage), stages3..15 from containAbiCheck, 16 fork failure,
+  // 17 wait failure, 18 unexpected status; -(128+signal) for a signal.
+  // A slot-depth refusal (-9) is not cached; it can become free later.
+  let result = -118
+  if pid < 0:
+    now result = -116
+  elif waited != pid:
+    now result = -117
+  else:
+    word = int(status.load(int32))
+    signal = word.bitAnd(127)
+    exit_code = word.shiftRight(8).bitAnd(255)
+    if signal == 0:
+      if exit_code == 0:
+        now result = 0
+      elif exit_code == 2:
+        now result = -9
+      elif exit_code >= 3 and exit_code <= 15:
+        now result = 0.sub(exit_code.add(100, wrap), wrap)
+    elif signal != 127:
+      now result = 0.sub(signal.add(128, wrap), wrap)
+  if result == 0:
+    probe.offset(4).store(int32, 1)
+  elif result != -9:
+    probe.offset(4).store(int32, result.to(int32, wrap))
+  macProbeUnlock(probe)
+  result
+
+// Called inside spawnStepBegin with signals masked. On success the lock
+// remains held across fork and exact tuple restoration. A returned send
+// reference from task_get_exception_ports always has one matching drop.
+@target("macos-arm64")
+fn macContainSwapBegin(handle: Addr, previous: Addr) -> int32:
+  write = not handle.isNull()
+  macSpawnLock(write)
+  if not write: return 0
+  let mask = 512
+  let attempts = 0
+  while attempts < 2:
+    result = macExceptionGet(mask, previous)
+    if result != 0:
+      macSpawnUnlock(true)
+      return 32770
+    old = previous.offset(4).load(uint32)
+    if old == 0:
+      installed = rt.frame(uint32, 4)
+      installed.store(uint32, mask.to(uint32, wrap))
+      installed.offset(4).store(uint32, macContainPort(handle).to(uint32, wrap))
+      installed.offset(8).store(uint32, 1)
+      // ARM THREAD_STATE_NONE (xnu osfmk/mach/arm/thread_status.h),
+      // not x86's 13. Kernel-returned tuples are restored unchanged.
+      installed.offset(12).store(uint32, 5)
+      if macExceptionSet(installed) != 0:
+        macSpawnUnlock(true)
+        return 32770
+      return 0
+    macPortDropSend(old.to(int, wrap))
+    now mask = 16
+    now attempts = attempts.add(1, wrap)
+  macSpawnUnlock(true)
+  32769
+
+@target("macos-arm64")
+fn macContainSwapEnd(handle: Addr, previous: Addr):
+  if not handle.isNull():
+    // The tuple was free (NULL or reclaimed DEAD); retain its precise
+    // behavior/flavor rather than assuming the default exception tuple.
+    let result = macExceptionSet(previous)
+    let tries = 0
+    while result != 0 and tries < 3:
+      now result = macExceptionSet(previous)
+      now tries = tries.add(1, wrap)
+    if result != 0:
+      // A failed restore is not recoverable: no subsequent uncontained
+      // fork may run with this port installed. A hard stop is preferable
+      // to silently assigning unrelated processes to the child's tree.
+      systemKill(tiedSelfPid(), 9)
+    old = previous.offset(4).load(uint32)
+    if old != 0: macPortDropSend(old.to(int, wrap))
+  macSpawnUnlock(not handle.isNull())
+
+@target("macos-arm64")
+fn macContainPlatform() -> bool:
+  true
+
+@target("linux-x86_64", "linux-arm64")
+fn macContainPlatform() -> bool:
+  false
+
+@target("macos-arm64")
+fn macContainPrepare(mode: int32, marker: Addr, length: int, out: Addr) -> int:
+  out.store(Addr, rt.null())
+  if mode != 2: return -7
+  probed = macContainProbe()
+  if probed != 0: return probed
+  port = rt.frame(uint32, 1)
+  if macPortCreate(port) != 0: return -11
+  handle = macContainNew(port.load(uint32).to(int32, wrap), marker.offset(length.sub(16, wrap)))
+  if handle.isNull():
+    macPortDropSend(port.load(uint32).to(int, wrap))
+    macPortDestroy(port.load(uint32).to(int, wrap))
+    return -11
+  out.store(Addr, handle)
+  0
+
+@target("linux-x86_64", "linux-arm64")
+fn macContainPrepare(mode: int32, marker: Addr, length: int, out: Addr) -> int:
+  out.store(Addr, rt.null())
+  -7
+
+@target("macos-arm64")
+fn macContainFinish(handle: Addr, pid: int32) -> int:
+  if macContainStarted(handle, pid) < 0:
+    macTreeSignal(handle, 9, true)
+    systemKill(int(pid), 9)
+    status = rt.frame(int32, 1)
+    let waited = systemWait(pid, status, 0)
+    while waited == interrupted():
+      now waited = systemWait(pid, status, 0)
+    return -11
+  if macPortNotify(int(macContainPort(handle))) != 0:
+    macTreeSignal(handle, 9, true)
+    systemKill(int(pid), 9)
+    status = rt.frame(int32, 1)
+    let waited = systemWait(pid, status, 0)
+    while waited == interrupted():
+      now waited = systemWait(pid, status, 0)
+    return -11
+  0
+
+@target("linux-x86_64", "linux-arm64")
+fn macContainFinish(handle: Addr, pid: int32) -> int:
+  -7
+
+@target("macos-arm64")
+fn macContainDropSend(handle: Addr):
+  macPortDropSend(int(macContainPort(handle)))
+
+@target("linux-x86_64", "linux-arm64")
+fn macContainDropSend(handle: Addr):
+  pass
+
+// Keep newest eight well-formed, distinct 64-bit opaque tokens. Parsing
+// is deliberately independent of env grants and never copies an unrelated
+// environment value. Only this reserved runtime marker is propagated.
+fn macContainName(text: Addr, size: int) -> bool:
+  if size < 14: return false
+  name = rt.external(uint8, 14, "lsc.io.proc_contain_token")
+  let i = 0
+  while i < 14:
+    if text.offset(i).load(uint8) != name.offset(i).load(uint8): return false
+    now i = i.add(1, wrap)
+  true
+
+@target("macos-arm64")
+fn macContainTokens(out: Addr, count: int, text: Addr, size: int) -> int:
+  if not macContainName(text, size): return count
+  let kept = count
+  let at = 14
+  while at < size:
+    let end = at
+    while end < size and text.offset(end).load(uint8) != 44:
+      now end = end.add(1, wrap)
+    let valid = end.sub(at, wrap) == 16
+    let i = at
+    while valid and i < end:
+      c = text.offset(i).load(uint8)
+      now valid = (c >= 48 and c <= 57) or (c >= 97 and c <= 102)
+      now i = i.add(1, wrap)
+    if valid:
+      let duplicate = false
+      now i = 0
+      while i < kept:
+        let equal = true
+        let j = 0
+        while equal and j < 16:
+          now equal = (
+            out.offset(i.mul(16, wrap).add(j, wrap)).load(uint8)
+            == text.offset(at.add(j, wrap)).load(uint8)
+          )
+          now j = j.add(1, wrap)
+        if equal: now duplicate = true
+        now i = i.add(1, wrap)
+      if not duplicate:
+        if kept == 8:
+          // Leftward copy is safe even for a memcpy-style primitive.
+          now i = 0
+          while i < 112:
+            out.offset(i).store(uint8, out.offset(i.add(16, wrap)).load(uint8))
+            now i = i.add(1, wrap)
+          now kept = 7
+        rt.copy(out.offset(kept.mul(16, wrap)), text.offset(at), 16)
+        now kept = kept.add(1, wrap)
+    now at = end.add(1, wrap)
+  kept
+
+// Process-only startup owns at most eight canonical tokens, never envp
+// or any unrelated entry. These raw globals are not managed heap blocks.
+// Full args/env startup does not call this seam, so its old snapshot path
+// starts with zero tokens here and is otherwise unchanged.
+@target("macos-arm64")
+fn macContainStartupTokens() -> Addr:
+  rt.global(uint8, 128, "lsc.proc.contain_startup_tokens")
+
+@target("macos-arm64")
+fn macContainStartupCount() -> Addr:
+  rt.global(int, 1, "lsc.proc.contain_startup_count")
+
+@export("lsc.proc.contain_startup_snapshot")
+@target("macos-arm64")
+fn macContainStartupSnapshot(entries: Addr):
+  let kept = 0
+  let at = 0
+  if not entries.isNull():
+    while not entries.offset(at.mul(8, wrap)).load(Addr).isNull():
+      entry = entries.offset(at.mul(8, wrap)).load(Addr)
+      let size = 0
+      while entry.offset(size).load(uint8) != 0:
+        now size = size.add(1, wrap)
+      now kept = macContainTokens(macContainStartupTokens(), kept, entry, size)
+      now at = at.add(1, wrap)
+  macContainStartupCount().store(int, kept)
+
+@target("macos-arm64")
+fn macContainEnvironment(given: Addr, count: int, mode: int32, marker: Addr) -> int:
+  tokens = rt.frame(uint8, 128)
+  let kept = macContainStartupCount().load(int)
+  if kept > 0: rt.copy(tokens, macContainStartupTokens(), kept.mul(16, wrap).to(uint64, wrap))
+  own_count = parentEnvironment().offset(8).load(int)
+  own = rt.data(parentEnvironment().load(Addr))
+  let i = 0
+  while i < own_count:
+    entry = own.offset(i.mul(16, wrap))
+    word = entry.offset(8).load(int)
+    now kept = macContainTokens(tokens, kept, textData(entry.load(Addr), word), textLength(word))
+    now i = i.add(1, wrap)
+  now i = 0
+  while i < count:
+    entry = given.offset(i.mul(16, wrap))
+    word = entry.offset(8).load(int)
+    now kept = macContainTokens(tokens, kept, textData(entry.load(Addr), word), textLength(word))
+    now i = i.add(1, wrap)
+  if mode == 2:
+    random = rt.frame(uint8, 8)
+    if systemRandom(random, 8, 0) != 8: return -1
+    if kept == 8:
+      now i = 0
+      while i < 112:
+        tokens.offset(i).store(uint8, tokens.offset(i.add(16, wrap)).load(uint8))
+        now i = i.add(1, wrap)
+      now kept = 7
+    now i = 0
+    while i < 16:
+      byte = random.offset(i / 2).load(uint8)
+      nibble = (if i % 2 == 0: byte.shiftRight(4) else: byte).bitAnd(15)
+      tokens.offset(
+        kept.mul(16, wrap).add(i, wrap)
+      ).store(uint8, nibble.add(if nibble < 10: uint8(48) else: uint8(87), wrap))
+      now i = i.add(1, wrap)
+    now kept = kept.add(1, wrap)
+  if kept == 0: return 0
+  rt.copy(marker, rt.external(uint8, 14, "lsc.io.proc_contain_token"), 14)
+  let length = 14
+  now i = 0
+  while i < kept:
+    if i > 0:
+      marker.offset(length).store(uint8, 44)
+      now length = length.add(1, wrap)
+    rt.copy(marker.offset(length), tokens.offset(i.mul(16, wrap)), 16)
+    now length = length.add(16, wrap)
+    now i = i.add(1, wrap)
+  marker.offset(length).store(uint8, 0)
+  length
+
+@target("linux-x86_64", "linux-arm64")
+fn macContainEnvironment(given: Addr, count: int, mode: int32, marker: Addr) -> int:
+  0
+
+// The current task's dormant slots, read under the ordinary-spawn side
+// of the lock: no temporary tracked-start swap can be mistaken for an
+// inherited outer containment. The ABI probe runs only in its scratch
+// child; slot exhaustion is an inspectable state, not a query failure.
+@export("lsc_proc_contain_slots")
+@target("macos-arm64")
+fn procContainSlots(out: Addr):
+  clear(out)
+  probed = macContainProbe()
+  if probed != 0 and probed != -9:
+    ptyError(out, rt.external(uint8, 79, "lsc.io.proc_contain_slots_probe"), 79, 10)
+    return
+  macSpawnLock(false)
+  tuple = rt.frame(uint32, 4)
+  let occupied = 0
+  let failure = 0
+  let index = 0
+  while index < 2:
+    mask = if index == 0: 512 else: 16
+    got = macExceptionGet(mask, tuple)
+    if got != 0:
+      now failure = got
+      break
+    port = int(tuple.offset(4).load(uint32))
+    if port != 0 and port != 4294967295:
+      now occupied = occupied.bitOr(mask)
+      macPortDropSend(port)
+    now index = index.add(1, wrap)
+  macSpawnUnlock(false)
+  if failure != 0:
+    // Mach return codes are not errno values. Keep them a genuine I/O
+    // failure rather than guessing an errno or silently choosing depth 0.
+    ptyError(out, rt.external(uint8, 87, "lsc.io.proc_contain_slots_read"), 87, 0)
+    return
+  out.offset(16).store(int, occupied)
+
+@export("lsc_proc_contain_slots")
+@target("linux-x86_64", "linux-arm64")
+fn procContainSlots(out: Addr):
+  clear(out)
+  out.offset(16).store(int, 0)
+
+// The immutable kind survives tree release. Strict callers never need a
+// post-start check: contain:true already refused before spawning on Mac.
+@export("lsc_process_contain_kind")
+fn processContainKind(out: Addr, process: Addr):
+  kind = childOf(process).offset(68).load(int32)
+  if kind == 0:
+    out.store(Addr, rt.null())
+    out.offset(8).store(int, 0)
+    return
+  size = if kind == 2: 13 else: 6
+  text = if kind == 2:
+    rt.external(uint8, 13, "lsc.io.proc_contain_kind_mac")
+  else:
+    rt.external(uint8, 6, "lsc.io.proc_contain_kind_cgroup")
+  buffer = taskMust(rt.alloc(size.to(uint64, wrap), rt.null()))
+  rt.copy(rt.data(buffer), text, size.to(uint64, wrap))
+  out.store(Addr, buffer)
+  out.offset(8).store(int, size)
+
+// Each macOS wait has its own notification pipe. The readiness thread
+// watches only that pipe; discovery runs in short worker calls, never on
+// a readiness stack or across an OS wait on a scheduler CPU worker.
+@export("lsc_process_tree_wait")
+@target("macos-arm64")
+fn processTreeWait(out: Addr, handle: Addr, milliseconds: int):
+  clear(out)
+  packet = rt.frame(uint64, 5)
+  packet.store(Addr, out)
+  packet.offset(8).store(Addr, handle)
+  packet.offset(16).store(Addr, rt.null())
+  workerCall(rt.function(macTreeWaitOpen), packet)
+  node = packet.offset(16).load(Addr)
+  if node.isNull(): return
+  clock = rt.frame(uint64, 1)
+  let deadline = uint64(0)
+  let clocked = true
+  if milliseconds > 0:
+    now clocked = readMillis(clock)
+    if clocked:
+      now deadline = deadlineAfter(clock.load(uint64), milliseconds.to(uint64, wrap))
+    else:
+      fail(out, clockText())
+  let first = true
+  while clocked:
+    // A zero timeout still checks once; every later discovery retry
+    // observes the original deadline, including ESRCH/reuse churn.
+    job = currentTask()
+    if not job.isNull() and taskRequested(job) != 0:
+      failure(out, false)
+      break
+    if not first or milliseconds > 0:
+      if milliseconds <= 0:
+        fail(out, timedOutText())
+        break
+      if not readMillis(clock):
+        fail(out, clockText())
+        break
+      if clock.load(uint64) >= deadline:
+        fail(out, timedOutText())
+        break
+    now first = false
+    workerCall(rt.function(macTreeWaitCheck), packet)
+    checked = packet.offset(32).load(int)
+    if checked <= 0: break
+    if checked == 2: continue
+    if milliseconds <= 0:
+      fail(out, timedOutText())
+      break
+    // Re-read after discovery, which must not extend the timeout.
+    if not readMillis(clock):
+      fail(out, clockText())
+      break
+    if clock.load(uint64) >= deadline:
+      fail(out, timedOutText())
+      break
+    request = rt.frame(uint64, 13)
+    newRequest(
+      request
+      out
+      rt.data(node).offset(16).load(Addr)
+      readOperation()
+      rt.function(macTreeWaitReady)
+    )
+    request.offset(32).store(Addr, rt.null())
+    request.offset(40).store(uint64, 0)
+    request.offset(48).store(uint64, 0)
+    request.offset(56).store(uint64, 0)
+    request.offset(80).store(int32, 2)
+    request.offset(64).store(uint64, deadline)
+    suspend(request)
+    if out.load(uint64) != 0: break
+  workerCall(rt.function(macTreeWaitClose), packet)
+
+// Darwin tracked containment (18MENT). The Mach port is the exit wake;
+// process discovery and every signal run only on worker/reaper stacks.
+// Nothing below treats a PID, a process group or a Mach message as proof
+// of membership: membership is the boot-unique creator closure plus the
+// carefully narrowed orphan token, and signals use audit tokens.
+@extern("lsc_sys_kqueue")
+@target("macos-arm64")
+fn systemQueue() -> int
+
+@extern("lsc_sys_kevent64")
+@target("macos-arm64")
+fn systemQueueEvents(
+  fd: int32
+  changes: Addr
+  change_count: int32
+  events: Addr
+  event_count: int32
+  flags: uint32
+  timeout: Addr
+) -> int
+
+@extern("lsc.darwin.contain_uniq")
+@target("macos-arm64")
+fn macContainUniq(pid: int, into: Addr) -> int
+
+@extern("lsc.darwin.contain_state")
+@target("macos-arm64")
+fn macContainState(pid: int, into: Addr) -> int
+
+// state0, effective UID4, current parent PID8, p_flag12; 16-byte caller storage.
+@extern("lsc.darwin.contain_state_parent")
+@target("macos-arm64")
+fn macContainStateParent(pid: int, into: Addr) -> int
+
+@extern("lsc.darwin.contain_pids")
+@target("macos-arm64")
+fn macContainPids(into: Addr, size: int) -> int
+
+@extern("lsc.darwin.contain_env_has_scratch")
+@target("macos-arm64")
+fn macContainEnvHasScratch(pid: int, token: Addr, scratch: Addr) -> int
+
+@extern("lsc.darwin.contain_env_scratch_release")
+@target("macos-arm64")
+fn macContainEnvScratchRelease(scratch: Addr)
+
+@extern("lsc.darwin.contain_signal")
+@target("macos-arm64")
+fn macContainSignal(pid: int, unique: uint64, version: uint32, signal: int) -> int
+
+@extern("lsc.darwin.contain_message_drain")
+@target("macos-arm64")
+fn macContainMessageDrain(port: int) -> int
+
+@extern("lsc.darwin.contain_port_destroy")
+@target("macos-arm64")
+fn macContainPortDestroy(port: int) -> int
+
+@extern("lsc.mutex_lock")
+@target("macos-arm64")
+fn macContainMutexLock(word: Addr)
+
+@extern("lsc.mutex_unlock")
+@target("macos-arm64")
+fn macContainMutexUnlock(word: Addr)
+
+@extern("lsc.condition_wait_until")
+@target("macos-arm64")
+fn macContainConditionWait(condition: Addr, mutex: Addr, deadline: Addr) -> int32
+
+@extern("lsc.condition_broadcast")
+@target("macos-arm64")
+fn macContainConditionWake(condition: Addr)
+
+// A managed 128-byte handle (child.offset(144) holds its buffer): port,
+// inner kqueue, direct pid, started; root uniqueid; 16 ASCII token bytes;
+// mutex; error; caller uid; flags (1 verified no-senders, 2 anomaly note,
+// 4 released, 8 verified settled); persistent uniqueid list; condition; registry next;
+// signal generation; queued; padding; queue next; retained queued child;
+// waiter list112 and reserved120. Each waiter owns its handle reference.
+// The registry owns one reference until release. A callback takes another
+// under the registry lock and never follows a pointer returned by kqueue:
+// an old fd event can therefore never dereference a released handle.
+@target("macos-arm64")
+fn macContainPort(handle: Addr) -> int32:
+  rt.data(handle).load(int32)
+
+// The one lazily-created event/reaper thread's record: guard0, state4,
+// outer kqueue8, wake-read12, wake-write16, shutdown20, thread24,
+// handle registry32, pending stop head40 and tail48. State is 0 before
+// first use, 1 running, 2 joined, or a negative startup/event error.
+@target("macos-arm64")
+fn macContainReaper() -> Addr:
+  rt.global(uint64, 7, "lsc.macos.contain.reaper")
+
+// Change one kevent64 registration and read its receipt. EV_RECEIPT
+// prevents a bad registration from being confused with an exit event.
+@target("macos-arm64")
+fn macContainQueueChange(
+  fd: int32
+  ident: int
+  filter: int16
+  flags: uint16
+  fflags: uint32
+) -> int:
+  change = rt.frame(uint64, 6)
+  let at = 0
+  while at < 6:
+    change.offset(at.mul(8, wrap)).store(uint64, 0)
+    now at = at.add(1, wrap)
+  change.store(uint64, ident.to(uint64, wrap))
+  change.offset(8).store(int16, filter)
+  change.offset(10).store(uint16, flags.bitOr(64))
+  change.offset(12).store(uint32, fflags)
+  answer = rt.frame(uint64, 6)
+  got = systemQueueEvents(fd, change, 1, answer, 1, 1, rt.null())
+  if got < 0: return got
+  if got != 1 or answer.offset(10).load(uint16).bitAnd(16384) == 0: return -5
+  0.sub(answer.offset(16).load(int), wrap)
+
+// Must hold the registry guard, on a start's worker stack. No descendant
+// has been started when any of these calls can refuse.
+@target("macos-arm64")
+fn macContainReaperStart() -> int:
+  record = macContainReaper()
+  state = record.offset(4).load(int32)
+  if state == 1: return 0
+  if state != 0: return (if state < 0: int(state) else: -45)
+  outer = aboveRuntime(systemQueue())
+  if outer < 0:
+    record.offset(4).store(int32, outer.to(int32, wrap))
+    return outer
+  if systemFcntl(outer.to(int32, wrap), 2, 1) < 0:
+    systemClose(outer.to(int32, wrap))
+    record.offset(4).store(int32, -5)
+    return -5
+  ends = rt.frame(int32, 2)
+  piped = systemPipe(ends, closeOnExec().bitOr(nonBlocking()))
+  if piped < 0:
+    systemClose(outer.to(int32, wrap))
+    record.offset(4).store(int32, piped.to(int32, wrap))
+    return piped
+  read = aboveRuntime(int(ends.load(int32)))
+  write = aboveRuntime(int(ends.offset(4).load(int32)))
+  registered = macContainQueueChange(outer.to(int32, wrap), read, -1, 5, 0)
+  if registered < 0:
+    systemClose(read.to(int32, wrap))
+    systemClose(write.to(int32, wrap))
+    systemClose(outer.to(int32, wrap))
+    record.offset(4).store(int32, registered.to(int32, wrap))
+    return registered
+  record.offset(8).store(int32, outer.to(int32, wrap))
+  record.offset(12).store(int32, read.to(int32, wrap))
+  record.offset(16).store(int32, write.to(int32, wrap))
+  record.offset(20).store(int32, 0)
+  made = threadCreate(record.offset(24), rt.null(), rt.function(macContainReaperMain), rt.null())
+  if made != 0:
+    systemClose(read.to(int32, wrap))
+    systemClose(write.to(int32, wrap))
+    systemClose(outer.to(int32, wrap))
+    record.offset(4).store(int32, int32(0).sub(made, wrap))
+    return 0.sub(int(made), wrap)
+  record.offset(4).store(int32, 1)
+  0
+
+// Owns the receive right only on success. The creator still owns its
+// local send reference and drops that only after fork/restore/notify.
+@target("macos-arm64")
+fn macContainNew(port: int32, token: Addr) -> Addr:
+  handle = rt.tryAlloc(128, rt.null())
+  if handle.isNull(): return rt.null()
+  data = rt.data(handle)
+  let at = 0
+  while at < 16:
+    data.offset(at.mul(8, wrap)).store(uint64, 0)
+    now at = at.add(1, wrap)
+  data.store(int32, port)
+  data.offset(4).store(int32, -1)
+  rt.copy(data.offset(24), token, 16)
+  state = rt.frame(uint64, 1)
+  if macContainState(tiedSelfPid(), state) != 0:
+    rt.release(handle)
+    return rt.null()
+  data.offset(48).store(uint32, state.offset(4).load(uint32))
+  inner = aboveRuntime(systemQueue())
+  if inner < 0:
+    rt.release(handle)
+    return rt.null()
+  data.offset(4).store(int32, inner.to(int32, wrap))
+  // EV_ADD | EV_ENABLE, EVFILT_MACHPORT (-8), fflags0,
+  // exactly the raw kevent64 route verified in probes 9c and 11.
+  added = macContainQueueChange(inner.to(int32, wrap), int(port.to(uint32, wrap)), -8, 5, 0)
+  if added != 0 or systemFcntl(inner.to(int32, wrap), 2, 1) < 0:
+    systemClose(inner.to(int32, wrap))
+    rt.release(handle)
+    return rt.null()
+  record = macContainReaper()
+  lock(record)
+  started = macContainReaperStart()
+  let watched = -5
+  if started == 0:
+    now watched = macContainQueueChange(record.offset(8).load(int32), inner, -1, 5, 0)
+  if watched == 0:
+    retain(handle)
+    data.offset(72).store(Addr, record.offset(32).load(Addr))
+    record.offset(32).store(Addr, handle)
+  unlock(record)
+  if watched != 0:
+    systemClose(inner.to(int32, wrap))
+    rt.release(handle)
+    return rt.null()
+  handle
+
+// A never-reused process ID retained after that process exits. The list
+// is protected by the handle mutex; its nodes hold uid0, next8, and the
+// generation of the last forced signal16. Unlike a PID list this safely
+// connects a surviving grandchild after its middle parent has gone.
+@target("macos-arm64")
+fn macContainKnown(data: Addr, unique: uint64) -> Addr:
+  let node = data.offset(56).load(Addr)
+  while not node.isNull():
+    if rt.data(node).load(uint64) == unique: return node
+    now node = rt.data(node).offset(8).load(Addr)
+  rt.null()
+
+@target("macos-arm64")
+fn macContainRemember(data: Addr, unique: uint64) -> Addr:
+  known = macContainKnown(data, unique)
+  if not known.isNull(): return known
+  node = rt.tryAlloc(24, rt.null())
+  if node.isNull(): return node
+  rt.data(node).store(uint64, unique)
+  rt.data(node).offset(8).store(Addr, data.offset(56).load(Addr))
+  rt.data(node).offset(16).store(uint64, 0)
+  data.offset(56).store(Addr, node)
+  node
+
+@target("macos-arm64")
+fn macContainStarted(handle: Addr, pid: int32) -> int:
+  data = rt.data(handle)
+  unique = rt.frame(uint64, 3)
+  read = macContainUniq(int(pid), unique)
+  if read != 0: return read
+  if unique.load(uint64) == 0: return -5
+  macContainMutexLock(data.offset(40))
+  data.offset(8).store(int32, pid)
+  data.offset(16).store(uint64, unique.load(uint64))
+  if macContainRemember(data, unique.load(uint64)).isNull():
+    macContainMutexUnlock(data.offset(40))
+    return -12
+  data.offset(12).store(int32, 1)
+  macContainWakeLocked(data)
+  macContainMutexUnlock(data.offset(40))
+  0
+
+// A complete all-user snapshot, with headroom for forks between the size
+// and data calls. Equality with capacity is retried, never taken as an
+// empty or complete list. Four crowded retries fail loudly rather than
+// letting unbounded fork churn starve the worker forever. The byte bound
+// prevents overflow when expanding kernel byte counts into 48-byte rows.
+// out: managed row buffer0, count8, collection churn16. Rows: pid0, state4,
+// effective UID8, version12, unique16, reported creator24, member32,
+// p_flag36, original-parent version40, current parent PID44. The reported
+// creator survives reparenting, but exec replacement can reset it to PID 1.
+@target("macos-arm64")
+fn macContainSnapshot(data: Addr, out: Addr) -> int:
+  out.store(Addr, rt.null())
+  out.offset(8).store(int, 0)
+  out.offset(16).store(int, 0)
+  let pids = rt.null()
+  let got = 0
+  let attempt = 0
+  while attempt < 4:
+    bytes = macContainPids(rt.null(), 0)
+    if bytes < 0: return bytes
+    if bytes > 1431654400: return -75
+    capacity = bytes.add(4096, wrap)
+    now pids = rt.tryAlloc(capacity.to(uint64, wrap), rt.null())
+    if pids.isNull(): return -12
+    now got = macContainPids(rt.data(pids), capacity)
+    if got < 0:
+      rt.release(pids)
+      return got
+    if got < capacity: break
+    rt.release(pids)
+    now pids = rt.null()
+    now attempt = attempt.add(1, wrap)
+  if pids.isNull(): return -75
+  count = got / 4
+  if count > 178956970:
+    rt.release(pids)
+    return -75
+  rows = rt.tryAlloc(count.mul(48, wrap).to(uint64, wrap), rt.null())
+  if rows.isNull():
+    rt.release(pids)
+    return -12
+  let total = 0
+  let failure = 0
+  let at = 0
+  unique = rt.frame(uint64, 3)
+  verified = rt.frame(uint64, 3)
+  state = rt.frame(uint64, 2)
+  while at < count:
+    pid = int(rt.data(pids).offset(at.mul(4, wrap)).load(int32))
+    now at = at.add(1, wrap)
+    if pid <= 0: continue
+    read = macContainUniq(pid, unique)
+    if read == -3:
+      out.offset(16).store(int, 1)
+      continue
+    if read != 0:
+      now failure = read
+      break
+    if unique.load(uint64) < data.offset(16).load(uint64): continue
+    stated = macContainStateParent(pid, state)
+    if stated == -3:
+      out.offset(16).store(int, 1)
+      continue
+    if stated != 0:
+      now failure = stated
+      break
+    // A state read must belong to this exact incarnation. A process
+    // disappearing during collection can have forked a not-yet-listed
+    // member: an empty result with such churn needs a fresh discovery.
+    checked = macContainUniq(pid, verified)
+    if checked == -3 or (checked == 0 and verified.load(uint64) != unique.load(uint64)):
+      out.offset(16).store(int, 1)
+      continue
+    if checked != 0:
+      now failure = checked
+      break
+    // Retain zombie identities for creator closure, but never count
+    // or signal them as live. NO_SENDERS precedes zombie reaping on XNU;
+    // waitTree must not consume the direct child's wait status.
+    row = rt.data(rows).offset(total.mul(48, wrap))
+    row.store(int32, pid.to(int32, wrap))
+    row.offset(4).store(int32, state.load(int32))
+    row.offset(8).store(uint32, state.offset(4).load(uint32))
+    row.offset(12).store(uint32, unique.offset(16).load(uint32))
+    row.offset(16).store(uint64, unique.load(uint64))
+    row.offset(24).store(uint64, unique.offset(8).load(uint64))
+    row.offset(32).store(int32, 0)
+    row.offset(36).store(uint32, state.offset(12).load(uint32))
+    row.offset(40).store(uint32, unique.offset(20).load(uint32))
+    row.offset(44).store(int32, state.offset(8).load(int32))
+    now total = total.add(1, wrap)
+  rt.release(pids)
+  if failure != 0:
+    rt.release(rows)
+    return failure
+  out.store(Addr, rows)
+  out.offset(8).store(int, total)
+  0
+
+// Layer 2's transitive creator closure. New members enter the persistent
+// ID set immediately, including a root whose direct child already ended.
+@target("macos-arm64")
+fn macContainClosure(data: Addr, rows: Addr, count: int) -> int:
+  let changed = true
+  while changed:
+    now changed = false
+    let at = 0
+    while at < count:
+      row = rows.offset(at.mul(48, wrap))
+      now at = at.add(1, wrap)
+      if row.offset(32).load(int32) != 0: continue
+      own = macContainKnown(data, row.offset(16).load(uint64))
+      creator = macContainKnown(data, row.offset(24).load(uint64))
+      if own.isNull() and creator.isNull(): continue
+      if macContainRemember(data, row.offset(16).load(uint64)).isNull(): return -12
+      row.offset(32).store(int32, 1)
+      now changed = true
+  0
+
+// The candidate's own creator must already have exited. Merely carrying
+// a copied token cannot enroll a child of a live unrelated shell/server.
+@target("macos-arm64")
+fn macContainLiveOutsider(rows: Addr, count: int, creator: uint64) -> bool:
+  let at = 0
+  while at < count:
+    row = rows.offset(at.mul(48, wrap))
+    if (
+      row.offset(4).load(int32) != 5
+      and row.offset(16).load(uint64) == creator
+      and row.offset(32).load(int32) == 0
+    ):
+      return true
+    now at = at.add(1, wrap)
+  false
+
+// Layer 3 Path B: exec after adoption can replace the reported creator
+// with PID 1 while retaining the original parent's identity version.
+// This is a deliberately broader orphan-token candidate path, not proof
+// of the missing original 64-bit creator. Require a newborn same-user
+// adopted process and reject a direct child of the live init incarnation.
+// The exact OWN-handle token is checked separately, before enrollment.
+@target("macos-arm64")
+fn macContainAdopted(
+  own: uint64
+  root: uint64
+  state: int32
+  effective_uid: uint32
+  caller_uid: uint32
+  parent: int32
+  creator: uint64
+  init_unique: uint64
+  original_version: uint32
+  init_version: uint32
+) -> bool:
+  if own < root: return false
+  if state == 5: return false
+  if effective_uid != caller_uid: return false
+  if parent != 1: return false
+  if init_unique == 0: return false
+  if creator != init_unique: return false
+  original_version != 0 and original_version != init_version
+
+// Layers 2 and 3 under the handle mutex. Path A keeps the post-root,
+// creator-exited filter. Path B additionally admits adopted exec orphans
+// whose reported creator was reset to the live PID 1 identity. Both check
+// only our exact OWN-handle 16-hex token, scrub every initial-environment
+// scratch byte immediately and re-close lineage after enrollment. Copied
+// tokens are not authentication: this cannot reconstruct perfect ancestry.
+// An individual restricted/sugid non-lineage candidate may refuse its
+// env read (ESRCH/EINVAL/EPERM/EACCES), as documented, not the whole scan.
+@target("macos-arm64")
+fn macContainDiscover(data: Addr, snapshot: Addr) -> int:
+  read = macContainSnapshot(data, snapshot)
+  if read != 0: return read
+  rows_buffer = snapshot.load(Addr)
+  rows = rt.data(rows_buffer)
+  count = snapshot.offset(8).load(int)
+  let failure = macContainClosure(data, rows, count)
+  if failure != 0: return failure
+  // Query init's actual incarnation once per discovery: neither its
+  // unique identity nor its identity version is a hard-coded constant.
+  // A failed read closes this path and the operation, not a wider scan.
+  init = rt.frame(uint64, 3)
+  init_read = macContainUniq(1, init)
+  if init_read != 0: return init_read
+  if init.load(uint64) == 0: return -5
+  identity = rt.frame(uint64, 3)
+  // One lazy PROCARGS2 map for this discovery, scrubbed after each read.
+  // No return below this point can bypass the common scratch release.
+  scratch = rt.frame(uint64, 2)
+  scratch.store(Addr, rt.null())
+  scratch.offset(8).store(int, 0)
+  let at = 0
+  let matched = false
+  while at < count:
+    row = rows.offset(at.mul(48, wrap))
+    now at = at.add(1, wrap)
+    if row.offset(32).load(int32) != 0 or row.offset(4).load(int32) == 5: continue
+    if row.offset(8).load(uint32) != data.offset(48).load(uint32): continue
+    creator = row.offset(24).load(uint64)
+    path_a = (
+      creator >= data.offset(16).load(uint64)
+      and not macContainLiveOutsider(rows, count, creator)
+    )
+    path_b = macContainAdopted(
+      row.offset(16).load(uint64)
+      data.offset(16).load(uint64)
+      row.offset(4).load(int32)
+      row.offset(8).load(uint32)
+      data.offset(48).load(uint32)
+      row.offset(44).load(int32)
+      creator
+      init.load(uint64)
+      row.offset(40).load(uint32)
+      init.offset(16).load(uint32)
+    )
+    if not path_a and not path_b: continue
+    // PROCARGS2 accepts a PID, not an audit token. Narrow its race with a
+    // pre-read identity check, then authenticate any positive result by
+    // re-reading identity before it can enroll this snapshot's member.
+    // A different incarnation's token must never bless an old creator.
+    pid = int(row.load(int32))
+    before = macContainUniq(pid, identity)
+    if before == -3 or (before == 0 and identity.load(uint64) != row.offset(16).load(uint64)):
+      snapshot.offset(16).store(int, 1)
+      continue
+    if before != 0:
+      now failure = before
+      break
+    found = macContainEnvHasScratch(pid, data.offset(24), scratch)
+    if found == -3 or found == -22 or found == -1 or found == -13: continue
+    if found < 0:
+      now failure = found
+      break
+    if found == 1:
+      after = macContainUniq(pid, identity)
+      if after == -3 or (after == 0 and identity.load(uint64) != row.offset(16).load(uint64)):
+        snapshot.offset(16).store(int, 1)
+        continue
+      if after != 0:
+        now failure = after
+        break
+      if macContainRemember(data, row.offset(16).load(uint64)).isNull():
+        now failure = -12
+        break
+      row.offset(32).store(int32, 1)
+      now matched = true
+  macContainEnvScratchRelease(scratch)
+  if failure == 0 and matched: now failure = macContainClosure(data, rows, count)
+  failure
+
+// User killTree and reaper stop both enter here off the readiness thread.
+// SIGTERM makes one pass. SIGKILL makes at most 16 immediate passes,
+// stopping when none contains a new unsignalled incarnation; it never
+// sleeps or waits for NO_SENDERS. Failed signals don't prevent signals
+// to the remaining members and are reported after the whole pass.
+@target("macos-arm64")
+fn macTreeSignal(handle: Addr, signal: int32, force: bool) -> int:
+  data = rt.data(handle)
+  // An already-queued NO_SENDERS must be visible even when the event
+  // thread has not run yet. This is a nonblocking bounded drain.
+  macContainDrain(handle)
+  macContainMutexLock(data.offset(40))
+  if data.offset(12).load(int32) == 0 or data.offset(52).load(int32).bitAnd(4) != 0:
+    macContainMutexUnlock(data.offset(40))
+    return -9
+  let prior_failure = 0
+  if data.offset(52).load(int32).bitAnd(1) != 0:
+    // NO_SENDERS does not prove settlement: a child may have cleared its
+    // inherited port. Run the same final identity-narrowed verification
+    // as waitTree. Its successful result is shared with later waiters,
+    // avoiding a redundant kill walk and repeated final verification on
+    // ordinary clean exits. Live cleared-port members still fall through
+    // to real discovery/signaling below.
+    verified = macContainVerifySettledLocked(data)
+    if verified == 0:
+      macContainMutexUnlock(data.offset(40))
+      return 0
+    if verified < 0: now prior_failure = verified
+  let generation = data.offset(80).load(uint64).add(1, wrap)
+  if generation == 0:
+    let node = data.offset(56).load(Addr)
+    while not node.isNull():
+      rt.data(node).offset(16).store(uint64, 0)
+      now node = rt.data(node).offset(8).load(Addr)
+    now generation = 1
+  data.offset(80).store(uint64, generation)
+  let passes = 0
+  let failure = prior_failure
+  let changed = true
+  while changed and passes < (if force: 16 else: 1):
+    now passes = passes.add(1, wrap)
+    now changed = false
+    snapshot = rt.frame(uint64, 3)
+    discovered = macContainDiscover(data, snapshot)
+    if discovered != 0:
+      if failure == 0: now failure = discovered
+      rt.release(snapshot.load(Addr))
+      break
+    rows = rt.data(snapshot.load(Addr))
+    count = snapshot.offset(8).load(int)
+    let at = 0
+    while at < count:
+      row = rows.offset(at.mul(48, wrap))
+      now at = at.add(1, wrap)
+      if (
+        row.offset(32).load(int32) == 0
+        or row.offset(4).load(int32) == 5
+        or row.offset(36).load(uint32).bitAnd(8192) != 0
+      ):
+        continue
+      node = macContainKnown(data, row.offset(16).load(uint64))
+      if force and rt.data(node).offset(16).load(uint64) == generation: continue
+      now changed = true
+      sent = macContainSignal(
+        int(row.load(int32))
+        row.offset(16).load(uint64)
+        row.offset(12).load(uint32)
+        int(signal)
+      )
+      if sent < 0 and failure == 0: now failure = sent
+      if sent == 0: rt.data(node).offset(16).store(uint64, generation)
+    rt.release(snapshot.load(Addr))
+  macContainMutexUnlock(data.offset(40))
+  failure
+
+// Install NOTE_EXIT watches only after NO_SENDERS, never a polling walk
+// while inherited rights are live. Re-read the uniqueid immediately
+// after registration. ESRCH/reuse means rescan now, not a watch on the
+// new process. 1 means rescan, 0 fully armed, negative is an I/O error.
+@target("macos-arm64")
+fn macContainWatchMembers(data: Addr, rows: Addr, count: int) -> int:
+  let at = 0
+  let retry = false
+  identity = rt.frame(uint64, 3)
+  while at < count:
+    row = rows.offset(at.mul(48, wrap))
+    now at = at.add(1, wrap)
+    if row.offset(32).load(int32) == 0 or row.offset(4).load(int32) == 5: continue
+    pid = int(row.load(int32))
+    // EV_ADD | EV_ENABLE | EV_ONESHOT and NOTE_EXIT.
+    watched = macContainQueueChange(data.offset(4).load(int32), pid, -5, 21, 2147483648)
+    if watched == -3:
+      now retry = true
+      continue
+    if watched != 0: return watched
+    verified = macContainUniq(pid, identity)
+    if verified != 0 and verified != -3: return verified
+    if verified == -3 or identity.load(uint64) != row.offset(16).load(uint64):
+      macContainQueueChange(data.offset(4).load(int32), pid, -5, 2, 0)
+      now retry = true
+  if retry: 1 else: 0
+
+// A quiet bounded diagnostic for a live direct child with no inherited
+// rights. No argv, environment or token is ever included.
+@target("macos-arm64")
+fn macContainAnomaly(data: Addr, rows: Addr, count: int):
+  if data.offset(52).load(int32).bitAnd(2) != 0: return
+  let at = 0
+  while at < count:
+    row = rows.offset(at.mul(48, wrap))
+    now at = at.add(1, wrap)
+    if (
+      row.offset(16).load(uint64) != data.offset(16).load(uint64)
+      or row.offset(4).load(int32) == 5
+      or row.offset(36).load(uint32).bitAnd(8192) != 0
+    ):
+      continue
+    data.offset(52).store(int32, data.offset(52).load(int32).bitOr(2))
+    // "LightScript: macOS tracked containment lost the live child's Mach right; using
+    // identity-checked exit watches.\n"
+    message = rt.table(
+      uint8,
+      [
+        76
+        105
+        103
+        104
+        116
+        83
+        99
+        114
+        105
+        112
+        116
+        58
+        32
+        109
+        97
+        99
+        79
+        83
+        32
+        116
+        114
+        97
+        99
+        107
+        101
+        100
+        32
+        99
+        111
+        110
+        116
+        97
+        105
+        110
+        109
+        101
+        110
+        116
+        32
+        108
+        111
+        115
+        116
+        32
+        116
+        104
+        101
+        32
+        108
+        105
+        118
+        101
+        32
+        99
+        104
+        105
+        108
+        100
+        39
+        115
+        32
+        77
+        97
+        99
+        104
+        32
+        114
+        105
+        103
+        104
+        116
+        59
+        32
+        117
+        115
+        105
+        110
+        103
+        32
+        105
+        100
+        101
+        110
+        116
+        105
+        116
+        121
+        45
+        99
+        104
+        101
+        99
+        107
+        101
+        100
+        32
+        101
+        120
+        105
+        116
+        32
+        119
+        97
+        116
+        99
+        104
+        101
+        115
+        46
+        10
+      ]
+    )
+    stdioWriteNow(2, message, 110, 0)
+    return
+
+// Under the handle mutex: wake every waiter, not just the first one.
+// A full pipe already remains readable. The same lock serializes close
+// against writes, so a late notification cannot target a reused fd.
+@target("macos-arm64")
+fn macContainWakeLocked(data: Addr):
+  macContainConditionWake(data.offset(64))
+  let node = data.offset(112).load(Addr)
+  byte = rt.frame(uint64, 1)
+  byte.store(uint64, 1)
+  while not node.isNull():
+    let written = systemWrite(rt.data(node).offset(8).load(int32), byte, 1)
+    while written == -4:
+      now written = systemWrite(rt.data(node).offset(8).load(int32), byte, 1)
+    now node = rt.data(node).load(Addr)
+
+// Node40: list next0, write fd8, stream handle16, retained containment24,
+// reserved32. The stream handle owns its read fd and supplies the normal
+// readOperation descriptor shape, without changing Linux priority waits.
+@target("macos-arm64")
+fn macTreeWaitOpen(packet: Addr):
+  out = packet.load(Addr)
+  handle = childOf(packet.offset(8).load(Addr)).offset(144).load(Addr)
+  if handle.isNull():
+    containNone(out)
+    return
+  ends = rt.frame(int32, 2)
+  piped = systemPipe(ends, closeOnExec().bitOr(nonBlocking()))
+  if piped < 0:
+    osFailure(out, piped)
+    return
+  read = aboveRuntime(int(ends.load(int32)))
+  write = aboveRuntime(int(ends.offset(4).load(int32)))
+  if read < 0 or write < 0:
+    if read >= 0: systemClose(read.to(int32, wrap))
+    if write >= 0: systemClose(write.to(int32, wrap))
+    osFailure(out, if read < 0: read else: write)
+    return
+  node = rt.tryAlloc(40, rt.null())
+  if node.isNull():
+    systemClose(read.to(int32, wrap))
+    systemClose(write.to(int32, wrap))
+    osFailure(out, -12)
+    return
+  stream = newHandle(read.to(int32, wrap), 0)
+  fields = rt.data(node)
+  fields.offset(8).store(int32, write.to(int32, wrap))
+  fields.offset(16).store(Addr, stream)
+  fields.offset(24).store(Addr, handle)
+  retain(handle)
+  data = rt.data(handle)
+  macContainMutexLock(data.offset(40))
+  fields.store(Addr, data.offset(112).load(Addr))
+  data.offset(112).store(Addr, node)
+  macContainMutexUnlock(data.offset(40))
+  packet.offset(16).store(Addr, node)
+
+// A short worker call. Drain only our notification pipe while holding the
+// same mutex as writers, then check and arm watches before unlocking. A
+// later callback leaves a byte until our read request has been submitted:
+// there is no lost notification between discovery and task suspension.
+// packet32: 0 settled, 1 pending/armed, 2 immediate discovery retry, -1 error.
+@target("macos-arm64")
+fn macTreeWaitCheck(packet: Addr):
+  out = packet.load(Addr)
+  node = rt.data(packet.offset(16).load(Addr))
+  handle = node.offset(24).load(Addr)
+  data = rt.data(handle)
+  // A zero-timeout poll observes already-queued kernel notifications,
+  // rather than depending on when the dedicated thread was scheduled.
+  // This drain is bounded and nonblocking, before taking its mutex.
+  macContainDrain(handle)
+  macContainMutexLock(data.offset(40))
+  bytes = rt.frame(uint64, 16)
+  read = rt.data(node.offset(16).load(Addr)).load(int32)
+  let consumed = systemRead(read, bytes, 128)
+  while consumed > 0 or consumed == -4:
+    now consumed = systemRead(read, bytes, 128)
+  let failure = int(data.offset(44).load(int32))
+  if failure == 0 and consumed < 0 and consumed != again(): now failure = consumed
+  if failure == 0 and data.offset(52).load(int32).bitAnd(4) != 0: now failure = -9
+  checked = if failure == 0: macContainVerifySettledLocked(data) else: 1
+  if checked < 0: now failure = checked
+  macContainMutexUnlock(data.offset(40))
+  if failure < 0:
+    osFailure(out, failure)
+    packet.offset(32).store(int, -1)
+  else:
+    clear(out)
+    packet.offset(32).store(int, checked)
+
+// One final verification shared by killTree and waitTree, under the
+// handle mutex. It still uses paired stable snapshots: one PID list can
+// miss a newborn child if an enumerated parent forks and becomes a zombie
+// before its state read. Cached success is only published after that
+// unchanged safety check; NO_SENDERS alone never sets the settled bit.
+// 0 settled, 1 live members armed, 2 immediate retry, negative I/O error.
+@target("macos-arm64")
+fn macContainVerifySettledLocked(data: Addr) -> int:
+  failure_before = int(data.offset(44).load(int32))
+  if failure_before < 0: return failure_before
+  if data.offset(52).load(int32).bitAnd(8) != 0: return 0
+  if data.offset(12).load(int32) == 0 or data.offset(52).load(int32).bitAnd(1) == 0: return 1
+  let failure = 0
+  let checked = 1
+  // NO_SENDERS alone is insufficient if a child cleared its port.
+  // An enumerated member can fork and become a zombie before its
+  // state is read, hiding the new child from that PID list. Confirm
+  // an empty result with a second complete discovery whose candidate
+  // identities and zombie states are unchanged. Include non-members:
+  // an unknown orphan zombie's newborn child may not be listed yet.
+  // Each call is bounded to two walks; churn retries on a task stack,
+  // checking its original deadline before every further worker call.
+  let round_count = 0
+  let previous = rt.null()
+  let previous_count = 0
+  while round_count < 2:
+    snapshot = rt.frame(uint64, 3)
+    now failure = macContainDiscover(data, snapshot)
+    if failure != 0:
+      rt.release(snapshot.load(Addr))
+      break
+    rows = rt.data(snapshot.load(Addr))
+    count = snapshot.offset(8).load(int)
+    macContainAnomaly(data, rows, count)
+    let members = 0
+    let at = 0
+    while at < count:
+      row = rows.offset(at.mul(48, wrap))
+      if row.offset(32).load(int32) != 0 and row.offset(4).load(int32) != 5:
+        now members = members.add(1, wrap)
+      now at = at.add(1, wrap)
+    if members != 0:
+      watched = macContainWatchMembers(data, rows, count)
+      if watched < 0: now failure = watched
+      if watched == 1: now checked = 2
+      rt.release(snapshot.load(Addr))
+      break
+    now checked = 2
+    if (
+      not previous.isNull()
+      and snapshot.offset(16).load(int) == 0
+      and macContainStableRows(rt.data(previous), previous_count, rows, count)
+    ):
+      now checked = 0
+    rt.release(previous)
+    now previous = snapshot.load(Addr)
+    now previous_count = count
+    now round_count = round_count.add(1, wrap)
+  rt.release(previous)
+  if failure < 0: return failure
+  if checked == 0: data.offset(52).store(int32, data.offset(52).load(int32).bitOr(8))
+  checked
+
+// proc_listallpids has stable order in a quiescent table. Requiring the
+// exact order too is conservative if it changes; it cannot hide a new
+// identity. Runnable/sleeping state changes are irrelevant, but a newly
+// observed zombie may have forked since the preceding PID enumeration.
+@target("macos-arm64")
+fn macContainStableRows(before: Addr, before_count: int, after: Addr, after_count: int) -> bool:
+  if before_count != after_count: return false
+  let at = 0
+  while at < before_count:
+    old = before.offset(at.mul(48, wrap))
+    fresh = after.offset(at.mul(48, wrap))
+    if old.offset(16).load(uint64) != fresh.offset(16).load(uint64): return false
+    if (old.offset(4).load(int32) == 5) != (fresh.offset(4).load(int32) == 5): return false
+    now at = at.add(1, wrap)
+  true
+
+// Only a nonblocking poll of our own pipe runs on readiness. Membership
+// discovery, Mach messages and NOTE_EXIT registration never run here.
+@target("macos-arm64")
+fn macTreeWaitReady(request: Addr, time: uint64) -> int32:
+  poll = rt.frame(uint64, 1)
+  poll.store(int32, descriptorOf(request))
+  poll.offset(4).store(int16, 1)
+  poll.offset(6).store(int16, 0)
+  ready = systemPoll(poll, 1, 0)
+  if ready == 0 or ready == -4: return 0
+  if ready < 0: osFailure(resultOf(request), ready) else: clear(resultOf(request))
+  1
+
+// Runs after success, timeout or cancellation, after suspend has removed
+// the request from readiness. The node stays retained until it is no
+// longer visible to the event thread; close can never race a pipe write.
+@target("macos-arm64")
+fn macTreeWaitClose(packet: Addr):
+  node = packet.offset(16).load(Addr)
+  fields = rt.data(node)
+  handle = fields.offset(24).load(Addr)
+  data = rt.data(handle)
+  macContainMutexLock(data.offset(40))
+  let link = data.offset(112)
+  while not link.load(Addr).isNull() and link.load(Addr).word() != node.word():
+    now link = rt.data(link.load(Addr))
+  if not link.load(Addr).isNull(): link.store(Addr, fields.load(Addr))
+  systemClose(fields.offset(8).load(int32))
+  macContainMutexUnlock(data.offset(40))
+  rt.release(fields.offset(16).load(Addr))
+  rt.release(handle)
+  rt.release(node)
+  packet.offset(16).store(Addr, rt.null())
+
+// Drain an inner queue and its Mach messages continuously, even with no
+// waitTree task. A forged notification is ignored by the kernel-status
+// check in contain_message_drain. Unexpected messages get their failure
+// reply there immediately rather than hanging a child until a waiter.
+@target("macos-arm64")
+fn macContainDrain(handle: Addr):
+  data = rt.data(handle)
+  macContainMutexLock(data.offset(40))
+  if data.offset(52).load(int32).bitAnd(4) != 0:
+    macContainMutexUnlock(data.offset(40))
+    return
+  events = rt.frame(uint64, 96)
+  got = systemQueueEvents(data.offset(4).load(int32), rt.null(), 0, events, 16, 1, rt.null())
+  let failure = 0
+  if got > 0:
+    let at = 0
+    while at < got:
+      event = events.offset(at.mul(48, wrap))
+      now at = at.add(1, wrap)
+      if event.offset(10).load(uint16).bitAnd(16384) != 0:
+        now failure = 0.sub(event.offset(16).load(int), wrap)
+      if event.offset(8).load(int16) == -8:
+        received = macContainMessageDrain(int(data.load(int32)))
+        if received < 0: now failure = received
+        if received == 1: data.offset(52).store(int32, data.offset(52).load(int32).bitOr(1))
+  if got < 0 and got != -4: now failure = got
+  if failure != 0: data.offset(44).store(int32, failure.to(int32, wrap))
+  if got != 0: macContainWakeLocked(data)
+  macContainMutexUnlock(data.offset(40))
+
+// One retained handle found by fd while holding the registry guard.
+@target("macos-arm64")
+fn macContainFindLocked(fd: int32) -> Addr:
+  let handle = macContainReaper().offset(32).load(Addr)
+  while not handle.isNull():
+    if rt.data(handle).offset(4).load(int32) == fd:
+      retain(handle)
+      return handle
+    now handle = rt.data(handle).offset(72).load(Addr)
+  rt.null()
+
+// StopKill's readiness-thread path. No allocation or process-table read
+// occurs here, and it never waits for a worker-held handle mutex.
+@target("macos-arm64")
+fn macContainStopLocked(child: Addr) -> bool:
+  handle = child.offset(144).load(Addr)
+  if handle.isNull(): return false
+  data = rt.data(handle)
+  child.offset(56).store(int32, 1)
+  if not data.offset(88).compareSwap(int32, 0, 1, acquire): return true
+  retain(handle)
+  child_buffer = child.offset(16).load(Addr)
+  retain(child_buffer)
+  data.offset(104).store(Addr, child_buffer)
+  data.offset(96).store(Addr, rt.null())
+  record = macContainReaper()
+  lock(record)
+  tail = record.offset(48).load(Addr)
+  if tail.isNull():
+    record.offset(40).store(Addr, handle)
+  else:
+    rt.data(tail).offset(96).store(Addr, handle)
+  record.offset(48).store(Addr, handle)
+  wake = record.offset(16).load(int32)
+  unlock(record)
+  deadlineWake(wake)
+  true
+
+@target("linux-x86_64", "linux-arm64")
+fn macContainStopLocked(child: Addr) -> bool:
+  false
+
+// Tree first, direct child/group second, and the latter under the same
+// reaper guard as ordinary stopKill so it can't race a zombie reap.
+@target("macos-arm64")
+fn macContainReapQueued():
+  record = macContainReaper()
+  let handle = rt.null()
+  lock(record)
+  now handle = record.offset(40).load(Addr)
+  if not handle.isNull():
+    record.offset(40).store(Addr, rt.data(handle).offset(96).load(Addr))
+    if record.offset(40).load(Addr).isNull(): record.offset(48).store(Addr, rt.null())
+  unlock(record)
+  while not handle.isNull():
+    data = rt.data(handle)
+    child_buffer = data.offset(104).load(Addr)
+    killed = macTreeSignal(handle, 9, true)
+    lock(guard())
+    graceSignal(rt.data(child_buffer), 9)
+    unlock(guard())
+    macContainMutexLock(data.offset(40))
+    if killed < 0: data.offset(44).store(int32, killed.to(int32, wrap))
+    data.offset(104).store(Addr, rt.null())
+    data.offset(88).store(int32, 0, release)
+    macContainWakeLocked(data)
+    macContainMutexUnlock(data.offset(40))
+    rt.release(child_buffer)
+    rt.release(handle)
+    lock(record)
+    now handle = record.offset(40).load(Addr)
+    if not handle.isNull():
+      record.offset(40).store(Addr, rt.data(handle).offset(96).load(Addr))
+      if record.offset(40).load(Addr).isNull(): record.offset(48).store(Addr, rt.null())
+    unlock(record)
+
+@target("macos-arm64")
+fn macContainReaperMain(argument: Addr) -> Addr:
+  record = macContainReaper()
+  events = rt.frame(uint64, 96)
+  bytes = rt.frame(uint64, 16)
+  let failed = false
+  while true:
+    macContainReapQueued()
+    lock(record)
+    shutting = record.offset(20).load(int32) != 0 and record.offset(40).load(Addr).isNull()
+    outer = record.offset(8).load(int32)
+    read = record.offset(12).load(int32)
+    unlock(record)
+    if shutting: return rt.null()
+    if failed:
+      // Only a broken kqueue reaches this. WaitTree already reports its
+      // error, but stop requests must still reach this thread, so keep
+      // servicing its wake pipe rather than abandoning the kill queue.
+      poll = rt.frame(uint64, 1)
+      poll.store(int32, read)
+      poll.offset(4).store(int16, 1)
+      poll.offset(6).store(int16, 0)
+      systemPoll(poll, 1, -1)
+      while systemRead(read, bytes, 128) > 0:
+        pass
+      continue
+    got = systemQueueEvents(outer, rt.null(), 0, events, 16, 0, rt.null())
+    if got == -4: continue
+    if got < 0:
+      now failed = true
+      lock(record)
+      record.offset(4).store(int32, got.to(int32, wrap))
+      let handle = record.offset(32).load(Addr)
+      while not handle.isNull():
+        data = rt.data(handle)
+        macContainMutexLock(data.offset(40))
+        data.offset(44).store(int32, got.to(int32, wrap))
+        macContainWakeLocked(data)
+        macContainMutexUnlock(data.offset(40))
+        now handle = data.offset(72).load(Addr)
+      unlock(record)
+      continue
+    let at = 0
+    while at < got:
+      event = events.offset(at.mul(48, wrap))
+      now at = at.add(1, wrap)
+      fd = event.load(uint64).to(int32, wrap)
+      if fd == read:
+        while systemRead(read, bytes, 128) > 0:
+          pass
+        continue
+      lock(record)
+      handle = macContainFindLocked(fd)
+      unlock(record)
+      if not handle.isNull():
+        macContainDrain(handle)
+        rt.release(handle)
+  rt.null()
+
+// Release consumes the caller's handle. It first unpublishes under the
+// registry guard, then waits for an already-queued stop outside every
+// readiness lock. A callback that already retained the handle either
+// drains before destruction or sees the released bit; none uses a closed
+// port/fd. Releasing a non-stopping Process never kills a running tree.
+@target("macos-arm64")
+fn macContainRelease(handle: Addr):
+  if handle.isNull(): return
+  record = macContainReaper()
+  data = rt.data(handle)
+  lock(record)
+  let link = record.offset(32)
+  let found = link.load(Addr)
+  while not found.isNull() and found.word() != handle.word():
+    now link = rt.data(found).offset(72)
+    now found = link.load(Addr)
+  if not found.isNull():
+    link.store(Addr, data.offset(72).load(Addr))
+    if record.offset(4).load(int32) != 2:
+      macContainQueueChange(record.offset(8).load(int32), int(data.offset(4).load(int32)), -1, 2, 0)
+  unlock(record)
+  macContainMutexLock(data.offset(40))
+  while data.offset(88).load(int32, acquire) != 0:
+    macContainConditionWait(data.offset(64), data.offset(40), rt.null())
+  data.offset(52).store(int32, data.offset(52).load(int32).bitOr(4))
+  macContainWakeLocked(data)
+  macContainPortDestroy(int(data.load(int32)))
+  systemClose(data.offset(4).load(int32))
+  data.offset(4).store(int32, -1)
+  let known = data.offset(56).load(Addr)
+  data.offset(56).store(Addr, rt.null())
+  macContainMutexUnlock(data.offset(40))
+  while not known.isNull():
+    next = rt.data(known).offset(8).load(Addr)
+    rt.release(known)
+    now known = next
+  if not found.isNull(): rt.release(handle)
+  rt.release(handle)
+
+// Called immediately after settleGraces, outside guard(), before child
+// buffers/receive rights are destroyed. Joining drains every stop and
+// preserves shutdown's tree-first ordering even when no task runs again.
+@target("macos-arm64")
+fn drainDarwinContainReaper():
+  record = macContainReaper()
+  lock(record)
+  state = record.offset(4).load(int32)
+  if state == 0 or state == 2:
+    unlock(record)
+    return
+  record.offset(20).store(int32, 1)
+  thread = record.offset(24).load(uint64)
+  wake = record.offset(16).load(int32)
+  unlock(record)
+  if thread == 0: return
+  deadlineWake(wake)
+  threadJoin(thread, rt.null())
+  lock(record)
+  systemClose(record.offset(8).load(int32))
+  systemClose(record.offset(12).load(int32))
+  systemClose(record.offset(16).load(int32))
+  record.offset(4).store(int32, 2)
+  record.offset(16).store(int32, -1)
+  unlock(record)
+
+@target("linux-x86_64", "linux-arm64")
+fn drainDarwinContainReaper():
+  pass
+
+@target("linux-x86_64", "linux-arm64")
+fn macContainNew(port: int32, token: Addr) -> Addr:
+  rt.null()
+
+@target("linux-x86_64", "linux-arm64")
+fn macContainStarted(handle: Addr, pid: int32) -> int:
+  -95
+
+@target("linux-x86_64", "linux-arm64")
+fn macContainPort(handle: Addr) -> int32:
+  -1
+
+@target("linux-x86_64", "linux-arm64")
+fn macTreeSignal(handle: Addr, signal: int32, force: bool) -> int:
+  -95
+
+@target("linux-x86_64", "linux-arm64")
+fn macContainRelease(handle: Addr):
+  pass

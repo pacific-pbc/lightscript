@@ -12,6 +12,160 @@ numbers. The compile-time half is [docs/compile-speed.md](compile-speed.md).
 
 Moved from AGENTS.md design goal 6 on Nov 15. Newest first.
 
+The Dec 29 nightly (a nightly benchmark, 2:30 AM ET; benchmark host A
+(m7a.4xlarge), 16 cores; load 0.17 to 1.79; release lsc 9fa150fe, main
+c3521650 then; 11 runs of each program): lsc's programs take a median
+0.887 times Rust's time over 35 programs, and 0.600 times Go's over the
+29 that have a Go port. 24 of the 35 beat Rust; none over 2 times; the
+slowest is small_eq at 1.317. Written by the nightly's land step (a
+script in the nightly benchmark).
+
+The Dec 28 nightly (a nightly benchmark, 2:30 AM ET; benchmark host A
+(m7a.4xlarge), 16 cores; load 0.94 to 1.96; release lsc c80de6ee, main
+ef317756 then; 11 runs of each program): lsc's programs take a median
+0.889 times Rust's time over 35 programs, and 0.581 times Go's over the
+29 that have a Go port. 23 of the 35 beat Rust; none over 2 times; the
+slowest is small_eq at 1.317. Written by the nightly's land step (a
+script in the nightly benchmark).
+
+The Dec 27 nightly (a nightly benchmark, 2:30 AM ET; benchmark host A
+(m7a.4xlarge), 16 cores; load 0.29 to 2.07; release lsc 50a7983f, main
+a16a738e then; 11 runs of each program): lsc's programs take a median
+0.885 times Rust's time over 35 programs, and 0.573 times Go's over the
+29 that have a Go port. 24 of the 35 beat Rust; none over 2 times; the
+slowest is small_eq at 1.315. Written by the nightly's land step (a
+script in the nightly benchmark).
+
+The Dec 26 nightly (a nightly benchmark, 2:30 AM ET; benchmark host A
+(m7a.4xlarge), 16 cores; load 0.27 to 2.14; release lsc 470cdd78, main
+2c85b042 then; 11 runs of each program): lsc's programs take a median
+0.887 times Rust's time over 35 programs, and 0.565 times Go's over the
+29 that have a Go port. 25 of the 35 beat Rust; none over 2 times; the
+slowest is small_eq at 1.318. Written by the nightly's land step (a
+script in the nightly benchmark).
+
+The Dec 25 nightly (a nightly benchmark, 2:30 AM ET; benchmark host A
+(m7a.4xlarge), 16 cores; load 0.56 to 1.95; release lsc c0a00f16, main
+7ae92555 then; 11 runs of each program): lsc's programs take a median
+0.890 times Rust's time over 35 programs, and 0.563 times Go's over the
+29 that have a Go port. 24 of the 35 beat Rust; none over 2 times; the
+slowest is small_eq at 1.318. Written by the nightly's land step (a
+script in the nightly benchmark).
+
+The Dec 24 nightly (a nightly benchmark, 2:30 AM ET; benchmark host A
+(m7a.4xlarge), 16 cores; load 0.61 to 1.90; release lsc f2dc4a10, main
+f5fbfc20 then; 11 runs of each program): lsc's programs take a median
+0.902 times Rust's time over 35 programs, and 0.597 times Go's over the
+29 that have a Go port. 24 of the 35 beat Rust; none over 2 times; the
+slowest is small_eq at 1.318. Written by the nightly's land step (a
+script in the nightly benchmark).
+
+The Dec 23 nightly (a nightly benchmark, 2:30 AM ET; benchmark host A
+(m7a.4xlarge), 16 cores; load 0.03 to 1.77; release lsc cadc9340, main
+5d805fae then; 11 runs of each program): lsc's programs take a median
+0.898 times Rust's time over 35 programs, and 0.581 times Go's over the
+29 that have a Go port. 25 of the 35 beat Rust; none over 2 times; the
+slowest is small_eq at 1.317. Written by the nightly's land step (a
+script in the nightly benchmark).
+
+The Dec 22 nightly (a nightly benchmark, 2:30 AM ET; benchmark host A
+(m7a.4xlarge), 16 cores; load 0.54 to 2.02; release lsc 2fbc426a, main
+e6d2c695 then; 11 runs of each program): lsc's programs take a median
+0.892 times Rust's time over 35 programs, and 0.588 times Go's over the
+29 that have a Go port. 23 of the 35 beat Rust; none over 2 times; the
+slowest is small_eq at 1.317. Written by the nightly's land step (a
+script in the nightly benchmark).
+
+The Dec 21 nightly (a nightly benchmark, 2:30 AM ET; benchmark host A
+(m7a.4xlarge), 16 cores; load 0.10 to 1.92; release lsc 7dd6c386, main
+417b6c4b then; 11 runs of each program): lsc's programs take a median
+0.892 times Rust's time over 35 programs, and 0.586 times Go's over the
+29 that have a Go port. 25 of the 35 beat Rust; none over 2 times; the
+slowest is small_eq at 1.315. Written by the nightly's land step (a
+script in the nightly benchmark).
+
+The Dec 20 nightly (a nightly benchmark, 2:30 AM ET; benchmark host A
+(m7a.4xlarge), 16 cores; load 1.18 to 1.94; release lsc 4cff8323, main
+d24586c3 then; 11 runs of each program): lsc's programs take a median
+0.903 times Rust's time over 35 programs, and 0.589 times Go's over the
+29 that have a Go port. 24 of the 35 beat Rust; none over 2 times; the
+slowest is small_eq at 1.319. Written by the nightly's land step (a
+script in the nightly benchmark).
+
+The Dec 19 nightly (a nightly benchmark, 2:30 AM ET; benchmark host A
+(m7a.4xlarge), 16 cores; load 0.52 to 1.79; release lsc 6136b7e1, main
+647f542e then; 11 runs of each program): lsc's programs take a median
+0.900 times Rust's time over 35 programs, and 0.586 times Go's over the
+29 that have a Go port. 22 of the 35 beat Rust; none over 2 times; the
+slowest is small_eq at 1.316. Written by the nightly's land step (a
+script in the nightly benchmark).
+
+The Dec 18 nightly (a nightly benchmark, 2:30 AM ET; benchmark host A
+(m7a.4xlarge), 16 cores; load 0.28 to 1.92; release lsc 95cb5398, main
+cf17dc81 then; 11 runs of each program): lsc's programs take a median
+0.887 times Rust's time over 35 programs, and 0.580 times Go's over the
+29 that have a Go port. 24 of the 35 beat Rust; none over 2 times; the
+slowest is small_eq at 1.317. Written by the nightly's land step (a
+script in the nightly benchmark).
+
+The Dec 17 nightly (a nightly benchmark, 2:30 AM ET; benchmark host A
+(m7a.4xlarge), 16 cores; load 0.95 to 1.75; release lsc a42496ec, main
+dc416095 then; 11 runs of each program): lsc's programs take a median
+0.882 times Rust's time over 35 programs, and 0.565 times Go's over the
+29 that have a Go port. 23 of the 35 beat Rust; none over 2 times; the
+slowest is small_eq at 1.316. Written by the nightly's land step (a
+script in the nightly benchmark).
+
+The Dec 15 nightly (a nightly benchmark, 2:30 AM ET; benchmark host A
+(m7a.4xlarge), 16 cores; load 1.21 to 1.96; release lsc ad5f31f3, main
+b6229704 then; 11 runs of each program): lsc's programs take a median
+0.894 times Rust's time over 35 programs, and 0.588 times Go's over the
+29 that have a Go port. 24 of the 35 beat Rust; none over 2 times; the
+slowest is small_eq at 1.318. Host-type break (c7a.4xlarge ->
+m7a.4xlarge): the host type changed since the previous measurement, so
+these numbers are not apples-to-apples with earlier ones. Written by the
+nightly's land step (a script in the nightly benchmark).
+
+The Dec 9 nightly (a nightly benchmark, 2:30 AM ET; benchmark host A, 16
+cores; load 0.79 to 2.00; release lsc 3c932e4f, main 23d69f5c then; 11
+runs of each program): lsc's programs take a median 0.886 times Rust's
+time over 35 programs, and 0.593 times Go's over the 29 that have a Go
+port. 24 of the 35 beat Rust; none over 2 times; the slowest is small_eq
+at 1.316. Written by the nightly's land step (a script in the nightly
+benchmark).
+
+The Dec 7 nightly (a nightly benchmark, 2:30 AM ET; benchmark host A, 16
+cores; load 0.26 to 1.89; release lsc 95d83913, main aeec7ab5 then; 11
+runs of each program): lsc's programs take a median 0.905 times Rust's
+time over 35 programs, and 0.564 times Go's over the 29 that have a Go
+port. 25 of the 35 beat Rust; none over 2 times; the slowest is small_eq
+at 1.317. Written by the nightly's land step (a script in the nightly
+benchmark).
+
+The Dec 6 nightly (a nightly benchmark, 2:30 AM ET; benchmark host A, 16
+cores; load 0.67 to 1.94; release lsc 9d122573, main bd5d3bee then; 11
+runs of each program): lsc's programs take a median 0.903 times Rust's
+time over 35 programs, and 0.579 times Go's over the 29 that have a Go
+port. 24 of the 35 beat Rust; none over 2 times; the slowest is small_eq
+at 1.316. Written by the nightly's land step (a script in the nightly
+benchmark).
+
+The Dec 4 nightly (a nightly benchmark, 2:30 AM ET; benchmark host A, 16
+cores; load 0.48 to 1.79; release lsc 12c7ecd7, main f83b2cad then; 11
+runs of each program): lsc's programs take a median 0.887 times Rust's
+time over 35 programs, and 0.570 times Go's over the 29 that have a Go
+port. 25 of the 35 beat Rust; none over 2 times; the slowest is map_int
+at 1.350. Written by the nightly's land step (a script in the nightly
+benchmark).
+
+The Dec 2 nightly (a nightly benchmark, 2:30 AM ET; benchmark host A, 16
+cores; load 1.09 to 2.00; release lsc 16452295, main 496d35dd then; 11
+runs of each program): lsc's programs take a median 0.889 times Rust's
+time over 35 programs, and 0.581 times Go's over the 29 that have a Go
+port. 25 of the 35 beat Rust; none over 2 times; the slowest is small_eq
+at 1.318. Written by the nightly's land step (a script in the nightly
+benchmark).
+
 The Dec 1 nightly (a nightly benchmark, 2:30 AM ET; benchmark host A, 16
 cores; load 1.10 to 2.00; release lsc ee18828a, main 87e3a00e then; 11
 runs of each program): lsc's programs take a median 0.926 times Rust's
@@ -28,7 +182,7 @@ ET; benchmark host A, 16 cores; load 0.68 to 1.94; release lsc eb932fb8, main
 slowest is concat at 1.423. Written by the nightly's land step
 (a script in the nightly benchmark).
 
-assort, Nov 26 (written by hand, not by the nightly): the real-world case of fs.readText's one-call open. LightScript assort's `validate` went from 79 ms against Rust's 68 to 59 against 62 with that change and the ab2cb970 libraries, on lsc-0fb1a9c9 (1:27 AM ET, a PR host, sides alternated, medians of 15 runs, 1-minute load about 43). `gate --json` 57 against 61 ms, `export` 111 against 119, `render` 53 against 60: faster than Rust on every timed command.
+assort, Nov 26 (written by hand, not by the nightly): the real-world case of fs.readText's one-call open. LightScript assort's `validate` takes 59 ms against Rust's 62 (0.95 times) with that change and the ab2cb970 libraries, on lsc-0fb1a9c9 (1:27 AM ET, a PR host, sides alternated, medians of 15 runs, 1-minute load about 43). An earlier run, whose host and load are not recorded here, had 79 against 68 (1.16 times); Rust's own time moved between the two, so the ratios compare, not the milliseconds. `gate --json` 57 against 61 ms, `export` 111 against 119, `render` 53 against 60: faster than Rust on every timed command.
 
 The Nov 25 nightly (the nightly benchmark run, 2:30 AM
 ET; benchmark host A, 16 cores; load 0.31 to 1.78; release lsc b5137f6a, main
@@ -213,10 +367,11 @@ against Rust's 2, for 1.23 times Rust's whole run. What is left is each
 `callN` loop's overhead. Unrolling a loop once its leaf is inlined
 (compiler/codegen/inline.lsc, `unrolledAfter`) cuts most of it: on the
 same host, Nov 30, the medians of 21 interleaved runs in two sessions,
-each `callN` row took 3 ms against main's 4 and Rust's 2 (about 1.1
-cycles a pass against main's 1.6 and Rust's 1.0), and value_copy took
-24.5 ms against main's 30.1 and Rust's 24.6, and 80.3M cycles against
-main's 100.4M and Rust's 80.4M.
+each `callN` row took 3 ms against main's 4 and Rust's 2, and value_copy
+took 24.5 ms against main's 30.1 and Rust's 24.6; `perf stat -r 15`
+counted 80.3M cycles against main's 100.4M and Rust's 80.4M (about 1.1
+cycles a `callN` pass against main's 1.6, estimated from the cycles
+saved, and Rust's 1.0).
 
 ## Takeaways (from Nov 5, the Rust lsc; items 8 and 9 lsc from Nov 7 to 9)
 

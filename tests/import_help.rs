@@ -49,7 +49,7 @@ fn with_no_flag_the_help_names_the_package_lsc_carries() {
     assert_eq!(
         helps(&lsc(&dir, &["check", "--dev", "main.lsc"])),
         [
-            "lsc carries the package `lsc/json`: write `import lsc/json`",
+            "lsc carries the package `lsc/json`: write `import lsc/json`; `lsc fix <file>` makes this edit",
             "or make a folder the dependency `json`: `--dep json=<dir>` on the `lsc` command line",
         ]
     );
@@ -391,8 +391,9 @@ fn general(name: &str) -> String {
 #[test]
 fn a_dependencys_file_keeps_the_dependency_help() {
     // `cal/` is one folder above the root folder `app`, but the import is in
-    // the dependency `lib1`'s file: the help names the root folder's list,
-    // as tests/toolchain_friction.rs's `deps_lsc_is_a_list_wherever_it_is_named`.
+    // the dependency `lib1`'s file: the help names the dependency's and root
+    // folder's lists, as tests/toolchain_friction.rs's
+    // `deps_lsc_is_a_list_wherever_it_is_named`.
     let dir = workspace("dependency-file");
     std::fs::create_dir_all(dir.join(".git")).unwrap();
     write(&dir.join("cal/cal.lsc"), ONE);
@@ -401,7 +402,17 @@ fn a_dependencys_file_keeps_the_dependency_help() {
     assert_eq!(
         no_module(&lsc(&dir, &["check", "--dev", "--dep", "lib1=lib1", "app/main.lsc"]), "cal"),
         [
-            "`lib1/l.lsc` is a file of the dependency in `lib1`, whose imports resolve as the program's do: add `Dep(name: \"cal\", path: \"<dir>\")` to `app/deps.lsc`, the list of the program's root folder",
+            "`lib1/l.lsc` is a file of the dependency in `lib1`: add `Dep(name: \"cal\", path: \"<dir>\")` to `lib1/deps.lsc` (or to `app/deps.lsc`)",
+            "or give `--dep cal=<dir>` on the `lsc` command line",
+        ]
+    );
+    // When `lib1` has a `package.lsc`, adding `lib1/deps.lsc` would be refused
+    // as a mixed manifest; the help must point only at `app/deps.lsc` and `--dep`.
+    write(&dir.join("lib1/package.lsc"), "Package(\n  name: \"me/lib1\"\n  version: \"0.1.0\"\n)\n");
+    assert_eq!(
+        no_module(&lsc(&dir, &["check", "--dev", "--dep", "lib1=lib1", "app/main.lsc"]), "cal"),
+        [
+            "`lib1/l.lsc` is a file of the dependency in `lib1` (which has a package.lsc): add `Dep(name: \"cal\", path: \"<dir>\")` to `app/deps.lsc`",
             "or give `--dep cal=<dir>` on the `lsc` command line",
         ]
     );
@@ -739,32 +750,27 @@ fn a_readme_flag_with_a_space_is_quoted_for_the_shell() {
 }
 
 #[test]
-fn a_dependencys_listed_path_with_a_space_is_quoted_for_the_shell() {
-    // As tests/toolchain_friction.rs's `deps_lsc_is_a_list_wherever_it_is_named`,
-    // with the dependency's deps.lsc listing `cal` at `../my cal`.
+fn a_dependencys_listed_path_with_a_space_resolves_transitively() {
+    // A dependency's own deps.lsc listing `cal` at `../my cal` (with a
+    // space) is read transitively from `lib1/`.
     let dir = workspace("space-dependency");
     write(&dir.join("my cal/cal.lsc"), ONE);
     write(&dir.join("lib1/l.lsc"), "import cal\n\npub fn n() -> int: cal.one()\n");
     write(&dir.join("lib1/deps.lsc"), "[\n  Dep(name: \"cal\", path: \"../my cal\")\n]\n");
     write(&dir.join("app/deps.lsc"), "[\n  Dep(name: \"lib1\", path: \"../lib1\")\n]\n");
     write(&dir.join("app/main.lsc"), "import lib1\n\nfn main():\n  print(lib1.n())\n");
-    assert_eq!(
-        no_module(&lsc(&dir, &["check", "--dev", "app/main.lsc"]), "cal"),
-        [
-            "`lib1/deps.lsc` lists `cal`, but lsc reads only the deps.lsc of the program's root folder, `app`: add `Dep(name: \"cal\", path: \"../my cal\")` to `app/deps.lsc`",
-            "or give `--dep 'cal=my cal'` on the `lsc` command line",
-        ]
-    );
-    let fixed = lsc(&dir, &["run", "--dev", "--dep", "cal=my cal", "app/main.lsc"]);
-    assert!(fixed.status.success(), "{}", text(&fixed.stderr));
-    assert_eq!(text(&fixed.stdout), "1\n");
+    let check = lsc(&dir, &["check", "--dev", "app/main.lsc"]);
+    assert!(check.status.success(), "{}", text(&check.stderr));
+    let ran = lsc(&dir, &["run", "--dev", "app/main.lsc"]);
+    assert!(ran.status.success(), "{}", text(&ran.stderr));
+    assert_eq!(text(&ran.stdout), "1\n");
 }
 
 #[test]
-fn a_dependencys_listed_path_is_spelled_as_lightscript() {
-    // The dependency's deps.lsc lists `cal` at `../we"ird\x`: the root
-    // folder's entry spells it as a LightScript literal, the flag is one
-    // shell word, and the entry, applied, loads that folder.
+fn a_dependencys_listed_path_with_quotes_resolves_transitively() {
+    // A dependency's own deps.lsc listing `cal` at `../we"ird\x` is read
+    // transitively from `lib1/`, and removing `lib1/deps.lsc` points the
+    // help at `lib1/deps.lsc` (or `app/deps.lsc`).
     let dir = workspace("quoted-dependency");
     write(&dir.join("we\"ird\\x/cal.lsc"), ONE);
     write(&dir.join("lib1/l.lsc"), "import cal\n\npub fn n() -> int: cal.one()\n");
@@ -772,13 +778,17 @@ fn a_dependencys_listed_path_is_spelled_as_lightscript() {
     let lib1 = "Dep(name: \"lib1\", path: \"../lib1\")";
     write(&dir.join("app/deps.lsc"), &format!("[\n  {lib1}\n]\n"));
     write(&dir.join("app/main.lsc"), "import lib1\n\nfn main():\n  print(lib1.n())\n");
-    let helps = no_module(&lsc(&dir, &["check", "--dev", "app/main.lsc"]), "cal");
-    assert!(helps[0].contains(r#"path: "../we\"ird\\x")` to `app/deps.lsc`"#), "{helps:?}");
-    assert_eq!(helps[1], "or give `--dep 'cal=we\"ird\\x'` on the `lsc` command line");
-    write(&dir.join("app/deps.lsc"), &format!("[\n  {lib1}\n  {}\n]\n", dep_entry(&helps[0])));
-    let fixed = lsc(&dir, &["run", "--dev", "app/main.lsc"]);
-    assert!(fixed.status.success(), "{}", text(&fixed.stderr));
-    assert_eq!(text(&fixed.stdout), "1\n");
+    let ran = lsc(&dir, &["run", "--dev", "app/main.lsc"]);
+    assert!(ran.status.success(), "{}", text(&ran.stderr));
+    assert_eq!(text(&ran.stdout), "1\n");
+    std::fs::remove_file(dir.join("lib1/deps.lsc")).unwrap();
+    assert_eq!(
+        no_module(&lsc(&dir, &["check", "--dev", "app/main.lsc"]), "cal"),
+        [
+            "`lib1/l.lsc` is a file of the dependency in `lib1`: add `Dep(name: \"cal\", path: \"<dir>\")` to `lib1/deps.lsc` (or to `app/deps.lsc`)",
+            "or give `--dep cal=<dir>` on the `lsc` command line",
+        ]
+    );
 }
 
 #[test]
@@ -887,4 +897,33 @@ fn a_folder_of_programs_finds_an_import_of_names_from_the_module() {
         no_module(&lsc(&dir, &["check", "--lib", "app/live/live.lsc"]), "model")[0],
         "`app/model/` is in `app`, above the root folder `app/live`, where imports resolve: if this file is part of a program in `app`, run the same command on that program, with `app/b_main.lsc`, a program in `app` that imports `live`, in place of the file and the same flags (`app` holds several programs, so not the folder); else add `Dep(name: \"model\", path: \"../model\")` to `app/live/deps.lsc`"
     );
+}
+
+/// Under a package.lsc that sees the packages lsc carries, a misspelled
+/// `import lsc/<x>` gets the guess, not the row to add; a far name keeps
+/// the row, and an `as` line is not rewritten whole.
+#[test]
+fn under_package_lsc_a_misspelled_lsc_import_names_the_package_it_means() {
+    let dir = workspace("manifest-typo");
+    write(&dir.join("app/package.lsc"), "Package(\n  name: \"me/app\"\n  version: \"0.1.0\"\n)\n");
+    let cases = [
+        (
+            "import lsc/jsno\n\nfn main():\n  print(jsno.quote(\"a\"))\n",
+            "lsc/jsno",
+            "did you mean `lsc/json`? write `import lsc/json`",
+        ),
+        (
+            "import lsc/jsno as j\n\nfn main():\n  print(j.quote(\"a\"))\n",
+            "lsc/jsno",
+            "did you mean `lsc/json`? change `lsc/jsno` to `lsc/json` in the import",
+        ),
+    ];
+    for (source, import, help) in cases {
+        write(&dir.join("app/main.lsc"), source);
+        assert_eq!(no_module(&lsc(&dir, &["check", "--dev", "app/"]), import), [help]);
+    }
+    write(&dir.join("app/main.lsc"), "import lsc/zzzzzzzz\n\nfn main():\n  print(1)\n");
+    let far = no_module(&lsc(&dir, &["check", "--dev", "app/"]), "lsc/zzzzzzzz");
+    assert_eq!(far.len(), 1, "{far:?}");
+    assert!(far[0].contains("add `Dep(name: \"zzzzzzzz\", pkg: \"lsc/zzzzzzzz\""), "{far:?}");
 }

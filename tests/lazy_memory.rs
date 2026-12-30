@@ -10,9 +10,13 @@
 //! after a burst, LSC_HEAP_TRIM=0 turns that off, a pool larger than one
 //! trim's gather goes back in parts, a pool that merges nothing is not
 //! sorted again each second, a pool past pinned blocks goes back and its
-//! parts end, a busy program trims within a minute and a half, and a loop
+//! parts end, a busy program trims within a minute and a half and keeps
+//! huge pages while an idle program's trim ends them, and a loop
 //! that remakes one buffer takes no more page faults for it, and a program
 //! that reuses the same small sizes bumps no new bytes at each trim.
+#[cfg(target_os = "linux")]
+#[path = "support/cpus.rs"]
+mod cpus;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
@@ -507,10 +511,10 @@ fn main[log, mem, clock]() -> null | IoError:
 /// 90 s; under our CI's load the parts came a wake apart, about 96 MB each 15
 /// s, back only at 105 s, which a 90 s bar failed four times on Nov 22. This
 /// program holds about 657 MB. On main the whole pool stayed, and on the heads
-/// before the trim change's second round, 1.44 to 1.58 GB of the leak-sized shape's 1.65
-/// so the bar still catches either. Parts that ended on a miss left 0.72 GiB of
-/// a service's 1.68 (dc3cda98) and 1.51 GB of the leak-sized shape's 1.65 (Nov
-/// 22).
+/// before the trim change's second round, 1.44 to 1.58 GB of the leak-sized
+/// shape's 1.65, so the bar still catches either. Parts that ended on a miss
+/// left 0.72 GiB of a service's 1.68 (dc3cda98) and 1.51 GB of the leak-sized
+/// shape's 1.65 (Nov 22).
 #[cfg(target_os = "linux")]
 #[test]
 fn a_dropped_table_of_many_sizes_goes_back_under_light_work() {
@@ -1029,13 +1033,16 @@ fn mixed_run(executable: &Path) -> Option<String> {
 /// A burst, then rounds with no sleep, busy all the while, for up to 90
 /// seconds until the resident bytes are under a third of the peak: a busy
 /// program trims once 60 seconds have passed since its countdown first ran
-/// out (heap.lsc, `trimBusyMs`), as a service that never idles needs.
+/// out (heap.lsc, `trimBusyMs`), as a service that never idles needs. That
+/// trim, within five minutes of the countdown's end, keeps huge pages
+/// (heap.lsc, `hugeBusyKeepMs`): it prints the count of its large mappings
+/// and of those MADV_NOHUGEPAGE marks, none.
 #[cfg(target_os = "linux")]
 fn busy_source() -> String {
     format!(
-        "{SIZED}{BURST}{}{RING}",
+        "{SIZED}{BURST}{}{RING}{NOHUGE}",
         r#"
-fn main[log, mem, clock]() -> null | IoError:
+fn main[log, mem, clock, fs]() -> null | IoError:
   made <= burst(100000)
   peak = made!
   start = clock.monoMs()
@@ -1045,10 +1052,43 @@ fn main[log, mem, clock]() -> null | IoError:
     r <= mem.resident()
     now after = r!.bytes
   took = clock.monoMs() - start
-  log(f'peak ${peak} after ${after} seconds ${took / 1000} wrong ${ring(20000, 2)}')
+  marks <= hugeMarks()
+  log(f'peak ${peak} after ${after} seconds ${took / 1000} large ${marks} wrong ${ring(20000, 2)}')
   null
 "#
     )
+}
+
+/// `hugeMarks()`: the count of the process's mappings of 16 MiB or more,
+/// and of those MADV_NOHUGEPAGE marks (`nh` in their VmFlags, which
+/// heap.lsc's `hugeOffOps` sets on every mapping when a trim ends huge
+/// pages), as "<all> <marked>", or "-1 -1" where /proc/self/smaps can't be
+/// read. Smaller mappings are left out: Linux 6.7 and later mark a thread's
+/// stack (MAP_STACK, 8 MiB) `nh` of its own.
+#[cfg(target_os = "linux")]
+const NOHUGE: &str = r#"
+fn hugeMarks[fs]() -> str:
+  text = fs.readTextStrict("/proc/self/smaps").await catch return "-1 -1"
+  let big = false
+  let all = 0
+  let marked = 0
+  for line in text.split("\n"):
+    ends = (line.split(" ").get(0) ?: "").split("-")
+    if ends.length() == 2:
+      lo = int.parse(ends.get(0) ?: "", radix: 16) catch -1
+      hi = int.parse(ends.get(1) ?: "", radix: 16) catch -1
+      now big = lo >= 0 and hi.sub(lo, saturate) >= 16777216
+      if big: now all = all.add(1, saturate)
+    elif big and line.startsWith("VmFlags:") and (line + " ").contains(" nh "):
+      now marked = marked.add(1, saturate)
+  f'${all} ${marked}'
+"#;
+
+/// Whether the kernel has transparent huge pages, which MADV_NOHUGEPAGE
+/// needs to mark a mapping.
+#[cfg(target_os = "linux")]
+fn kernel_has_huge_pages() -> bool {
+    Path::new("/sys/kernel/mm/transparent_hugepage/enabled").exists()
 }
 
 #[cfg(target_os = "linux")]
@@ -1065,14 +1105,383 @@ fn a_busy_program_gives_a_burst_back_within_a_minute_and_a_half() {
         String::from_utf8_lossy(&output.stderr)
     );
     let words: Vec<&str> = stdout.split_whitespace().collect();
-    let (peak, after, seconds): (u64, u64, u64) = match words[..] {
-        ["peak", peak, "after", after, "seconds", seconds, "wrong", "0"] => {
-            (peak.parse().unwrap(), after.parse().unwrap(), seconds.parse().unwrap())
-        }
+    let (peak, after, seconds, large, marked): (u64, u64, u64, i64, i64) = match words[..] {
+        ["peak", peak, "after", after, "seconds", seconds, "large", large, marked, "wrong", "0"] => (
+            peak.parse().unwrap(),
+            after.parse().unwrap(),
+            seconds.parse().unwrap(),
+            large.parse().unwrap(),
+            marked.parse().unwrap(),
+        ),
         _ => panic!("trim-busy: unexpected output {stdout:?}"),
     };
     eprintln!("trim-busy: resident {peak} bytes at the peak, {after} after {seconds} s busy");
+    eprintln!("trim-busy: {marked} of {large} mappings of 16 MiB or more marked nohugepage");
     assert!(after < peak / 2, "trim-busy: resident {peak} bytes at the peak, {after} after {seconds} s busy");
+    // The trim gave the burst back and left huge pages on: no large
+    // mapping of the process is marked MADV_NOHUGEPAGE, so khugepaged and
+    // new faults may still back the heap's other ranges with 2 MiB pages.
+    assert!(large > 0, "trim-busy: no mapping of 16 MiB or more read (smaps unreadable or empty)");
+    assert!(marked == 0, "trim-busy: a busy trim marked {marked} of {large} large mappings nohugepage");
+}
+
+/// Spinning shells pinned to one CPU, killed when dropped.
+#[cfg(target_os = "linux")]
+struct Spinners(Vec<std::process::Child>);
+
+#[cfg(target_os = "linux")]
+impl Drop for Spinners {
+    fn drop(&mut self) {
+        for child in &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// `executable` pinned to one CPU beside `spinning` shells that spin on
+/// it, so it gets a share of that core (a third beside two), as on a
+/// loaded CI host, for its
+/// whole run, or, with `shared_for`, only for that long from its start:
+/// its output and the CPU, or None, having said `CHECKED NOTHING` on
+/// standard error, where `taskset` can't pin it (`name` names the test in
+/// the line).
+#[cfg(target_os = "linux")]
+fn on_a_shared_cpu(
+    name: &str,
+    executable: &Path,
+    spinning: usize,
+    shared_for: Option<std::time::Duration>,
+) -> Option<(Output, String)> {
+    // The first CPU this process may run on (tests/support/cpus.rs).
+    let Some(cpu) = cpus::first_cpus(1) else {
+        eprintln!("{name}: CHECKED NOTHING: /proc/self/status has no Cpus_allowed_list");
+        return None;
+    };
+    let pinned = cpus::pinned(Some(&cpu), "true").status();
+    if !matches!(pinned, Ok(status) if status.success()) {
+        eprintln!("{name}: CHECKED NOTHING: taskset can't pin to CPU {cpu} ({pinned:?})");
+        return None;
+    }
+    // Each child goes into `Spinners` as it is spawned, so a failed spawn
+    // still kills those before it.
+    let mut spinners = Spinners(Vec::new());
+    for _ in 0..spinning {
+        let child = cpus::pinned(Some(&cpu), "sh")
+            .args(["-c", "while :; do :; done"])
+            .spawn()
+            .expect("taskset runs a spinning shell");
+        spinners.0.push(child);
+    }
+    let mut command = cpus::pinned(Some(&cpu), executable);
+    let output = match shared_for {
+        None => command.output().unwrap(),
+        Some(time) => {
+            let child = command
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            std::thread::sleep(time);
+            drop(spinners);
+            child.wait_with_output().unwrap()
+        }
+    };
+    assert!(
+        output.status.success(),
+        "{name}: {:?}: {}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Some((output, cpu))
+}
+
+/// `busy_source`'s program on a shared CPU (`on_a_shared_cpu`): by CPU
+/// share alone each window reads as idle (under half a core), and an idle
+/// window's trim ends huge pages for the whole process (heap.lsc,
+/// `hugeOffOps`). It was runnable, not idle, so its trims must keep huge
+/// pages (`trimWaitShift`), and still give the burst back. Where
+/// `taskset` can't pin it, or the kernel has no transparent huge pages, it
+/// says `CHECKED NOTHING` for what it can't check
+/// (.config/nextest.toml shows the line on a pass).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_starved_busy_program_keeps_huge_pages() {
+    starved_busy_program_keeps_huge_pages("trim-starved", 2);
+}
+
+/// `a_starved_busy_program_keeps_huge_pages` beside one spinning shell, a
+/// fair two-way share: about half its window running and half waiting, so
+/// by its CPU share and by its wait alone it could read as neither busy
+/// nor starved; its runnable time, both, reads as starved (heap.lsc,
+/// `trimWaitShift`), or its CPU share as busy, and either keeps huge pages.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_busy_program_at_a_two_way_share_keeps_huge_pages() {
+    starved_busy_program_keeps_huge_pages("trim-two-way", 1);
+}
+
+/// `busy_source`'s program on a CPU shared with `spinning` shells
+/// (`on_a_shared_cpu`): its trims give the burst back and keep huge pages.
+#[cfg(target_os = "linux")]
+fn starved_busy_program_keeps_huge_pages(name: &str, spinning: usize) {
+    let executable = build(name, &busy_source(), &[]).expect("a growable heap has no budget to refuse");
+    let Some((output, cpu)) = on_a_shared_cpu(name, &executable, spinning, None) else { return };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let words: Vec<&str> = stdout.split_whitespace().collect();
+    let (peak, after, seconds, large, marked): (u64, u64, u64, i64, i64) = match words[..] {
+        ["peak", peak, "after", after, "seconds", seconds, "large", large, marked, "wrong", "0"] => (
+            peak.parse().unwrap(),
+            after.parse().unwrap(),
+            seconds.parse().unwrap(),
+            large.parse().unwrap(),
+            marked.parse().unwrap(),
+        ),
+        _ => panic!("{name}: unexpected output {stdout:?}"),
+    };
+    eprintln!("{name}: resident {peak} bytes at the peak, {after} after {seconds} s on a shared CPU {cpu}");
+    eprintln!("{name}: {marked} of {large} mappings of 16 MiB or more marked nohugepage");
+    assert!(after < peak / 2, "{name}: resident {peak} bytes at the peak, {after} after {seconds} s");
+    assert!(large > 0, "{name}: no mapping of 16 MiB or more read (smaps unreadable or empty)");
+    if !kernel_has_huge_pages() {
+        eprintln!("{name}: CHECKED NOTHING of huge pages: the kernel has no transparent huge pages");
+        return;
+    }
+    assert!(
+        marked == 0,
+        "{name}: a starved busy program's trim marked {marked} of {large} large mappings nohugepage"
+    );
+}
+
+/// The idle twin of `a_starved_busy_program_keeps_huge_pages`:
+/// `idle_huge_source`'s program on a shared CPU. Between its half-second
+/// rounds it sleeps, and gives the CPU up itself, so it is runnable for a
+/// small part of its window (`trimWaitShift`), its own trims' sorts not
+/// counted (the runnable time is read again after each trim's work,
+/// `trimOps`): it still reads as idle, and its trim ends huge pages, as
+/// when it runs alone.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_idle_program_on_a_shared_cpu_still_ends_huge_pages() {
+    let executable =
+        build("trim-idle-shared", &idle_huge_source(), &[]).expect("a growable heap has no budget to refuse");
+    let Some((output, cpu)) = on_a_shared_cpu("trim-idle-shared", &executable, 2, None) else { return };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let words: Vec<&str> = stdout.split_whitespace().collect();
+    let (peak, after, large, marked): (u64, u64, i64, i64) = match words[..] {
+        ["peak", peak, "after", after, "large", large, marked, "wrong", "0"] => {
+            (peak.parse().unwrap(), after.parse().unwrap(), large.parse().unwrap(), marked.parse().unwrap())
+        }
+        _ => panic!("trim-idle-shared: unexpected output {stdout:?}"),
+    };
+    eprintln!("trim-idle-shared: resident {peak} bytes at the peak, {after} after, on a shared CPU {cpu}");
+    eprintln!("trim-idle-shared: {marked} of {large} mappings of 16 MiB or more marked nohugepage");
+    assert!(after < peak / 2, "trim-idle-shared: resident {peak} bytes at the peak, {after} after the drop");
+    assert!(large > 0, "trim-idle-shared: no mapping of 16 MiB or more read (smaps unreadable or empty)");
+    if !kernel_has_huge_pages() {
+        eprintln!(
+            "trim-idle-shared: CHECKED NOTHING of huge pages: the kernel has no transparent huge pages"
+        );
+        return;
+    }
+    assert!(
+        marked > 0,
+        "trim-idle-shared: an idle trim on a shared CPU marked none of {large} large mappings nohugepage"
+    );
+}
+
+/// `interleaved_source`'s pool, 400,000 blocks, about 1.5 of the
+/// 262,144 one trim gathers (heap.lsc, `trimGatherBlocks`), so it goes
+/// back in two parts; then idle half-second rounds until the resident
+/// bytes are under a tenth of the peak, which takes both parts, or 30
+/// seconds. It prints the milliseconds from the drop to there.
+#[cfg(target_os = "linux")]
+fn paced_pool_source() -> String {
+    format!(
+        "{SIZED}{}{RING}",
+        r#"
+fn burst[mem](count: int in 0..1000000) -> int | IoError:
+  mut ring: List<str> = []
+  let small = true
+  let i = 0
+  while i < count:
+    n = if small: 300 else: 700
+    now ring.push(sized(n, i))
+    now small = not small
+    now i = i + 1
+  resident <= mem.resident()
+  resident!.bytes
+
+fn main[log, mem, clock]() -> null | IoError:
+  made <= burst(400000)
+  peak = made!
+  start = clock.monoMs()
+  let after = peak
+  let i = 0
+  while i < 60 and after >= peak / 10:
+    _ = ring(2000, 1)
+    await clock.sleepMs(500)
+    r <= mem.resident()
+    now after = r!.bytes
+    now i = i + 1
+  log(f'peak ${peak} after ${after} millis ${clock.monoMs() - start} wrong ${ring(20000, 2)}')
+  null
+"#
+    )
+}
+
+/// `paced_pool_source`'s pool on a shared CPU: idle, its first part goes
+/// back at a window's end, about 10 s after the drop, and its second
+/// a catch-up window later, at the idle pace (heap.lsc, `trimCatchUpMs`,
+/// 1 s), so under a tenth of the peak by about 11 s. A catch-up window
+/// read as busy by its CPU share (its runnable time decides only huge
+/// pages, `trimWaitShift`) puts the second part at the busy pace
+/// (`trimBusyCatchUpMs`, 10 s), about 20 s; read as busy from the start, the first part waits 60 s
+/// (`trimBusyMs`), past the 30 s cap. So it must be under a tenth by 16 s.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pool_goes_back_in_parts_at_the_idle_pace_on_a_shared_cpu() {
+    let executable = build("trim-paced-shared", &paced_pool_source(), &[])
+        .expect("a growable heap has no budget to refuse");
+    let Some((output, cpu)) = on_a_shared_cpu("trim-paced-shared", &executable, 2, None) else { return };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let words: Vec<&str> = stdout.split_whitespace().collect();
+    let (peak, after, millis): (u64, u64, u64) = match words[..] {
+        ["peak", peak, "after", after, "millis", millis, "wrong", "0"] => {
+            (peak.parse().unwrap(), after.parse().unwrap(), millis.parse().unwrap())
+        }
+        _ => panic!("trim-paced-shared: unexpected output {stdout:?}"),
+    };
+    eprintln!(
+        "trim-paced-shared: resident {peak} bytes at the peak, {after} after {millis} ms, on a shared CPU {cpu}"
+    );
+    assert!(
+        after < peak / 10,
+        "trim-paced-shared: resident {peak} bytes at the peak, {after} after {millis} ms"
+    );
+    assert!(
+        millis < 16000,
+        "trim-paced-shared: under a tenth of the peak only after {millis} ms, past the idle pace"
+    );
+}
+
+/// The burst of `burst_source`, then its idle half-second rounds: an
+/// idle window's trim ends huge pages for the whole process (heap.lsc,
+/// `hugeOffOps`), so khugepaged does not fill back up the 2 MiB ranges it
+/// gave back part of; it prints the count of its large mappings and of
+/// those MADV_NOHUGEPAGE marks.
+#[cfg(target_os = "linux")]
+fn idle_huge_source() -> String {
+    format!(
+        "{SIZED}{BURST}{}{RING}{CHURN}{NOHUGE}",
+        r#"
+fn main[log, mem, clock, fs]() -> null | IoError:
+  made <= burst(150000)
+  peak = made!
+  await churn(peak)!
+  after <= mem.resident()
+  marks <= hugeMarks()
+  log(f'peak ${peak} after ${after!.bytes} large ${marks} wrong ${ring(20000, 2)}')
+  null
+"#
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_idle_programs_trim_ends_huge_pages() {
+    let executable =
+        build("trim-idle-huge", &idle_huge_source(), &[]).expect("a growable heap has no budget to refuse");
+    let output = Command::new(&executable).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{:?}: {stdout}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let words: Vec<&str> = stdout.split_whitespace().collect();
+    let (peak, after, large, marked): (u64, u64, i64, i64) = match words[..] {
+        ["peak", peak, "after", after, "large", large, marked, "wrong", "0"] => {
+            (peak.parse().unwrap(), after.parse().unwrap(), large.parse().unwrap(), marked.parse().unwrap())
+        }
+        _ => panic!("trim-idle-huge: unexpected output {stdout:?}"),
+    };
+    eprintln!("trim-idle-huge: resident {peak} bytes at the peak, {after} after");
+    eprintln!("trim-idle-huge: {marked} of {large} mappings of 16 MiB or more marked nohugepage");
+    assert!(after < peak / 2, "trim-idle-huge: resident {peak} bytes at the peak, {after} after the drop");
+    assert!(large > 0, "trim-idle-huge: no mapping of 16 MiB or more read (smaps unreadable or empty)");
+    if kernel_has_huge_pages() {
+        assert!(marked > 0, "trim-idle-huge: an idle trim marked none of {large} large mappings nohugepage");
+    }
+}
+
+/// `idle_huge_source`'s burst on a shared CPU (`on_a_shared_cpu`) for its
+/// first 2.5 seconds, busy until 1.5 seconds have passed, then its idle
+/// half-second rounds with the CPU to itself, as a program that bursts on a
+/// loaded CI host and then idles. Its first trim window starts during the
+/// burst, so the kernel preempted it often in that window, but it was
+/// runnable for only a second or so of it, under half (heap.lsc,
+/// `trimWaitShift`), so its trim ends huge pages. Where the window's
+/// preemptions decided, the trim kept them: an idle program that then
+/// frees too little to trim again would keep them for good
+/// (`an_idle_programs_trim_ends_huge_pages` marked none on 2 CI runs,
+/// Dec 18).
+#[cfg(target_os = "linux")]
+fn preempted_burst_source() -> String {
+    format!(
+        "{SIZED}{BURST}{}{RING}{CHURN}{NOHUGE}",
+        r#"
+fn main[log, mem, clock, fs]() -> null | IoError:
+  start = clock.monoMs()
+  made <= burst(150000)
+  peak = made!
+  while clock.monoMs() - start < 1500:
+    _ = ring(2000, 1)
+  await churn(peak)!
+  after <= mem.resident()
+  marks <= hugeMarks()
+  log(f'peak ${peak} after ${after!.bytes} large ${marks} wrong ${ring(20000, 2)}')
+  null
+"#
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_idle_after_a_preempted_burst_still_ends_huge_pages() {
+    let executable = build("trim-preempted-burst", &preempted_burst_source(), &[])
+        .expect("a growable heap has no budget to refuse");
+    let shared = Some(std::time::Duration::from_millis(2500));
+    let Some((output, cpu)) = on_a_shared_cpu("trim-preempted-burst", &executable, 2, shared) else { return };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let words: Vec<&str> = stdout.split_whitespace().collect();
+    let (peak, after, large, marked): (u64, u64, i64, i64) = match words[..] {
+        ["peak", peak, "after", after, "large", large, marked, "wrong", "0"] => {
+            (peak.parse().unwrap(), after.parse().unwrap(), large.parse().unwrap(), marked.parse().unwrap())
+        }
+        _ => panic!("trim-preempted-burst: unexpected output {stdout:?}"),
+    };
+    eprintln!(
+        "trim-preempted-burst: resident {peak} bytes at the peak, {after} after, its burst on a shared CPU {cpu}"
+    );
+    eprintln!("trim-preempted-burst: {marked} of {large} mappings of 16 MiB or more marked nohugepage");
+    assert!(
+        after < peak / 2,
+        "trim-preempted-burst: resident {peak} bytes at the peak, {after} after the drop"
+    );
+    assert!(large > 0, "trim-preempted-burst: no mapping of 16 MiB or more read (smaps unreadable or empty)");
+    if !kernel_has_huge_pages() {
+        eprintln!(
+            "trim-preempted-burst: CHECKED NOTHING of huge pages: the kernel has no transparent huge pages"
+        );
+        return;
+    }
+    assert!(
+        marked > 0,
+        "trim-preempted-burst: an idle trim after a preempted burst marked none of {large} large mappings nohugepage"
+    );
 }
 
 /// One 200,000-byte string made and dropped again and again for 12
@@ -1299,10 +1708,11 @@ fn a_program_reusing_the_same_sizes_bumps_no_new_bytes_at_each_trim() {
 /// the same shape). A capped merge before a new chunk gathers only the lists'
 /// first blocks, which merge with nothing; with no fallback the rounds then
 /// took new chunks while the pool behind waited: 24,525,440 bytes taken over
-/// the rounds, against 2,667,424 before that change. Since a later change a plain build whose lists hold `reclaimFallbackBlocks()`
-/// (524,288) blocks or fewer gathers and sorts them all, so the rounds reuse
-/// the pool. This runs the plain build only: a checked build's quarantine keeps
-/// it near 30 MB either way.
+/// the rounds, against 2,667,424 before that change. Since a later change a
+/// plain build whose lists hold `reclaimFallbackBlocks()` (524,288) blocks or
+/// fewer gathers and sorts them all, so the rounds reuse the pool. This runs
+/// the plain build only: a checked build's quarantine keeps it near 30 MB
+/// either way.
 fn interleaved_fronts_source() -> String {
     r#"// `n` bytes made from `seed`, through strings that double and are dropped.
 fn sized(n: int, seed: int) -> str:

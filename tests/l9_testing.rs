@@ -15,8 +15,7 @@
 //!    its `// expect:` lines.
 //!
 //! That program is not in tests/programs: lsc's node target stands aside
-//! at `callerLocation` for now, and tests/compiler_lsc_n13.rs builds every
-//! program there as a node library with lsc, with no list. `debugText`
+//! at `callerLocation` for now. `debugText`
 //! and the `Equal` bound, which lsc builds, are tests/programs/
 //! debug-text.lsc and equal-bound.lsc, which golden.rs and golden_node.rs
 //! run. tests/errors/ and tests/help/ hold the features' misuses, and
@@ -25,6 +24,8 @@
 #[path = "support/comments.rs"]
 mod comments;
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/code_mask.rs"]
 mod code_mask;
 #[path = "support/line_in.rs"]
@@ -32,9 +33,11 @@ mod line_in;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use line_in::line_in;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -63,14 +66,6 @@ fn succeeded(output: Output) -> String {
         text(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -119,7 +114,7 @@ fn same_on_native_and_node(directory: &Path, program: &str, dev: bool) -> Output
     run.push(program);
     let native = invoke(directory, &run);
     if !node_available() {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
         return native;
     }
     let script = directory.join("program.mjs");
@@ -364,7 +359,7 @@ fn main() -> null | Held:
 #[test]
 fn a_node_export_hides_the_caller_location_parameter() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let directory = scratch("export");
@@ -442,4 +437,107 @@ fn main[log]():
     );
     let run = same_on_native_and_node(&directory, "main.lsc", false);
     assert_eq!(succeeded(run), "point Point(x: 3, tags: [\"a\"])\n");
+}
+
+/// `testing.onCi()` (lib/testing/ci.lsc) returns true when either `CI` or
+/// `LSC_CI_HOME` is set and non-empty, and false when neither is set or
+/// both are empty, on native and on node.
+#[test]
+fn on_ci_detects_ci_and_lsc_ci_home_on_native_and_node() {
+    let directory = scratch("on-ci");
+    write(
+        &directory,
+        "main.lsc",
+        "import lsc/testing
+
+fn main[log, env]():
+  log(if testing.onCi(): \"true\" else: \"false\")
+",
+    );
+    let bin = directory.join("on-ci");
+    succeeded(invoke(&directory, &["build", "main.lsc", "-o", bin.to_str().unwrap()]));
+    let cases: &[(&str, Option<&str>, Option<&str>, &str)] = &[
+        ("neither set", None, None, "false\n"),
+        ("both empty", Some(""), Some(""), "false\n"),
+        ("CI empty, LSC_CI_HOME unset", Some(""), None, "false\n"),
+        ("CI unset, LSC_CI_HOME empty", None, Some(""), "false\n"),
+        ("CI=1", Some("1"), None, "true\n"),
+        ("LSC_CI_HOME=/tmp/ci", None, Some("/tmp/ci"), "true\n"),
+        ("both set", Some("1"), Some("/tmp/ci"), "true\n"),
+    ];
+    for &(name, ci_val, ci_home_val, want) in cases {
+        assert_eq!(
+            ci::on_ci_from(ci_val.map(OsStr::new), ci_home_val.map(OsStr::new)),
+            want == "true\n",
+            "tests/support/ci.rs disagrees with testing.onCi() on {name}"
+        );
+    }
+    let run_cases = |mut make_cmd: Box<dyn FnMut() -> Command>, label: &str| {
+        for &(name, ci, ci_home, want) in cases {
+            let mut cmd = make_cmd();
+            cmd.current_dir(&directory).env_remove("CI").env_remove("LSC_CI_HOME");
+            if let Some(val) = ci {
+                cmd.env("CI", val);
+            }
+            if let Some(val) = ci_home {
+                cmd.env("LSC_CI_HOME", val);
+            }
+            let out = cmd.output().unwrap();
+            assert_eq!(succeeded(out), want, "{label}: {name}");
+        }
+    };
+    let bin_for_native = bin.clone();
+    run_cases(Box::new(move || Command::new(&bin_for_native)), "native");
+    // In the inherited process environment, `ci::on_ci()` must agree with
+    // `testing.onCi()` running in a child that inherits the same environment.
+    let inherited = Command::new(&bin).current_dir(&directory).output().unwrap();
+    assert_eq!(
+        succeeded(inherited) == "true\n",
+        ci::on_ci(),
+        "ci::on_ci() disagrees with testing.onCi() in the inherited environment"
+    );
+    if node_available() {
+        let script = directory.join("on-ci.mjs");
+        succeeded(invoke(
+            &directory,
+            &["build", "--target", "node", "--main", "main.lsc", "-o", script.to_str().unwrap()],
+        ));
+        let script_for_node = script.clone();
+        run_cases(
+            Box::new(move || {
+                let mut c = Command::new("node");
+                c.arg(&script_for_node);
+                c
+            }),
+            "node",
+        );
+    }
+}
+
+/// `tests/support/ci.rs` matches `testing.onCi()` (`lib/testing/ci.lsc`):
+/// unset or empty `CI` / `LSC_CI_HOME` is non-CI, and any non-empty value
+/// (including non-UTF-8 bytes on Unix) is CI.
+#[test]
+fn rust_ci_helper_matches_testing_on_ci() {
+    assert!(!ci::non_empty(None));
+    assert!(!ci::non_empty(Some(OsStr::new(""))));
+    assert!(ci::non_empty(Some(OsStr::new("1"))));
+
+    assert!(!ci::on_ci_from(None, None));
+    assert!(!ci::on_ci_from(Some(OsStr::new("")), Some(OsStr::new(""))));
+    assert!(!ci::on_ci_from(Some(OsStr::new("")), None));
+    assert!(!ci::on_ci_from(None, Some(OsStr::new(""))));
+
+    assert!(ci::on_ci_from(Some(OsStr::new("1")), None));
+    assert!(ci::on_ci_from(None, Some(OsStr::new("/tmp/ci"))));
+    assert!(ci::on_ci_from(Some(OsStr::new("1")), Some(OsStr::new("/tmp/ci"))));
+    assert!(ci::on_ci_from(Some(OsStr::new("1")), Some(OsStr::new(""))));
+    assert!(ci::on_ci_from(Some(OsStr::new("")), Some(OsStr::new("/tmp/ci"))));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        assert!(ci::on_ci_from(Some(OsStr::from_bytes(&[0xff])), None));
+        assert!(ci::on_ci_from(None, Some(OsStr::from_bytes(&[0xfe]))));
+    }
 }

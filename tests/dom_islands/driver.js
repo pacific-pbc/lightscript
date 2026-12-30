@@ -16,7 +16,14 @@
   // The views' ids are written `lsc-<root>-<id>`.
   const a = (id) => el("lsc-alpha-" + id);
   const b = (id) => el("lsc-beta-" + id);
+  const pa = (id) => el("lsc-pa-" + id);
+  const pb = (id) => el("lsc-pb-" + id);
   const overflow = () => document.documentElement.style.overflow || "none";
+  // The inline overflow and the islands' shared lock count.
+  const lockOf = () => {
+    const r = document[Symbol.for("lsc.islands")];
+    return overflow() + "/" + (r && r.locks !== undefined && r.locks !== null ? String(r.locks) : "none");
+  };
   const focus = () => (document.activeElement === document.body ? "body" : document.activeElement.id || "?");
   // A user's click moves focus to the button first: a modal opens only
   // while focus is in its island or on nothing (the membrane's rule).
@@ -382,6 +389,178 @@
       await sleep(100);
       const roots = ["alpha", "beta"].every((r) => el(r) === null || host(r) === "none");
       return "alpha=" + mark("alpha") + " beta=" + mark("beta") + " roots_unmarked=" + roots + " said=" + clean(globalThis.lscConsole.join(" / "));
+    },
+    // /pagesheet (thought experiment 4 of the page sheet's design): island
+    // pa's page sheet beside island pb's contained sheet, whose root is
+    // slotted into a host element with a shadow root. Each lend records
+    // the element's own state, so whichever closes first leaves the
+    // other's lend in place. Both open, pa's closes first.
+    async psboth() {
+      await until(() => pa("open") !== null && pb("open") !== null, "both islands' views");
+      const shell = el("shell");
+      press(pb("open"));
+      await until(() => !pb("sheet").hidden, "pb's sheet");
+      const lent = pb("other").inert;
+      press(pa("open"));
+      await until(() => pa("sheet").matches(":popover-open"), "pa's page sheet");
+      await sleep(50);
+      const both =
+        "pb_lent=" + lent + " pa_open=" + pa("sheet").getAttribute("aria-modal") + " pb_open=" + !pb("sheet").hidden +
+        " shell=" + shell.inert + " hostp=" + el("hostp").inert + " pb_other=" + pb("other").inert + " pa_path=" + (pa("sheet").closest("[inert]") === null);
+      press(pa("close"));
+      await until(() => !pa("sheet").matches(":popover-open"), "pa's page sheet to close");
+      await sleep(50);
+      const one = "shell=" + shell.inert + " hostp=" + el("hostp").inert + " pb_other=" + pb("other").inert + " pb_open=" + !pb("sheet").hidden;
+      press(pb("close"));
+      await until(() => pb("sheet").hidden, "pb's sheet to close");
+      await sleep(50);
+      return both + " | " + one + " | pb_other=" + pb("other").inert + " inert=" + document.querySelectorAll("[inert]").length + " errors=" + globalThis.lscConsole.length;
+    },
+    // The other order: pb's sheet closes by itself (its "later", 400 ms on)
+    // while pa's page sheet is open over it.
+    async psorder() {
+      const shell = el("shell");
+      press(pb("open"));
+      await until(() => !pb("sheet").hidden, "pb's sheet");
+      press(pb("later"));
+      press(pa("open"));
+      await until(() => pa("sheet").matches(":popover-open"), "pa's page sheet");
+      const lentBoth = pb("other").inert && shell.inert;
+      await until(() => pb("sheet").hidden, "pb's sheet to close by itself");
+      await sleep(50);
+      const one = "pa_open=" + pa("sheet").matches(":popover-open") + " shell=" + shell.inert + " pb_other=" + pb("other").inert;
+      press(pa("close"));
+      await until(() => !pa("sheet").matches(":popover-open"), "pa's page sheet to close");
+      await sleep(50);
+      return "both=" + lentBoth + " | " + one + " | shell=" + shell.inert + " inert=" + document.querySelectorAll("[inert]").length + " errors=" + globalThis.lscConsole.length;
+    },
+    // A contained sheet that locks the page's scroll (`ui.sheet(lock_scroll:
+    // true)`) in alpha, beside beta's modal: one page lock counted across
+    // the islands, in both close orders, and the flag changed in place.
+    async lsmodal() {
+      await until(() => a("count") !== null && b("count") !== null, "both islands' views");
+      const o0 = overflow();
+      a("lockon").click();
+      await until(() => text("lsc-alpha-lockstate") === "locks", "alpha's lock flag");
+      press(a("sheeton"));
+      await until(() => !a("sheet").hidden, "alpha's sheet");
+      const o1 = lockOf();
+      document.activeElement.blur();
+      b("dialogon").click();
+      await until(() => b("dialog").open, "beta's dialog");
+      const o2 = lockOf();
+      b("dialogclose").click();
+      await until(() => !b("dialog").open, "beta's dialog to close");
+      await sleep(50);
+      const o3 = lockOf();
+      a("sheetclose").click();
+      await until(() => a("sheet").hidden, "alpha's sheet to close");
+      await sleep(50);
+      const o4 = lockOf();
+      // The other order: the sheet closes first, under beta's modal.
+      press(a("sheeton"));
+      await until(() => !a("sheet").hidden, "alpha's sheet");
+      document.activeElement.blur();
+      b("dialogon").click();
+      await until(() => b("dialog").open, "beta's dialog");
+      const o5 = lockOf();
+      a("sheetclose").click();
+      await until(() => a("sheet").hidden, "alpha's sheet to close");
+      await sleep(50);
+      const o6 = lockOf();
+      b("dialogclose").click();
+      await until(() => !b("dialog").open, "beta's dialog to close");
+      await sleep(50);
+      const o7 = lockOf();
+      // In place: the page's own click on the flag, focus left in the sheet.
+      press(a("sheeton"));
+      await until(() => !a("sheet").hidden, "alpha's sheet");
+      const f0 = focus();
+      a("lockon").click();
+      await until(() => text("lsc-alpha-lockstate") === "free", "alpha's lock flag off");
+      await sleep(50);
+      const o8 = lockOf() + " open=" + !a("sheet").hidden + " focus_kept=" + (focus() === f0);
+      a("lockon").click();
+      await until(() => text("lsc-alpha-lockstate") === "locks", "alpha's lock flag on");
+      await sleep(50);
+      const o9 = lockOf() + " open=" + !a("sheet").hidden + " focus_kept=" + (focus() === f0);
+      a("sheetclose").click();
+      await until(() => a("sheet").hidden, "alpha's sheet to close");
+      await sleep(50);
+      return [o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, lockOf()].join(" | ") + " errors=" + globalThis.lscConsole.length;
+    },
+    // Alpha's lock sheet open as the page unmounts alpha, or as alpha fails:
+    // the lock goes with it.
+    async lsunmount() {
+      await until(() => a("count") !== null, "alpha's view");
+      a("lockon").click();
+      await until(() => text("lsc-alpha-lockstate") === "locks", "alpha's lock flag");
+      press(a("sheeton"));
+      await until(() => !a("sheet").hidden, "alpha's sheet");
+      const o1 = lockOf();
+      document.querySelector('script[src="/alpha.mjs"]').dispatchEvent(new Event("lsc-unmount"));
+      await until(() => host("alpha") === "unmounted", "alpha to unmount");
+      await sleep(100);
+      return "o1=" + o1 + " host=" + host("alpha") + " o2=" + lockOf() + " errors=" + globalThis.lscConsole.length;
+    },
+    async lsfail() {
+      await until(() => a("count") !== null && b("count") !== null, "both islands' views");
+      a("lockon").click();
+      await until(() => text("lsc-alpha-lockstate") === "locks", "alpha's lock flag");
+      press(a("sheeton"));
+      await until(() => !a("sheet").hidden, "alpha's sheet");
+      const o1 = lockOf();
+      // Beta's modal opens beside it, so the page holds two locks when alpha
+      // fails: alpha's alone goes, beta's stays until its modal closes.
+      document.activeElement.blur();
+      b("dialogon").click();
+      await until(() => b("dialog").open, "beta's dialog");
+      const o2 = lockOf();
+      a("boom").click();
+      await until(() => host("alpha") === "failed", "alpha to fail");
+      await sleep(100);
+      const o3 = lockOf() + " beta_open=" + b("dialog").open;
+      b("dialogclose").click();
+      await until(() => !b("dialog").open, "beta's dialog to close");
+      await sleep(50);
+      return "o1=" + o1 + " o2=" + o2 + " host=" + host("alpha") + " o3=" + o3 + " beta=" + host("beta") + " o4=" + lockOf();
+    },
+    // Pb's contained sheet, locking, with pa's page sheet over it: the
+    // page sheet closes first, then the other order (pb's "later").
+    async pslock() {
+      await until(() => pa("open") !== null && pb("open") !== null, "both islands' views");
+      pb("lock").click();
+      await until(() => text("lsc-pb-lockstate") === "locks", "pb's lock flag");
+      press(pb("open"));
+      await until(() => !pb("sheet").hidden, "pb's sheet");
+      const o1 = lockOf() + " pb_other=" + pb("other").inert + " pb_modal=" + pb("sheet").hasAttribute("aria-modal") + " pb_top=" + pb("sheet").hasAttribute("popover");
+      press(pa("open"));
+      await until(() => pa("sheet").matches(":popover-open"), "pa's page sheet");
+      await sleep(50);
+      const o2 = lockOf();
+      press(pa("close"));
+      await until(() => !pa("sheet").matches(":popover-open"), "pa's page sheet to close");
+      await sleep(50);
+      const o3 = lockOf() + " pb_open=" + !pb("sheet").hidden;
+      press(pb("close"));
+      await until(() => pb("sheet").hidden, "pb's sheet to close");
+      await sleep(50);
+      return [o1, o2, o3, lockOf()].join(" | ");
+    },
+    async pslockorder() {
+      press(pb("open"));
+      await until(() => !pb("sheet").hidden, "pb's sheet");
+      press(pb("later"));
+      press(pa("open"));
+      await until(() => pa("sheet").matches(":popover-open"), "pa's page sheet");
+      const o1 = lockOf();
+      await until(() => pb("sheet").hidden, "pb's sheet to close by itself");
+      await sleep(50);
+      const o2 = lockOf() + " pa_open=" + pa("sheet").matches(":popover-open");
+      press(pa("close"));
+      await until(() => !pa("sheet").matches(":popover-open"), "pa's page sheet to close");
+      await sleep(50);
+      return [o1, o2, lockOf()].join(" | ") + " inert=" + document.querySelectorAll("[inert]").length + " errors=" + globalThis.lscConsole.length;
     },
   };
   globalThis.lscStep = async (name) => {

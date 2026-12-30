@@ -6,12 +6,16 @@
 //! node; the
 //! client against a scripted server on 127.0.0.1 that writes each response
 //! in pieces with pauses; and the server against a scripted client.
+
+#[path = "support/ci.rs"]
+mod ci;
 mod cpu_limit;
 mod port_lock;
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use port_lock::free_port;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -87,10 +91,11 @@ fn workspace(name: &str) -> PathBuf {
 /// What the no-argument run prints: each table's count, the total, then
 /// the response writer's case count and the load round's pass line.
 const UNIT_OUTPUT: &str = "decode=53 headers=7 interim=26 encode=22 sse=8\n\
-                           leftover=2 server=76 response=53 websocket=18 frames=70\n\
+                           leftover=2 server=80 response=55 websocket=18 frames=70\n\
                            websocket client=65 json strings=258\n\
-                           http unit cases passed: 658\n\
+                           http unit cases passed: 664\n\
                            http response writer cases passed: 12\n\
+                           http body progress cases passed: 10\n\
                            http load rounds passed: 1\n";
 /// Every case table in lib/http/tests: the response head and body
 /// decoder (each Content-Length and chunked case, and every split point of
@@ -138,14 +143,6 @@ fn poisoned(script: &Path) -> PathBuf {
     out
 }
 
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
-
 /// The test package built for node: `lsc build --target node --main`.
 fn node_script(directory: &Path) -> PathBuf {
     let script = directory.join("http.mjs");
@@ -162,7 +159,7 @@ fn node_script(directory: &Path) -> PathBuf {
 #[test]
 fn the_same_cases_pass_on_node() {
     if !node_available() {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
         return;
     }
     let directory = workspace("node");
@@ -863,7 +860,7 @@ fn http_server_against_a_scripted_client() {
             runs.push((script.display().to_string(), node));
         }
     } else {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
     }
     for (label, command) in runs {
         let (port, _port_lock) = free_port();

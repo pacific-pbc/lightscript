@@ -25,19 +25,14 @@
 //! The results a native `main` can compute come from native: the host
 //! prints them in native's format, and the test compares the lines.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 fn lsc() -> Command {
     Command::new(lsc_test_compiler::path())
@@ -550,7 +545,7 @@ fn check(built: &Built, mode: &str) {
 #[test]
 fn waiting_exports_settle_each_calls_promise_and_never_harm_the_host() {
     if !node_available() {
-        eprintln!("skipping node waiting-export tests: `node` is not on PATH");
+        eprintln!("skipping node waiting-export tests: `node` does not run here");
         return;
     }
     let built = build("node_waiting_exports");
@@ -643,7 +638,7 @@ out("the other caller: " + error.message);
 #[test]
 fn the_shared_no_stack_promise_is_frozen() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let built = build("node_waiting_exports_no_stack");
@@ -828,7 +823,7 @@ out(result);
 #[test]
 fn a_call_with_little_stack_left_runs_its_first_slice_from_a_microtask() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let built = build("node_waiting_exports_deferred");
@@ -859,7 +854,7 @@ fn a_call_with_little_stack_left_runs_its_first_slice_from_a_microtask() {
 #[test]
 fn a_struct_from_another_library_instance_is_refused() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let built = build("node_waiting_exports_two_instances");

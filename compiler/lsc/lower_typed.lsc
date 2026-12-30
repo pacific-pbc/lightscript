@@ -15,6 +15,12 @@
 
 import codegen
 
+// Distinct type ids in a `NodeTypes` overlay: `all` across every entry (what
+// `values()` holds), and `in_range` among entries with `0 <= id < node_count`.
+struct DistinctTypes:
+  all: List<int>
+  in_range: List<int>
+
 // Each expression's type, from the checker (`base`), with the few nodes
 // that a `?.` call types otherwise while its method lowers (`over`:
 // `lowerOptionalCall`, and lower_optional.lsc's
@@ -58,6 +64,48 @@ struct NodeTypes:
       ty = self.over.get(id)
       if ty is int: now out.push(ty)
     out
+
+  // The distinct type ids held in `self` (as `values` gives them, without
+  // allocating a copy of every entry): uses a dense `seen` table up to
+  // `type_count` (`env.types.length()`), with a fallback map for ids outside
+  // `[0, type_count)`.
+  fn distinctTypes(self, type_count: int, node_count: int) -> DistinctTypes:
+    mut all: List<int> = []
+    mut in_range: List<int> = []
+    mut seen = [0].repeat(if type_count > 0: type_count else: 0)
+    mut extra = Map<int, int>()
+    for id, raw_ty in self.base:
+      ty = if self.retyping: self.over.get(id) ?: raw_ty else: raw_ty
+      bit = if id >= 0 and id < node_count: 3 else: 1
+      if ty >= 0 and ty < seen.length():
+        prev = seen[ty]
+        if prev.bitAnd(bit) != bit:
+          now seen[ty] = prev.bitOr(bit)
+          if prev.bitAnd(1) == 0: now all.push(ty)
+          if bit == 3 and prev.bitAnd(2) == 0: now in_range.push(ty)
+      else:
+        prev = extra.get(ty) ?: 0
+        if prev.bitAnd(bit) != bit:
+          now extra[ty] = prev.bitOr(bit)
+          if prev.bitAnd(1) == 0: now all.push(ty)
+          if bit == 3 and prev.bitAnd(2) == 0: now in_range.push(ty)
+    if self.retyping:
+      for id, ty in self.over:
+        if self.base.has(id): continue
+        bit = if id >= 0 and id < node_count: 3 else: 1
+        if ty >= 0 and ty < seen.length():
+          prev = seen[ty]
+          if prev.bitAnd(bit) != bit:
+            now seen[ty] = prev.bitOr(bit)
+            if prev.bitAnd(1) == 0: now all.push(ty)
+            if bit == 3 and prev.bitAnd(2) == 0: now in_range.push(ty)
+        else:
+          prev = extra.get(ty) ?: 0
+          if prev.bitAnd(bit) != bit:
+            now extra[ty] = prev.bitOr(bit)
+            if prev.bitAnd(1) == 0: now all.push(ty)
+            if bit == 3 and prev.bitAnd(2) == 0: now in_range.push(ty)
+    DistinctTypes(all: all, in_range: in_range)
 
   // These types with node `id` typed `ty`, sharing `base`.
   fn retyped(self, id: int, ty: int) -> NodeTypes:
@@ -137,10 +185,6 @@ struct TypeFacts:
   // The checked signatures, for the conformance that a look inside an
   // interface value reads (lower_interfaces.lsc, `heldTargets`).
   sigs: Map<str, Sig>
-  // Whether the program looks inside an interface value, so that each
-  // interface value's table has the entries a look inside reads
-  // (typer.lsc, `Typed.looks_inside`; lower_interfaces.lsc, `markerEntry`).
-  looks_inside: bool
   // F4b: each `as` that narrows in a generic body, by node, the only `as`
   // the build checks again (typer.lsc, `Typed.narrowing_ids`;
   // lower_interfaces.lsc, `markerRefusal`).
@@ -194,6 +238,97 @@ fn memberIndex(facts: TypeFacts, union: int, member: int) -> int:
     now i = i.add(1, saturate)
   -1
 
+// Resolve the root type and byte offset of a field, place, or chained write on
+// a binding of type `declared`, narrowed to `assigned_root` when it is an ADT
+// or container member of a non-family union (whose bytes follow the 8-byte
+// union tag).
+fn fieldRootLayout(facts: TypeFacts, declared: int, assigned_root: int) -> (int, int):
+  ak = kindOf(facts, assigned_root)
+  in_union = (
+    kindOf(facts, declared) == "union"
+    and (ak == "adt" or ak == "List" or ak == "Map" or ak == "Bytes" or ak == "Set")
+  )
+  if (
+    in_union
+    and memberIndex(facts, declared, assigned_root) >= 0
+    and not holdsFamily(facts, declared)
+  ):
+    return (assigned_root, 8)
+  (declared, 0)
+
+// Look up field `name` in the layout of `at_ty`, returning `(offset, field_ty)`.
+fn fieldStepLayout(facts: TypeFacts, at_ty: int, name: str) -> (int, int) | codegen.CodegenError:
+  shape = (
+    facts.shapes.get(at_ty)
+    ?: return codegen.missing(f'the layout of `${facts.env.text(at_ty)}`')
+  )
+  let index = 0
+  let found = -1
+  for field_name in shape.names:
+    if field_name == name: now found = index
+    now index = index.add(1, saturate)
+  // A type with no such field of its own, such as a family's union that a
+  // test narrowed to a struct: refuse rather than silently losing the change.
+  if found < 0:
+    return codegen.CodegenError(
+      message: gapText(f'lsc has no `now x.${name} = ...` through a `${facts.env.text(at_ty)}` yet')
+    )
+  (shape.offsets.get(found) ?: 0, shape.types.get(found) ?: tyNever())
+
+// Write `value` (of `value_ty`, from node `value_id`) into field type
+// `field_ty` at `addr + offset`, releasing any replaced buffer after the new
+// value's retain (and honoring store-back moves when `allow_store_back` is
+// true).
+fn storeFieldAt(
+  mut l: Lowering
+  facts: TypeFacts
+  addr: codegen.Operand
+  offset: int
+  field_ty: int
+  value_id: int
+  value: codegen.Operand
+  value_ty: int
+  id: int
+  single_field: bool
+  allow_store_back: bool
+) -> null | codegen.CodegenError:
+  // The place's old value, set aside before the new one fills it, so that
+  // its release comes after the new value's retain: the new value may be the
+  // old one, or hold what it holds.
+  let old = -1
+  if frees(l) and holdsBuffer(facts, field_ty):
+    now old = areaFor(mut l, facts, field_ty)
+    storeInto(
+      mut l
+      facts
+      old
+      0
+      field_ty
+      loadFrom(mut l, facts, addr, offset, field_ty)
+      field_ty
+    )!
+  storeInto(mut l, facts, addr, offset, field_ty, value, value_ty)!
+  // The store-back of a field taken out gives the binding's references to
+  // the field (lower_moves.lsc, item 3 / item 6).
+  if allow_store_back and single_field and storesBack(l, facts, id, field_ty):
+    clearBinding(mut l, facts, value_id, field_ty)
+  elif allow_store_back and storesBackNull(l, facts, id, field_ty):
+    clearBinding(mut l, facts, value_id, facts.declared.get(value_id) ?: field_ty)
+  else:
+    // An error member boxed as its family (lower_families.lsc).
+    keepConverted(
+      mut l
+      facts
+      isFresh(l, facts, value_id)
+      addr
+      offset
+      field_ty
+      value
+      value_ty
+    )
+  if old >= 0: releaseRefs(mut l, facts, old, field_ty)
+  null
+
 // Whether a binding of type `declared` can never hold `root`, the
 // struct that a test narrowed it to before `now x.f = v`. That happens
 // only in an instance of a generic function, as in `grow<Circle>` of
@@ -201,14 +336,19 @@ fn memberIndex(facts: TypeFacts, union: int, member: int) -> int:
 // neither `declared` nor any member of it, where it is a union, could be
 // the struct (`otherThan`).
 fn neverHolds(facts: TypeFacts, declared: int, root: int) -> bool:
-  if root == declared or kindOf(facts, root) != "adt": return false
+  rk = kindOf(facts, root)
+  if (
+    root == declared
+    or (rk != "adt" and rk != "List" and rk != "Map" and rk != "Bytes" and rk != "Set")
+  ):
+    return false
   if kindOf(facts, declared) != "union": return otherThan(facts, declared, root)
   for part in facts.env.parts(declared):
     if not otherThan(facts, part.ty, root): return false
   true
 
-// Whether a value of type `ty` can never be, or hold, a struct `root`:
-// `ty` is not `root`, nor another instance of the same generic struct,
+// Whether a value of type `ty` can never be, or hold, a struct or container
+// `root`: `ty` is not `root`, nor another instance of the same generic struct,
 // whose type arguments may fit `root`'s (`Box<int in 0..5>` is a
 // `Box<int>`), nor a union, an
 // interface value, a family or a type
@@ -218,7 +358,9 @@ fn otherThan(facts: TypeFacts, ty: int, root: int) -> bool:
   k = kindOf(facts, ty)
   if k == "union" or k == "interface" or k == "param": return false
   if facts.env.familyOf(ty) != null or holdsFamily(facts, ty): return false
-  not (k == "adt" and facts.env.info(ty).name == facts.env.info(root).name)
+  rk = kindOf(facts, root)
+  if rk == "adt": return not (k == "adt" and facts.env.info(ty).name == facts.env.info(root).name)
+  k != rk
 
 // The first member of union `union` that a
 // value of `from` fits, or -1: `from`
@@ -230,9 +372,9 @@ fn fittingMember(facts: TypeFacts, union: int, from: int) -> int:
     now i = i.add(1, saturate)
   -1
 
-// The facts, or an error for a typed node on the N5 path.
-fn factsOf(l: Lowering) -> TypeFacts | codegen.CodegenError:
-  facts = l.facts
+// The facts of a node's frame (lower.lsc, `Frame`), or an error for a typed
+// node on the N5 path.
+fn factsOf(facts: TypeFacts | null) -> TypeFacts | codegen.CodegenError:
   if facts is TypeFacts: return facts
   codegen.CodegenError(message: "lsc lowered a typed node without the checker's types")
 
@@ -402,13 +544,12 @@ fn coerce(
   storeInto(mut l, facts, u, 8, member, inner, member)!
   u
 
-// The width of the store of a union's tag into a new area (`coerce`,
-// `retagged`, `checkedValue`, `lowerCodePointText`, and the results lower_floats, lower_bytes,
-// lower_select, lower_tasks and lower_gpu (`faultResult`'s kind) build in `areaFor` areas): the whole first
-// word, whose bytes after the tag's are padding, which the area's zeroing
-// (`areaFor`) left 0, as this store leaves them. A one-byte store there made the copy that
-// follows, which reads the word whole, wait for both stores instead of
-// taking the word from one: jsonScanNumber's `return at` spent half its
+// The width of the store of a union's tag into a new area (`coerce`, `retagged`, `checkedValue`,
+// `lowerCodePointText`, and the results lower_floats, lower_bytes, lower_select, lower_tasks and
+// lower_gpu (`faultResult`'s kind) build in `areaFor` areas): the whole first word, whose bytes
+// after the tag's are padding, which the area's zeroing (`areaFor`) left 0, as this store leaves
+// them. A one-byte store there made the copy that follows, which reads the word whole, wait for
+// both stores instead of taking the word from one: jsonScanNumber's `return at` spent half its
 // cycles on that load (perf, a bench host, Nov 14).
 fn tagStoreWidth() -> int:
   8
@@ -602,8 +743,8 @@ fn retargeted(op: codegen.Op, value: int, slot: int) -> codegen.Op | null:
   null
 
 // The typed path's code for node `id`, or null where the N5 lowering's is
-// the same. `facts` is `l.facts`, passed on rather than bound here
-// (lower.lsc, `lowerNodeAs`).
+// the same. `facts` is the frame's, `f.facts`, passed on rather than bound
+// here (lower.lsc, `lowerNodeAs`).
 fn lowerTyped(
   mut l: Lowering
   f: Frame
@@ -836,6 +977,13 @@ fn lowerTyped(
     right_ty = typeOfNode(facts, l.nodes, node.kids.get(1) ?: -1) ?: left_ty
     if not structural(facts, node.text, left_ty) and structural(facts, node.text, right_ty):
       return structuralBinary(mut l, f, facts, node, comparedOf(facts, left_ty, right_ty))
+  // `--checked-bounds`: an integer's `+`, `-`, `*`, `/` or `%` with the
+  // checks the checker's proof stood for (checked_bounds.lsc).
+  if k == "binary":
+    bounded = checkedArith(mut l, f, facts, id, node)
+    if bounded is codegen.CodegenError: return bounded
+    if bounded is int: return bounded
+    if bounded is codegen.Lit: return bounded
   // `uint64`'s order, `/` and `%` are unsigned; its other operators are
   // the same 64-bit operations as `int`'s.
   if k == "binary" and isInt128(facts, left_ty):
@@ -908,7 +1056,7 @@ fn lowerTyped(
     from = facts.types.get(value_id) ?: declared
     storeInto(mut l, facts, slot, 0, declared, value, from)!
     // An error member boxed as its family (lower_families.lsc).
-    keepConverted(mut l, facts, isFresh(l, value_id), slot, 0, declared, value, from)
+    keepConverted(mut l, facts, isFresh(l, facts, value_id), slot, 0, declared, value, from)
     now l.add(codegen.Place(label: skip))
     now l.release(mark)
     return nothing()
@@ -934,7 +1082,7 @@ fn lowerTyped(
       from = facts.types.get(kid) ?: part_ty
       storeInto(mut l, facts, v, offset, part_ty, value, from)!
       // An error member boxed as its family (lower_families.lsc).
-      keepConverted(mut l, facts, isFresh(l, kid), v, offset, part_ty, value, from)
+      keepConverted(mut l, facts, isFresh(l, facts, kid), v, offset, part_ty, value, from)
       now l.release(v.add(1, saturate))
       now i = i.add(1, saturate)
       if i < kids.length() and offset % 8 == 0 and frees(l) and holdsBuffer(facts, part_ty):
@@ -952,9 +1100,9 @@ fn lowerTyped(
     value_id = kids.get(0) ?: -1
     value_ty = facts.types.get(value_id) ?: tyNever()
     shape = facts.shapes.get(value_ty) ?: return codegen.missing("the layout of a tuple")
-    value = lowerNode(mut l, f, value_id)!
-    fresh = isFresh(l, value_id)
     statement = l.stmt == id
+    value = lowerNode(mut l, f, value_id)!
+    fresh = isFresh(l, facts, value_id)
     let i = 0
     for name in l.paths.get(id) ?: []:
       part_ty = shape.types.get(i) ?: tyNever()
@@ -1074,7 +1222,7 @@ fn lowerTyped(
       from = facts.types.get(value_id) ?: field_ty
       storeInto(mut l, facts, v, offset, field_ty, value, from)!
       // An error member boxed as its family (lower_families.lsc).
-      keepConverted(mut l, facts, isFresh(l, value_id), v, offset, field_ty, value, from)
+      keepConverted(mut l, facts, isFresh(l, facts, value_id), v, offset, field_ty, value, from)
       now l.release(v.add(1, saturate))
       if left > 0 and offset % 8 == 0 and frees(l) and holdsBuffer(facts, field_ty):
         word = base.add(offset / 8, saturate)
@@ -1126,7 +1274,7 @@ fn lowerTyped(
       return lowerInterfaceField(mut l, f, facts, id, node, base_ty)
     // A `Process`'s streams are the core unit's (lower_io.lsc).
     if kindOf(facts, base_ty) == "Process":
-      return processField(mut l, f, base_id, node.text)
+      return processField(mut l, f, facts, ty, base_id, node.text)
     // A family's field on a union of its members (lower_families.lsc).
     if kindOf(facts, base_ty) == "union":
       mut env = facts.env
@@ -1193,7 +1341,7 @@ fn lowerTyped(
       taken = counted and k == "decl" and takesField(l, facts, id)
       if taken: clearField(mut l, facts, value_id)
       if counted:
-        if not taken and not isFresh(l, value_id):
+        if not taken and not isFresh(l, facts, value_id):
           countSelf(mut l, facts, l.slotOf(id), declared, 1)
         if k == "assign" and frees(l): countSelf(mut l, facts, old, declared, -1)
         if k == "decl":
@@ -1213,11 +1361,11 @@ fn lowerTyped(
     // gives the field's place with no copy (`lowerCoalesce`); the decl
     // below copies it into `p`'s place and zeros the field.
     null_take = if k == "decl": takesNullField(l, facts, id) else: -1
-    if null_take >= 0: now l.null_take = value_id
     // `x = r.get(i) ?: fallback`: the element where the list holds it,
     // where nothing in `x`'s scope can write the list (borrow_fields.lsc,
     // element locals); under `LSC_BORROW_ELEMENTS=check`, a copy as before,
-    // with the element's address kept in a frame word for its check.
+    // with the element's address, the list's buffer and its index kept in
+    // three frame words for its check.
     element_borrow = (
       k == "decl"
       and null_take < 0
@@ -1230,7 +1378,6 @@ fn lowerTyped(
       and checksElement(l, facts, id, value_id, declared, value_ty)
     )
     let check_word = -1
-    if element_borrow: now l.borrow_get = value_id
     if element_check:
       now check_word = l.area
       word = now l.value()
@@ -1238,15 +1385,28 @@ fn lowerTyped(
       now l.add(codegen.Store(addr: word, offset: 0, value: lit(0), width: 8))
       now l.add(codegen.Store(addr: word, offset: 8, value: lit(0), width: 8))
       now l.add(codegen.Store(addr: word, offset: 16, value: lit(0), width: 8))
-      now l.borrow_check = value_id
-      now l.borrow_slot = check_word
-    value = lowerNode(mut l, f, value_id)!
-    now l.null_take = -1
-    borrowed_element = element_borrow and l.borrow_given == value_id
-    now l.borrow_get = -1
+    // Save and restore the five per-`decl` scratch fields around lowering
+    // `value_id`: an expression inside `value_id` (such as an inlined call
+    // in a `?:` fallback) may lower inner `decl` or `assign` statements
+    // that would otherwise clear `l.borrow_given` or the outer `decl`'s
+    // flags before the outer `decl` reads them.
+    saved_null_take = l.null_take
+    saved_borrow_get = l.borrow_get
+    saved_borrow_given = l.borrow_given
+    saved_borrow_check = l.borrow_check
+    saved_borrow_slot = l.borrow_slot
+    now l.null_take = if null_take >= 0: value_id else: -1
+    now l.borrow_get = if element_borrow: value_id else: -1
     now l.borrow_given = -1
-    now l.borrow_check = -1
-    now l.borrow_slot = -1
+    now l.borrow_check = if element_check: value_id else: -1
+    now l.borrow_slot = if element_check: check_word else: -1
+    value = lowerNode(mut l, f, value_id)!
+    borrowed_element = element_borrow and l.borrow_given == value_id
+    now l.null_take = saved_null_take
+    now l.borrow_get = saved_borrow_get
+    now l.borrow_given = saved_borrow_given
+    now l.borrow_check = saved_borrow_check
+    now l.borrow_slot = saved_borrow_slot
     // `now s = s + x` (lower_strings.lsc, `appendedInPlace`), and a chain
     // or a field's append that takes its place (`appendedChain`): the
     // append wrote the result into the place and released its old
@@ -1292,7 +1452,7 @@ fn lowerTyped(
       and adoptsArea(l, value, mark, slot, sizeOf(facts, declared))
     ):
       now l.add(codegen.Copy(dst: slot, src: value))
-      keepUnless(mut l, facts, isFresh(l, value_id), slot, 0, declared)
+      keepUnless(mut l, facts, isFresh(l, facts, value_id), slot, 0, declared)
       now l.own(slot)
       if not bindsStatic(l, facts, id, value_id, declared, value_ty):
         holdSlot(mut l, facts, statement, slot, declared)
@@ -1315,7 +1475,7 @@ fn lowerTyped(
       // NotFoundError(...)` boxes one (lower_families.lsc).
       // Item 6's take moved the field's references (`null_take`): never
       // retain them again, whatever `isFresh` says of the `?:`.
-      fresh = moved or taken or null_take >= 0 or isFresh(l, value_id)
+      fresh = moved or taken or null_take >= 0 or isFresh(l, facts, value_id)
       keepConverted(mut l, facts, fresh, slot, 0, declared, value, value_ty)
       if moved: unhold(mut l, l.slotOf(value_id))
       now l.own(slot)
@@ -1333,69 +1493,34 @@ fn lowerTyped(
     // for a union binding that a test narrowed to one of its structs, as
     // in `if v is P: now v.n = 3` or `if p := ps.get(0): now p.n = 9`,
     // from that struct, whose bytes follow the union's tag word, as
-    // `narrowed` reads them. A family's union
-    // is laid out otherwise (lower_families.lsc), so
-    // it is refused below, as is any other root.
-    let at_ty = declared
-    let offset = 0
+    // `narrowed` reads them.
     assigned_root = facts.assignment_roots.get(value_id) ?: declared
     // In an instance whose binding can never hold the struct that
     // the test narrowed it to, the test is false, so no code reaches the
-    // change, and none is made. The Rust lsc wrote through
-    // the struct's layout there, in code that never ran.
+    // change, and none is made.
     if neverHolds(facts, declared, assigned_root):
       now l.release(mark)
       return nothing()
-    in_union = kindOf(facts, declared) == "union" and kindOf(facts, assigned_root) == "adt"
-    if (
-      in_union
-      and memberIndex(facts, declared, assigned_root) >= 0
-      and not holdsFamily(facts, declared)
-    ):
-      now at_ty = assigned_root
-      now offset = 8
+    (root_ty, root_off) = fieldRootLayout(facts, declared, assigned_root)
+    let at_ty = root_ty
+    let offset = root_off
     for name in path:
-      shape = (
-        facts.shapes.get(at_ty)
-        ?: return codegen.missing(f'the layout of `${facts.env.text(at_ty)}`')
-      )
-      let index = 0
-      let found = -1
-      for field_name in shape.names:
-        if field_name == name: now found = index
-        now index = index.add(1, saturate)
-      // A type with no such field of its own, such as a family's union
-      // that a test narrowed to a struct: this path has no code for that
-      // place yet, and once wrote nothing there, so the change was lost.
-      if found < 0:
-        return codegen.CodegenError(
-          message: gapText(
-            f'lsc has no `now x.${name} = ...` through a `${facts.env.text(at_ty)}` yet'
-          )
-        )
-      now offset = offset.add(shape.offsets.get(found) ?: 0, saturate)
-      now at_ty = shape.types.get(found) ?: tyNever()
-    // The place's old value, set aside before the new one fills it, so
-    // that its release comes after the new value's retain: the new value
-    // may be the old one, or hold what it holds.
-    let old = -1
-    if frees(l) and holdsBuffer(facts, at_ty):
-      now old = areaFor(mut l, facts, at_ty)
-      storeInto(mut l, facts, old, 0, at_ty, loadFrom(mut l, facts, slot, offset, at_ty), at_ty)!
-    storeInto(mut l, facts, slot, offset, at_ty, value, value_ty)!
-    // The store-back of a field taken out gives the binding's references
-    // to the field (lower_moves.lsc, item 3).
-    if path.length() == 1 and storesBack(l, facts, id, at_ty):
-      clearBinding(mut l, facts, value_id, at_ty)
-    elif storesBackNull(l, facts, id, at_ty):
-      // Item 6's store-back: the field takes `p`'s references, which
-      // the store copied in under the union's tag.
-      clearBinding(mut l, facts, value_id, facts.declared.get(value_id) ?: at_ty)
-    else:
-      // An error member boxed as its family (lower_families.lsc).
-      fresh = isFresh(l, value_id)
-      keepConverted(mut l, facts, fresh, slot, offset, at_ty, value, value_ty)
-    if old >= 0: releaseRefs(mut l, facts, old, at_ty)
+      (field_off, field_ty) = fieldStepLayout(facts, at_ty, name)!
+      now offset = offset.add(field_off, saturate)
+      now at_ty = field_ty
+    storeFieldAt(
+      mut l
+      facts
+      slot
+      offset
+      at_ty
+      value_id
+      value
+      value_ty
+      id
+      path.length() == 1
+      true
+    )!
     now l.release(mark)
     return nothing()
   // A test where a family is involved (lower_families.lsc).
@@ -1420,7 +1545,6 @@ fn lowerTyped(
     // (lower_interfaces.lsc).
     if readsInside(facts, union, tested):
       return insideTest(mut l, facts, mark, value, union, tested, node.value == 1)
-    unflaggedInside(facts, union, tested)!
     now l.release(mark)
     // A value that is no union is of its one type (`isOf`).
     if kindOf(facts, union) != "union":
@@ -1537,7 +1661,6 @@ fn narrowed(
   if family is int: return family
   if family is codegen.Lit: return family
   if readsInside(facts, from, to): return readInside(mut l, facts, value, from, to)
-  unflaggedInside(facts, from, to)!
   // A value that is no union, as a generic instance's, narrowed to a wider
   // type that a test named (`isOf`): made a
   // value of that type, a tuple part by part and
@@ -1633,7 +1756,7 @@ fn lowerOptionalCall(
   // takes it as no new value (`isFresh`, lower_lists.lsc).
   aggregate = isAggregate(facts, inner)
   holds = frees(l) and holdsBuffer(facts, inner)
-  taken = holds and isFresh(l, receiver_id)
+  taken = holds and isFresh(l, facts, receiver_id)
   at = l.area
   copy = if aggregate or holds: areaFor(mut l, facts, inner) else: -1
   let payload = base
@@ -1665,7 +1788,11 @@ fn lowerOptionalCall(
     snapshot = now l.value()
     now l.add(codegen.Copy(dst: snapshot, src: payload))
     now payload = snapshot
-  now l.facts = TypeFacts(...facts, types: facts.types.retyped(receiver_id, inner).retyped(id, own))
+  // The method call reads facts of its own, from its frame and passed down
+  // from it (lower.lsc, `Frame`), which type the receiver without null and
+  // the call as `m`'s own result; `l.facts` stays as it was.
+  retyped = TypeFacts(...facts, types: facts.types.retyped(receiver_id, inner).retyped(id, own))
+  inside = Frame(...f, facts: retyped)
   mut given = l.given
   now l.given = Map<int, codegen.Operand>()
   now given[receiver_id] = payload
@@ -1682,11 +1809,8 @@ fn lowerOptionalCall(
     kids: node.kids
   )
   before = l.pins.length()
-  // The method call reads the facts made above, from its frame as from
-  // `l.facts` (lower.lsc, `Frame`).
-  inside = withFacts(l, f)
   called = if caps.kind == "capabilities":
-    lowerUnderCapabilities(mut l, inside, facts, caps, as_method, true)
+    lowerUnderCapabilities(mut l, inside, retyped, caps, as_method, true)
   else:
     lowerNodeAs(mut l, inside, id, as_method)
   // A new result that this node's parent only reads is held by a pin made
@@ -1697,7 +1821,6 @@ fn lowerOptionalCall(
   if l.temps.has(id) and l.pins.length() > before:
     untemp(mut l, id)
     now l.pins = l.pins.slice(0, l.pins.length().sub(1, saturate)) ?: []
-  now l.facts = facts
   mut kept = l.given
   now l.given = Map<int, codegen.Operand>()
   now kept.remove(receiver_id)
@@ -1731,11 +1854,11 @@ fn typeOfNode(facts: TypeFacts, nodes: List<Node>, id: int) -> int | null:
 // type: a branch of an `if` that gives a union, made a union.
 fn fitTo(
   mut l: Lowering
+  facts: TypeFacts | null
   value: codegen.Operand
   value_id: int
   target_id: int
 ) -> codegen.Operand | codegen.CodegenError:
-  facts = l.facts
   if facts is null: return value
   to = typeOfNode(facts, l.nodes, target_id) ?: return value
   from = typeOfNode(facts, l.nodes, value_id) ?: return value
@@ -1745,25 +1868,24 @@ fn fitTo(
 // result address when the function returns an aggregate.
 fn returnValue(
   mut l: Lowering
+  facts: TypeFacts | null
   value: codegen.Operand
   value_id: int
 ) -> null | codegen.CodegenError:
   // In a block call's region, the region's end (lower_regions.lsc).
-  facts_now = l.facts
-  if facts_now is TypeFacts:
+  if facts is TypeFacts:
     if view := regionInView(l):
-      from = typeOfNode(facts_now, l.nodes, value_id) ?: view.ty
-      return regionExit(mut l, facts_now, view, value, from, value_id, -1, false)
+      from = typeOfNode(facts, l.nodes, value_id) ?: view.ty
+      return regionExit(mut l, facts, view, value, from, value_id, -1, false)
   if l.gen is GenState:
     // A generator's `return` in a task block waits for the block's
     // tasks too.
     joinTasks(mut l, 0)
-    releaseSequence(mut l)
+    releaseSequence(mut l, facts)
     endSequence(mut l)
     return null
   joinTasks(mut l, returnJoinDepth(l))
   permitsToCall(mut l)
-  facts = l.facts
   if facts is TypeFacts and l.sret >= 0:
     ret = l.result
     from = typeOfNode(facts, l.nodes, value_id) ?: ret
@@ -2109,7 +2231,7 @@ fn branchOnFallback(
 // `catching`, `value catch fallback`, whose fallback replaces only the
 // error members. Each side gives a value of its own (`ownBranch`,
 // lower_frees.lsc), but where `x ?: "text"` reads what `x` reads
-// (lower_lists.lsc, `freshIn`).
+// (lower_lists.lsc, `isFresh`).
 fn lowerCoalesce(
   mut l: Lowering
   f: Frame
@@ -2145,7 +2267,7 @@ fn lowerCoalesce(
   // literal `null`, is always absent.
   if union == tyNull():
     other_id = kids.get(1) ?: -1
-    other = ownFitted(mut l, id, other_id, lowerNode(mut l, f, other_id)!)!
+    other = ownFitted(mut l, facts, id, other_id, lowerNode(mut l, f, other_id)!)!
     now l.add(codegen.Copy(dst: v, src: other))
     now l.release(v.add(1, saturate))
     return v
@@ -2156,9 +2278,9 @@ fn lowerCoalesce(
     // build on a sure `json.encode<T>`, whose `str` it is) never takes
     // its fallback, and goes on below as the plain value.
     if catching and facts.env.isError(union):
-      discardFresh(mut l, value_id, value)
+      discardFresh(mut l, facts, value_id, value)
       other_id = kids.get(1) ?: -1
-      other = ownFitted(mut l, id, other_id, lowerNode(mut l, f, other_id)!)!
+      other = ownFitted(mut l, facts, id, other_id, lowerNode(mut l, f, other_id)!)!
       now l.add(codegen.Copy(dst: v, src: other))
       now l.release(v.add(1, saturate))
       return v
@@ -2168,7 +2290,7 @@ fn lowerCoalesce(
     // value on as the union's bits crashed the program or read null
     // (a report of Nov 13 2026; tests/compiler_lsc_n9.rs,
     // `lsc2_fits_a_never_null_coalesce_value_to_the_whole`).
-    present = ownFitted(mut l, id, value_id, value)!
+    present = ownFitted(mut l, facts, id, value_id, value)!
     now l.add(codegen.Copy(dst: v, src: present))
     now l.release(v.add(1, saturate))
     return v
@@ -2178,7 +2300,10 @@ fn lowerCoalesce(
   rest = narrowed(mut l, facts, value, union, ty)!
   // A take-and-null's present side: the field's place itself, whose
   // references its decl moves (lower_moves.lsc, item 6).
-  kept = if l.null_take == id: rest else: ownConverted(mut l, id, value_id, rest, value, union, ty)
+  kept = if l.null_take == id:
+    rest
+  else:
+    ownConverted(mut l, facts, id, value_id, rest, value, union, ty)
   now l.add(codegen.Copy(dst: v, src: kept))
   now l.release(v.add(1, saturate))
   now l.add(codegen.Jump(label: end))
@@ -2190,10 +2315,10 @@ fn lowerCoalesce(
   if catching:
     mark = l.values
     if value is int and value >= mark: now l.values = value.add(1, saturate)
-    discardFresh(mut l, value_id, value)
+    discardFresh(mut l, facts, value_id, value)
     now l.release(mark)
   other_id = kids.get(1) ?: -1
-  other = ownFitted(mut l, id, other_id, lowerNode(mut l, f, other_id)!)!
+  other = ownFitted(mut l, facts, id, other_id, lowerNode(mut l, f, other_id)!)!
   now l.add(codegen.Copy(dst: v, src: other))
   now l.release(v.add(1, saturate))
   now l.add(codegen.Place(label: end))
@@ -2225,7 +2350,7 @@ fn lowerPipeIf(
     elif c.text == "expr":
       now head = c.kids.get(0) ?: -1
     if head >= 0:
-      holds = holdHeads(mut l, id, head)
+      holds = holdHeads(mut l, facts, id, head)
       if holds: now heads = true
     now k = k.add(1, saturate)
   let first = 0
@@ -2274,8 +2399,6 @@ fn lowerPipeIf(
         if readsInside(facts, subject_ty, tested):
           held = insideTest(mut l, facts, l.values, subject, subject_ty, tested, c.value == 1)!
           now l.add(codegen.Branch(cond: held, label: next, when: false))
-        elif unflagged := unflaggedInside(facts, subject_ty, tested):
-          return unflagged
         elif kindOf(facts, subject_ty) != "union":
           holds = isOf(facts, subject_ty, tested) != (c.value == 1)
           if not holds: now l.add(codegen.Jump(label: next))
@@ -2318,14 +2441,14 @@ fn lowerPipeIf(
           // the binary operator releases its operands. It
           // leaked before, for every compare (`| ==`, `| <` and
           // the rest).
-          releasePins(mut l, l.facts, pins, held)
+          releasePins(mut l, facts, pins, held)
         else:
           refused = refusedCompare(facts, op, subject_ty)
           if refused is codegen.CodegenError: return refused
           pins = l.pins.length()
           right = lowerNode(mut l, f, right_id)!
           now held = typedCompare(mut l, facts, op, subject, right, subject_ty)
-          releasePins(mut l, l.facts, pins, held)
+          releasePins(mut l, facts, pins, held)
         now l.add(codegen.Branch(cond: held, label: next, when: false))
       elif c.text == "expr":
         held = lowerNode(mut l, f, c.kids.get(0) ?: -1)!
@@ -2340,7 +2463,7 @@ fn lowerPipeIf(
     now i = i.add(1, saturate)
   now l.add(codegen.Place(label: end))
   if heads:
-    releaseHeads(mut l, held_from)
+    releaseHeads(mut l, facts, held_from)
     now l.held = l.held.slice(0, held_from) ?: []
   now l.release(v.add(1, saturate))
   v
@@ -2430,10 +2553,37 @@ fn trappedArith(
     | node.text == "+": "add"
     | node.text == "-": "sub"
     | else: "mul"
-  r = computed(mut l, node.text, a, b)
-  failed = overflowed(mut l, t, method, a, b, r)
-  stopWithLine(mut l, failed, line)
-  r
+  sum = checkedSum(mut l, t, node.text, method, a, b)
+  stopWithLine(mut l, sum.failed, line)
+  sum.result
+
+// `a op b`, of type `t` with `op` one of `+`, `-` and `*` and `method`
+// its name, `add`, `sub` or `mul`, and whether it leaves `t`: its result,
+// wrapped for 64 bits, and a temporary that is 1 if it does. A 64-bit
+// signed one is one `Checked`, whose result the flag comes from, so the
+// op is computed once and a `Branch` on the flag takes the op's own
+// overflow flag (x86_64's `jo`, arm64's `b.vs`); before, the result and
+// the flag's `Checked` computed it twice. Any other goes through
+// `overflowed`.
+struct CheckedSum:
+  result: int
+  failed: int
+
+fn checkedSum(
+  mut l: Lowering
+  t: TypeInfo
+  op: str
+  method: str
+  a: codegen.Operand
+  b: codegen.Operand
+) -> CheckedSum:
+  if t.bits >= 64 and t.signed:
+    result = now l.value()
+    flag = now l.value()
+    now l.add(codegen.Checked(dst: result, flag: flag, op: method, a: a, b: b))
+    return CheckedSum(result: result, failed: flag)
+  r = computed(mut l, op, a, b)
+  CheckedSum(result: r, failed: overflowed(mut l, t, method, a, b, r))
 
 // Whether `a op b`, of type `t` with `op` one of `add`, `sub` and `mul`,
 // leaves `t`, given `r`, the exact result for 32 bits or fewer and the
@@ -2850,13 +3000,25 @@ fn codePointWord(
   node: Node
   receiver_ty: int
 ) -> codegen.Operand | codegen.CodegenError:
-  c = lowerNode(mut l, f, node.kids.get(0) ?: -1)!
-  if not isInt128(facts, receiver_ty): return c
+  codePointValue(mut l, f, facts, node.kids.get(0) ?: -1, receiver_ty)
+
+// Node `value_id`, an integer of type `value_ty`, as the `int` a code
+// point runtime helper reads: a 128-bit value that is no `int` becomes -1,
+// and a `uint64` past `int`'s maximum passes as its negative bit pattern.
+fn codePointValue(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  value_id: int
+  value_ty: int
+) -> codegen.Operand | codegen.CodegenError:
+  c = lowerNode(mut l, f, value_id)!
+  if not isInt128(facts, value_ty): return c
   a = halvesAt(mut l, c)
   // The value is an `int` when its high word is its low word's sign.
   sign = computed(mut l, ">>", a.low, lit(63))
   small = compared(mut l, "==", a.high, sign)
-  if not facts.env.info(receiver_ty).signed:
+  if not facts.env.info(value_ty).signed:
     // A `uint128` is an `int` when its high word is 0 and its low word's
     // top bit is clear.
     now l.add(codegen.Compare(dst: small, op: "==", a: a.high, b: lit(0)))

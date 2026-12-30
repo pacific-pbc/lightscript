@@ -196,7 +196,7 @@ fn check[fs.read, log](release_ms: int) -> null | IoError | catalog_web.ReleaseE
    next release has an old Catalog to compare. Until the release tooling
    does that, a test or a program names both files, as above.
 7. Known gaps (follow-ups): when a union has two members of one form,
-   such as `List<int in 0..9> | List<String>`, they are matched by their
+   such as `List<int in 0..9> | List<str>`, they are matched by their
    whole shapes, so a widened range inside one reads as a member removed
    and added (major, never too low); a union of aliases that take null
    does not make an added input field optional.

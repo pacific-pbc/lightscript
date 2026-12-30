@@ -23,21 +23,23 @@ Rollout step 2 of macOS confinement on Seatbelt: switch row
    Mac CI, an App Store app), or where `sandbox-exec` is missing, a
    confined start is refused naming the cause, or with `best_effort`
    runs unconfined, as before; `proc.sandboxWarnings` says so.
-4. The way back. `LSC_CONFINE_MACOS=refuse` in the starting program's
-   environment puts its starts back to the old behaviour. Or grant the
-   program what it needs (`proc.grantsOf`, `--grant`).
+4. What to do. Grant the program what it needs (`proc.grantsOf`,
+   `--grant`), or run without `--os-sandbox` / `confine:` to rely on
+   the language's checks alone. (Switch row `lightscript/os-sandbox-macos`
+   and its `LSC_CONFINE_MACOS=refuse` kill switch were retired on Dec 10,
+   2026.)
 
 ## Behaviour change
 
 On macOS, `proc.start(..., confine: grants)` and `lsc run --os-sandbox`
-start the program under a Seatbelt profile built from its grants (switch
-row `lightscript/os-sandbox-macos`, on; Rollout step 2). A `best_effort`
+start the program under a Seatbelt profile built from its grants
+(unconditionally on macOS; switch row `lightscript/os-sandbox-macos`
+retired Dec 10, 2026). A `best_effort`
 start that ran unconfined is now confined, so its program gets a
 `PermissionError` for what its grants don't allow; a strict start that
 was refused now starts, confined. Inside another sandbox, or with
 `sandbox-exec` missing, a confined start is refused or runs unconfined
-under `best_effort`, as before. `LSC_CONFINE_MACOS=refuse` in the
-starting program's environment puts its starts back.
+under `best_effort`, as before.
 
 Not loud: ☑️ what a program and the programs it starts touch outside
 their grants is known only at run time, which no compile error can see;

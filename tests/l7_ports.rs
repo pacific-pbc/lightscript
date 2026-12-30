@@ -1,28 +1,23 @@
 //! L7.4: a TCP port is the built-in `Port`, a struct with one field,
-//! `number: int in 0..65535`. An `int` where a `Port` goes is a compile error whose help says
-//! to write `Port(...)`, and `lsc fix` wraps each integer literal there, and
-//! each name proven in 0..65535, wherever the `Port` is expected: the
-//! built-ins `listen.tcp`, `net.connect` and `net.only`, lsc/url, and the
-//! program's own functions. It leaves any other expression, which needs its
-//! range proved by the author.
+//! `number: int in 0..65535`. An `int` where a `Port` goes is a compile error
+//! whose help says to write `Port(...)`, and `lsc fix` wraps each integer
+//! literal there, and each name proven in 0..65535, wherever the `Port` is
+//! expected: the built-ins `listen.tcp`, `net.connect` and `net.only`, lsc/url,
+//! and the program's own functions. It leaves any other expression, which needs
+//! its range proved by the author.
 //!
 //! The error programs are tests/errors/port-*.lsc, and the values
 //! tests/programs/port.lsc; both run under lsc too
 //! (tests/compiler_lsc_compare.rs).
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
+use std::process::{Command, Output};
 
 fn workspace(name: &str, files: &[(&str, &str)]) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("l7_ports").join(name);

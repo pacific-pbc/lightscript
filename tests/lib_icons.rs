@@ -1,6 +1,6 @@
-//! `lsc/icons` (unit F9): lucide's icons as data, which tools/generate-icons.lsc
-//! writes into lib/icons/lucide.lsc from lucide's git repository at tag
-//! 0.475.0, and `icons.draw` makes into `lsc/ui` trees.
+//! `lsc/icons` (unit F9): lucide's icons as data, which
+//! tools/generate-icons.lsc writes into lib/icons/lucide.lsc from lucide's git
+//! repository at tag 0.475.0, and `icons.draw` makes into `lsc/ui` trees.
 //!
 //! 1. lib/icons/tests/main.lsc, natively and on node, byte for byte: every
 //!    icon passes lsc/ui's checks, and `draw` writes lucide's attributes,
@@ -24,20 +24,22 @@
 
 #[path = "support/chrome.rs"]
 mod chrome;
-
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/comments.rs"]
 mod comments;
+#[path = "support/dom_server.rs"]
+mod dom_server;
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
+use dom_server::Answer;
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::Arc;
-use std::time::Duration;
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -67,14 +69,6 @@ fn passes(dir: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8(out.stdout).unwrap()
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 /// The copies of lucide's files in lib/icons/tests/lucide, by file name,
@@ -117,7 +111,7 @@ fn lsc_icons_draws_every_icon_the_same_on_native_and_node() {
          icons cases passed\n"
     );
     if !node_available() {
-        eprintln!("skipping the node run: `node` is not on PATH");
+        eprintln!("skipping the node run: `node` does not run here");
         return;
     }
     let script = directory.join("program.mjs");
@@ -176,53 +170,14 @@ fn dom_page(imports: &str, body: &str) -> String {
     )
 }
 
-/// Serves `routes`, path to content type and body, on a loopback port, one
-/// thread per connection; HTML with Note's CSP.
+/// Serves `routes`, path to content type and body, on a loopback port via
+/// `tests/support/dom_server.rs`, HTML with Note's CSP.
 fn serve(routes: HashMap<String, (&'static str, Vec<u8>)>) -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let routes = Arc::new(routes);
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { continue };
-            let routes = Arc::clone(&routes);
-            std::thread::spawn(move || respond(stream, &routes));
-        }
-    });
-    port
-}
-
-fn respond(mut stream: TcpStream, routes: &HashMap<String, (&'static str, Vec<u8>)>) {
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    let mut head = Vec::new();
-    let mut chunk = [0u8; 4096];
-    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return,
-            Ok(n) => head.extend_from_slice(&chunk[..n]),
-        }
-        if head.len() > 1 << 16 {
-            return;
-        }
-    }
-    let head = String::from_utf8_lossy(&head);
-    let path = head.split(' ').nth(1).unwrap_or("").split('?').next().unwrap_or("").to_string();
-    let missing = ("text/plain", b"no".to_vec());
-    let (status, (content_type, body)) = match routes.get(&path) {
-        Some(found) => ("200 OK", found),
-        None => ("404 Not Found", &missing),
-    };
-    let mut out = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",
-        body.len()
-    );
-    if content_type.starts_with("text/html") {
-        out.push_str(&format!("Content-Security-Policy: {CSP}\r\n"));
-    }
-    out.push_str("\r\n");
-    let mut bytes = out.into_bytes();
-    bytes.extend_from_slice(body);
-    stream.write_all(&bytes).ok();
+    let routes = routes
+        .into_iter()
+        .map(|(path, (content_type, body))| (path, Answer { content_type, body }))
+        .collect();
+    dom_server::serve(routes, CSP, None)
 }
 
 fn element_text<'a>(dom: &'a str, start: &str) -> &'a str {
@@ -445,7 +400,12 @@ fn a_dom_page_ships_only_the_icons_and_functions_it_reaches() {
         "the page that draws only x ships {} other icons: {shipped:?}",
         shipped.len()
     );
-    assert!(one_gz <= hand_gz + 1_000, "lsc/icons adds {} bytes gzipped for one icon", one_gz - hand_gz);
+    // The raw difference is the same 4,733 bytes whatever the runtime beside it
+    // weighs, but deflate's blocks fall differently: 606 gzipped on main abb33078,
+    // 1,217 with the membrane 1.9 KB larger (`ui.onPageKey`). So the bound has
+    // room for that noise; shipped.is_empty() above is the check that a page
+    // carries no other icon.
+    assert!(one_gz <= hand_gz + 1_500, "lsc/icons adds {} bytes gzipped for one icon", one_gz - hand_gz);
     // lucide's icons are under ISC, which asks that its notice go with every
     // copy: a page that links lsc/icons keeps lib/icons/LICENSE as a `/*!`
     // comment, after its code and before its source map's comment, and the

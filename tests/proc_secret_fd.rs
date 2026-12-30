@@ -37,7 +37,7 @@
 //!    no other descriptor above 2.
 //! 7. The checker: `secret:` without `secret_fd:` and the reverse, a
 //!    literal descriptor outside 3..9, a String secret, each with its help;
-//!    a misnamed `pass_fds:` says to write `secret:`; node refuses
+//!    a misnamed `pass_fds:` says to write `pipes:`; node refuses
 //!    `proc.start` with `secret:` by name.
 //! 8. A start of a missing program with each `secret_fd:` from 3 to 9 is
 //!    `NotFoundError`, not a start: on macOS the child's report pipe,
@@ -479,7 +479,7 @@ fn the_checker_pairs_the_labels_bounds_the_descriptor_and_node_refuses_it() {
     }
     let misnamed = checked(&dir, &start(", pass_fds: [9]"), &[]);
     assert!(
-        text(&misnamed.stderr).contains("write `secret: key, secret_fd: 9`"),
+        text(&misnamed.stderr).contains("pipes: [proc.Pipe(fd: 3, direction: .read)]"),
         "{}",
         text(&misnamed.stderr)
     );

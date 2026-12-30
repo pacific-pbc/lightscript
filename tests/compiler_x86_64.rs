@@ -14,7 +14,7 @@
 //!    `refer` and `link` refuse.
 //! 2. Where `as` and `objdump` are on PATH, each `.hex` is made again from
 //!    its `.s` and must not change. A missing `as` skips that, except in CI
-//!    (`CI` set), where it fails.
+//!    (`CI` or `LSC_CI_HOME` set and non-empty), where it fails.
 //! 3. `compiler/examples` writes `hi`, a static ELF executable whose code
 //!    makes the system calls `write(1, "hi\n", 3)` and `exit(0)`. It has the
 //!    size, entry point, mode and segments stated here, it runs, and
@@ -24,6 +24,8 @@
 //! on x86_64 Linux: see `on_x86_64_linux`. Everything else reads bytes and
 //! runs on every platform.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
@@ -196,7 +198,7 @@ fn compare_with_fixtures(name: &str) -> usize {
 /// N9's thread-local storage: `mov` from `fs:[disp]` into every register,
 /// which reads the thread pointer at `fs:[0]`.
 ///
-/// The task switch's and thread start's lines (lsc-runtime #297): `mov
+/// The task switch's and thread start's lines: `mov
 /// r32, imm32` and `xor r32, r32`, and `stmxcsr`, `ldmxcsr`, `fnstcw` and
 /// `fldcw` with memory.
 ///
@@ -442,8 +444,8 @@ mod on_x86_64_linux {
     fn the_expected_bytes_are_what_gnu_as_gives() {
         let found = available("as") && available("objdump");
         assert!(
-            found || std::env::var_os("CI").is_none(),
-            "`as` or `objdump` is not on PATH, and `CI` is set"
+            found || !crate::ci::on_ci(),
+            "`as` or `objdump` is not on PATH, and `CI` or `LSC_CI_HOME` is set"
         );
         if !found {
             eprintln!("skipping the GNU as check: `as` or `objdump` is not on PATH");

@@ -4,11 +4,15 @@
 //! prelude; standard output, standard error and the exit status must match
 //! native's byte for byte, and native's must be the expected text.
 //! tests/error_traces.rs checks the native rules themselves.
+
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
 fn invoke(directory: &Path, arguments: &[&str]) -> Output {
     Command::new(lsc_test_compiler::path())
@@ -22,14 +26,6 @@ fn invoke(directory: &Path, arguments: &[&str]) -> Output {
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 /// `tests/golden_node.rs`'s poisoned prelude, read from that file so that
@@ -68,7 +64,7 @@ fn same(file: &str, source: &str, stdout: &str, stderr: &str, status: i32) {
     assert_eq!(text(&native.stderr), stderr, "{file}: native standard error");
     assert_eq!(native.status.code(), Some(status), "{file}: native status");
     if !node_available() {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
         return;
     }
     let script = directory.join("program.mjs");
@@ -721,7 +717,7 @@ fn several_sources_name_their_files_from_the_loaders_root_on_both_targets() {
     assert!(said.contains("at helper (b/helper.lsc:5)"), "native: {said}");
     assert!(said.contains("at main (a/main.lsc:2)"), "native: {said}");
     if !node_available() {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
         return;
     }
     let script = directory.join("program.mjs");

@@ -25,6 +25,10 @@
 
 #[path = "support/chrome.rs"]
 mod chrome;
+#[path = "support/ci.rs"]
+mod ci;
+#[path = "support/dom_server.rs"]
+mod dom_server;
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
@@ -276,7 +280,7 @@ fn a_manifest_lists_its_targets() {
     );
     for (targets, expected) in [
         ("[dom, dom]", "the target `dom` is listed twice: list it once"),
-        ("[web]", "`web` is not a target: list native, node, js or dom"),
+        ("[web]", "`web` is not a target: list native, node, js, dom or script"),
         ("[]", "`targets` lists no target"),
     ] {
         write(&dir, "pkg/package.lsc", &manifest(targets));
@@ -393,9 +397,7 @@ fn a_page_module_has_no_exports_and_no_process() {
     assert!(module.contains("$runMain("), "the page runs `main`");
     assert!(!dir.join("main.dom.d.mts").exists());
     // Outside a page the module does not run `main`: it says why, once.
-    let found = Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success());
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    if found {
+    if ci::node_available() {
         let run = Command::new("node").arg("main.dom.mjs").current_dir(&dir).output().unwrap();
         let stderr = String::from_utf8_lossy(&run.stderr);
         assert!(run.status.success(), "{stderr}");
@@ -754,6 +756,34 @@ fn main[dom, storage?]():
   dom.writeText(a + \" | \" + b)
 ";
 
+/// `CSP` with `connect-src 'self'` for pages served over loopback HTTP
+/// whose test driver polls `/pause` while IndexedDB answers on the real clock.
+const CSP_HTTP: &str = "default-src 'none'; script-src 'nonce-m6u1n0nce'; style-src 'self' 'nonce-m6u1n0nce'; connect-src 'self'; require-trusted-types-for 'script'; trusted-types 'none'";
+
+/// Keeps headless Chrome's `--virtual-time-budget` from dumping the DOM
+/// while `main` awaits async IndexedDB work on the real clock: each round
+/// holds a `/pause` fetch (20 ms) open, reads its full reply, then yields
+/// one timer turn with no load pending so Chrome delivers IndexedDB answers
+/// (tests/dom_offline/driver.js, `pause`).
+const WAIT_FOR_HOST: &str = r#"<script nonce="@NONCE@">
+(async () => {
+  const app = document.getElementById("app");
+  const mod = document.querySelector('script[type="module"]');
+  for (let i = 0; i < 400; i++) {
+    const state = app.getAttribute("data-lsc-host");
+    if (state === "ended" || state === "failed") break;
+    if (mod !== null && mod.getAttribute("data-lsc-host") === "failed") break;
+    try {
+      const reply = await fetch("/pause", { cache: "no-store" });
+      await reply.arrayBuffer();
+    } catch (e) {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 0));
+  }
+})();
+</script>"#;
+
 /// The page above in Chrome, as built and with each of `keep`'s checks
 /// forced true in its module: then `keep[]`'s operations run on an absent
 /// `storage`'s value, null, which the page's runtime refuses with an
@@ -770,14 +800,28 @@ fn a_page_passes_optional_capabilities_in_chrome() {
     let module = std::fs::read_to_string(dir.join("opt.dom.mjs")).unwrap();
     // js_optional.lsc's `jsCapabilityTest`, once for each `?.` in `keep`.
     assert_eq!(module.matches("(($mask & 1) === 1)").count(), 2, "one check for each `storage?.`");
-    write(&dir, "forced.dom.mjs", &module.replace("(($mask & ", "((-1 & "));
+    let forced = module.replace("(($mask & ", "((-1 & ");
     let grants = r#"data-lsc-root="app" data-lsc-storage="t""#;
-    for (name, html, want) in [
-        ("opt.html", page("opt.dom.mjs", grants, false), "kept a | absent"),
-        ("forced.html", page("forced.dom.mjs", grants, false), "kept a | refused"),
-    ] {
-        write(&dir, name, &html);
-        let out = chrome::run_page(&chrome, &dir, name);
+    let wait = WAIT_FOR_HOST.replace("@NONCE@", NONCE);
+    let http_page = |src: &str| {
+        let html =
+            page(src, grants, false).replace(CSP, CSP_HTTP).replace("</body>", &format!("{wait}\n</body>"));
+        assert!(html.contains(r#"fetch("/pause""#), "{html}");
+        dom_server::Answer { content_type: "text/html; charset=utf-8", body: html.into_bytes() }
+    };
+    let js = "text/javascript; charset=utf-8";
+    let mut routes = std::collections::HashMap::new();
+    routes.insert("/opt.dom.mjs".into(), dom_server::Answer { content_type: js, body: module.into_bytes() });
+    routes
+        .insert("/forced.dom.mjs".into(), dom_server::Answer { content_type: js, body: forced.into_bytes() });
+    routes.insert("/opt.html".into(), http_page("/opt.dom.mjs"));
+    routes.insert("/forced.html".into(), http_page("/forced.dom.mjs"));
+    let port = dom_server::serve(routes, CSP_HTTP, Some(std::time::Duration::from_millis(20)));
+    for (name, path, want) in
+        [("opt.html", "/opt.html", "kept a | absent"), ("forced.html", "/forced.html", "kept a | refused")]
+    {
+        let url = format!("http://127.0.0.1:{port}{path}");
+        let out = chrome::run_url(&chrome, &dir, &url);
         let dom = String::from_utf8_lossy(&out.stdout).to_string();
         assert!(
             dom.contains("</html>"),
@@ -788,5 +832,6 @@ fn a_page_passes_optional_capabilities_in_chrome() {
         assert_eq!(text, want, "{name}: {dom}");
         assert!(tag.contains(r#"data-lsc-host="ended""#), "{name}: {tag}");
         assert_eq!(element(&dom, "<pre id=\"violations\"").1, "", "{name}: {dom}");
+        assert_eq!(element(&dom, "<pre id=\"console\"").1, "", "{name}: {dom}");
     }
 }

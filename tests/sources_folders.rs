@@ -201,3 +201,38 @@ fn a_stand_aside_writes_nothing_to_standard_output_and_its_reason_to_standard_er
     assert!(text(&out.stdout).is_empty(), "stdout: {}", text(&out.stdout));
     assert!(text(&out.stderr).contains(": stands aside: "), "{}", text(&out.stderr));
 }
+
+#[test]
+fn sources_lists_transitive_deps_lsc_modules_without_root_duplication() {
+    let dir = scratch("transitive-sources");
+    write(&dir, "leaf/leaf.lsc", "pub fn n() -> int:\n  42\n");
+    write(&dir, "mid/deps.lsc", "[\n  Dep(name: \"leaf\", path: \"../leaf\")\n]\n");
+    write(&dir, "mid/contract.lsc", "import leaf\n\npub fn v() -> int:\n  leaf.n()\n");
+    write(&dir, "consumer/deps.lsc", "[\n  Dep(name: \"mid\", path: \"../mid\")\n]\n");
+    write(&dir, "consumer/main.lsc", "import mid\n\nfn main[log]():\n  log(mid.v())\n");
+    let out = lsc(&dir, &["sources", "consumer"]);
+    assert!(out.status.success(), "{}{}", text(&out.stdout), text(&out.stderr));
+    let files = listed(&dir, &text(&out.stdout));
+    assert!(files.contains(&"consumer/main.lsc".to_string()), "{files:?}");
+    assert!(files.contains(&"mid/contract.lsc".to_string()), "{files:?}");
+    assert!(files.contains(&"leaf/leaf.lsc".to_string()), "{files:?}");
+    assert!(!files.iter().any(|f| f.ends_with("deps.lsc")), "{files:?}");
+    // Adding a new dep to mid/deps.lsc and importing it from mid/contract.lsc
+    // without touching consumer/deps.lsc keeps `lsc sources consumer` green
+    // and includes the newly added dep's files.
+    write(&dir, "extra/extra.lsc", "pub fn bump() -> int:\n  1\n");
+    write(
+        &dir,
+        "mid/deps.lsc",
+        "[\n  Dep(name: \"leaf\", path: \"../leaf\")\n  Dep(name: \"extra\", path: \"../extra\")\n]\n",
+    );
+    write(
+        &dir,
+        "mid/contract.lsc",
+        "import leaf\nimport extra\n\npub fn v() -> int:\n  leaf.n() + extra.bump()\n",
+    );
+    let out2 = lsc(&dir, &["sources", "consumer"]);
+    assert!(out2.status.success(), "{}{}", text(&out2.stdout), text(&out2.stderr));
+    let files2 = listed(&dir, &text(&out2.stdout));
+    assert!(files2.contains(&"extra/extra.lsc".to_string()), "{files2:?}");
+}

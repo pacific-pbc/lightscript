@@ -17,12 +17,15 @@
 //! 5. macOS's route (fchownat, 468, with its AT_SYMLINK_NOFOLLOW) builds
 //!    for macOS arm64; it is cross-built only here.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn text(bytes: &[u8]) -> String {
@@ -51,14 +54,6 @@ fn lsc(dir: &Path, args: &[&str]) -> Output {
         .env("LSC_DIAGNOSTICS_LOG", "off")
         .output()
         .unwrap()
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 /// `id <flag>`'s numbers: `-u` the user, `-g` the group, `-G` every group.

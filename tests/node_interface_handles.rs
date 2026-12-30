@@ -9,19 +9,14 @@
 //!
 //! The host runs plain and under `tests/golden_node.rs`'s poisoned prelude.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 fn lsc() -> Command {
     Command::new(lsc_test_compiler::path())
@@ -280,7 +275,7 @@ fn run_host(built: &Built, mode: &str, host: &str) -> (String, String) {
 #[test]
 fn an_interface_value_crosses_an_export_as_an_opaque_handle() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let built = build("node_interface_handles");
@@ -294,7 +289,7 @@ fn an_interface_value_crosses_an_export_as_an_opaque_handle() {
 #[test]
 fn a_handle_from_another_instance_or_build_is_refused() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let built = build("node_interface_handles_others");
@@ -475,7 +470,7 @@ out([m.size(before), m.lookup(before, "k9")].join(" "));
 #[test]
 fn a_handle_keeps_a_struct_with_map_fields_across_calls() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("node_interface_handles_session");

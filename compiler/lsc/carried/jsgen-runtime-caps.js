@@ -1113,7 +1113,7 @@ function $logFailure(ok) {
   return ok ? null : $ioErrorOf($writeError);
 }
 
-// `log.err(x)`: one line on standard error, after standard output drains,
+// A log line on standard error (`log.warn(x)`, `log.error(x)`): one line on standard error, after standard output drains,
 // as native flushes standard output first. A library's buffered standard
 // output can run the write later, after the call has given `null`.
 function $logErr(text) {
@@ -1134,8 +1134,8 @@ function $logErr(text) {
   return $logFailure(ok);
 }
 
-// `log.errBytes(b)`: the bytes, unchanged and with no newline, to
-// standard error, after standard output drains, as `log.err`. The bytes are
+// A byte write to standard error (`LogErrBytes`): the bytes, unchanged and with no newline, to
+// standard error, after standard output drains, as a log line there. The bytes are
 // copied first: the write can run after the program goes on.
 function $logErrBytes(w) {
   $grant($capLog, "log");
@@ -1161,7 +1161,7 @@ function $logErrBytes(w) {
   return $logFailure(ok);
 }
 
-// `log.out(x)`: one line on standard output, where `print`
+// A log line on standard output (`log(x)`, `log.info(x)`): one line on standard output, where `print`
 // writes it, for a prod build, in which `print` is an error. A program
 // writes descriptor 1 itself (`$printFd1`); a library hands the line to the
 // host's stream, which reports no failure here.
@@ -1172,8 +1172,8 @@ function $logOut(text) {
   return null;
 }
 
-// `log.outBytes(b)`: the bytes, unchanged and with no
-// newline, to standard output, in order with `print` and `log.out`. A
+// A byte write to standard output (`LogOutBytes`): the bytes, unchanged and with no
+// newline, to standard output, in order with `print` and log lines. A
 // program writes descriptor 1 itself, as `$printFd1` does; a library hands
 // a copy to the host's stream.
 function $logOutBytes(w) {
@@ -1193,18 +1193,11 @@ function $logOutBytes(w) {
   return null;
 }
 
-// `log.outSecret(s)`, the secret's text
-// and a line feed, and `stdio.output.writeSecret(s)`, its bytes, written
+// `stdio.output.writeSecret(s)`, a secret's bytes, written
 // to standard output on purpose through the scrub's permit
 // (`$scrubPermit`), as native's `lsc.scrub_permit_write`. Only the hidden
-// `secret` module's `outSecret` and `writeSecret` call them
-// (compiler/lsc/js_gen.lsc, `permittedWrite`).
-function $logOutSecret(text) {
-  $grant($capLog, "log");
-  const u8 = $apply($teEncodeFn, $enc, [text + "\n"]);
-  return $logOutPermitted(u8, $byteLength(u8));
-}
-
+// `secret` module's `writeSecret` calls it (compiler/lsc/js_gen.lsc,
+// `permittedWrite`).
 // `writeSecret` holds `stdio.output`, not `log` (typer_waits.lsc).
 function $logOutBytesSecret(w) {
   $grantStdio(1);
@@ -4929,6 +4922,11 @@ function $scrubStreamWrite(t, s, u8, n, some, deadline, fromRoom) {
       // A write after standard output failed gives that failure's error,
       // named as native's `osFailure` names it.
       t.input = $ioErrorOf($stdioOutError);
+    } else if (slot === 1 && $scrubErrLost && $scrubErrError !== null) {
+      // So does a write after standard error's host write failed (a log
+      // line's, say), as its queued writes do (`$scrubPump`) and as
+      // native's names the descriptor's error.
+      t.input = $ioErrorOf($scrubErrError);
     } else {
       t.input = $ioError();
     }

@@ -36,6 +36,135 @@ struct Waiting:
 fn noWaiting() -> Waiting:
   Waiting(functions: Map<int, bool>(), closures: Map<int, bool>(), names: [], generators: false)
 
+// Declared-only `Waiting` for `LSC_WAITS_DECLARED_ONLY=on`: seeds the
+// waiting set from declared `fnWaits` on each function's AST node (O(F), no
+// body walk of ordinary non-exempt user functions), then runs a local worklist
+// fixpoint strictly over the subgraph of (a) compiler-exempt functions (`main`,
+// synthetics, service constructors), (b) closures, and (c) non-`waits` functions
+// whose return type holds a `Task` (`resultHoldsTask`, e.g. `enteringRuns`).
+// Handles arbitrary `c<outer> -> c<inner> -> f<declared>` and
+// `exempt1 -> exempt2 -> f<declared>` chains in any order.
+fn declaredWaitingOf(
+  program: Program
+  facts: TypeFacts
+  checked: Checked
+  returns: List<int>
+) -> Waiting:
+  nodes = program.nodes
+  count = nodes.length()
+  mut functions = Map<int, bool>()
+  mut waiting_keys = Map<str, bool>()
+  mut waiting_methods = Map<str, bool>()
+  mut names: List<str> = []
+  let generators = false
+  mut exempt_units: List<WaitFacts> = []
+  mut exempt_indices: List<int> = []
+  mut task_memo = Map<int, bool>()
+  let index = 0
+  for func in program.funcs:
+    fnode = nodes.get(func.node) ?: noNode()
+    declared = fnode.kind == "fn" and not fnIsGpu(fnode.value) and fnWaits(fnode.value)
+    if declared:
+      now functions[index] = true
+      now waiting_keys[f'f${index}'] = true
+      if func.name != "":
+        now names.push(func.name)
+        addWaitingMethod(mut waiting_methods, func.name)
+      if isGenerator(program, func, kindOf(facts, returns.get(index) ?: tyNever())):
+        now generators = true
+    elif fnode.kind == "service" or declaredWaitsExempt(func.name):
+      // `withServices` makes constructors with a `service` node/body, not
+      // an annotatable `fn`. `waitFacts` reads only the field initializers
+      // that construction executes, not the separately lowered methods.
+      // `declaredWaitsExempt` owns the separate name-based exemptions.
+      unit = waitFacts(nodes, facts, checked, f'f${index}', func.name, func.body)
+      now exempt_units.push(unit)
+      now exempt_indices.push(index)
+    else:
+      ret_ty = returns.get(index) ?: tyNever()
+      holds_task = resultHoldsTaskMemo(facts.env, ret_ty, mut task_memo)
+      if holds_task:
+        unit = waitFacts(nodes, facts, checked, f'f${index}', func.name, func.body)
+        now exempt_units.push(unit)
+        now exempt_indices.push(index)
+    now index = index.add(1, saturate)
+  closure_waits = closureWaitFactsChunk(program, facts, checked, 0, count)
+  mut closures = Map<int, bool>()
+  // Seed direct waits on exempt functions and closures.
+  let ei = 0
+  for unit in exempt_units:
+    if unit.direct:
+      idx = exempt_indices.get(ei) ?: -1
+      now waiting_keys[unit.key] = true
+      if idx >= 0:
+        now functions[idx] = true
+        if unit.name != "":
+          now names.push(unit.name)
+          addWaitingMethod(mut waiting_methods, unit.name)
+        if func := program.funcs.get(idx):
+          if isGenerator(program, func, kindOf(facts, returns.get(idx) ?: tyNever())):
+            now generators = true
+    now ei = ei.add(1, saturate)
+  let ci = 0
+  for unit in closure_waits.units:
+    key = closure_waits.keys.get(ci) ?: -1
+    if unit.direct:
+      now waiting_keys[unit.key] = true
+      if key >= 0: now closures[key] = true
+    now ci = ci.add(1, saturate)
+  // Local fixpoint over exempt functions and closures ONLY (order-independent).
+  let changed = true
+  while changed:
+    now changed = false
+    let ej = 0
+    for unit in exempt_units:
+      if not waiting_keys.has(unit.key):
+        for callee in unit.callees:
+          if waitsCallee(waiting_keys, waiting_methods, callee):
+            idx = exempt_indices.get(ej) ?: -1
+            now waiting_keys[unit.key] = true
+            if idx >= 0:
+              now functions[idx] = true
+              if unit.name != "":
+                now names.push(unit.name)
+                addWaitingMethod(mut waiting_methods, unit.name)
+              if func := program.funcs.get(idx):
+                if isGenerator(program, func, kindOf(facts, returns.get(idx) ?: tyNever())):
+                  now generators = true
+            now changed = true
+            break
+      now ej = ej.add(1, saturate)
+    let cj = 0
+    for unit in closure_waits.units:
+      if not waiting_keys.has(unit.key):
+        for callee in unit.callees:
+          if waitsCallee(waiting_keys, waiting_methods, callee):
+            now waiting_keys[unit.key] = true
+            key = closure_waits.keys.get(cj) ?: -1
+            if key >= 0: now closures[key] = true
+            now changed = true
+            break
+      now cj = cj.add(1, saturate)
+  Waiting(functions: functions, closures: closures, names: names, generators: generators)
+
+// Fail-closed parity check for `LSC_WAITS_DECLARED_ONLY=verify` on lowering's
+// `Waiting`: returns a diagnostic message if any function index, closure node,
+// or `generators` flag is true in `legacy` and false in `declared`.
+// Over-declared entries in `declared` are permitted.
+fn verifyWaitingParity(program: Program, legacy: Waiting, declared: Waiting) -> str | null:
+  for idx, waits in legacy.functions:
+    if waits and not (declared.functions.get(idx) ?: false):
+      let name = f'f${idx}'
+      if func := program.funcs.get(idx):
+        if func.name != "": now name = func.name
+      return f'LSC_WAITS_DECLARED_ONLY=verify: `${name}` (function ${idx}) waits under waitingOf but not under declaredWaitingOf'
+  for lit, waits in legacy.closures:
+    if waits and not (declared.closures.get(lit) ?: false):
+      return f'LSC_WAITS_DECLARED_ONLY=verify: closure at node ${lit} waits under waitingOf but not under declaredWaitingOf'
+  if legacy.generators and not declared.generators:
+    return "LSC_WAITS_DECLARED_ONLY=verify: generators=true under waitingOf but false under declaredWaitingOf"
+  null
+
 // One function's or one closure's own waits, and the code it calls: `f<i>`
 // for function `i`, `c<n>` for the closure of literal node `n`, and `.m`
 // for an interface's method `m`. `key` is the unit's own, and `name` its
@@ -46,68 +175,129 @@ struct WaitFacts:
   direct: bool
   callees: List<str>
 
+struct ClosureWaits:
+  keys: List<int>
+  units: List<WaitFacts>
+
+fn closureWaitFactsChunk(
+  program: Program
+  facts: TypeFacts
+  checked: Checked
+  from: int
+  to: int
+) -> ClosureWaits:
+  mut keys: List<int> = []
+  mut units: List<WaitFacts> = []
+  nodes = program.nodes
+  count = nodes.length()
+  end = if to < count: to else: count
+  let id = if from < 0: 0 else: from
+  while id < end:
+    node = nodes.get(id) ?: break
+    if node.kind == "closure":
+      key = closureUnit(facts, id)
+      now keys.push(key)
+      now units.push(waitFacts(nodes, facts, checked, f'c${key}', "", node.kids.get(0) ?: -1))
+    now id = id.add(1, saturate)
+  ClosureWaits(keys: keys, units: units)
+
+fn closureWaitFacts[task](
+  program: Program
+  facts: TypeFacts
+  checked: Checked
+) waits -> ClosureWaits:
+  ranges = nodeChunkRanges(program.nodes.length())
+  if ranges.length() <= 1:
+    return closureWaitFactsChunk(program, facts, checked, 0, program.nodes.length())
+  mut handles: List<Task<ClosureWaits>> = []
+  for (from, to) in ranges:
+    now handles.push(task closureWaitFactsChunk(program, facts, checked, from, to))
+  parts <= handles
+  mut keys: List<int> = []
+  mut units: List<WaitFacts> = []
+  for part in parts:
+    for k in part.keys:
+      now keys.push(k)
+    for u in part.units:
+      now units.push(u)
+  ClosureWaits(keys: keys, units: units)
+
+// Adds `name` and every suffix after `.` in `name` to `methods`, matching
+// `waitsAs`'s `name == method or name.endsWith("." + method)` in O(1).
+fn addWaitingMethod(mut methods: Map<str, bool>, name: str):
+  now methods[name] = true
+  let from = 0
+  while dot := name.indexOf(".", from: from):
+    after = dot.add(1, saturate)
+    if suffix := name.slice(after, name.length()): now methods[suffix] = true
+    now from = after
+
+// Whether `callee`, a unit's key or an interface's `.m`, can wait, as the
+// units in `waiting` and the waiting method suffixes in `methods`
+// (`addWaitingMethod`) can.
+fn waitsCallee(waiting: Map<str, bool>, methods: Map<str, bool>, callee: str) -> bool:
+  if not callee.startsWith("."): return waiting.has(callee)
+  methods.has(callee.slice(1, callee.length()) ?: "")
+
 // The `Waiting` of `program`, whose types are `facts`, whose calls
 // `checked.callees` resolves, and whose functions return `returns`. The
-// functions' own facts are made in `wait_chunks` tasks (`functionWaitFacts`),
-// and the units are the same, in the same order, as one pass makes them.
+// functions' own facts are made in `wait_chunks` tasks (`functionWaitFacts`)
+// and the closures' in node-chunk tasks (`closureWaitFacts`), and the units
+// are the same, in the same order, as one pass makes them.
 fn waitingOf[task](
   program: Program
   facts: TypeFacts
   checked: Checked
   returns: List<int>
-) -> Waiting:
-  mut units: List<WaitFacts> = []
+) waits -> Waiting:
+  closure_walk = task closureWaitFacts(program, facts, checked)
   made <= functionWaitFacts(program, facts, checked)
+  closure_waits <= closure_walk
+  mut units: List<WaitFacts> = []
   for unit in made:
     now units.push(unit)
-  let index = 0
   // a closure's unit is its type's literal's, which a call of the value
   // finds (`closureLiteral`), and which each copy of the literal in a
   // block call's region keeps (inline.lsc), so the copies' facts join: a
   // copy whose callee waits, as an instance of a generic block
   // function's may where the literal's does not, makes each call of the
   // type wait.
-  let id = 0
-  for node in program.nodes:
-    if node.kind == "closure":
-      key = closureUnit(facts, id)
-      now units.push(
-        waitFacts(program.nodes, facts, checked, f'c${key}', "", node.kids.get(0) ?: -1)
-      )
-    now id = id.add(1, saturate)
+  for unit in closure_waits.units:
+    now units.push(unit)
   mut waiting = Map<str, bool>()
+  mut waiting_methods = Map<str, bool>()
   mut names: List<str> = []
   for unit in units:
     if unit.direct:
       now waiting[unit.key] = true
-      if unit.name != "": now names.push(unit.name)
+      if unit.name != "":
+        now names.push(unit.name)
+        addWaitingMethod(mut waiting_methods, unit.name)
   let changed = true
   while changed:
     now changed = false
     for unit in units:
       if waiting.has(unit.key): continue
       for callee in unit.callees:
-        if waitsCallee(waiting, names, callee):
+        if waitsCallee(waiting, waiting_methods, callee):
           now waiting[unit.key] = true
-          if unit.name != "": now names.push(unit.name)
+          if unit.name != "":
+            now names.push(unit.name)
+            addWaitingMethod(mut waiting_methods, unit.name)
           now changed = true
           break
   mut functions = Map<int, bool>()
   mut closures = Map<int, bool>()
   let generators = false
-  now index = 0
+  let index = 0
   for func in program.funcs:
     if waiting.has(f'f${index}'):
       now functions[index] = true
       if isGenerator(program, func, kindOf(facts, returns.get(index) ?: tyNever())):
         now generators = true
     now index = index.add(1, saturate)
-  now id = 0
-  for node in program.nodes:
-    if node.kind == "closure":
-      key = closureUnit(facts, id)
-      if waiting.has(f'c${key}'): now closures[key] = true
-    now id = id.add(1, saturate)
+  for key in closure_waits.keys:
+    if waiting.has(f'c${key}'): now closures[key] = true
   Waiting(functions: functions, closures: closures, names: names, generators: generators)
 
 // How many tasks `functionWaitFacts` splits the functions over. One pass
@@ -119,7 +309,11 @@ const wait_chunks = 16
 // Each function's `WaitFacts`, in the functions' order: function `i` is
 // made in chunk `i % wait_chunks`, so each chunk takes functions from all
 // over the program, and the chunks' units are put back in order of `i`.
-fn functionWaitFacts[task](program: Program, facts: TypeFacts, checked: Checked) -> List<WaitFacts>:
+fn functionWaitFacts[task](
+  program: Program
+  facts: TypeFacts
+  checked: Checked
+) waits -> List<WaitFacts>:
   mut making: List<Task<List<WaitFacts>>> = []
   let chunk = 0
   while chunk < wait_chunks:
@@ -153,12 +347,6 @@ fn waitFactsChunk(
     now out.push(waitFacts(program.nodes, facts, checked, f'f${index}', func.name, func.body))
     now index = index.add(wait_chunks, saturate)
   out
-
-// Whether `callee`, a unit's key or an interface's `.m`, can wait, as the
-// units in `waiting` and the functions named `names` can.
-fn waitsCallee(waiting: Map<str, bool>, names: List<str>, callee: str) -> bool:
-  if not callee.startsWith("."): return waiting.has(callee)
-  waitsAs(names, callee.slice(1, callee.length()) ?: "")
 
 // Whether a function of method name `method` can wait: one named
 // `method`, or `T.method` for a type `T`.
@@ -218,10 +406,17 @@ fn waitReceiverType(facts: TypeFacts, node: Node) -> int:
 
 // What a call of an interface's method reads by name: whether a function
 // of its method name can wait (`mayUnwind`, `mayStop`, `blockMayStop`).
-// Nothing for another node, or another receiver.
-fn nodeCallReads(facts: TypeFacts, node: Node) -> WaitReads:
+// Nothing for another node, or another receiver. In `verify` and `on` modes,
+// a pure interface method (`waitsPureInterfaceMethod`) cannot wait through
+// any conforming implementation, so it reads no wait name.
+fn nodeCallReads(facts: TypeFacts, id: int, node: Node) -> WaitReads:
   if node.kind != "method" and node.kind != "optional-method-call": return noWaitReads()
   if kindOf(facts, waitReceiverType(facts, node)) != "interface": return noWaitReads()
+  if (
+    facts.env.waits_mode != "off"
+    and waitsPureInterfaceMethod(facts.methods.get(id) ?: "", facts.sigs)
+  ):
+    return noWaitReads()
   WaitReads(names: [node.text], generators: false)
 
 // What a resume of node `node`'s iterator reads by name
@@ -238,9 +433,9 @@ fn nodeResumeReads(facts: TypeFacts, node: Node) -> WaitReads:
 
 // Every read (`WaitReads`) the lowering of node `node` may make: its
 // call's (`nodeCallReads`) and its resume's (`nodeResumeReads`).
-fn nodeWaitReads(facts: TypeFacts, node: Node) -> WaitReads:
+fn nodeWaitReads(facts: TypeFacts, id: int, node: Node) -> WaitReads:
   if not readsWaitKind(node.kind): return noWaitReads()
-  called = nodeCallReads(facts, node)
+  called = nodeCallReads(facts, id, node)
   resumed = nodeResumeReads(facts, node)
   mut names: List<str> = []
   for name in called.names.concat(resumed.names):
@@ -248,7 +443,8 @@ fn nodeWaitReads(facts: TypeFacts, node: Node) -> WaitReads:
   WaitReads(names: names, generators: called.generators or resumed.generators)
 
 // The `WaitFacts` of unit `key`, named `name`: the code under node
-// `body`, the closures it holds included.
+// `body`, the closures it holds included. A service constructor executes only
+// `service-field` initializers; its methods have separate `Func` entries.
 fn waitFacts(
   nodes: List<Node>
   facts: TypeFacts
@@ -267,7 +463,8 @@ fn waitFacts(
     for callee in waitCallees(nodes, facts, checked, at, node):
       if not callees.contains(callee): now callees.push(callee)
     for kid in node.kids:
-      now stack.push(kid)
+      if node.kind != "service" or (nodes.get(kid) ?: noNode()).kind == "service-field":
+        now stack.push(kid)
   WaitFacts(key: key, name: name, direct: direct, callees: callees)
 
 // Whether node `id` is a wait of its own: `<=`, `.await`, `.then`, a
@@ -314,7 +511,7 @@ fn waitCallees(
     if callee := checked.callees.get(id):
       now out.push(f'f${callee}')
     elif checked.slots.has(id):
-      literal = closureLiteral(facts, facts.declared.get(id) ?: tyNever())
+      literal = closureLiteral(facts, callClosureType(facts, id) ?: tyNever())
       if literal >= 0: now out.push(f'c${literal}')
   elif k == "invoke":
     literal = closureLiteral(facts, facts.types.get(node.kids.get(0) ?: -1) ?: tyNever())
@@ -324,7 +521,9 @@ fn waitCallees(
     if callee := checked.callees.get(id):
       now out.push(f'f${callee}')
     elif kindOf(facts, facts.types.get(node.kids.get(0) ?: -1) ?: tyNever()) == "interface":
-      now out.push("." + node.text)
+      resolved = facts.methods.get(id) ?: ""
+      if (facts.env.waits_mode == "off" or not waitsPureInterfaceMethod(resolved, facts.sigs)):
+        now out.push("." + node.text)
     now args = node.kids.slice(1, node.kids.length()) ?: []
   else:
     return out
@@ -365,7 +564,7 @@ fn mayUnwind(l: Lowering, facts: TypeFacts, id: int, node: Node) -> bool:
   if k == "call":
     if callee := l.checked.callees.get(id):
       return l.waiting.functions.has(callee) or closureArgumentWaits(l, facts, node.kids)
-    if l.checked.slots.has(id) and closureWaits(l, facts, facts.declared.get(id) ?: tyNever()):
+    if l.checked.slots.has(id) and closureWaits(l, facts, callClosureType(facts, id) ?: tyNever()):
       return true
     return closureArgumentWaits(l, facts, node.kids)
   if k == "invoke":
@@ -378,8 +577,9 @@ fn mayUnwind(l: Lowering, facts: TypeFacts, id: int, node: Node) -> bool:
     // The receiver as it is typed, with null: a `?.` call's is no
     // interface here; `mayStop` and `blockMayStop` read it without.
     receiver = facts.types.get(node.kids.get(0) ?: -1) ?: tyNever()
-    if kindOf(facts, receiver) == "interface": return readsWait(l, nodeCallReads(facts, node))
-    if k == "method" and givesItems(l, l.facts, id) and mayUnwindResume(l, facts, node): return true
+    if kindOf(facts, receiver) == "interface":
+      return readsWait(l, nodeCallReads(facts, id, node)) or closureArgumentWaits(l, facts, args)
+    if k == "method" and givesItems(l, facts, id) and mayUnwindResume(l, facts, node): return true
     return closureArgumentWaits(l, facts, args)
   false
 
@@ -394,7 +594,7 @@ fn mayUnwindResume(l: Lowering, facts: TypeFacts, node: Node) -> bool:
   if k == "Seq" or k == "Iterator" or k == "interface":
     return readsWait(l, nodeResumeReads(facts, node))
   if k == "adt":
-    index = l.functions.get(facts.env.info(ty).name + ".next") ?: return false
+    index = implementationFunction(l, facts, ty, "next") ?: return false
     return l.waiting.functions.has(index)
   false
 
@@ -421,7 +621,7 @@ fn unwindAfter(
     let event = -1
     if node.kind == "wait" or node.kind == "await":
       now event = deliveredEvent(l, facts, node.kids.get(0) ?: -1, ty)
-    releases = [Releasing(value: value, ty: ty, fresh: isFresh(l, id))]
+    releases = [Releasing(value: value, ty: ty, fresh: isFresh(l, facts, id))]
     stopCheckUnless(mut l, facts, value, ty, event, releases)
 
 // S2-02 third review: the type of the `WatchEvent` in `ty`, the result of
@@ -570,7 +770,7 @@ fn stopExit(mut l: Lowering, facts: TypeFacts):
         now l.add(codegen.Call(dst: done, callee: since, args: [marker]))
         now l.release(mark)
     joinTasks(mut l, 0)
-    releaseSequence(mut l)
+    releaseSequence(mut l, facts)
     endSequence(mut l)
     return
   steps = stopSteps(l)
@@ -939,7 +1139,7 @@ fn lowerTaskCancel(
   packet = now l.value()
   now l.add(codegen.Call(dst: packet, callee: stop, args: [handle]))
   out = packetOr(mut l, facts, id, packet, resultOf(facts, task_ty), "CancelledError")!
-  if isFresh(l, receiver_id): countHandle(mut l, handle, -1)
+  if isFresh(l, facts, receiver_id): countHandle(mut l, handle, -1)
   settle(mut l, mark, out)
 
 // `r <= within(ms: n, f(x))`, call node `id`: `f(x)` runs as a task; past
@@ -1037,9 +1237,14 @@ fn cancelSymbols(program: Program) -> List<str>:
   let bounds = false
   let bubbles = false
   let sized = false
+  let pulls = false
   let id = 0
   for node in program.nodes:
     if node.kind == "call" and node.text == "$within": now bounds = true
+    // A `parallelMap(f, limit: n)` worker that stops asks its caller to
+    // stop (lower_tasks.lsc, `lowerParallelPull`).
+    if node.text == "$parallelMap:limit":
+      now pulls = true
     if node.kind == "tasks": now bubbles = true
     // `task(stack: n) within(...)` sizes the call's own task.
     if node.kind == "task" and node.kids.length() > 1:
@@ -1049,6 +1254,7 @@ fn cancelSymbols(program: Program) -> List<str>:
     now out.push("lsc_task_within")
     now out.push("lsc_task_spawn_within")
   if bounds and sized: now out.push("lsc_task_spawn_within_sized")
+  if pulls: now out.push("lsc.task_stop_owner")
   if bubbles:
     for symbol in [
       "lsc_task_bubbles"
@@ -1062,9 +1268,8 @@ fn cancelSymbols(program: Program) -> List<str>:
 // After a `break` or a `continue` joined the task blocks it leaves, from
 // `depth` on: the check,
 // since a join waits.
-fn stopAfterJoins(mut l: Lowering, depth: int):
+fn stopAfterJoins(mut l: Lowering, facts: TypeFacts | null, depth: int):
   if l.task_scopes.length() <= depth: return
-  facts = l.facts
   if facts is TypeFacts: stopCheck(mut l, facts, [])
 
 // Whether call `call` of a task is a wait of its own, which no `<=`

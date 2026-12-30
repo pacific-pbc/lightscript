@@ -7,13 +7,13 @@ was built and why, and what is left. Tests: `tests/api_test`.
 ## Use
 
 ```
-import sqlite/api
-import sqlite/value.{SqlInt}
+import lsc/sqlite/api
+import lsc/sqlite/value.{SqlInt}
 
-fn revisions() -> List<int> | api.SqlError:
-  mut db = api.memory()!
-  made = (now db.exec("CREATE TABLE entries(revision INTEGER); INSERT INTO entries VALUES (7), (8), (9)"))!
-  r = (now db.query("SELECT revision FROM entries WHERE revision > ?", [SqlInt(v: 7)]))!
+fn revisions() waits -> List<int> | api.SqlError:
+  mut db <= api.memory()!
+  made <= (now db.exec("CREATE TABLE entries(revision INTEGER); INSERT INTO entries VALUES (7), (8), (9)"))!
+  r <= (now db.query("SELECT revision FROM entries WHERE revision > ?", [SqlInt(v: 7)]))!
   mut out: List<int> = []
   for row in r.rows:
     now out.push(row.int(0) ?: 0)
@@ -38,6 +38,11 @@ onto `vm`: `newDb`, `prepare`, `start`, `step`, `columnNames`,
 2. `api.openOn(main: btree.Btree) -> Database | SqlError`: a connection on
    a Btree the caller opened, with the schema read at once, so a file that
    is not a database fails here. This is how `disk` opens a file (item 12).
+   `api.openObserved(main, observer)` is the same with an
+   `os.ErrorObserver`, told of each error before its cleanup ("Freezing at
+   the first error"); `api.openObservedPager(p, observer)` opens the Btree
+   over pager `p` with `btree.openPagedObserved`, so the observer is in
+   place before the pager's first lock.
 3. `Database`, a connection (`sqlite3*`):
    1. `exec(sql) -> null | SqlError`: `sqlite3_exec` with no callback.
       Each statement in turn, its rows read and dropped, up to the first
@@ -71,7 +76,16 @@ onto `vm`: `newDb`, `prepare`, `start`, `step`, `columnNames`,
       handler it replaces and its handler at its close. With no handler, a
       statement pays one test of a local per op. "Bounding a statement",
       below, has the deadline use.
-   8. `close()`: an open transaction rolls back and the Btrees close, as
+   8. `setLimit(which, n) -> int`: `sqlite3_limit`. Lowers or raises a
+      per-connection run-time limit and returns its previous value (`-1` on a
+      closed database); a negative `n` queries without changing it. Currently
+      `Limit` has `.length` (`SQLITE_LIMIT_LENGTH`), defaulting to and capped
+      at `1_000_000_000` (`SQLITE_MAX_LENGTH`), with non-negative values below
+      `30` clamped to `30` (`SQLITE_MIN_LENGTH`) as in SQLite 3.54.0. Any string, blob, or encoded record exceeding the limit
+      fails with `TooBig` (code 18, `"string or blob too big"`). Changing the
+      limit takes effect immediately on subsequent executions of already
+      prepared or cached statements.
+   9. `close()`: an open transaction rolls back and the Btrees close, as
       `sqlite3_close` does, through `vm.close`. Closing twice does nothing.
       On a closed database, `exec`, `query`, `prepare`, `run` and
       `runPartial` give `Misuse`; `lastInsertRowid()` and
@@ -119,9 +133,9 @@ onto `vm`: `newDb`, `prepare`, `start`, `step`, `columnNames`,
    then dropped by its caller would keep its transaction open, and on disk
    its SHARED lock, for the rest of the connection. Running to the end in
    `run` makes that impossible. The cost: a result's rows are all held at
-   once. The reads of the application it was first built for are small; a streaming form (a generator)
-   waits for a caller that needs one, with a rule for one dropped
-   halfway.
+   once. The reads of the application it was first built for are small; a
+   streaming form (a generator) waits for a caller that needs one, with a
+   rule for one dropped halfway.
 2. While a call runs, it moves the `vm.Db` out of the `Database` and puts
    it back, as `vm` does with its own fields, so the connection is never
    copied as it changes.
@@ -177,6 +191,69 @@ ended loop's channels stops every statement at its first ask. A handler with no
 task reading `req` waits at its first ask: start the loop first.
 lib/sqlite/tests/progress_test has each case but the last, which waits
 forever.
+
+## Freezing at the first error
+
+A caller that must keep the database and journal as they were when an
+error was found (a ledger that stops at its first error and leaves the
+evidence) opens with `api.openObservedPager(p, observer)`, over the
+pager it made (`api.openObserved(main, observer)` over a Btree it opened
+already). The engine cleans up after an error: it closes cursors, rolls
+back the statement or the transaction, plays a journal back, reads the
+schema again, ends the read transaction, unlocks and closes the files,
+and each of those writes, truncates, syncs or releases them. The
+observer (lib/sqlite/os/observer.lsc) is told first:
+
+1. `beforeError(code, phase)` runs, awaited, after the first nonzero
+   result code and before any write, truncate, sync, unlock or close it
+   sets off, in the vm layer and inside the Btree ("btree"), the pager
+   ("pager") and the log ("wal"), from `btree.openPagedObserved`'s first
+   lock ("open") on. Errors the engine drops after the open are told
+   too, before what follows them, and leave the call that met them a
+   success: a failed unlock; the -wal's size or truncate that the log
+   ignores (journal_size_limit's cut, the cut after a checkpoint as WAL
+   mode ends or the connection closes); page 1 read again after a
+   rollback; a pending WAL mode's own read and its end before a
+   checkpoint; a failed automatic checkpoint; a rollback or a read
+   transaction's end that failed, a ROLLBACK statement's own rollback
+   included (as `sqlite3RollbackAll` ignores it); and anything inside a
+   close, which returns nothing. `SQLITE_BUSY` is told too, but a lock the busy handler
+   waits out is no error: before the unlock that comes before each sleep,
+   the handler asks its sleeper for a sleep of 0 ms, and with no handler,
+   its timeout spent or that sleep refused, the busy is told before the
+   unlock. A sleeper that takes that sleep and then fails the next gives
+   up after the unlock (which must come first, for the other connection
+   to go on): that busy is told then, before any other file call. A
+   close's EXCLUSIVE refused in the log's shared mode is no error and is
+   not told.
+2. It can't change the error: the engine goes on and returns what it
+   would with no observer. To freeze, the caller's own `os.File` layer
+   makes every later read, write, truncate and sync do nothing, so the
+   cleanup leaves the files alone.
+3. One failure can be told more than once, where it is found and as the
+   statement ends: keep the first code and phase, which are the first
+   error's. The connection and its pager each hold the observer: keep
+   its state in a service, as the tests do.
+4. An error told during the open fails it, so no connection comes back
+   after one, the errors the engine would drop included: the open
+   returns the first code told. `btree.openPagedObserved` returns no
+   Btree after one either. `openOn` and `memory` have no observer.
+5. Not told: errors that set off no cleanup (PRAGMA page_size's ignored
+   result, `vacuumInto`'s refusals before it starts, misuse of a closed
+   connection); errors of `btree.openPaged` for a Btree opened without
+   the observer (`api.openObserved`); and, in the log's shared mode, the
+   WAL-index lock releases (`os.Shm`, not the file layer) after an
+   error.
+
+lib/sqlite/tests/observer_test freezes a fault disk this way at every
+I/O error of an UPDATE and a COMMIT, and at a corrupt page, and checks
+the files after the rollback and close are as they were when the
+observer was first told. lib/sqlite/tests/observer_order_test traces
+every file call and tell: at each injected I/O error of an open, the
+statements, a close, a checkpoint and a serialize, at each page found
+corrupt, and at each SQLITE_BUSY the busy handler does not wait out, no
+write, truncate, sync, unlock or close comes between the error and the
+first tell, and the first tell carries the first error's code.
 
 ## Files: `disk.open`
 
@@ -325,10 +402,11 @@ not parsed or compiled again. Under callgrind on Nov 26, compiling was about
    into its SQL, not as parameters, would grow it without end. At a limit,
    the texts used least recently are evicted until the new one fits, and
    an evicted text is compiled again if it runs again. A text over 8 KiB
-   (`cacheMaxSql`) or over 128 statements, such as a long script of
-   INSERTs, a migration or a dump, is not kept: `exec` and `query` run it
-   as they did before the cache, each statement compiled as it is
-   reached.
+   (`cacheMaxSql`), such as a long script of INSERTs, a migration or a
+   dump, is not kept: `exec` and `query` run it as they did before the
+   cache, each statement compiled as it is reached. Past 128 statements,
+   `exec` drops the text and the programs it collected, and compiles the
+   rest one at a time.
 5. `prepare` does not use the cache: its caller keeps the `Statement`.
    `close` drops the cache. `cachedTexts()`, `cachedStatements()` and
    `cacheHits()` say what it holds and how often it hit, for tests and
@@ -336,14 +414,15 @@ not parsed or compiled again. Under callgrind on Nov 26, compiling was about
 
 ## Not yet
 
-1. `SAVEPOINT` and `ROLLBACK TO`: `gen` refuses them ("this statement is
-   not supported yet"). `BEGIN`, `COMMIT` and `ROLLBACK` are built
-   (`gen/gen.lsc`, `transaction`), and `tests/api_test` has transaction
-   cases.
+1. `SAVEPOINT`, `RELEASE` and `ROLLBACK TO`: `gen` refuses them ("this
+   statement is not supported yet"). `BEGIN`, `COMMIT` and `ROLLBACK` are
+   built (`gen/gen.lsc`, `transaction`), and `tests/api_test` has
+   transaction cases.
 2. Binding parameters by name, from a `Map<String, Value>` through
    `paramName`.
 3. A busy handler of the caller's own (`sqlite3_busy_handler`),
-   `sqlite3_interrupt`, and `sqlite3_limit`. `PRAGMA busy_timeout` waits as
+   `sqlite3_interrupt`, and `sqlite3_limit` categories beyond `.length`
+   (`SQLITE_LIMIT_LENGTH`). `PRAGMA busy_timeout` waits as
    SQLite's default handler does (docs/file-layer.md, "The busy wait").
 4. Done: `exec` and `query` keep their compiled statements ("The
    statement cache").

@@ -1,0 +1,1049 @@
+// observer_order_test: the order os/observer.lsc promises. After the first
+// nonzero result code, beforeError runs, awaited, before any file
+// mutation or release (a write, truncate, sync, unlock or close of the
+// database, its journal or its -wal), from btree.openPaged's first lock
+// on: the connections here are opened with api.openObservedPager, so the
+// observer is on the pager before that lock. Reads before the tell are
+// allowed.
+//
+// Every call to the three files, and every beforeError, goes into one
+// trace (Trace), in order. Three families, kept apart:
+//
+// 1. Injected file-layer failures (osFamily): for each scenario (an open,
+//    statements, a close), the k-th failable call fails, once and from
+//    then on, for every k. The first beforeError must come before any
+//    mutation or release after the failure, and carry the failed call's
+//    code: the first error's, not a later cleanup's. A failure the engine
+//    drops with nothing after it is allowed untold.
+// 2. Errors the engine makes (logicFamily): a byte flipped in each page's
+//    B-tree header, and in page 1's database header, and a hot journal
+//    met by a read-only connection. The error can arise no sooner than
+//    the first read of the bad byte (the witness), so no mutation or
+//    release may come between that read and the first beforeError, which
+//    must carry the engine's code (11, 26 or 776) and the one returned.
+//
+// 3. SQLITE_BUSY (busyFamily): the database file's lock refused, as
+//    another connection would refuse it, with no busy handler, with one
+//    that waits and then gives up, with a sleeper that refuses, and with
+//    one that fails its sleep after saying it can. A busy the handler
+//    waits out (a sleep accepted before the unlock) is no error; any other
+//    is told before the unlock. The close's EXCLUSIVE refused in the log's
+//    shared mode is no error at all, and is not told.
+//
+// Families 1 and 2 cover the open (openPaged's own errors, told at
+// "open"), the close (with and without a transaction open), and the
+// rollbacks an error sets off; family 3 covers a write's begin and the
+// close in the log's shared mode. Family 1 also checks that a run told
+// during the open gets no connection, and that a tell during statements
+// that all succeed is one of the errors os/observer.lsc lists as told and
+// dropped. A run that fails prints its trace's tail.
+import sqlite/api
+import sqlite/btree
+import sqlite/os
+import sqlite/pager
+import check
+import registry
+
+pub fn run[log]() waits -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  t = Trace()
+  rb <= startImage(t, false)
+  if rb is str:
+    log(f'FAIL observer order: ${rb}')
+    return check.tally(counts, false)
+  wl <= startImage(t, true)
+  if wl is str:
+    log(f'FAIL observer order: ${wl}')
+    return check.tally(counts, false)
+  hot <= hotImage(t, rb)
+  if hot is str:
+    log(f'FAIL observer order: ${hot}')
+    return check.tally(counts, false)
+  query = ["SELECT count(*), sum(length(v)) FROM t"]
+  replace = ["INSERT OR REPLACE INTO t(a, v) VALUES(3, 'row three, replaced')"]
+  commit = ["BEGIN", "UPDATE t SET v = v || 'x' WHERE a % 2 = 0", "COMMIT"]
+  rollback = ["BEGIN", "UPDATE t SET v = v || 'y'", "ROLLBACK"]
+  // gen refuses SAVEPOINT (docs/api.md): the statement's own savepoint,
+  // rolled back when its second row breaks u's UNIQUE.
+  savepoint = [
+    "BEGIN"
+    "INSERT INTO t(v) VALUES('one more row')"
+    "?UPDATE t SET v = v || 'z', u = 7"
+    "COMMIT"
+  ]
+  open_close = ["BEGIN", "UPDATE t SET v = v || 'w'"]
+  os_cases = [
+    Scenario(name: "open, a query, close", img: rb, wal: false, read_only: false, sql: query)
+    Scenario(name: "INSERT OR REPLACE", img: rb, wal: false, read_only: false, sql: replace)
+    Scenario(name: "UPDATE, COMMIT", img: rb, wal: false, read_only: false, sql: commit)
+    Scenario(name: "UPDATE, ROLLBACK", img: rb, wal: false, read_only: false, sql: rollback)
+    Scenario(name: "savepoint rollback", img: rb, wal: false, read_only: false, sql: savepoint)
+    Scenario(name: "close in a transaction", img: rb, wal: false, read_only: false, sql: open_close)
+    Scenario(name: "hot journal at the open", img: hot, wal: false, read_only: false, sql: query)
+    Scenario(
+      name: "WAL: UPDATE, checkpoint, close"
+      img: wl
+      wal: true
+      read_only: false
+      sql: ["UPDATE t SET v = v || 'x'", "PRAGMA wal_checkpoint(TRUNCATE)"]
+    )
+    Scenario(
+      name: "WAL: INSERT OR REPLACE, ROLLBACK"
+      img: wl
+      wal: true
+      read_only: false
+      sql: ["BEGIN", "INSERT OR REPLACE INTO t(a, v) VALUES(5, 'r')", "ROLLBACK"]
+    )
+    Scenario(
+      name: "WAL: back to TRUNCATE"
+      img: wl
+      wal: true
+      read_only: false
+      sql: ["UPDATE t SET v = v || 'q' WHERE a < 5", "PRAGMA journal_mode=TRUNCATE"]
+    )
+    // The log's shared mode: the close takes EXCLUSIVE itself (the
+    // pager's close, its lock error told before the unlock).
+    Scenario(
+      name: "WAL shared: a query, close"
+      img: wl
+      wal: true
+      read_only: false
+      sql: query
+      shm: true
+      want_phase: "pager"
+    )
+    // journal_mode=WAL set, not yet in force: the checkpoint's own read
+    // and its end (Btree.checkpoint, results ignored, told at "btree").
+    Scenario(
+      name: "WAL pending: checkpoint"
+      img: rb
+      wal: true
+      read_only: false
+      sql: ["PRAGMA journal_mode=WAL", "PRAGMA wal_checkpoint"]
+      want_phase: "btree"
+    )
+    // The Btree alone: its read ends, then serialize from PAGER_OPEN in
+    // WAL mode (the pager's logImage), then the close.
+    Scenario(
+      name: "WAL: serialize"
+      img: wl
+      wal: true
+      read_only: false
+      sql: []
+      image: true
+      want_phase: "pager"
+    )
+  ]
+  for s in os_cases:
+    now counts <= osFamily(counts, t, s)
+  insert = ["INSERT INTO t(v) VALUES('busy')"]
+  wait = ["PRAGMA busy_timeout=40", "INSERT INTO t(v) VALUES('busy')"]
+  busy_cases = [
+    Scenario(
+      name: "no busy handler"
+      img: rb
+      wal: false
+      read_only: false
+      sql: insert
+      busy_level: 2
+    )
+    Scenario(
+      name: "a handler that waits, then gives up"
+      img: rb
+      wal: false
+      read_only: false
+      sql: wait
+      busy_level: 2
+      sleeps: 1000000
+    )
+    Scenario(
+      name: "a sleeper that refuses"
+      img: rb
+      wal: false
+      read_only: false
+      sql: wait
+      busy_level: 2
+      sleeps: 0
+    )
+    Scenario(
+      name: "a sleeper that fails its sleep after saying it can"
+      img: rb
+      wal: false
+      read_only: false
+      sql: wait
+      busy_level: 2
+      sleeps: 1
+    )
+  ]
+  for s in busy_cases:
+    now counts <= busyFamily(counts, t, s)
+  now counts <= busyClose(counts, t, wl, query)
+  logic_cases = [
+    Scenario(name: "a query", img: rb, wal: false, read_only: false, sql: query)
+    Scenario(name: "INSERT OR REPLACE", img: rb, wal: false, read_only: false, sql: replace)
+    Scenario(name: "UPDATE, COMMIT", img: rb, wal: false, read_only: false, sql: commit)
+    Scenario(name: "savepoint rollback", img: rb, wal: false, read_only: false, sql: savepoint)
+    Scenario(name: "close in a transaction", img: rb, wal: false, read_only: false, sql: open_close)
+  ]
+  now counts <= logicFamily(counts, t, rb, logic_cases)
+  now counts <= hotReadOnly(counts, t, hot)
+  counts
+
+// ---- the traced file layer ----
+
+// One entry of the trace: a file call ("read", "write", "truncate",
+// "sync", "size", "lock", "unlock", "reserved", "close") on file `which`
+// (0 the database, 1 the journal, 2 the -wal), or "told", a beforeError.
+// n is a failable call's number, from 1; `code` the code it failed with,
+// or the code told.
+struct Ev:
+  kind: str
+  which: int
+  n: int
+  code: int
+  phase: str
+
+struct Image:
+  db: os.MemFile
+  journal: os.MemFile
+  wal: os.MemFile
+
+service Trace:
+  let files: List<os.MemFile> = [os.memFile(), os.memFile(), os.memFile()]
+  let mut events: List<Ev> = []
+  let calls: int = 0
+  let fail_at: int = -1
+  let persistent: bool = false
+  // The witness: the first read of file w_which covering byte w_at, as
+  // an index into events; -1 until then, and w_which -1 for none.
+  let w_which: int = -1
+  let w_at: int = 0
+  let witness: int = -1
+  // Lock levels from this one up on the database file are SQLITE_BUSY
+  // (5: none), and the sleeps the sleeper takes before it refuses.
+  let busy_level: int = 5
+  let sleeps_left: int = 0
+
+  fn reset(img: Image):
+    now files = [img.db, img.journal, img.wal]
+    now events = []
+    now calls = 0
+    now fail_at = -1
+    now persistent = false
+    now w_which = -1
+    now w_at = 0
+    now witness = -1
+    now busy_level = 5
+    now sleeps_left = 0
+
+  fn busyFrom(level: int, sleeps: int):
+    now busy_level = level
+    now sleeps_left = sleeps
+
+  // Fail call n (from 1) and, with `p`, every one after it. -1: none.
+  fn arm(n: int, p: bool):
+    now fail_at = n
+    now persistent = p
+
+  fn watch(which: int, at: int):
+    now w_which = which
+    now w_at = at
+
+  fn count() -> int:
+    calls
+
+  fn trail() -> List<Ev>:
+    events
+
+  fn witnessAt() -> int:
+    witness
+
+  fn image(which: int) -> os.MemFile:
+    files.get(which) ?: os.memFile()
+
+  fn read(which: int, offset: int, n: int) -> os.Read | os.Rc:
+    now calls = calls.add(1, saturate)
+    c = failCode(calls, fail_at, persistent, 266)
+    now events.push(Ev(kind: "read", which: which, n: calls, code: c, phase: ""))
+    if c != 0: return os.Rc(code: c)
+    if witness < 0 and which == w_which and offset <= w_at and w_at < offset.add(n, saturate):
+      now witness = events.length().sub(1, saturate)
+    mut f = files.get(which) ?: os.memFile()
+    r = now f.read(offset, n)
+    r
+
+  fn write(which: int, offset: int, data: Bytes) -> null | os.Rc:
+    now calls = calls.add(1, saturate)
+    c = failCode(calls, fail_at, persistent, 778)
+    now events.push(Ev(kind: "write", which: which, n: calls, code: c, phase: ""))
+    if c != 0: return os.Rc(code: c)
+    mut f = files.get(which) ?: os.memFile()
+    r = now f.write(offset, data)
+    now files = setFile(files, which, f)
+    r
+
+  fn truncate(which: int, size: int) -> null | os.Rc:
+    now calls = calls.add(1, saturate)
+    c = failCode(calls, fail_at, persistent, 1546)
+    now events.push(Ev(kind: "truncate", which: which, n: calls, code: c, phase: ""))
+    if c != 0: return os.Rc(code: c)
+    mut f = files.get(which) ?: os.memFile()
+    r = now f.truncate(size)
+    now files = setFile(files, which, f)
+    r
+
+  fn sync(which: int) -> null | os.Rc:
+    now calls = calls.add(1, saturate)
+    c = failCode(calls, fail_at, persistent, 1034)
+    now events.push(Ev(kind: "sync", which: which, n: calls, code: c, phase: ""))
+    if c != 0: return os.Rc(code: c)
+    null
+
+  fn size(which: int) -> int | os.Rc:
+    now calls = calls.add(1, saturate)
+    c = failCode(calls, fail_at, persistent, 1802)
+    now events.push(Ev(kind: "size", which: which, n: calls, code: c, phase: ""))
+    if c != 0: return os.Rc(code: c)
+    mut f = files.get(which) ?: os.memFile()
+    s = now f.size()
+    s
+
+  fn lock(which: int, level: int) -> int:
+    if which == 0 and level >= busy_level:
+      now events.push(Ev(kind: "lock", which: which, n: 0, code: 5, phase: ""))
+      return 5
+    now calls = calls.add(1, saturate)
+    c = failCode(calls, fail_at, persistent, 3850)
+    now events.push(Ev(kind: "lock", which: which, n: calls, code: c, phase: ""))
+    c
+
+  fn unlock(which: int) -> int:
+    now calls = calls.add(1, saturate)
+    c = failCode(calls, fail_at, persistent, 2058)
+    now events.push(Ev(kind: "unlock", which: which, n: calls, code: c, phase: ""))
+    c
+
+  fn reserved(which: int) -> int:
+    now calls = calls.add(1, saturate)
+    c = failCode(calls, fail_at, persistent, 3594)
+    now events.push(Ev(kind: "reserved", which: which, n: calls, code: c, phase: ""))
+    c
+
+  // A sleep: true, or false once the sleeper refuses.
+  fn slept() -> bool:
+    if sleeps_left <= 0:
+      now events.push(Ev(kind: "sleep", which: -1, n: 0, code: 1, phase: ""))
+      return false
+    now sleeps_left = sleeps_left.sub(1, saturate)
+    now events.push(Ev(kind: "sleep", which: -1, n: 0, code: 0, phase: ""))
+    true
+
+  // A mark in the trace: "opened" or "open failed" as the open returns,
+  // "closing" before the close.
+  fn mark(kind: str):
+    now events.push(Ev(kind: kind, which: -1, n: 0, code: 0, phase: ""))
+
+  fn closed(which: int):
+    now events.push(Ev(kind: "close", which: which, n: 0, code: 0, phase: ""))
+
+  fn told(code: int, phase: str):
+    now events.push(Ev(kind: "told", which: -1, n: 0, code: code, phase: phase))
+
+// Call n's failure code, `code`, if call fail_at fails, or every call
+// from it with `persistent`; else 0.
+fn failCode(n: int, fail_at: int, persistent: bool, code: int) -> int:
+  if fail_at > 0 and (n == fail_at or (persistent and n > fail_at)): return code
+  0
+
+fn setFile(fs: List<os.MemFile>, which: int, f: os.MemFile) -> List<os.MemFile>:
+  mut out = fs
+  if which >= 0 and which < out.length(): now out[which] = f
+  out
+
+// File `which` of a Trace. Locks are granted but for an injected failure:
+// one connection uses the files.
+struct TFile impl os.File:
+  trace: Trace
+  which: int
+  mut level: int in 0..4
+
+  fn read(mut self, offset: int, n: int) waits -> os.Read | os.Rc:
+    r <= self.trace.read(self.which, offset, n)
+    r
+
+  fn write(mut self, offset: int, data: Bytes) waits -> null | os.Rc:
+    r <= self.trace.write(self.which, offset, data)
+    r
+
+  fn truncate(mut self, size: int) waits -> null | os.Rc:
+    r <= self.trace.truncate(self.which, size)
+    r
+
+  fn sync(mut self, flags: int) waits -> null | os.Rc:
+    r <= self.trace.sync(self.which)
+    r
+
+  fn size(mut self) waits -> int | os.Rc:
+    r <= self.trace.size(self.which)
+    r
+
+  fn lock(mut self, level: int) waits -> null | os.Rc:
+    c <= self.trace.lock(self.which, level)
+    if c != 0: return os.Rc(code: c)
+    if level > self.level: now self.level = level.max(0).min(4)
+    null
+
+  fn unlock(mut self, level: int) waits -> null | os.Rc:
+    c <= self.trace.unlock(self.which)
+    if c != 0: return os.Rc(code: c)
+    if level < self.level: now self.level = level.max(0).min(4)
+    null
+
+  fn checkReservedLock(mut self) waits -> bool | os.Rc:
+    c <= self.trace.reserved(self.which)
+    if c != 0: return os.Rc(code: c)
+    false
+
+  fn sectorSize(self) -> int:
+    512
+
+  fn characteristics(self) -> int:
+    0
+
+  fn close(mut self) waits:
+    await self.trace.closed(self.which)
+
+// The busy handler's sleeper: each sleep goes into the trace, and takes
+// no time.
+struct TSleeper impl os.Sleeper:
+  trace: Trace
+
+  fn sleep(mut self, ms: int) waits -> bool:
+    ok <= self.trace.slept()
+    ok
+
+  fn close(mut self):
+    pass
+
+// The observer: each beforeError goes into the trace.
+struct Tracer impl os.ErrorObserver:
+  trace: Trace
+
+  fn beforeError(mut self, code: int, phase: str) waits:
+    await self.trace.told(code, phase)
+
+fn options(read_only: bool) -> pager.Options:
+  pager.Options(
+    memory: false
+    no_sync: false
+    full_sync: true
+    seed: 7
+    cache_pages: 8
+    omit_journal: false
+    read_only: read_only
+  )
+
+fn pagerOn(t: Trace, wal: bool, read_only: bool) -> pager.Pager:
+  pagerWith(t, wal, read_only, false)
+
+// With `shm`, the log over the process's index (os.tableShm over a
+// registry of its own): the log's shared mode.
+fn pagerWith(t: Trace, wal: bool, read_only: bool, shm: bool) -> pager.Pager:
+  db = TFile(trace: t, which: 0, level: 0) as os.File
+  jr = TFile(trace: t, which: 1, level: 0) as os.File
+  if wal and shm:
+    table = registry.table(registry.newRegistry()) as os.LockTable
+    return pager.openWithShm(
+      db
+      jr
+      TFile(trace: t, which: 2, level: 0) as os.File
+      os.tableShm(table, "db", os.NoRanges() as os.RangeLocks) as os.Shm
+      options(read_only)
+      512
+    )
+  if wal:
+    return pager.openWithLog(
+      db
+      jr
+      TFile(trace: t, which: 2, level: 0) as os.File
+      options(read_only)
+      512
+    )
+  pager.open(db, jr, options(read_only), 512)
+
+fn errText(e: api.SqlError) -> str:
+  f'${api.errorCode(e)}: ${api.errorMessage(e)}'
+
+fn bytesOf(f: os.MemFile) -> Bytes:
+  mut m = f
+  n = now m.size()
+  if n is os.Rc: return Bytes.withCapacity(0)
+  r = now m.read(0, n)
+  if r is os.Read: return r.data
+  Bytes.withCapacity(0)
+
+fn fileOf(b: Bytes) -> os.MemFile:
+  mut m = os.memFile()
+  w = now m.write(0, b)
+  m
+
+fn copyOf(img: Image) -> Image:
+  Image(
+    db: fileOf(bytesOf(img.db))
+    journal: fileOf(bytesOf(img.journal))
+    wal: fileOf(bytesOf(img.wal))
+  )
+
+fn empty() -> Image:
+  Image(db: os.memFile(), journal: os.memFile(), wal: os.memFile())
+
+// 30 rows of about 60 bytes on 512-byte pages, with an index on v: about
+// ten pages. With `wal`, in WAL mode, the log empty after the close.
+fn startImage(t: Trace, wal: bool) waits -> Image | str:
+  await t.reset(empty())
+  bt <= btree.openPaged(pagerOn(t, wal, false))
+  if bt is btree.Rc: return f'open ${bt.code}'
+  opened <= api.openOn(bt)
+  if opened is api.SqlError: return "open " + errText(opened)
+  mut db = opened
+  let sql = if wal: "PRAGMA journal_mode=WAL; " else: ""
+  now sql = (
+    sql
+    + "CREATE TABLE t(a INTEGER PRIMARY KEY, v TEXT, u INTEGER UNIQUE); CREATE INDEX tv ON t(v); BEGIN;"
+  )
+  let i = 0
+  while i < 30:
+    now sql = (
+      sql
+      + " INSERT INTO t(v) VALUES('row "
+      + i.text()
+      + " of the table, some sixty bytes of text');"
+    )
+    now i = i.add(1, saturate)
+  e <= now db.exec(sql + " COMMIT")
+  await now db.close()
+  if e is api.SqlError: return "make " + errText(e)
+  d <= t.image(0)
+  j <= t.image(1)
+  w <= t.image(2)
+  Image(db: d, journal: j, wal: w)
+
+// What one run did: the code the open or the first failing statement
+// returned (0: none), the trace, and the witness's index (-1: none).
+struct Run:
+  code: int
+  trail: List<Ev>
+  witness: int
+
+struct Scenario:
+  name: str
+  img: Image
+  wal: bool
+  read_only: bool
+  sql: List<str>
+  // The log's shared mode (pagerWith).
+  shm: bool = false
+  // The Btree alone, no SQL: its read ends, then serialize, then close.
+  image: bool = false
+  // Lock levels from this one up on the database file are SQLITE_BUSY
+  // (5: none); the busy handler's sleeper takes this many sleeps, then
+  // refuses (-1: no sleeper).
+  busy_level: int = 5
+  sleeps: int = -1
+  // A phase some run must be told first at: the scenario reaches it.
+  want_phase: str = ""
+
+// One run of `s` over a fresh copy of its image: call n failing (0: none),
+// once or, with `persistent`, from then on, and the witness at byte `at` of
+// file `which` (-1: none). The open, the statements up to the first error,
+// then the close. A statement written "?..." may break a constraint (19)
+// and the run goes on: that error and its tell, which the vm makes before
+// the statement's savepoint rolls back, are the scenario's, not the trace's.
+fn runOnce(t: Trace, s: Scenario, n: int, persistent: bool, which: int, at: int) waits -> Run:
+  await t.reset(copyOf(s.img))
+  if which >= 0: await t.watch(which, at)
+  if n > 0: await t.arm(n, persistent)
+  mut p = pagerWith(t, s.wal, s.read_only, s.shm)
+  if s.sleeps >= 0: now p.setSleeper(TSleeper(trace: t) as os.Sleeper)
+  await t.busyFrom(s.busy_level, s.sleeps.max(0))
+  obs = Tracer(trace: t) as os.ErrorObserver
+  let code = 0
+  if s.image: now code <= btreeRun(t, p, obs) else: now code <= sqlRun(t, p, obs, s.sql)
+  await t.arm(-1, false)
+  all <= t.trail()
+  w <= t.witnessAt()
+  mut tr: List<Ev> = []
+  let witness = -1
+  let i = 0
+  while i < all.length():
+    e = all.get(i) ?: break
+    now i = i.add(1, saturate)
+    if e.kind == "told" and e.code.bitAnd(255) == 19: continue
+    if i.sub(1, saturate) == w: now witness = tr.length()
+    now tr.push(e)
+  Run(code: code, trail: tr, witness: witness)
+
+// The open, the statements up to the first error, then the close: the
+// code the open or that statement returned, or 0.
+fn sqlRun(t: Trace, p: pager.Pager, obs: os.ErrorObserver, sql: List<str>) waits -> int:
+  opened <= api.openObservedPager(p, obs)
+  if opened is api.SqlError:
+    await t.mark("open failed")
+    return api.errorCode(opened)
+  await t.mark("opened")
+  mut db = opened
+  let code = 0
+  for q in sql:
+    may = q.startsWith("?")
+    r <= now db.exec(if may: q.slice(1, q.length()) ?: q else: q)
+    if r is api.SqlError:
+      if may and api.errorCode(r).bitAnd(255) == 19: continue
+      now code = api.errorCode(r)
+      break
+  await t.mark("closing")
+  await now db.close()
+  code
+
+// The Btree alone: opened, its read ended, serialized from PAGER_OPEN,
+// closed. The first error's code, or 0.
+fn btreeRun(t: Trace, p: pager.Pager, obs: os.ErrorObserver) waits -> int:
+  opened <= btree.openPagedObserved(p, obs)
+  if opened is btree.Rc:
+    await t.mark("open failed")
+    return opened.code
+  await t.mark("opened")
+  mut bt = opened
+  let code = 0
+  c <= now bt.commit()
+  if c is btree.Rc:
+    now code = c.code
+  else:
+    img <= now bt.serialize()
+    if img is btree.Rc: now code = img.code
+  await t.mark("closing")
+  await now bt.close()
+  code
+
+fn mutates(kind: str) -> bool:
+  kind == "write" or kind == "truncate" or kind == "sync" or kind == "unlock" or kind == "close"
+
+fn evText(e: Ev) -> str:
+  if e.kind == "told": return f'told ${e.code} at ${e.phase}'
+  if e.kind == "sleep": return (if e.code == 0: "sleep" else: "sleep refused")
+  if e.kind == "lock" and e.code == 5: return f'lock ${e.which} busy'
+  if e.code != 0: return f'#${e.n} ${e.kind} ${e.which} failed ${e.code}'
+  if e.n == 0: return f'${e.kind} ${e.which}'
+  f'#${e.n} ${e.kind} ${e.which}'
+
+// The trace from `from`, at most 12 entries, for a failure's message.
+fn tail(tr: List<Ev>, from: int) -> str:
+  let out = ""
+  let i = from.max(0)
+  let shown = 0
+  while i < tr.length() and shown < 12:
+    e = tr.get(i) ?: break
+    now out = out + "; " + evText(e)
+    now i = i.add(1, saturate)
+    now shown = shown.add(1, saturate)
+  out
+
+fn firstTold(tr: List<Ev>) -> int:
+  let i = 0
+  while i < tr.length():
+    e = tr.get(i) ?: break
+    if e.kind == "told": return i
+    now i = i.add(1, saturate)
+  -1
+
+fn firstFailed(tr: List<Ev>) -> int:
+  let i = 0
+  while i < tr.length():
+    e = tr.get(i) ?: break
+    if e.kind != "told" and e.code != 0: return i
+    now i = i.add(1, saturate)
+  -1
+
+// The mutations and releases after entry `from` and before entry `to`
+// (-1: to the end).
+fn between(tr: List<Ev>, from: int, to: int) -> List<str>:
+  end = if to < 0: tr.length() else: to
+  mut out: List<str> = []
+  let i = from.add(1, saturate)
+  while i < end:
+    e = tr.get(i) ?: break
+    if mutates(e.kind): now out.push(evText(e))
+    now i = i.add(1, saturate)
+  out
+
+// Family 1's verdict on one run: "" or what was wrong.
+fn osVerdict(r: Run) -> str:
+  open_end = indexOf(r.trail, "opened")
+  if open_end >= 0 and firstTold(r.trail) >= 0 and firstTold(r.trail) < open_end:
+    return "told during the open, but the open returned a connection" + tail(r.trail, 0)
+  // An open that failed after a tell returns the first code told.
+  open_failed = indexOf(r.trail, "open failed")
+  first_tell = r.trail.get(firstTold(r.trail)) ?: Ev(kind: "", which: 0, n: 0, code: 0, phase: "")
+  if open_failed >= 0 and firstTold(r.trail) >= 0 and firstTold(r.trail) < open_failed:
+    if r.code != first_tell.code:
+      return (
+        f'the open failed with ${r.code}, but first told ${first_tell.code} at ${first_tell.phase}'
+        + tail(r.trail, 0)
+      )
+  first = firstFailed(r.trail)
+  told_at = firstTold(r.trail)
+  if first < 0:
+    if told_at >= 0: return "told with no failure" + tail(r.trail, told_at)
+    return ""
+  f = r.trail.get(first) ?: return "no failure entry"
+  if told_at < 0:
+    after = between(r.trail, first, -1)
+    if after.length() > 0: return f'never told, then ${after.join(", ")}' + tail(r.trail, first)
+    if r.code != 0: return f'returned ${r.code}, never told'
+    return ""
+  if told_at < first: return "told before the failure" + tail(r.trail, told_at)
+  bad = between(r.trail, first, told_at)
+  if bad.length() > 0: return f'before the tell: ${bad.join(", ")}' + tail(r.trail, first)
+  told = r.trail.get(told_at) ?: return "no tell entry"
+  if told.code != f.code:
+    return (
+      f'first told ${told.code} at ${told.phase}, but the first error was ${f.code}'
+      + tail(r.trail, first)
+    )
+  // A tell during the statements whose every statement succeeded: only
+  // the errors os/observer.lsc lists as told and dropped.
+  closing = indexOf(r.trail, "closing")
+  if r.code == 0 and open_end >= 0 and told_at > open_end and (closing < 0 or told_at < closing):
+    end = if closing < 0: r.trail.length() else: closing
+    mut tells: List<Ev> = []
+    for e in r.trail.slice(told_at, end) ?: []:
+      if e.kind == "told": now tells.push(e)
+    if not dropped(f, tells):
+      return (
+        f'told ${told.code} at ${told.phase}, but every statement succeeded'
+        + tail(r.trail, first)
+      )
+  ""
+
+// The errors told and dropped, which leave their statement a success
+// (os/observer.lsc), by the first failed call `f` and the tells after it:
+// a failed unlock; the -wal's size or truncate the log ignores; a
+// rollback, a read transaction's end or an automatic checkpoint the vm
+// ignores (told at "cleanup" or "checkpoint"), a ROLLBACK statement's own
+// rollback included; and a read the Btree ignores, told at "btree" (page
+// 1 read again after a rollback, a pending WAL mode's own read and its end
+// before a checkpoint).
+fn dropped(f: Ev, tells: List<Ev>) -> bool:
+  if f.kind == "unlock": return true
+  if f.which == 2 and (f.kind == "size" or f.kind == "truncate"): return true
+  reads = f.kind == "read" or f.kind == "size" or f.kind == "lock" or f.kind == "reserved"
+  for e in tells:
+    if e.phase == "cleanup" or e.phase == "checkpoint": return true
+    if e.phase == "btree" and reads: return true
+  false
+
+fn indexOf(tr: List<Ev>, kind: str) -> int:
+  let i = 0
+  while i < tr.length():
+    e = tr.get(i) ?: break
+    if e.kind == kind: return i
+    now i = i.add(1, saturate)
+  -1
+
+// The failable calls of one clean run of `s`.
+fn callsOf(t: Trace, s: Scenario) waits -> (int, str):
+  clean <= runOnce(t, s, 0, false, -1, 0)
+  if clean.code != 0: return (0, f'without a fault: ${clean.code}')
+  if firstTold(clean.trail) >= 0: return (0, "without a fault: told" + tail(clean.trail, 0))
+  n <= t.count()
+  return (n, "")
+
+// Family 1, for one scenario: call k fails, once and from then on, for
+// every k. Logs the runs and the phases told first.
+fn osFamily[log](start: check.Counts, t: Trace, s: Scenario) waits -> check.Counts:
+  called <= callsOf(t, s)
+  (total, why) = called
+  if why != "":
+    return check.tally(start, check.same("observer order", "injected: " + s.name, why, ""))
+  let bad = 0
+  let runs = 0
+  let told = 0
+  let mut phases = Map<str, int>()
+  let k = 1
+  while k <= total and k < 4000:
+    for persistent in [false, true]:
+      r <= runOnce(t, s, k, persistent, -1, 0)
+      now runs = runs.add(1, saturate)
+      at = firstTold(r.trail)
+      if at >= 0:
+        now told = told.add(1, saturate)
+        e = r.trail.get(at) ?: Ev(kind: "", which: 0, n: 0, code: 0, phase: "")
+        now phases[e.phase] = (phases.get(e.phase) ?: 0).add(1, saturate)
+      v = osVerdict(r)
+      if v != "":
+        now bad = bad.add(1, saturate)
+        if bad <= 4:
+          log(
+            f'FAIL observer order: injected: ${s.name}: call ${k} of ${total} fails (persistent ${persistent}): ${v}'
+          )
+    now k = k.add(1, saturate)
+  let seen = ""
+  for p in phases.keys().sorted():
+    now seen = seen + f' ${p} ${phases.get(p) ?: 0}'
+  log(
+    f'observer order: injected: ${s.name}: ${total} calls, ${runs} runs, ${told} told; first told:${seen}'
+  )
+  let counts = check.tally(
+    start
+    check.same(
+      "observer order",
+      (
+        "injected: "
+        + s.name
+        + ": told first, with the first error's code, before any mutation or release"
+      )
+      f'${bad} bad of ${runs}'
+      f'0 bad of ${total.mul(2, saturate)}'
+    )
+  )
+  now counts = check.tally(
+    counts
+    check.same(
+      "observer order"
+      "injected: " + s.name + ": some run is told"
+      f'${told > 0}'
+      "true"
+    )
+  )
+  if s.want_phase == "": return counts
+  check.tally(
+    counts
+    check.same(
+      "observer order"
+      "injected: " + s.name + ": some run is told first at " + s.want_phase
+      f'${phases.has(s.want_phase)}'
+      "true"
+    )
+  )
+
+// Family 2's verdict on one run, whose engine-made code is `want`: "" or
+// what was wrong. A run that met no error passes, untold (`reached` false).
+fn logicVerdict(r: Run, want: int) -> (bool, str):
+  told_at = firstTold(r.trail)
+  open_end = indexOf(r.trail, "opened")
+  if open_end >= 0 and told_at >= 0 and told_at < open_end:
+    return (true, "told during the open, but the open returned a connection" + tail(r.trail, 0))
+  failed = firstFailed(r.trail)
+  if failed >= 0: return (true, "a file call failed" + tail(r.trail, failed))
+  if told_at < 0:
+    if r.code != 0: return (true, f'returned ${r.code}, never told')
+    return (false, "")
+  if r.witness < 0: return (true, "told, but the bad byte was never read" + tail(r.trail, told_at))
+  if told_at < r.witness:
+    return (true, "told before the bad byte was read" + tail(r.trail, told_at))
+  bad = between(r.trail, r.witness, told_at)
+  if bad.length() > 0:
+    return (true, f'between the read and the tell: ${bad.join(", ")}' + tail(r.trail, r.witness))
+  told = r.trail.get(told_at) ?: return (true, "no tell entry")
+  if told.code != want: return (true, f'first told ${told.code} at ${told.phase}, want ${want}')
+  if r.code != 0 and r.code != want: return (true, f'told ${want} first, but returned ${r.code}')
+  (true, "")
+
+// `img` with byte `at` of the database XORed with 0xFF.
+fn flipped(img: Image, at: int) -> Image:
+  mut b = bytesOf(img.db)
+  v = b.get(at) ?: uint8(0)
+  ok = now b.set(at, v.bitXor(uint8(0xFF)))
+  Image(db: fileOf(b), journal: fileOf(bytesOf(img.journal)), wal: fileOf(bytesOf(img.wal)))
+
+// Family 2's corrupt pages: in each page, the B-tree header's type byte
+// and its cell count's high byte (11, at the page's decode); in page 1,
+// the database header's magic and its payload fraction (26, at
+// openPaged's lockBtree). Each with every scenario.
+fn logicFamily[log](
+  start: check.Counts
+  t: Trace
+  img: Image
+  cases: List<Scenario>
+) waits -> check.Counts:
+  pages = bytesOf(img.db).length() / 512
+  mut flips: List<(int, int)> = [(0, 26), (21, 26)]
+  let p = 1
+  while p <= pages:
+    hdr = if p == 1: 100 else: p.sub(1, saturate).mul(512, saturate)
+    now flips.push((hdr, 11))
+    now flips.push((hdr.add(3, saturate), 11))
+    now p = p.add(1, saturate)
+  let counts = start
+  for s in cases:
+    let bad = 0
+    let runs = 0
+    let reached = 0
+    let mut phases = Map<str, int>()
+    for fl in flips:
+      (at, want) = fl
+      bent = Scenario(
+        name: s.name
+        img: flipped(img, at)
+        wal: s.wal
+        read_only: s.read_only
+        sql: s.sql
+      )
+      r <= runOnce(t, bent, 0, false, 0, at)
+      now runs = runs.add(1, saturate)
+      (met, v) = logicVerdict(r, want)
+      if met:
+        now reached = reached.add(1, saturate)
+        tat = firstTold(r.trail)
+        e = r.trail.get(tat) ?: Ev(kind: "", which: 0, n: 0, code: 0, phase: "none")
+        now phases[e.phase] = (phases.get(e.phase) ?: 0).add(1, saturate)
+      if v != "":
+        now bad = bad.add(1, saturate)
+        if bad <= 4: log(f'FAIL observer order: engine-made: ${s.name}: byte ${at} flipped: ${v}')
+    let seen = ""
+    for k in phases.keys().sorted():
+      now seen = seen + f' ${k} ${phases.get(k) ?: 0}'
+    log(
+      f'observer order: engine-made: ${s.name}: ${runs} flips, ${reached} met an error; first told:${seen}'
+    )
+    now counts = check.tally(
+      counts
+      check.same(
+        "observer order",
+        (
+          "engine-made: corrupt pages: "
+          + s.name
+          + ": told first, with the engine's code, before any mutation or release"
+        )
+        f'${bad} bad of ${runs}; some met ${reached > 0}'
+        f'0 bad of ${runs}; some met true'
+      )
+    )
+  counts
+
+// `img`'s database with a hot journal: an UPDATE's COMMIT in which every
+// file call fails from its first write to the database file on, after the
+// journal is synced.
+fn hotImage(t: Trace, img: Image) waits -> Image | str:
+  s = Scenario(
+    name: "hot"
+    img: img
+    wal: false
+    read_only: false
+    sql: ["BEGIN", "UPDATE t SET v = v || 'h'", "COMMIT"]
+  )
+  clean <= runOnce(t, s, 0, false, -1, 0)
+  if clean.code != 0: return f'hot journal: without a fault: ${clean.code}'
+  let n = 0
+  for e in clean.trail:
+    if e.kind == "write" and e.which == 0:
+      now n = e.n
+      break
+  if n == 0: return "hot journal: the commit wrote no database page"
+  r <= runOnce(t, s, n, true, -1, 0)
+  if r.code == 0: return "hot journal: the commit did not fail"
+  d <= t.image(0)
+  j <= t.image(1)
+  jb = bytesOf(j)
+  if (jb.get(0) ?: uint8(0)) == uint8(0): return "hot journal: the journal is not hot"
+  Image(db: fileOf(bytesOf(d)), journal: fileOf(jb), wal: os.memFile())
+
+// Family 2's hot journal: a read-only connection can't play it back, so
+// openPaged's shared lock fails with SQLITE_READONLY_ROLLBACK (776), which
+// the pager makes after reading the journal's first byte: told before the
+// unlock and the close.
+fn hotReadOnly[log](start: check.Counts, t: Trace, hot: Image) waits -> check.Counts:
+  s = Scenario(
+    name: "read-only"
+    img: hot
+    wal: false
+    read_only: true
+    sql: ["SELECT count(*) FROM t"]
+  )
+  r <= runOnce(t, s, 0, false, 1, 0)
+  (met, v) = logicVerdict(r, 776)
+  at = firstTold(r.trail)
+  e = r.trail.get(at) ?: Ev(kind: "", which: 0, n: 0, code: 0, phase: "none")
+  check.tally(
+    start
+    check.same(
+      "observer order"
+      "engine-made: a hot journal, read-only: the open fails, told first at pager"
+      f'${r.code} ${met}${v} first at ${e.phase}'
+      "776 true first at pager"
+    )
+  )
+
+// Family 3's verdict on one run: "" or what was wrong. A refused lock is
+// pending until a sleep is accepted (the handler waits it out: the unlock
+// before that sleep is part of the wait) or it is told; a refused sleep
+// makes it pending again. No mutation or release while one is pending,
+// and the first tell is SQLITE_BUSY's.
+fn busyVerdict(r: Run) -> str:
+  let pending = false
+  let i = 0
+  while i < r.trail.length():
+    e = r.trail.get(i) ?: break
+    now i = i.add(1, saturate)
+    if e.kind == "told":
+      if e.code.bitAnd(255) != 5: return f'first told ${e.code} at ${e.phase}, not SQLITE_BUSY'
+      if not pending: return "told with no busy pending" + tail(r.trail, 0)
+      return ""
+    if e.kind == "lock" and e.code == 5:
+      now pending = true
+    elif e.kind == "sleep":
+      now pending = e.code != 0
+    elif pending and mutates(e.kind):
+      return "before the tell: " + evText(e) + tail(r.trail, i.sub(4, saturate))
+  "never told" + tail(r.trail, r.trail.length().sub(12, saturate))
+
+// Family 3, for one scenario: its write is refused SQLITE_BUSY until the
+// busy handler gives up; the statement returns it, told first at "btree".
+fn busyFamily[log](start: check.Counts, t: Trace, s: Scenario) waits -> check.Counts:
+  r <= runOnce(t, s, 0, false, -1, 0)
+  v = busyVerdict(r)
+  let busies = 0
+  let sleeps = 0
+  for e in r.trail:
+    if e.kind == "lock" and e.code == 5: now busies = busies.add(1, saturate)
+    if e.kind == "sleep": now sleeps = sleeps.add(1, saturate)
+  at = firstTold(r.trail)
+  e = r.trail.get(at) ?: Ev(kind: "", which: 0, n: 0, code: 0, phase: "none")
+  log(f'observer order: busy: ${s.name}: ${busies} refused, ${sleeps} sleeps asked')
+  check.tally(
+    start
+    check.same(
+      "observer order"
+      "busy: " + s.name + ": told before the unlock, unless a sleep was taken"
+      f'returned ${r.code.bitAnd(255)}${v}; first told at ${e.phase}'
+      "returned 5; first told at btree"
+    )
+  )
+
+// Family 3's close: in the log's shared mode the close asks for EXCLUSIVE
+// to checkpoint; another connection's refusal of it is no error, so the
+// log stays and nothing is told.
+fn busyClose[log](start: check.Counts, t: Trace, img: Image, sql: List<str>) waits -> check.Counts:
+  s = Scenario(
+    name: "close"
+    img: img
+    wal: true
+    read_only: false
+    sql: sql
+    shm: true
+    busy_level: 4
+  )
+  r <= runOnce(t, s, 0, false, -1, 0)
+  let busies = 0
+  for e in r.trail:
+    if e.kind == "lock" and e.code == 5: now busies = busies.add(1, saturate)
+  at = firstTold(r.trail)
+  told = if at >= 0: tail(r.trail, at) else: ""
+  check.tally(
+    start
+    check.same(
+      "observer order"
+      "busy: the close's EXCLUSIVE refused in the log's shared mode: no error, not told"
+      f'returned ${r.code}; refused ${busies > 0}; told${told}'
+      "returned 0; refused true; told"
+    )
+  )

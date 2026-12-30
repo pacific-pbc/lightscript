@@ -1,0 +1,260 @@
+// Prebuilt test binaries (`lsc test --build-only -o <out>` and
+// `lsc test --prebuilt <bin>`): embeds a test suite's discovery metadata in
+// a non-loaded ELF section (`.lsc_test`) for Linux native targets
+// (`x86_64-linux`, `arm64-linux`), so `lsc test --prebuilt <bin>` runs the
+// exact `lsc test` runner (`--shard`, `--shard-times`, `--filter`, `--name`,
+// `--list`, `--timeout`, `--memory`, `--file-times`, parallel file runs)
+// without compiling or reading the `.lsc` source tree.
+//
+// Region format, version 1:
+//   lsc-test-meta 1
+//   <64 lowercase hex sha256 of the JSON payload>
+//   <UTF-8 JSON encoding of PrebuiltMeta>
+import elf
+import json
+import sha256
+
+// One `it` case recorded inside a prebuilt test binary.
+struct PrebuiltCase:
+  file: str
+  line: int
+  name: str
+
+// The discovery metadata embedded in a prebuilt test binary.
+struct PrebuiltMeta:
+  version: int
+  target: str
+  shown: str
+  build: bool
+  parallel: bool
+  everything: bool
+  chosen: List<str>
+  cases: List<PrebuiltCase>
+
+// A validated prebuilt test binary ready to execute.
+struct PrebuiltLoaded:
+  program: str
+  meta: PrebuiltMeta
+
+fn prebuiltSection() -> str:
+  ".lsc_test"
+
+fn prebuiltMagic() -> str:
+  "lsc-test-meta 1\n"
+
+// Native targets currently supported by `--build-only` and `--prebuilt`:
+// Linux ELF executables only, until Mach-O dynamic-import embedding and
+// macOS execution tests exist.
+fn prebuiltSupportedTarget(target: str) -> bool:
+  target == "x86_64-linux" or target == "arm64-linux"
+
+// Cap metadata size at 64 MiB so a corrupt section header never triggers an
+// unbounded read.
+fn prebuiltMaxBytes() -> int:
+  67108864
+
+// Encodes `meta` into the versioned, checksummed region bytes stored in
+// `.lsc_test`.
+fn prebuiltMetaBytes(meta: PrebuiltMeta) -> Bytes:
+  payload = json.encode<PrebuiltMeta>(meta).bytes()
+  digest = sha256.sha256Hex(payload)
+  head = (prebuiltMagic() + digest + "\n").bytes()
+  mut out = Bytes.withCapacity(head.length().add(payload.length(), saturate))
+  now out.append(head)
+  now out.append(payload)
+  out
+
+// Decodes and validates a prebuilt test metadata region.
+fn parsePrebuiltMeta(bytes: Bytes) -> PrebuiltMeta | str:
+  magic = prebuiltMagic().bytes()
+  if not bytes.startsWith(magic): return "its test metadata does not start with `lsc-test-meta 1`"
+  rest = bytes.slice(magic.length(), bytes.length()) ?: return "its test metadata is cut short"
+  nl = rest.indexOf("\n".bytes()) ?: return "its test metadata checksum line is cut short"
+  digest = (rest.slice(0, nl) ?: Bytes()).textLossy()
+  if not lowerHex(digest, 64): return "its test metadata checksum is not 64 lowercase hex digits"
+  payload = (
+    rest.slice(nl.add(1, saturate), rest.length())
+    ?: return "its test metadata payload is missing"
+  )
+  if sha256.sha256Hex(payload) != digest:
+    return "its test metadata does not match its sha256 checksum"
+  text = payload.text()
+  if text is Utf8Error: return "its test metadata is not valid UTF-8"
+  decoded = json.decode<PrebuiltMeta>(text)
+  if decoded is json.DecodeError: return f'its test metadata is not valid JSON: ${decoded.message}'
+  if decoded.version != 1:
+    return f'unsupported prebuilt test metadata version ${decoded.version} (expected 1)'
+  if decoded.shown == "": return "its test metadata has an empty test name"
+  if decoded.target == "": return "its test metadata has no target"
+  for c in decoded.cases:
+    if c.file == "" or c.line <= 0 or c.name == "":
+      return "its test metadata holds an invalid test case entry"
+  decoded
+
+// Attaches `meta` to the native Linux ELF executable `image` built for `target`.
+fn attachPrebuiltMeta(image: Bytes, target: str, meta: PrebuiltMeta) -> Bytes | str:
+  if not prebuiltSupportedTarget(target):
+    return f'prebuilt test binaries currently support native Linux targets (`x86_64-linux`, `arm64-linux`) only, not `${target}`'
+  region = prebuiltMetaBytes(meta)
+  carried = elf.withSection(image, prebuiltSection(), region)
+  if carried is elf.ElfError: return carried.message
+  carried
+
+// Locates `.lsc_test` in the ELF64 file view `f` whose first 64 bytes are
+// `header`: `(offset, size)`, null where absent, or an error / read request.
+fn elfPrebuiltSection(f: FileView, header: Bytes) -> (int, int) | null | str | NeedBytes:
+  shoff = wordAt(header, 0x28) ?: return "its ELF header is not ELF64's"
+  shentsize = header.u16Le(0x3a) ?: return "its ELF header is cut short"
+  shnum = int(header.u16Le(0x3c) ?: 0)
+  strndx = int(header.u16Le(0x3e) ?: 0)
+  if shnum == 0: return null
+  if shentsize != 64 or strndx >= shnum: return "its section headers are not ELF64's"
+  sections = viewExactly(f, shoff, shnum.mul(64, saturate))
+  if sections is str or sections is NeedBytes: return sections
+  table = strndx.mul(64, saturate)
+  names_at = (
+    wordAt(sections, table.add(0x18, saturate))
+    ?: return "its section-name table is not ELF64's"
+  )
+  names_size = (
+    wordAt(sections, table.add(0x20, saturate))
+    ?: return "its section-name table is not ELF64's"
+  )
+  if names_size > 1048576: return "its section-name table is over 1 MiB"
+  names = viewExactly(f, names_at, names_size)
+  if names is str or names is NeedBytes: return names
+  mut wanted = prebuiltSection().bytes()
+  now wanted.push(0)
+  let i = 0
+  while i < shnum:
+    at = i.mul(64, saturate)
+    named = int(sections.u32Le(at) ?: 0)
+    if names.slice(named, named.add(wanted.length(), saturate)) == wanted:
+      offset = (
+        wordAt(sections, at.add(0x18, saturate))
+        ?: return "its `.lsc_test` section is not ELF64's"
+      )
+      size = (
+        wordAt(sections, at.add(0x20, saturate))
+        ?: return "its `.lsc_test` section is not ELF64's"
+      )
+      return (offset, size)
+    now i = i.add(1, saturate)
+  null
+
+// Locates the prebuilt test metadata span `(offset, size)` in `f`, null
+// where the binary carries none, or an error / read request.
+fn locatePrebuiltRegion(f: FileView) -> (int, int) | null | str | NeedBytes:
+  header = viewExactly(f, 0, 64)
+  if header is NeedBytes: return header
+  if header is str: return null
+  if header.startsWith(Bytes([0x7f, 0x45, 0x4c, 0x46])): return elfPrebuiltSection(f, header)
+  null
+
+// Reads and validates a prebuilt test binary at `path` without loading the
+// whole executable into memory.
+fn readPrebuiltMeta[fs.read](path: str) waits -> PrebuiltLoaded | str:
+  real <= fs.realPath(path)
+  if real is IoError:
+    reason <= testOsReason(path, real)
+    return f'cannot read prebuilt test binary `${path}`: ${reason}'
+  stat <= fs.info(real)
+  if stat is IoError:
+    reason <= testOsReason(path, stat)
+    return f'cannot read prebuilt test binary `${path}`: ${reason}'
+  if stat.kind != "file":
+    return f'`--prebuilt` needs an executable file, not `${path}` (${stat.kind})'
+  opened <= fs.open(real, noFollow: false)
+  if opened is IoError:
+    reason <= testOsReason(path, opened)
+    return f'cannot read prebuilt test binary `${path}`: ${reason}'
+  f = opened
+  info <= f.info()
+  if info is IoError:
+    now f.close()
+    return f'cannot inspect prebuilt test binary `${path}`: ${info.message}'
+  if info.kind != "file":
+    now f.close()
+    return f'`--prebuilt` needs an executable file, not `${path}` (${info.kind})'
+  if info.mode.bitAnd(0o111) == 0:
+    now f.close()
+    return f'prebuilt test binary `${path}` is not executable: build it with `lsc test --build-only -o <out> <sources>` or mark it executable'
+  mut view = FileView(size: info.size, pieces: [])
+  let span: (int, int) | null = null
+  let problem = ""
+  let reads = 0
+  while reads < 16:
+    located = locatePrebuiltRegion(view)
+    if located is NeedBytes:
+      now reads = reads.add(1, saturate)
+      piece <= readFully(f, located.at, located.count)
+      if piece is IoError:
+        now f.close()
+        return f'cannot read prebuilt test binary `${path}`: ${piece.message}'
+      if piece.length() < located.count: now view.size = located.at.add(piece.length(), saturate)
+      now view.pieces.push(FilePiece(at: located.at, bytes: piece))
+      continue
+    if located is str:
+      now problem = located
+      break
+    if located is null:
+      now problem = "none"
+      break
+    now span = located
+    break
+  if problem == "none":
+    now f.close()
+    return f'`${path}` is not a prebuilt `lsc test` binary (no `.lsc_test` metadata): build one with `lsc test --build-only -o <out> <sources>`'
+  if problem != "":
+    now f.close()
+    return f'`${path}` is not a valid prebuilt `lsc test` binary: ${problem}'
+  located = span ?: (0, 0)
+  if span is null:
+    now f.close()
+    return f'`${path}` is not a valid prebuilt `lsc test` binary: its test metadata was not found in 16 reads'
+  (at, size) = located
+  if size > prebuiltMaxBytes():
+    now f.close()
+    return f'`${path}` is not a valid prebuilt `lsc test` binary: its test metadata is over 64 MiB'
+  if at < 0 or size <= 0 or at.add(size, saturate) > info.size:
+    now f.close()
+    return f'`${path}` is not a valid prebuilt `lsc test` binary: its test metadata lies outside the file'
+  region <= readFully(f, at, size)
+  now f.close()
+  if region is IoError: return f'cannot read test metadata from `${path}`: ${region.message}'
+  if region.length() < size:
+    return f'`${path}` is not a valid prebuilt `lsc test` binary: its test metadata is cut short'
+  meta = parsePrebuiltMeta(region)
+  if meta is str: return f'`${path}` is not a valid prebuilt `lsc test` binary: ${meta}'
+  PrebuiltLoaded(program: real, meta: meta)
+
+// Turns a validated `PrebuiltLoaded` into the single `TestEntry` `testRun`
+// filters, shards, lists, and executes with zero compilation.
+fn prebuiltTestEntry(loaded: PrebuiltLoaded) -> TestEntry:
+  meta = loaded.meta
+  TestEntry(
+    path: loaded.program
+    shown: meta.shown
+    targets: []
+    settled: unsettled()
+    build: meta.build
+    cases: [for c in meta.cases: TestCaseLine(file: c.file, line: c.line, name: c.name, spans: [])]
+    everything: meta.everything
+    chosen: meta.chosen
+    prebuilt_program: loaded.program
+    prebuilt_parallel: meta.parallel
+  )
+
+// Builds the `PrebuiltMeta` embedded into a binary produced by
+// `lsc test --build-only -o <out>`.
+fn prebuiltMetaFor(test: TestEntry, target: str, parallel: bool) -> PrebuiltMeta:
+  PrebuiltMeta(
+    version: 1
+    target: target
+    shown: test.shown
+    build: test.build
+    parallel: parallel
+    everything: test.everything
+    chosen: test.chosen
+    cases: [for c in test.cases: PrebuiltCase(file: c.file, line: c.line, name: c.name)]
+  )

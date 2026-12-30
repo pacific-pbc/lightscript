@@ -118,8 +118,10 @@ fn function_with_a_large_frame(name: &str) -> String {
 
 /// A function whose frame is past the whole `--stack` budget but that
 /// nothing in the program reaches is a warning that names it and its
-/// frame, and the build goes on, so a library's importer is not stopped
-/// by a function it never calls.
+/// frame in a whole build (`--all-functions`), and the build goes on, so a
+/// library's importer is not stopped by a function it never calls. A plain
+/// build, which cuts to what it reaches, leaves the function out: it
+/// builds with no such warning.
 #[test]
 fn an_unreached_function_whose_frame_is_past_the_stack_budget_is_a_warning() {
     let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli-frame-unreached");
@@ -130,7 +132,7 @@ fn an_unreached_function_whose_frame_is_past_the_stack_budget_is_a_warning() {
     std::fs::write(&script, source).unwrap();
     let exe = dir.join("small");
     let built = Command::new(lsc_test_compiler::path())
-        .args(["build", "--stack", "64_kib"])
+        .args(["build", "--all-functions", "--stack", "64_kib"])
         .arg(&script)
         .arg("-o")
         .arg(&exe)
@@ -146,6 +148,18 @@ fn an_unreached_function_whose_frame_is_past_the_stack_budget_is_a_warning() {
         "{stderr}"
     );
     assert!(exe.exists(), "the build wrote no program");
+    let plain = dir.join("plain");
+    let built = Command::new(lsc_test_compiler::path())
+        .args(["build", "--stack", "64_kib"])
+        .arg(&script)
+        .arg("-o")
+        .arg(&plain)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&built.stderr);
+    assert!(built.status.success(), "the plain build: {stderr}");
+    assert!(!stderr.contains("needs a frame of"), "the plain build lowered `big`: {stderr}");
+    assert!(plain.exists(), "the plain build wrote no program");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -198,14 +212,15 @@ fn importer(name: &str, head: &str, call: &str) -> std::path::PathBuf {
 
 /// The importer's case: a library's function whose frame is past
 /// the whole `--stack` budget, which the program never calls, is a warning
-/// at its place in the library, and the build goes on (the modules route,
-/// `buildLinked`, not a single file's `compile`).
+/// at its place in the library in a whole build (`--all-functions`), and the
+/// build goes on (the modules route, `buildLinked`, not a single file's
+/// `compile`).
 #[test]
 fn an_imported_function_past_the_stack_budget_that_nothing_calls_is_a_warning() {
     let dir = importer("cli-frame-importer", "", "hello()");
     let built = Command::new(lsc_test_compiler::path())
         .current_dir(&dir)
-        .args(["build", "--stack", "64_kib", "main.lsc", "-o", "small"])
+        .args(["build", "--all-functions", "--stack", "64_kib", "main.lsc", "-o", "small"])
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&built.stderr);
@@ -247,13 +262,16 @@ fn an_imported_function_past_the_stack_budget_that_main_calls_stops_the_build() 
 /// its warnings from a check child, since the build's may fall short of
 /// the check's (build.lsc, `checkWarningsShort`); the lowering's warning
 /// of an uncalled function past `--stack`, which no check computes, still
-/// reaches its standard error (run.lsc, `lscPair`).
+/// reaches its standard error (run.lsc, `lscPair`). A prod run cuts to what
+/// it reaches by default and so lowers no uncalled function:
+/// `LSC_BUILD_REACHED=off` makes it lower every one, as before.
 #[test]
 fn lsc_run_where_the_check_runs_still_warns_of_an_uncalled_function_past_the_stack_budget() {
     let dir = importer("cli-frame-importer-run", "// targets: native, node\n", "hello()");
     let ran = Command::new(lsc_test_compiler::path())
         .current_dir(&dir)
         .args(["run", "--stack", "64_kib", "main.lsc"])
+        .env("LSC_BUILD_REACHED", "off")
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&ran.stderr);
@@ -269,7 +287,7 @@ fn lsc_run_where_the_check_runs_still_warns_of_an_uncalled_function_past_the_sta
 
 /// A function whose own frame alone is past the whole `--stack` budget
 /// could never run: the build refuses it and names it, where before it
-/// built and the program stopped with "the stack budget ran out" at its
+/// built and the program stopped with "the stack budget (64 KiB) ran out" at its
 /// first call. The same program builds and runs under a
 /// budget that holds the frame.
 #[test]
@@ -512,14 +530,23 @@ fn wide_importer(name: &str, call: &str) -> std::path::PathBuf {
 
 /// The same rule for that limit too (the maintainers' call): a
 /// library's function of 54 parameters that the program never calls is a
-/// warning at its place, on the same reachability as a too-big frame
-/// (reach.lsc, `unreachedFunctions`), and the build goes on.
+/// warning at its place in a whole build (`--all-functions`), on the same
+/// reachability as a too-big frame (reach.lsc, `unreachedFunctions`), and
+/// the build goes on. A plain build leaves it out, with no warning.
 #[test]
 fn an_imported_function_too_wide_that_nothing_calls_is_a_warning() {
     let dir = wide_importer("cli-wide-importer", "hello()");
+    let plain = Command::new(lsc_test_compiler::path())
+        .current_dir(&dir)
+        .args(["build", "main.lsc", "-o", "plain"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&plain.stderr);
+    assert!(plain.status.success(), "the plain build: {said}");
+    assert!(!said.contains("takes 54 parameters"), "the plain build lowered `wide`: {said}");
     let built = Command::new(lsc_test_compiler::path())
         .current_dir(&dir)
-        .args(["build", "main.lsc", "-o", "prog"])
+        .args(["build", "--all-functions", "main.lsc", "-o", "prog"])
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&built.stderr);

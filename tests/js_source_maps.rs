@@ -31,6 +31,8 @@
 
 #[path = "support/chrome.rs"]
 mod chrome;
+#[path = "support/ci.rs"]
+mod ci;
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
@@ -38,8 +40,9 @@ mod lsc_test_compiler;
 #[path = "support/lsc.rs"]
 mod shared_lsc;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 const LIBRARY: &str = "pub interface Probe:
   fn stack(self) -> str
@@ -105,14 +108,6 @@ fn source_line(text: &str) -> u32 {
         .position(|line| line.contains(text))
         .unwrap_or_else(|| panic!("no `{text}` in LIBRARY"));
     at as u32 + 1
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 fn write(path: &Path, text: &str) {
@@ -242,7 +237,7 @@ fn probes() -> Vec<(&'static str, usize, Option<&'static str>)> {
 #[test]
 fn node_decodes_the_map_to_each_kind_of_lines_lsc_line() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = build("decode");
@@ -289,7 +284,7 @@ const CALL: &str = "m.traced({ stack() { return new Error(\"probe\").stack; } },
 #[test]
 fn node_maps_a_stack_through_the_map() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = build("stack");
@@ -729,7 +724,7 @@ fn an_output_that_cannot_be_read_back_says_so() {
 #[test]
 fn each_file_of_a_two_file_build_maps_to_itself() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = fresh("two-files");
@@ -794,7 +789,7 @@ for (const line of {queries:?}) {{
 #[test]
 fn a_line_separator_is_refused_and_fixed_before_it_shifts_a_map() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = fresh("line-separator");
@@ -873,7 +868,7 @@ fn columns_count_utf16_units() {
     // Without node, only the maps are compared.
     let node = node_available();
     if !node {
-        eprintln!("skipping node's reading of the maps: `node` is not on PATH");
+        eprintln!("skipping node's reading of the maps: `node` does not run here");
     }
     let dir = fresh("utf16-columns");
     let caller = "pub fn one(s: str) -> int:\n  three(s)\n";

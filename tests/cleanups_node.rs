@@ -7,12 +7,15 @@
 //! program without its cleanups, and a stop sends SIGTERM only, with no
 //! SIGKILL after it.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
 #[path = "support/socket_link.rs"]
 mod socket_link;
 
+use ci::node_available;
 use socket_link::lsc_literal;
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::ExitStatusExt;
@@ -20,14 +23,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 fn lsc(args: &[&str]) -> Output {
     Command::new(lsc_test_compiler::path()).args(args).output().unwrap()
@@ -371,9 +366,9 @@ fn removed[log](label: str, r: null | IoError):
   if r is IoError: log(f'${{label}}: ${{r.message}} (${{kindOf(r)}}) ${{r.path ?: \"-\"}}')
 
 fn both[fs.write, log](label: str, path: str):
-  await show(label, fs.removeOnExit(path))
+  show(label, fs.removeOnExit(path))
   r <= fs.remove(path)
-  await removed(label, r)
+  removed(label, r)
 
 fn main[fs, log]():
   nul = \"{dl}/a\\u{{0}}b\"

@@ -11,14 +11,18 @@
 //!    programs run, the build prints the same;
 //! 4. an ignored test that times RSA-4096's public operation, as
 //!    docs/l8-tls.md records it.
+
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
 #[path = "support/lsc.rs"]
 mod shared_lsc;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::time::Instant;
 
 fn invoke(directory: &Path, arguments: &[&str]) -> Output {
@@ -34,14 +38,6 @@ fn succeeded(output: Output) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 fn root() -> PathBuf {
@@ -103,7 +99,7 @@ fn node_build(directory: &Path) -> PathBuf {
 fn same_on_native_and_node(directory: &Path) -> String {
     let native = succeeded(invoke(directory, &["run", "--dev", "."]));
     if !node_available() {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
         return native;
     }
     let script = node_build(directory);

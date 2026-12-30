@@ -1,0 +1,156 @@
+import codegen
+
+// A real scheduled source fixture, not hand-built writer ops. The known source
+// site executes in a child task immediately before its parent joins it. This
+// asserts that late task counts survive; it does not claim an after-main task
+// cleanup seam. The separate wrapper donecheck pins the outer scheduler order.
+fn coverageSelfJoinSource(prefix: str) -> str:
+  (
+    "fn late(gate: Channel<int>) -> int:\n"
+    + "  _ <= gate.receive()\n"
+    + "  37\n"
+    + "fn selfCoverageEnabled() -> bool:\n  false\n"
+    + "fn selfCoverageIdentity() -> str:\n  \"\"\n"
+    + "fn selfCoverageArm(path: str, envelope: str) -> bool:\n  false\n"
+    + "fn selfCoverageTerminal(status: int) -> bool:\n  false\n"
+    + "fn main[task, log]() -> int in 0..255:\n"
+    + "  log(\"entered\")\n"
+    + "  if not selfCoverageEnabled(): return 93\n"
+    + "  log(\"enabled\")\n"
+    + "  if selfCoverageIdentity().length() != 64: return 94\n"
+    + "  log(\"identified\")\n"
+    + f'  if not selfCoverageArm("${prefix}", "joined"): return 90\n'
+    + "  gate = Channel<int>(capacity: 1)\n"
+    + "  pending = task late(gate)\n"
+    + "  _ <= gate.send(1)\n"
+    + "  result <= pending\n"
+    + "  if result != 37: return 91\n"
+    + "  if not selfCoverageTerminal(0): return 92\n"
+    + "  0\n"
+  )
+
+describe "compiler selfcoverage scheduler ordering":
+  it "calls the already wrapped scheduler entry before the raw dumper":
+    for scheduled in [false, true]:
+      for status in [false, true]:
+        ops = coverageSelfWrapperOps(10, 77, status, scheduled)
+        mut calls: List<int> = []
+        for op in ops:
+          if op is codegen.Call: now calls.push(op.callee)
+        coverageSelfExpect(calls == [77, 10], "dump moved before scheduler completion")!
+        first = ops.get(0)
+        coverageSelfExpect(
+          first is codegen.Enter and first.params == (if scheduled: 1 else: 0)
+          "startup argument was lost"
+        )!
+
+// Fallible work is scoped in a helper so the caller can clean on every returned
+// error as well as success; fs.withTempDir is not implemented in this checkout.
+fn coverageSelfJoinCheck[env, fs.read, fs.write, proc](
+  work: str
+) waits -> null | IoError | CoverageNativeCheck:
+  // The compiler's carried/runtime sources must have matching physical snapshots
+  // beneath the same root as the scheduled fixture. Never write in the checkout.
+  await fs.writeText(under(work, ".git"), "fixture marker\n")!
+  for path in runtimeFiles():
+    if not path.endsWith(".lsc"): continue
+    await fs.makeDirs(parentOf(under(work, path)))!
+    text <= fs.readTextStrict(path)!
+    await fs.writeText(under(work, path), text)!
+  fixture = under(work, "compiler/lsc/self_coverage_participant.lsc")
+  await fs.makeDirs(parentOf(fixture))!
+  prefix = under(work, "participant")
+  await fs.writeText(fixture, coverageSelfJoinSource(prefix))!
+  compiler = under(work, "candidate")
+  built <= proc.output(
+    "lsc"
+    args: ["build", "compiler/lsc", "-o", compiler]
+    inherit: true
+    unset: [
+      "LSC_PARENT_IDENTITY"
+      "LSC_PARENT_IDENTITY_ACK"
+      "LSC_SELF_COVERAGE_BUILD"
+      "LSC_COVERAGE_PREFIX"
+      "LSC_COVERAGE_ROOT"
+    ]
+    env: ["LSC_FRONT_DOOR=off", "LSC_DIAGNOSTICS_LOG=off", "LSC_COMPILE_ROOT="]
+    timeout_ms: 300_000
+    max_bytes: 1048576
+  )!
+  coverageSelfExpect(built.status == 0, "candidate build: " + built.stderr.textLossy())!
+  binary = under(work, "fixture")
+  inventory = under(work, "inventory")
+  compiled <= proc.output(
+    compiler
+    args: ["build", fixture, "-o", binary]
+    inherit: true
+    unset: ["LSC_PARENT_IDENTITY", "LSC_PARENT_IDENTITY_ACK"]
+    env: [
+      "LSC_FRONT_DOOR=off"
+      "LSC_DIAGNOSTICS_LOG=off"
+      "LSC_COMPILE_ROOT="
+      "LSC_SELF_COVERAGE_BUILD=on"
+      "LSC_COVERAGE_PREFIX=" + inventory
+      "LSC_COVERAGE_ROOT=" + work
+    ]
+    timeout_ms: 300_000
+    max_bytes: 1048576
+  )!
+  coverageSelfExpect(compiled.status == 0, "fixture build: " + compiled.stderr.textLossy())!
+  ran <= proc.output(binary, args: [], timeout_ms: 5000)!
+  coverageSelfExpect(
+    ran.status == 0,
+    (f'scheduled fixture status ${ran.status}: ' + ran.stdout.textLossy() + ran.stderr.textLossy())
+  )!
+  complete <= fs.readBytes(prefix + ".complete")!
+  counts <= fs.readBytes(prefix + ".counts")!
+  sites <= fs.readTextStrict(inventory + ".sites")!
+  coverageSelfExpect(
+    complete.slice(48, 112)?.textLossy() == hash.sha256(sites.bytes()).finish().hex()
+    "scheduled fixture sites identity differs"
+  )!
+  coverageSelfExpect(
+    complete.slice(128, 134)?.textLossy() == "joined"
+    "scheduler completion missing owned enrollment"
+  )!
+  decoded = coverageRead(sites, counts)
+  coverageSelfExpect(decoded is CoverageData, "scheduled fixture counter decoding failed")!
+  if decoded is CoverageData:
+    let found = false
+    for site in decoded.sites:
+      if site.path == "compiler/lsc/self_coverage_participant.lsc" and site.line == 3:
+        coverageSelfExpect(site.hits == 1, "late task site count must be exactly one")!
+        now found = true
+    coverageSelfExpect(found, "late task source site vanished")!
+  null
+
+// This opt-in test builds the whole checkout compiler (300 s subprocess bound)
+// then one scheduled fixture (another 300 s bound). The ordinary compiler test
+// suite must not silently pay for that extra compiler build. Qualification runs
+// set LSC_SELF_COVERAGE_JOIN_TEST=on and select "compiler selfcoverage task integration".
+// Without opt-in we report the omitted integration; the cheap wrapper test above
+// still runs. No timing measurement is claimed by this gate.
+describe "compiler selfcoverage task integration":
+  it "retains the exact late child-task site after join and actual process wait" [
+    fs.read
+    fs.write
+    proc
+    env
+    log
+    clock
+  ]:
+    if env.platform == "linux" and env.machine == "x86_64":
+      if (env.getRaw("LSC_SELF_COVERAGE_JOIN_TEST")?.textLossy() ?: "") == "on":
+        log("selfcoverage task integration enabled: LSC_SELF_COVERAGE_JOIN_TEST=on")
+        started = clock.nowMs()
+        work <= fs.makeTempDir("lsc-self-coverage-task-")!
+        result <= coverageSelfJoinCheck(work)
+        cleaned <= fs.removeTree(work)
+        cleaned!
+        result!
+        elapsed = clock.nowMs().sub(started, saturate)
+        log(f'selfcoverage task integration completed after cleanup: ${elapsed} ms')
+      else:
+        log(
+          "selfcoverage task integration not run: set LSC_SELF_COVERAGE_JOIN_TEST=on for compiler-build qualification"
+        )

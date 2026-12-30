@@ -68,9 +68,10 @@ and writes at an offset, sync and locks, is `fs.open`'s `FileHandle`
 ## File information
 
 1. `fs.info(path) -> FileInfo | IoError`, with
-   `struct FileInfo: kind: String, mode: int in 0..0o7777, mine: bool, size: int, modified: int, device: int, inode: int, rootOwned: bool, modifiedNs: int, modifiedMs: int`.
+   `struct FileInfo: kind: str, mode: int in 0..0o7777, mine: bool, size: int, modified: int, device: int, inode: int, rootOwned: bool, modifiedNs: int, modifiedMs: int, uid: int, gid: int, links: int, changedNs: int, allocatedBytes: int | null`.
    It needs `fs.read`.
-2. `kind` is one of `file`, `dir`, `link`, `socket`, or `other`. `info`
+2. `kind` is one of `file`, `dir`, `link`, `socket`, `pipe` (a pipe or
+   FIFO), or `other` (a device). `info`
    does not follow a symbolic link at `path` itself: a link is reported as
    `link` (lstat). This is what a permission check wants.
 3. `mine` is true when the file's owner is the program's user. The program
@@ -137,6 +138,50 @@ and writes at an offset, sync and locks, is `fs.open`'s `FileHandle`
        (its `fileInfoMs` default). The other choice was a compile error
        for a literal without it, which would break every test's fake
        `FileInfo` for a field none of them uses.
+11. `allocatedBytes: int | null` is the space the file system allocated to the
+    file, in bytes: `st_blocks * 512`, since stat(2)'s st_blocks counts
+    512-byte blocks on Linux and on macOS, whatever the file system's
+    block size or st_blksize. It is the last field. `size` stays the
+    logical length, apart from it. Native Linux (x86_64 and arm64) and
+    macOS (arm64), from the same stat as the other fields, and node
+    (`stats.blocks * 512`).
+    1. `null` and `0` differ. `0` is a file with no blocks: an empty
+       file, one whose bytes the file system keeps inline in its inode
+       or metadata, or one that is all hole. `null` is "not known": the
+       platform gives no st_blocks (node where `stats.blocks` is missing
+       or not a whole number of 0 or more), st_blocks is
+       negative, or `st_blocks * 512` would pass `int`'s range (more than
+       2^54 - 1 blocks), which is checked, never wrapped. Write
+       `info.allocatedBytes ?: 0` only where "not known" may count as
+       none.
+    2. A sparse file, one written past a seek over a hole, has
+       `allocatedBytes` below `size` where the file system keeps holes
+       (ext4, XFS, btrfs, tmpfs and APFS do; HFS+ does not). A file with
+       preallocated space (fallocate(2)) or a file system that allocates
+       in larger units has it above `size`.
+    3. It is the block allocation stat(2) reports, no more. On a file
+       system with clones, reflinks, snapshots or compression (btrfs,
+       XFS reflinks, ZFS, APFS clones), blocks shared with another file
+       or a snapshot count for each file that holds them, and compressed
+       blocks count as the file system says: removing the file need not
+       free `allocatedBytes`, so it does not by itself prove exclusive
+       reclaim. Some file systems (ZFS) update st_blocks a while after a
+       write.
+    4. `fs.info` (lstat, a link's own blocks), `fs.info(path, follow:
+       true)` (stat), `fs.listInfo` and `fs.walk` (fstatat, as
+       `fs.info`), and a held descriptor's `f.info()`, `d.info()` and
+       `d.infoAt(name)` (fstat; docs/file-handle.md, "Held identity")
+       all give it, on every target. `args.executableIdentity()` gives
+       it too, natively (on node it is `null`).
+    5. A `FileInfo` literal, such as a test's fake, may leave it out:
+       it is then `null`, so every literal written before the field
+       came still compiles. A fake that stands for a real file gives
+       the value that file would have, as `allocatedBytes: 4096`.
+    6. `tests/fs_more.rs`, `allocated_bytes_is_st_blocks_times_512`,
+       checks an empty, a regular and a sparse file against the test's
+       own `st_blocks * 512` through all four calls, natively and on
+       node; `a_file_info_literal_gives_every_field` checks the literal's
+       default.
 
 ## Setting a file's times
 
@@ -289,7 +334,7 @@ any `IoError` as "missing", so a permission error read as absence.
 
 ## Listing and removing directories
 
-1. `fs.list(path) -> List<String> | IoError`: the names in a directory,
+1. `fs.list(path) -> List<str> | IoError`: the names in a directory,
    sorted by bytes, without `.` and `..`. It needs `fs.read`. Listing
    reads through links, so under `fs.under` the whole path is resolved and
    checked, as for `fs.readText`. A name that is not UTF-8 fails the
@@ -418,7 +463,7 @@ search walked a tree with `fs.list` and an `fs.info` per entry.
 
 1. `fs.listInfo(dir) -> List<DirEntry> | IoError` is `fs.list(dir)` with
    each entry's `fs.info`:
-   `struct DirEntry: name: String, path: String, info: FileInfo`. `path`
+   `struct DirEntry: name: str, path: str, info: FileInfo`. `path`
    is `dir` as given, "/" (none after a `dir` that ends in one) and
    `name`; `info` is lstat's, so a link is `kind` `"link"`. Entries are
    in `fs.list`'s order, sorted by bytes. It needs `fs.read` and waits.
@@ -496,7 +541,7 @@ search walked a tree with `fs.list` and an `fs.info` per entry.
 Source: jobs that list a directory and
 filter it, or shell out for `*` and `**`.
 
-1. `fs.glob(dir, pattern[, follow: b]) -> List<String> | IoError` gives
+1. `fs.glob(dir, pattern[, follow: b]) -> List<str> | IoError` gives
    the paths under `dir` that `pattern` matches, relative to `dir`,
    sorted by bytes, each once. It needs `fs.read` and waits. The pattern
    language and the hidden-name rule are docs/reference.md's item 17.
@@ -589,11 +634,11 @@ Source: task 1973. `bench/corpus/verify/common.sh`'s sandbox path check
 (`pwd -P`), `verify/lsc.sh` and `verify/rust.sh`'s `cp -R`, and
 `apps/replay/bin/host.sh`'s `ln -s` and `readlink` need these.
 
-1. `fs.realPath(path) -> String | IoError` is realpath(3): the absolute
+1. `fs.realPath(path) -> str | IoError` is realpath(3): the absolute
    path with every symbolic link resolved, in the parent and in the last
    component. It needs `fs.read`. Under `fs.under`, the fully resolved
    path is checked again, as `fs.list`'s is.
-2. `fs.readLink(path) -> String | IoError` is readlink(2): the link's
+2. `fs.readLink(path) -> str | IoError` is readlink(2): the link's
    target text, exactly as stored, never resolved further. `path` itself
    must be the link; a path that is not a link is `not a link`. It needs
    `fs.read`, and resolves only the parent, as `fs.remove` does.
@@ -673,9 +718,10 @@ the last component is never followed.
    1. It never follows a link: a link at the path is `is a symbolic link`,
       and its target keeps its mode.
    2. The mode is set with `fchmodat2(..., AT_SYMLINK_NOFOLLOW)`. Before
-      Linux 6.6 there is no fchmodat2: then the file is opened with
-      `O_NOFOLLOW` and its descriptor gets the mode. If it cannot be opened
-      (no read bit, or a socket), it is opened with `O_PATH | O_NOFOLLOW`,
+      Linux 6.6 there is no fchmodat2: then a regular file or a directory is
+      opened with `O_NOFOLLOW` and its descriptor gets the mode. Any other
+      kind (a FIFO, socket or device), or one that cannot be opened (no read
+      bit), is opened with `O_PATH | O_NOFOLLOW`,
       which needs no permission and opens a link itself, not its target;
       that descriptor's `fstat` refuses a link (`is a symbolic link`), and
       `chmod` of `/proc/self/fd/<n>` sets the mode of the file it holds,
@@ -699,10 +745,21 @@ the last component is never followed.
       options keep `0..0o777`.
 6. `fs.rename(from, to)` is rename(2): it replaces an existing `to`
    atomically. A link is renamed itself, not followed.
-   1. `fs.rename(from, to, noReplace: true)` refuses an existing `to` in
-      the same step, with `already exists`. It uses `renamex_np` with
-      `RENAME_EXCL` on macOS and `renameat2` with `RENAME_NOREPLACE` on
-      Linux.
+   1. `fs.rename(from, to, noReplace: true)` refuses an existing `to`
+      with `already exists`. It uses `renameatx_np` with `RENAME_EXCL`
+      on macOS and `renameat2` with `RENAME_NOREPLACE` on Linux.
+      On macOS, a no-follow source check precedes opening the destination
+      parent and checking its entry without following links. Missing source
+      takes precedence, and precheck errors are definite and cannot invoke
+      the fallback below. Stable same-file aliases (hard links, case or
+      Unicode aliases included) are refused before mutation. Absent targets
+      remain supported on insensitive APFS. The exclusive syscall refuses
+      concurrent distinct-file targets, but Darwin permits same-vnode,
+      same-parent aliases on insensitive volumes: a concurrent writer
+      linking the source at the target or substituting the source between
+      checks and rename can reach that exception. Callers needing to exclude
+      that edge must cooperatively own both names throughout the awaited
+      call; this is not an inode-conditional or hostile-writer guarantee.
       1. A file system without that support (NFS, AWS EFS among them,
          answers EINVAL; a kernel without renameat2, ENOSYS; macOS,
          ENOTSUP) gets the same refusal another way: `linkat`
@@ -763,8 +820,8 @@ the last component is never followed.
          back can fail, leaving the new text in place and the old under
          the staged name; and the swaps of several files are not one
          transaction.
-7. `fs.makeTempDir(prefix) -> String | IoError` and
-   `fs.makeTempFile(prefix) -> String | IoError` make a new directory with
+7. `fs.makeTempDir(prefix) -> str | IoError` and
+   `fs.makeTempFile(prefix) -> str | IoError` make a new directory with
    mode exactly `0o700`, or a new empty file with mode exactly `0o600`, and
    return its path.
    1. The base is `$TMPDIR` as the program started, or `/tmp` when it is
@@ -881,7 +938,7 @@ replace), and a stdlib audit, which found a downstream app writing its own tempo
 file and rename. On macOS a plain `fsync` does not reach the drive's
 media.
 
-1. `fs.writeAtomic(path, data) -> null | IoError`, with `data` a `String`
+1. `fs.writeAtomic(path, data) -> null | IoError`, with `data` a `str`
    or `Bytes`, replaces the file at `path` whole (S1-03). It needs
    `fs.write`. Any other `data` is a compile error that says what to pass.
 2. The steps, which a reader, a crash or a power cut cannot see half done:
@@ -965,8 +1022,8 @@ host where a watch must never hang or leak.
       true)`, `deep: true` and `timeout_ms: t` are errors whose help says
       what to write.
 2. `e <= w.next()` waits for the next change and gives a `WatchEvent`, a
-   built-in struct of three fields: `kind: String`, `path: String` and
-   `from: String | null`. `path` is the path the program gave
+   built-in struct of three fields: `kind: str`, `path: str` and
+   `from: str | null`. `path` is the path the program gave
    `fs.watch`, and for a name under it, that path, `/`, and the names
    down to it, as `fs.walk` joins them. A name that is not UTF-8 still
    has each invalid part replaced with U+FFFD here, where `fs.list` now

@@ -1,0 +1,996 @@
+// lazy_col_test: lazy column decoding and OP_DeferredSeek.
+//
+// Proves both exact result parity and bounded file reads:
+// 1. Trailing 4 KB+ overflow blobs are not read when the statement projects
+//    other columns (or COUNT(*)), and read exact bytes when projected.
+// 2. Column ordering relative to overflow blobs: zero-byte columns (NULL, 0,
+//    1, '', x'') after overflow blobs read zero overflow pages; columns
+//    between two overflow blobs skip the second blob's overflow chain;
+//    reversed projection order matches full-row decoding.
+// 3. Record headers spanning overflow pages (512-byte page size, 160 columns
+//    plus a trailing 4 KB blob) decode non-overflow columns without reading
+//    the trailing blob's overflow pages, and decode the blob accurately.
+// 4. Short records (fewer stored columns than schema, as after ALTER TABLE
+//    ADD COLUMN on an existing SQLite file) return NULL for missing trailing
+//    columns without reading overflow pages.
+// 5. OP_DeferredSeek: post-seek filters on indexed columns skip table seeks
+//    entirely; covering indexes still drop DeferredSeek; EXPLAIN shows
+//    DeferredSeek for non-covering index scans; LEFT JOIN, MULTI-INDEX OR,
+//    DELETE, UPDATE, ORDER BY LIMIT OFFSET, conditional CASE, REAL affinity,
+//    generated columns (STORED and VIRTUAL), overflowing index entries
+//    (OP_IdxGE..LT / OP_IdxRowid), and PRAGMA integrity_check all match
+//    full-row semantics with bounded I/O.
+// 6. Direct record.headerSize and record.readHeaderIntoWithSize unit checks
+//    on valid prefixes, incomplete header varints, and malformed inputs.
+import sqlite/api
+import sqlite/btree
+import sqlite/os
+import sqlite/pager
+import sqlite/record
+import sqlite/value
+import sqlite/value.{Value, SqlNull, SqlInt, SqlReal, SqlText, SqlBlob}
+import check
+
+pub fn run[log]() waits -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  now counts = recordHeaderChecks(counts)
+  now counts <= trailingBlobChecks(counts)
+  now counts <= columnOrderChecks(counts)
+  now counts <= wideHeaderOverflowChecks(counts)
+  now counts <= shortRecordChecks(counts)
+  now counts <= deferredSeekChecks(counts)
+  now counts <= overflowingIndexChecks(counts)
+  counts
+
+fn same[log](counts: check.Counts, name: str, got: str, want: str) -> check.Counts:
+  check.tally(counts, check.same("lazy col", name, got, want))
+
+struct Stats:
+  reads: int
+  bytes: int
+
+service ReadMeter:
+  let file: os.MemFile = os.memFile()
+  let reads: int = 0
+  let bytes: int = 0
+
+  fn load(img: Bytes):
+    mut f = os.memFile()
+    _ = now f.write(0, img)
+    now file = f
+    now reads = 0
+    now bytes = 0
+
+  fn resetStats():
+    now reads = 0
+    now bytes = 0
+
+  fn stats() -> Stats:
+    Stats(reads: reads, bytes: bytes)
+
+  fn image() -> Bytes:
+    mut f = file
+    sz = now f.size()
+    if sz is os.Rc or sz <= 0: return Bytes.withCapacity(0)
+    r = now f.read(0, sz)
+    if r is os.Rc: return Bytes.withCapacity(0)
+    r.data
+
+  fn read(offset: int, n: int) -> os.Read | os.Rc:
+    now reads = reads.add(1, saturate)
+    now bytes = bytes.add(n, saturate)
+    mut f = file
+    r = now f.read(offset, n)
+    now file = f
+    r
+
+  fn write(offset: int, data: Bytes) -> null | os.Rc:
+    mut f = file
+    r = now f.write(offset, data)
+    now file = f
+    r
+
+  fn truncate(size: int) -> null | os.Rc:
+    mut f = file
+    r = now f.truncate(size)
+    now file = f
+    r
+
+  fn sync(flags: int) -> null | os.Rc:
+    null
+
+  fn size() -> int | os.Rc:
+    mut f = file
+    r = now f.size()
+    now file = f
+    r
+
+  fn lock(level: int) -> null | os.Rc:
+    mut f = file
+    r = now f.lock(level)
+    now file = f
+    r
+
+  fn unlock(level: int) -> null | os.Rc:
+    mut f = file
+    r = now f.unlock(level)
+    now file = f
+    r
+
+  fn checkReservedLock() -> bool | os.Rc:
+    false
+
+struct MeterFile impl os.File:
+  meter: ReadMeter
+
+  fn read(mut self, offset: int, n: int) waits -> os.Read | os.Rc:
+    r <= self.meter.read(offset, n)
+    r
+
+  fn write(mut self, offset: int, data: Bytes) waits -> null | os.Rc:
+    r <= self.meter.write(offset, data)
+    r
+
+  fn truncate(mut self, size: int) waits -> null | os.Rc:
+    r <= self.meter.truncate(size)
+    r
+
+  fn sync(mut self, flags: int) waits -> null | os.Rc:
+    r <= self.meter.sync(flags)
+    r
+
+  fn size(mut self) waits -> int | os.Rc:
+    r <= self.meter.size()
+    r
+
+  fn lock(mut self, level: int) waits -> null | os.Rc:
+    r <= self.meter.lock(level)
+    r
+
+  fn unlock(mut self, level: int) waits -> null | os.Rc:
+    r <= self.meter.unlock(level)
+    r
+
+  fn checkReservedLock(mut self) waits -> bool | os.Rc:
+    r <= self.meter.checkReservedLock()
+    r
+
+  fn sectorSize(self) -> int:
+    4096
+
+  fn characteristics(self) -> int:
+    os.iocapPowersafeOverwrite()
+
+  fn close(mut self):
+    pass
+
+fn pagerOpts() -> pager.Options:
+  pager.Options(
+    memory: false
+    no_sync: true
+    full_sync: false
+    seed: 1
+    cache_pages: 4096
+    omit_journal: false
+    read_only: false
+  )
+
+fn openFresh(img: Bytes, page_size: int) waits -> (api.Database, ReadMeter) | str:
+  m = ReadMeter()
+  if img.length() > 0: await m.load(img)
+  p = pager.open(MeterFile(meter: m) as os.File, os.memFile() as os.File, pagerOpts(), page_size)
+  bt <= btree.openPaged(p)
+  if bt is btree.Rc: return f'openPaged rc ${bt.code}'
+  db <= api.openOn(bt)
+  if db is api.SqlError: return "openOn: " + api.errorMessage(db)
+  await m.resetStats()
+  (db, m)
+
+fn rowsText(r: api.Rows | api.SqlError) -> str:
+  if r is api.SqlError: return "error: " + api.errorMessage(r)
+  mut lines: List<str> = []
+  for row in r.rows:
+    mut cells: List<str> = []
+    let i = 0
+    while i < row.length():
+      v = row.value(i)
+      cell = if v is SqlNull:
+        "NULL"
+      elif v is SqlBlob:
+        f'blob(${v.v.length()}:${v.v.slice(0, 4)?.hex() ?: ""})'
+      else:
+        row.text(i) ?: "NULL"
+      now cells.push(cell)
+      now i = i.add(1, saturate)
+    now lines.push(cells.join("|"))
+  lines.join("\n")
+
+struct Measured:
+  text: str
+  stats: Stats
+
+fn measureQuery(img: Bytes, page_size: int, sql: str) waits -> Measured | str:
+  opened <= openFresh(img, page_size)
+  if opened is str: return opened
+  (db0, m) = opened
+  mut db = db0
+  res <= now db.query(sql, [])
+  st <= m.stats()
+  await now db.close()
+  Measured(text: rowsText(res), stats: st)
+
+fn makeBlob(size: int, seed: int) -> Bytes:
+  mut out = Bytes.withCapacity(size)
+  let i = 0
+  while i < size:
+    now out.push(seed.mul(31, wrap).add(i.mul(17, wrap), wrap).bitAnd(0xff).to(uint8, wrap))
+    now i = i.add(1, saturate)
+  out
+
+// ---------------------------------------------------------------------
+// 1. Unit checks on record.headerSize and record.readHeaderIntoWithSize.
+
+fn recordHeaderChecks[log](start: check.Counts) -> check.Counts:
+  let counts = start
+  rec = record.encodeRecord(
+    [SqlInt(v: 42), SqlText(v: "hello".bytes()), SqlBlob(v: makeBlob(4096, 7))]
+  )
+  // Prefix containing only the header (no body bytes).
+  hsz = record.headerSize(rec, rec.length())
+  now counts = same(counts, "headerSize full", f'${hsz > 0 and hsz < 16}', "true")
+  hdr_only = rec.slice(0, hsz) ?: Bytes.withCapacity(0)
+  mut cells: List<int> = []
+  n = record.readHeaderIntoWithSize(hdr_only, rec.length(), mut cells)
+  now counts = same(counts, "readHeaderIntoWithSize hdr_only", f'${n}', "3")
+  // Truncated prefix missing last header byte fails.
+  short_hdr = rec.slice(0, hsz.sub(1, saturate)) ?: Bytes.withCapacity(0)
+  now counts = same(
+    counts
+    "readHeaderIntoWithSize truncated header"
+    f'${record.readHeaderIntoWithSize(short_hdr, rec.length(), mut cells)}'
+    "-1"
+  )
+  // Body size mismatch fails.
+  now counts = same(
+    counts
+    "readHeaderIntoWithSize wrong total"
+    f'${record.readHeaderIntoWithSize(hdr_only, rec.length().sub(1, saturate), mut cells)}'
+    "-1"
+  )
+  // Incomplete 2-byte header varint in a 1-byte prefix returns 0 (need more bytes).
+  mut many: List<Value> = []
+  let k = 0
+  while k < 140:
+    now many.push(SqlNull())
+    now k = k.add(1, saturate)
+  wide = record.encodeRecord(many)
+  one_byte = wide.slice(0, 1) ?: Bytes.withCapacity(0)
+  now counts = same(
+    counts
+    "headerSize incomplete varint"
+    f'${record.headerSize(one_byte, wide.length())}'
+    "0"
+  )
+  // Same 1-byte prefix when total_size == 1 is corrupt (-1), not incomplete.
+  now counts = same(
+    counts
+    "headerSize truncated at EOF"
+    f'${record.headerSize(one_byte, 1)}'
+    "-1"
+  )
+  // Empty record is corrupt.
+  now counts = same(
+    counts
+    "headerSize empty"
+    f'${record.headerSize(Bytes.withCapacity(0), 0)}'
+    "-1"
+  )
+  // Header size claiming > total_size is corrupt.
+  bad_sz = Bytes.fromHex("0a00") ?: Bytes.withCapacity(0)
+  now counts = same(counts, "headerSize > total", f'${record.headerSize(bad_sz, 2)}', "-1")
+  counts
+
+// ---------------------------------------------------------------------
+// 2. Trailing 4 KB overflow blobs (chunks table shape).
+
+fn trailingBlobChecks[log](start: check.Counts) waits -> check.Counts:
+  let counts = start
+  opened <= openFresh(Bytes.withCapacity(0), 4096)
+  if opened is str: return same(counts, "chunks open", opened, "ok")
+  (db0, m) = opened
+  mut db = db0
+  e1 <= now db.exec(
+    "CREATE TABLE chunks(id INTEGER PRIMARY KEY, doc_id INTEGER, kind TEXT, meta TEXT, body TEXT, vec BLOB);"
+  )
+  if e1 is api.SqlError: return same(counts, "chunks schema", api.errorMessage(e1), "ok")
+  _ <= now db.exec("BEGIN")
+  st <= now db.prepare("INSERT INTO chunks VALUES(?, ?, ?, ?, ?, ?)", 0)
+  if st is api.SqlError: return same(counts, "chunks prep", api.errorMessage(st), "ok")
+  if st is null: return same(counts, "chunks prep", "null", "stmt")
+  mut stmt = st
+  let expected_sum = 0
+  let i = 1
+  while i <= 120:
+    vec = makeBlob(4096, i)
+    r <= now db.run(
+      stmt,
+      [
+        SqlInt(v: i)
+        SqlInt(v: i % 15)
+        api.text(f'kind_${i % 4}')
+        api.text(f'meta_${i}')
+        api.text(f'body text for chunk ${i}')
+        SqlBlob(v: vec)
+      ]
+    )
+    if r is api.SqlError: return same(counts, "chunks insert", api.errorMessage(r), "ok")
+    now expected_sum = expected_sum.add(i, saturate)
+    now i = i.add(1, saturate)
+  _ <= now db.exec("COMMIT")
+  img <= m.image()
+  await now db.close()
+  // Image must be > 500 KB (120 rows x ~4 KB overflow each).
+  now counts = same(counts, "chunks image size > 500KB", f'${img.length() > 500000}', "true")
+
+  // Query reading every column EXCEPT vec: must NOT read overflow pages.
+  q_no_vec <= measureQuery(
+    img
+    4096
+    "SELECT count(*), sum(id), sum(doc_id), sum(length(kind) + length(meta) + length(body)) FROM chunks"
+  )
+  if q_no_vec is str: return same(counts, "chunks no-vec", q_no_vec, "ok")
+
+  // Full scan reading vec too: must read the overflow pages (~500 KB+).
+  q_with_vec <= measureQuery(img, 4096, "SELECT count(*), sum(id), sum(length(vec)) FROM chunks")
+  if q_with_vec is str: return same(counts, "chunks with-vec", q_with_vec, "ok")
+
+  // Compare non-vec projection parity and bounded bytes read.
+  now counts = same(
+    counts
+    "chunks with-vec result"
+    q_with_vec.text
+    f'120|${expected_sum}|${120 * 4096}'
+  )
+  // Bytes read without vec must be under 15% of bytes read with vec (no overflow pages read).
+  no_vec_small = (
+    q_no_vec.stats.bytes > 0
+    and q_with_vec.stats.bytes > 450000
+    and q_no_vec.stats.bytes.mul(6, saturate) < q_with_vec.stats.bytes
+  )
+  now counts = same(
+    counts
+    "chunks no-vec skips overflow pages"
+    if no_vec_small:
+      "bounded"
+    else:
+      f'no_vec=${q_no_vec.stats.bytes} with_vec=${q_with_vec.stats.bytes}'
+    "bounded"
+  )
+
+  // Verify exact byte parity on first and last bytes of vec when projected.
+  q_spot <= measureQuery(
+    img
+    4096
+    "SELECT id, doc_id, kind, length(vec), hex(substr(vec, 1, 4)), hex(substr(vec, 4093, 4)) FROM chunks WHERE id IN (1, 60, 120) ORDER BY id"
+  )
+  if q_spot is str: return same(counts, "chunks spot", q_spot, "ok")
+  b1 = makeBlob(4096, 1)
+  b60 = makeBlob(4096, 60)
+  b120 = makeBlob(4096, 120)
+  want_spot = (
+    f'1|1|kind_1|4096|${(b1.slice(0, 4)?.hex() ?: "").upper()}|${(b1.slice(4092, 4096)?.hex() ?: "").upper()}\n'
+    + f'60|0|kind_0|4096|${(b60.slice(0, 4)?.hex() ?: "").upper()}|${(b60.slice(4092, 4096)?.hex() ?: "").upper()}\n'
+    + f'120|0|kind_0|4096|${(b120.slice(0, 4)?.hex() ?: "").upper()}|${(b120.slice(4092, 4096)?.hex() ?: "").upper()}'
+  )
+  now counts = same(counts, "chunks vec exact bytes", q_spot.text, want_spot)
+
+  // COUNT(*) must also skip overflow pages.
+  q_cnt <= measureQuery(img, 4096, "SELECT count(*) FROM chunks")
+  if q_cnt is str: return same(counts, "chunks count(*)", q_cnt, "ok")
+  now counts = same(counts, "chunks count(*) value", q_cnt.text, "120")
+  now counts = same(
+    counts
+    "chunks count(*) skips overflow"
+    f'${q_cnt.stats.bytes.mul(6, saturate) < q_with_vec.stats.bytes}'
+    "true"
+  )
+
+  // SELECT * exact parity check on a filtered subset.
+  q_star <= measureQuery(img, 4096, "SELECT * FROM chunks WHERE id = 77")
+  if q_star is str: return same(counts, "chunks SELECT *", q_star, "ok")
+  b77 = makeBlob(4096, 77)
+  now counts = same(
+    counts
+    "chunks SELECT * row 77"
+    q_star.text
+    f'77|2|kind_1|meta_77|body text for chunk 77|blob(4096:${b77.slice(0, 4)?.hex() ?: ""})'
+  )
+  counts
+
+// ---------------------------------------------------------------------
+// 3. Column ordering relative to multiple overflow blobs.
+
+fn columnOrderChecks[log](start: check.Counts) waits -> check.Counts:
+  let counts = start
+  opened <= openFresh(Bytes.withCapacity(0), 4096)
+  if opened is str: return same(counts, "mixed open", opened, "ok")
+  (db0, m) = opened
+  mut db = db0
+  e1 <= now db.exec(
+    (
+      "CREATE TABLE mixed("
+      + "a INT, big1 BLOB, "
+      + "mid_null TEXT, mid_zero INT, mid_one INT, mid_empty TEXT, mid_eblob BLOB, "
+      + "mid_int INT, mid_real REAL, mid_txt TEXT, "
+      + "big2 BLOB, "
+      + "tail_int INT, tail_null TEXT, tail_zero INT);"
+    )
+  )
+  if e1 is api.SqlError: return same(counts, "mixed schema", api.errorMessage(e1), "ok")
+  _ <= now db.exec("BEGIN")
+  st <= now db.prepare(
+    "INSERT INTO mixed VALUES(?, ?, NULL, 0, 1, '', x'', ?, ?, ?, ?, ?, NULL, 0)"
+    0
+  )
+  if st is api.SqlError or st is null: return same(counts, "mixed prep", "err", "ok")
+  mut stmt = st
+  let i = 1
+  while i <= 40:
+    r <= now db.run(
+      stmt,
+      [
+        SqlInt(v: i)
+        SqlBlob(v: makeBlob(5000, i))
+        SqlInt(v: i * 1000 + 7)
+        SqlReal(v: i.to(float64, nearest) + 0.25)
+        api.text(f'mid_${i}')
+        SqlBlob(v: makeBlob(9000, i + 100))
+        SqlInt(v: i * -1000000)
+      ]
+    )
+    if r is api.SqlError: return same(counts, "mixed insert", api.errorMessage(r), "ok")
+    now i = i.add(1, saturate)
+  _ <= now db.exec("COMMIT")
+  img <= m.image()
+  await now db.close()
+
+  // Reading ONLY `a` and ALL zero-byte columns AFTER big1 and big2: ZERO overflow pages read!
+  q_zero <= measureQuery(
+    img
+    4096
+    "SELECT count(*), sum(a), sum(mid_zero), sum(mid_one), sum(length(mid_empty)), sum(length(mid_eblob)), sum(tail_zero), count(mid_null), count(tail_null) FROM mixed"
+  )
+  if q_zero is str: return same(counts, "mixed zero-byte cols", q_zero, "ok")
+  now counts = same(counts, "mixed zero-byte cols values", q_zero.text, "40|820|0|40|0|0|0|0|0")
+
+  // Reading everything including big1 and big2 (~40 x 14 KB = 560 KB+).
+  q_all <= measureQuery(
+    img
+    4096
+    "SELECT count(*), sum(length(big1)), sum(length(big2)), sum(tail_int) FROM mixed"
+  )
+  if q_all is str: return same(counts, "mixed all", q_all, "ok")
+  now counts = same(
+    counts
+    "mixed all values"
+    q_all.text
+    f'40|${40 * 5000}|${40 * 9000}|${820 * -1000000}'
+  )
+
+  // Zero-byte columns after overflow blobs must skip ALL overflow pages (< 15% of q_all).
+  now counts = same(
+    counts
+    "mixed zero-byte cols skip all overflow"
+    if q_zero.stats.bytes.mul(6, saturate) < q_all.stats.bytes:
+      "bounded"
+    else:
+      f'zero=${q_zero.stats.bytes} all=${q_all.stats.bytes}'
+    "bounded"
+  )
+
+  // Reading mid_int, mid_real, mid_txt (after big1, before big2): must NOT read big2's overflow!
+  q_mid <= measureQuery(
+    img
+    4096
+    "SELECT a, mid_int, mid_real, mid_txt FROM mixed WHERE a IN (1, 20, 40) ORDER BY a"
+  )
+  if q_mid is str: return same(counts, "mixed mid", q_mid, "ok")
+  now counts = same(
+    counts
+    "mixed mid values"
+    q_mid.text
+    "1|1007|1.25|mid_1\n20|20007|20.25|mid_20\n40|40007|40.25|mid_40"
+  )
+
+  // Full scan of mid_int only: skips big2's 9 KB overflow chain (~60% less than reading big2 too).
+  q_mid_all <= measureQuery(img, 4096, "SELECT sum(mid_int) FROM mixed")
+  if q_mid_all is str: return same(counts, "mixed mid scan", q_mid_all, "ok")
+  now counts = same(counts, "mixed mid scan value", q_mid_all.text, f'${820 * 1000 + 40 * 7}')
+  now counts = same(
+    counts
+    "mixed mid scan skips big2 overflow"
+    if q_mid_all.stats.bytes.mul(2, saturate) < q_all.stats.bytes:
+      "bounded"
+    else:
+      f'mid=${q_mid_all.stats.bytes} all=${q_all.stats.bytes}'
+    "bounded"
+  )
+
+  // Reversed projection order across overflow boundaries.
+  q_rev <= measureQuery(img, 4096, "SELECT tail_int, mid_txt, mid_one, a FROM mixed WHERE a = 13")
+  if q_rev is str: return same(counts, "mixed rev", q_rev, "ok")
+  now counts = same(counts, "mixed rev values", q_rev.text, "-13000000|mid_13|1|13")
+  counts
+
+// ---------------------------------------------------------------------
+// 4. Record header spanning an overflow page (512-byte page size).
+
+fn wideHeaderOverflowChecks[log](start: check.Counts) waits -> check.Counts:
+  let counts = start
+  opened <= openFresh(Bytes.withCapacity(0), 512)
+  if opened is str: return same(counts, "wide512 open", opened, "ok")
+  (db0, m) = opened
+  mut db = db0
+  _ <= now db.exec("PRAGMA page_size = 512")
+  mut col_defs: List<str> = []
+  mut placeholders: List<str> = []
+  let c = 0
+  while c < 160:
+    now col_defs.push(f'c${c} INT')
+    now placeholders.push("?")
+    now c = c + 1
+  now col_defs.push("tail BLOB")
+  now placeholders.push("?")
+  e1 <= now db.exec(f'CREATE TABLE wide(${col_defs.join(", ")});')
+  if e1 is api.SqlError: return same(counts, "wide512 schema", api.errorMessage(e1), "ok")
+  st <= now db.prepare(f'INSERT INTO wide VALUES(${placeholders.join(", ")})', 0)
+  if st is api.SqlError or st is null: return same(counts, "wide512 prep", "err", "ok")
+  mut stmt = st
+  _ <= now db.exec("BEGIN")
+  let r = 1
+  while r <= 20:
+    mut vals: List<Value> = []
+    let j = 0
+    while j < 160:
+      // 2-byte ints (1000..20159, serial type 2) give a 164-byte header;
+      // each 4,580-byte payload keeps only minLocal (39 bytes) on a 512-byte
+      // page, so the header itself crosses into the first overflow page.
+      now vals.push(SqlInt(v: r * 1000 + j))
+      now j = j + 1
+    now vals.push(SqlBlob(v: makeBlob(4096, r)))
+    res <= now db.run(stmt, vals)
+    if res is api.SqlError: return same(counts, "wide512 insert", api.errorMessage(res), "ok")
+    now r = r + 1
+  _ <= now db.exec("COMMIT")
+  img <= m.image()
+  await now db.close()
+
+  // Query c0, c80, c159 (no tail blob).
+  q_cols <= measureQuery(img, 512, "SELECT sum(c0), sum(c80), sum(c159) FROM wide")
+  if q_cols is str: return same(counts, "wide512 cols", q_cols, "ok")
+  now counts = same(
+    counts
+    "wide512 cols values"
+    q_cols.text
+    f'${210 * 1000}|${210 * 1000 + 20 * 80}|${210 * 1000 + 20 * 159}'
+  )
+
+  // Query tail blob too.
+  q_tail <= measureQuery(
+    img
+    512
+    "SELECT c0, length(tail), hex(substr(tail, 1, 4)), hex(substr(tail, 4093, 4)) FROM wide WHERE c0 = 1000 OR c0 = 20000 ORDER BY c0"
+  )
+  if q_tail is str: return same(counts, "wide512 tail", q_tail, "ok")
+  b1 = makeBlob(4096, 1)
+  b20 = makeBlob(4096, 20)
+  want_tail = (
+    f'1000|4096|${(b1.slice(0, 4)?.hex() ?: "").upper()}|${(b1.slice(4092, 4096)?.hex() ?: "").upper()}\n'
+    + f'20000|4096|${(b20.slice(0, 4)?.hex() ?: "").upper()}|${(b20.slice(4092, 4096)?.hex() ?: "").upper()}'
+  )
+  now counts = same(counts, "wide512 tail values", q_tail.text, want_tail)
+
+  // Full scan of tail reads far more than scanning c0..c159.
+  q_all_tail <= measureQuery(img, 512, "SELECT sum(length(tail)) FROM wide")
+  if q_all_tail is str: return same(counts, "wide512 all tail", q_all_tail, "ok")
+  now counts = same(counts, "wide512 all tail value", q_all_tail.text, f'${20 * 4096}')
+  now counts = same(
+    counts
+    "wide512 skips tail overflow"
+    if q_cols.stats.bytes.mul(2, saturate) < q_all_tail.stats.bytes:
+      "bounded"
+    else:
+      f'cols=${q_cols.stats.bytes} tail=${q_all_tail.stats.bytes}'
+    "bounded"
+  )
+  counts
+
+// ---------------------------------------------------------------------
+// 5. Short records (fewer stored columns than schema, e.g. ALTER TABLE ADD COLUMN).
+
+fn shortRecordChecks[log](start: check.Counts) waits -> check.Counts:
+  let counts = start
+  // Build a database with a 3-column table, then write 2-column records
+  // (missing the 3rd column, with a 9000-byte 2nd column blob) directly into
+  // the table's B-tree, simulating pre-existing rows after ALTER TABLE ADD
+  // COLUMN.
+  opened <= openFresh(Bytes.withCapacity(0), 4096)
+  if opened is str: return same(counts, "short open", opened, "ok")
+  (db0, m) = opened
+  mut db = db0
+  e1 <= now db.exec("CREATE TABLE evolved(k INT, big BLOB, added TEXT);")
+  if e1 is api.SqlError: return same(counts, "short schema", api.errorMessage(e1), "ok")
+  // Insert one 3-column row via SQL so root page is populated.
+  r0 <= now db.exec("INSERT INTO evolved VALUES(100, zeroblob(9000), 'present');")
+  if r0 is api.SqlError: return same(counts, "short seed", api.errorMessage(r0), "ok")
+  root_q <= now db.query("SELECT rootpage FROM sqlite_schema WHERE name = 'evolved'", [])
+  if root_q is api.SqlError: return same(counts, "short root", api.errorMessage(root_q), "ok")
+  root = (root_q.rows.get(0)?.int(0)) ?: 0
+  img0 <= m.image()
+  await now db.close()
+
+  // Insert 30 two-column records (k, 9000-byte big) directly into root.
+  m2 = ReadMeter()
+  await m2.load(img0)
+  p2 = pager.open(MeterFile(meter: m2) as os.File, os.memFile() as os.File, pagerOpts(), 4096)
+  bt0 <= btree.openPaged(p2)
+  if bt0 is btree.Rc: return same(counts, "short bt", f'rc ${bt0.code}', "ok")
+  mut bt = bt0
+  _ <= now bt.beginTrans(true)
+  tc <= now bt.tableCursor(root, true)
+  if tc is btree.Rc: return same(counts, "short cur", f'rc ${tc.code}', "ok")
+  let i = 1
+  while i <= 30:
+    rec = record.encodeRecord([SqlInt(v: i), SqlBlob(v: makeBlob(9000, i))])
+    w <= now bt.tableInsert(
+      tc
+      i + 1
+      rec
+      0
+      btree.InsertFlags(append: false, save_position: false)
+    )
+    if w is btree.Rc: return same(counts, "short ins", f'rc ${w.code}', "ok")
+    now i = i.add(1, saturate)
+  now bt.closeCursor(tc)
+  _ <= now bt.commit()
+  await now bt.close()
+  img <= m2.image()
+
+  // Reading k and added must return NULL for the 30 short rows and 'present'
+  // for row 100, WITHOUT reading the 9000-byte overflow blobs.
+  q_short <= measureQuery(
+    img
+    4096
+    "SELECT count(*), sum(k), count(added), min(added) FROM evolved"
+  )
+  if q_short is str: return same(counts, "short query", q_short, "ok")
+  now counts = same(counts, "short query values", q_short.text, "31|565|1|present")
+
+  q_full <= measureQuery(img, 4096, "SELECT sum(length(big)) FROM evolved")
+  if q_full is str: return same(counts, "short full", q_full, "ok")
+  now counts = same(counts, "short full value", q_full.text, f'${31 * 9000}')
+  now counts = same(
+    counts
+    "short record skips overflow"
+    if q_short.stats.bytes.mul(4, saturate) < q_full.stats.bytes:
+      "bounded"
+    else:
+      f'short=${q_short.stats.bytes} full=${q_full.stats.bytes}'
+    "bounded"
+  )
+  counts
+
+// ---------------------------------------------------------------------
+// 6. OP_DeferredSeek: index filters, covering indexes, LEFT JOIN,
+//    MULTI-INDEX OR, DELETE, UPDATE, ORDER BY LIMIT OFFSET, CASE,
+//    REAL affinity, generated columns, integrity_check.
+
+fn deferredSeekChecks[log](start: check.Counts) waits -> check.Counts:
+  let counts = start
+  opened <= openFresh(Bytes.withCapacity(0), 4096)
+  if opened is str: return same(counts, "def open", opened, "ok")
+  (db0, m) = opened
+  mut db = db0
+  e1 <= now db.exec(
+    (
+      "CREATE TABLE items("
+      + "id INTEGER PRIMARY KEY, grp INT, tag TEXT, score REAL, note TEXT, "
+      + "vlen INT GENERATED ALWAYS AS (length(note)) VIRTUAL, "
+      + "stag TEXT GENERATED ALWAYS AS (upper(tag)) STORED, "
+      + "payload BLOB);"
+      + "CREATE INDEX idx_grp_tag ON items(grp, tag);"
+      + "CREATE INDEX idx_score ON items(score);"
+      + "CREATE TABLE probes(k INT);"
+      + "INSERT INTO probes VALUES(1), (99), (2);"
+    )
+  )
+  if e1 is api.SqlError: return same(counts, "def schema", api.errorMessage(e1), "ok")
+  _ <= now db.exec("BEGIN")
+  st <= now db.prepare(
+    "INSERT INTO items(id, grp, tag, score, note, payload) VALUES(?, ?, ?, ?, ?, ?)"
+    0
+  )
+  if st is api.SqlError or st is null: return same(counts, "def prep", "err", "ok")
+  mut stmt = st
+  let i = 1
+  while i <= 200:
+    grp = if i <= 160: 1 elif i <= 180: 2 else: 3
+    tag = if i % 40 == 0: "hit" else: f'miss_${i}'
+    score = if i == 175: 99.5 else: (i % 10).to(float64, nearest)
+    r <= now db.run(
+      stmt,
+      [
+        SqlInt(v: i)
+        SqlInt(v: grp)
+        api.text(tag)
+        SqlReal(v: score)
+        api.text(f'note_${i}')
+        SqlBlob(v: makeBlob(4096, i))
+      ]
+    )
+    if r is api.SqlError: return same(counts, "def insert", api.errorMessage(r), "ok")
+    now i = i.add(1, saturate)
+  _ <= now db.exec("COMMIT")
+  img <= m.image()
+  await now db.close()
+
+  // EXPLAIN check: non-covering index scan uses DeferredSeek (no SeekRowid).
+  q_exp <= measureQuery(
+    img
+    4096
+    "EXPLAIN SELECT id, note FROM items WHERE grp = 1 AND tag || '' = 'hit'"
+  )
+  if q_exp is str: return same(counts, "def explain", q_exp, "ok")
+  now counts = same(
+    counts
+    "def explain uses DeferredSeek"
+    f'${q_exp.text.contains("|DeferredSeek|") and not q_exp.text.contains("|SeekRowid|")}'
+    "true"
+  )
+
+  // EXPLAIN check: covering index drops DeferredSeek via applyCovers.
+  q_cov_exp <= measureQuery(img, 4096, "EXPLAIN SELECT id, grp, tag FROM items WHERE grp = 1")
+  if q_cov_exp is str: return same(counts, "def cov explain", q_cov_exp, "ok")
+  now counts = same(
+    counts
+    "def covering index drops DeferredSeek"
+    f'${not q_cov_exp.text.contains("|DeferredSeek|") and not q_cov_exp.text.contains("|SeekRowid|")}'
+    "true"
+  )
+
+  // Post-seek filter on indexed column `tag`: 160 rows in grp=1, only 4 are 'hit'.
+  // Must skip table seeks for the 156 non-matching rows AND skip overflow for the 4 hits.
+  q_filt <= measureQuery(
+    img
+    4096
+    "SELECT id, note, vlen, stag FROM items WHERE grp = 1 AND tag || '' = 'hit' ORDER BY id"
+  )
+  if q_filt is str: return same(counts, "def filter", q_filt, "ok")
+  now counts = same(
+    counts
+    "def filter values"
+    q_filt.text
+    "40|note_40|7|HIT\n80|note_80|7|HIT\n120|note_120|8|HIT\n160|note_160|8|HIT"
+  )
+
+  // Compare bytes read against full table scan reading payload.
+  q_full <= measureQuery(img, 4096, "SELECT sum(length(payload)) FROM items")
+  if q_full is str: return same(counts, "def full", q_full, "ok")
+  now counts = same(counts, "def full value", q_full.text, f'${200 * 4096}')
+  // 4 table leaf pages + a few index pages = tiny (< 10% of full 800 KB+ DB).
+  now counts = same(
+    counts
+    "def filter bounded bytes"
+    if q_filt.stats.bytes.mul(10, saturate) < q_full.stats.bytes:
+      "bounded"
+    else:
+      f'filt=${q_filt.stats.bytes} full=${q_full.stats.bytes}'
+    "bounded"
+  )
+
+  // Covering index query reads even fewer bytes (index pages only, zero table pages).
+  q_cov <= measureQuery(img, 4096, "SELECT count(*), sum(id) FROM items WHERE grp = 1")
+  if q_cov is str: return same(counts, "def cov", q_cov, "ok")
+  now counts = same(counts, "def cov values", q_cov.text, "160|12880")
+  now counts = same(
+    counts
+    "def cov bounded bytes"
+    if q_cov.stats.bytes < 32768: "bounded" else: f'cov=${q_cov.stats.bytes}'
+    "bounded"
+  )
+
+  // Conditional CASE: only seeks table when tag = 'hit' (4 of 160 rows).
+  q_case <= measureQuery(
+    img
+    4096
+    "SELECT count(*), sum(CASE WHEN tag = 'hit' THEN length(note) ELSE 0 END) FROM items WHERE grp = 1"
+  )
+  if q_case is str: return same(counts, "def case", q_case, "ok")
+  now counts = same(counts, "def case values", q_case.text, "160|30")
+  now counts = same(
+    counts
+    "def case bounded bytes"
+    if q_case.stats.bytes.mul(10, saturate) < q_full.stats.bytes:
+      "bounded"
+    else:
+      f'case=${q_case.stats.bytes} full=${q_full.stats.bytes}'
+    "bounded"
+  )
+
+  // REAL affinity read through deferred index cursor (stored as integer 0..9 in format 4).
+  q_real <= measureQuery(
+    img
+    4096
+    "SELECT typeof(score), score, note FROM items WHERE score = 99.5 OR (score = 5.0 AND id = 5) ORDER BY id"
+  )
+  if q_real is str: return same(counts, "def real", q_real, "ok")
+  now counts = same(counts, "def real values", q_real.text, "real|5.0|note_5\nreal|99.5|note_175")
+
+  // LEFT JOIN with indexed right table, post-seek ON filter, and non-matching probe (99).
+  q_lj <= measureQuery(
+    img
+    4096
+    "SELECT p.k, i.id, i.tag, i.note FROM probes p LEFT JOIN items i ON i.grp = p.k AND i.tag || '' = 'hit' ORDER BY p.k, i.id"
+  )
+  if q_lj is str: return same(counts, "def left join", q_lj, "ok")
+  now counts = same(
+    counts
+    "def left join values"
+    q_lj.text
+    "1|40|hit|note_40\n1|80|hit|note_80\n1|120|hit|note_120\n1|160|hit|note_160\n2|NULL|NULL|NULL\n99|NULL|NULL|NULL"
+  )
+  now counts = same(
+    counts
+    "def left join skips overflow"
+    if q_lj.stats.bytes.mul(8, saturate) < q_full.stats.bytes:
+      "bounded"
+    else:
+      f'lj=${q_lj.stats.bytes} full=${q_full.stats.bytes}'
+    "bounded"
+  )
+
+  // MULTI-INDEX OR with overlapping rows (row 160 has grp=1 and score=0.0; row 175 has grp=2 and
+  // score=99.5).
+  q_or <= measureQuery(
+    img
+    4096
+    "SELECT id, grp, score, note FROM items WHERE (grp = 2 AND tag = 'miss_175') OR score = 99.5 OR (grp = 1 AND tag = 'hit') ORDER BY id"
+  )
+  if q_or is str: return same(counts, "def multi-or", q_or, "ok")
+  now counts = same(
+    counts
+    "def multi-or values"
+    q_or.text
+    "40|1|0.0|note_40\n80|1|0.0|note_80\n120|1|0.0|note_120\n160|1|0.0|note_160\n175|2|99.5|note_175"
+  )
+  now counts = same(
+    counts
+    "def multi-or skips overflow"
+    if q_or.stats.bytes.mul(8, saturate) < q_full.stats.bytes:
+      "bounded"
+    else:
+      f'or=${q_or.stats.bytes} full=${q_full.stats.bytes}'
+    "bounded"
+  )
+
+  // ORDER BY ... LIMIT ... OFFSET over index scan.
+  q_lim <= measureQuery(
+    img
+    4096
+    "SELECT id, tag, note FROM items WHERE grp = 1 ORDER BY tag DESC LIMIT 2 OFFSET 1"
+  )
+  if q_lim is str: return same(counts, "def limit offset", q_lim, "ok")
+  now counts = same(
+    counts
+    "def limit offset values"
+    q_lim.text
+    "98|miss_98|note_98\n97|miss_97|note_97"
+  )
+
+  // UPDATE and DELETE using indexed WHERE + PRAGMA integrity_check.
+  w_open <= openFresh(img, 4096)
+  if w_open is str: return same(counts, "def write open", w_open, "ok")
+  (wdb0, wm) = w_open
+  mut wdb = wdb0
+  u1 <= now wdb.exec("UPDATE items SET note = 'changed' WHERE grp = 1 AND tag || '' = 'hit'")
+  if u1 is api.SqlError: return same(counts, "def update", api.errorMessage(u1), "ok")
+  d1 <= now wdb.exec("DELETE FROM items WHERE grp = 3 AND tag || '' = 'hit'")
+  if d1 is api.SqlError: return same(counts, "def delete", api.errorMessage(d1), "ok")
+  now counts = same(
+    counts
+    "def after update+delete"
+    rowsText(
+      (
+        now wdb.query(
+          "SELECT count(*), sum(CASE WHEN note = 'changed' THEN 1 ELSE 0 END), sum(length(payload)) FROM items",
+          []
+        )
+      ).await
+    )
+    f'199|4|${199 * 4096}'
+  )
+  now counts = same(
+    counts
+    "def integrity_check"
+    rowsText((now wdb.query("PRAGMA integrity_check", [])).await)
+    "ok"
+  )
+  await now wdb.close()
+  counts
+
+// ---------------------------------------------------------------------
+// 7. Overflowing index entries (OP_IdxGE..LT and OP_IdxRowid on >4 KB index keys).
+
+fn overflowingIndexChecks[log](start: check.Counts) waits -> check.Counts:
+  let counts = start
+  opened <= openFresh(Bytes.withCapacity(0), 4096)
+  if opened is str: return same(counts, "ovidx open", opened, "ok")
+  (db0, m) = opened
+  mut db = db0
+  e1 <= now db.exec(
+    (
+      "CREATE TABLE bigidx(id INTEGER PRIMARY KEY, k INT, big TEXT, tail BLOB);"
+      + "CREATE INDEX idx_k_big ON bigidx(k, big);"
+    )
+  )
+  if e1 is api.SqlError: return same(counts, "ovidx schema", api.errorMessage(e1), "ok")
+  _ <= now db.exec("BEGIN")
+  st <= now db.prepare("INSERT INTO bigidx VALUES(?, ?, ?, ?)", 0)
+  if st is api.SqlError or st is null: return same(counts, "ovidx prep", "err", "ok")
+  mut stmt = st
+  let i = 1
+  while i <= 12:
+    prefix = if i % 2 == 0: "b_" else: "a_"
+    // Build a 3000-byte text key (exceeds index max_local ~989 bytes on 4096B pages).
+    let pad = prefix + f'${100 + i}_'
+    while pad.length() < 3000:
+      now pad = pad + "0123456789abcdef"
+    r <= now db.run(
+      stmt,
+      [
+        SqlInt(v: i)
+        SqlInt(v: i % 3)
+        api.text(pad.slice(0, 3000) ?: pad)
+        SqlBlob(v: makeBlob(4096, i))
+      ]
+    )
+    if r is api.SqlError: return same(counts, "ovidx insert", api.errorMessage(r), "ok")
+    now i = i.add(1, saturate)
+  _ <= now db.exec("COMMIT")
+  img <= m.image()
+  await now db.close()
+
+  // Equality on first index col `k = 1`: OP_IdxGT only compares 1 col (k),
+  // and OP_IdxRowid fetches the trailing rowid after the overflowing `big`.
+  q1 <= measureQuery(
+    img
+    4096
+    "SELECT id, k, substr(big, 1, 6), length(big) FROM bigidx WHERE k = 1 ORDER BY id"
+  )
+  if q1 is str: return same(counts, "ovidx eq k", q1, "ok")
+  now counts = same(
+    counts
+    "ovidx eq k values"
+    q1.text
+    "1|1|a_101_|3000\n4|1|b_104_|3000\n7|1|a_107_|3000\n10|1|b_110_|3000"
+  )
+
+  // Range on second (overflowing) index col `big >= 'b_'`: exercises OP_IdxGE/GT
+  // reading past local payload in index entries.
+  q2 <= measureQuery(
+    img
+    4096
+    "SELECT id, k, substr(big, 1, 6) FROM bigidx WHERE k = 1 AND big >= 'b_' AND big < 'c_' ORDER BY id"
+  )
+  if q2 is str: return same(counts, "ovidx range big", q2, "ok")
+  now counts = same(counts, "ovidx range big values", q2.text, "4|1|b_104_\n10|1|b_110_")
+
+  // Non-covering query reading tail only for matched rows, skipping others.
+  q3 <= measureQuery(
+    img
+    4096
+    "SELECT id, length(tail) FROM bigidx WHERE k = 1 AND big >= 'b_' ORDER BY id"
+  )
+  if q3 is str: return same(counts, "ovidx tail", q3, "ok")
+  now counts = same(counts, "ovidx tail values", q3.text, "4|4096\n10|4096")
+  counts

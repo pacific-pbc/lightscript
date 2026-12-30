@@ -639,7 +639,7 @@ fn an_env_get_lsc_fix_wrote_reads_bad_bytes_with_u_fffd() {
 /// fix` writes it, and the file is as it was.
 #[test]
 fn lsc_fix_leaves_an_env_get_it_cannot_read_as_before() {
-    let plain = "fn main[env, log]():\n  home: str = env.get(\"HOME\") ?: \"\"\n  _ <= log.out(home)\n";
+    let plain = "fn main[env, log]():\n  home: str = env.get(\"HOME\") ?: \"\"\n  log(home)\n";
     let marked = format!("// targets: node\n{plain}");
     let cases: [(&str, &str, &[&str], &str); 4] = [
         ("targets-line", &marked, &[], "expected `str`, found `IoError | str`"),
@@ -674,7 +674,7 @@ fn lsc_fix_leaves_an_env_get_it_cannot_read_as_before() {
 }
 
 /// An `env.get` whose `IoError` reaches only `is String` or `is null`
-/// tests compiles unchanged after that change and reads a value that is not
+/// tests compiles unchanged after `env.get` could give an `IoError` and reads a value that is not
 /// UTF-8 as not a `String`, where it read it with U+FFFD: the check
 /// refuses it, and `lsc fix` writes it as `env.getRaw(name)?.textLossy()`,
 /// which reads it as before (compiler/lsc/typer_env_gets.lsc). The
@@ -837,7 +837,7 @@ fn lsc_fix_reads_an_env_get_only_an_is_test_takes_as_before() {
         text(&run.stderr)
     );
     // Each rewritten read gives a value that is not UTF-8 on with U+FFFD,
-    // byte for byte as `env.get` read it before that change; the reads that
+    // byte for byte as `env.get` read it before it could give an `IoError`; the reads that
     // handle the error keep the new read.
     let bad = std::ffi::OsStr::from_bytes(b"a\xffb");
     let mut command = Command::new(&exe);

@@ -13,7 +13,7 @@ into budgeted, immutable storage. It never reads those native pointers again.
 The caller, not the program, chooses these bytes, so they get two rules:
 
 1. Invalid UTF-8 becomes U+FFFD, one per maximal invalid subpart, as Rust's
-   `String::from_utf8_lossy` does. Every `String` stays valid UTF-8.
+   `String::from_utf8_lossy` does. Every `str` stays valid UTF-8.
 2. If the copies do not fit the memory budget, the program writes
    `lightscript: the arguments and environment exceed the memory budget` to
    standard error, then stops with SIGKILL before `main` runs.
@@ -59,7 +59,7 @@ it.
 
 `env.cwd()`, `env.homeDir()`, `env.tempDir()`, `env.configDir()` and
 `env.hostname()` each call `lsc_env_fact(out, code)`, which fills an
-`IoResult` with the String or the error, on the calling thread (none of
+`IoResult` with the `str` or the error, on the calling thread (none of
 them waits). On macOS it is `src/runtime-io.c`'s, built into
 `src/runtime-io-macos.ll`; on Linux it is `runtime/io.lsc`'s. The code is
 `src/check/capabilities.rs`'s `env_fact`: 0 for cwd, 1 for home, 2 for
@@ -88,7 +88,7 @@ temp, 3 for config and 4 for the host name.
 6. hostname is gethostname(3) on macOS and uname(2)'s nodename on Linux.
 
 `env.platform` and `env.machine` emit no call: the native build writes the
-host's words (`env_constant`) as String constants. A native build is for
+host's words (`env_constant`) as `str` constants. A native build is for
 the host lsc runs on, which is macOS or Linux on arm64 or x86-64, so they
 are always words the checker allows; node is the one target that can run
 elsewhere (docs/j1-js-backend.md, "S1-17: host facts").
@@ -98,7 +98,7 @@ elsewhere (docs/j1-js-backend.md, "S1-17: host facts").
 `stdio.input`, `stdio.output` and (S2-06) `stdio.error` return retained
 singleton Stream handles for descriptors 0, 1 and 2. Acquiring any of them
 saves the three original descriptor modes before setting nonblocking mode;
-a `log.err` line and main's error report on a nonblocking descriptor 2 wait
+a `log.error` line and main's error report on a nonblocking descriptor 2 wait
 for room as `print` does on descriptor 1 (runtime/print.lsc). Reads and writes use the existing M8
 readiness queue and its error, EOF, and partial-write behavior.
 
@@ -112,14 +112,14 @@ so missing standard streams cannot refer to the poller. New sockets and
 accepted connections also move above descriptor 2, so a program started with
 descriptor 0, 1 or 2 closed never reads or writes a socket as a standard stream.
 
-Explicit close never frees descriptor 0, 1 or 2. `print`, `log.err`, scalar
+Explicit close never frees descriptor 0, 1 or 2. `print`, `log.error`, scalar
 prints and spawned children use those numbers directly, so a freed number taken by the
 next file or socket open would receive later `print` lines. Instead, close
 uses `dup2` to put a close-on-exec `/dev/null` descriptor, opened when the
 first standard stream is acquired, over the number. `dup2` releases the
 original description as `close` would, so the peer still sees EOF or EPIPE.
 After `stdio.output.close()`, `print` writes nothing and reports no error, as
-for a closed pipe; after `stdio.error.close()`, `log.err` and main's error
+for a closed pipe; after `stdio.error.close()`, `log.error` and main's error
 report write nothing. If `/dev/null` cannot be opened, the standard streams are
 unavailable and report `IoError`, as for a descriptor that started closed.
 `stdio.error.close()` (S2-06) is the one language operation that closes
@@ -219,7 +219,7 @@ too, as on main. ^C and ^\ arrive as bytes, since `ISIG` is off: the
 settings go back first, then `kill(0, SIGINT)` or `kill(0, SIGQUIT)`
 signals the process group, as the terminal would have. The line lives in a
 16 KiB block from `rt.alloc`, zeroed with volatile stores before it is
-released, and a String copy that is not UTF-8 is zeroed before it is
+released, and a `str` copy that is not UTF-8 is zeroed before it is
 released too. Each failure's `IoError` kind is the runtime's to set, in a
 slot the call passes, never read from the message (S1-01): `unsupported`
 for a descriptor 0 that is no terminal, `invalid` for a second read while

@@ -24,11 +24,25 @@
 //!    `LSC_SOURCES_CACHE=verify` compare it with the parse and say so,
 //!    each skipping the whole-build lookup for an unchanged program and
 //!    naming itself, and `LSC_CODEC_TREE=verify` fails the build where
-//!    the kept tree under the text's key is not the parse; `LSC_SOURCES_CACHE=off` and `LSC_CODEC_TREE=off` neither
+//!    the kept tree under the text's key is not the parse;
+//!    `LSC_SOURCES_CACHE=off` and `LSC_CODEC_TREE=off` neither
 //!    read nor store it, and another `LSC_CODEC_TREE` value is refused;
 //!    the tree and its pointer survive a prune at one byte; each build
 //!    whose bytes the test checks gives a build's with no cache.
+//! 8. Another program that asks for the same json codecs, built next in
+//!    the same cache, reads the codecs' tree the first one kept
+//!    (`LSC_LINK_ACROSS`, `closure` unset) and gives a build's bytes with
+//!    no cache; `off` parses; another value is refused. A program that
+//!    asks for other codecs parses them, and the first program built again
+//!    reads its own tree, each with a build's bytes with no cache.
 
+#[path = "support/base64.rs"]
+mod base64;
+#[path = "support/sha256.rs"]
+mod sha256;
+
+#[path = "support/cache_seal.rs"]
+mod cache_seal;
 #[path = "support/lsc.rs"]
 mod shared_lsc;
 
@@ -72,10 +86,17 @@ fn output_of(command: &mut Command) -> Output {
 /// `lsc build main.lsc -o out` in `directory`, its cache in
 /// `directory/cache`, with the cache's log and `vars`.
 fn build_with(directory: &Path, vars: &[(&str, &str)]) -> Output {
+    build_in(directory, &directory.join("cache"), "main.lsc", vars)
+}
+
+/// `lsc build <program> -o out` in `directory`, its cache in `cache`,
+/// with the cache's log and `vars`.
+fn build_in(directory: &Path, cache: &Path, program: &str, vars: &[(&str, &str)]) -> Output {
     let mut command = Command::new(lsc_bound());
     command
         .current_dir(directory)
-        .env("XDG_CACHE_HOME", directory.join("cache"))
+        .env("XDG_CACHE_HOME", cache)
+        .env_remove("LSC_LINK_ACROSS")
         .env("LSC_BUILD_CACHE_LOG", "1")
         .env_remove("LSC_BUILD_CACHE")
         .env_remove("LSC_SOURCES_CACHE")
@@ -85,7 +106,7 @@ fn build_with(directory: &Path, vars: &[(&str, &str)]) -> Output {
     for (name, value) in vars {
         command.env(name, value);
     }
-    output_of(command.args(["build", "main.lsc", "-o", "out"]))
+    output_of(command.args(["build", program, "-o", "out"]))
 }
 
 /// The bytes the build wrote and its log.
@@ -460,18 +481,24 @@ fn the_codecs_tree_is_stored_then_read_until_a_type_it_reads_changes() {
     assert_eq!(codec_tree(&fourth), "read", "then read the new tree: {fourth}");
 }
 
-/// The key the codec pointer in `directory/cache` names: its entry's meta
-/// file's first line is `lsc2-codec-pointer 1` (tree_cache.lsc).
+/// The key the codec pointers in `directory/cache` name: each pointer
+/// entry's meta file's first line is `lsc2-codec-pointer 1`
+/// (tree_cache.lsc). A cache one program built holds its own pointer and
+/// the home pointer (`LSC_LINK_ACROSS=closure`), which must name one key.
 fn codec_pointer_key(directory: &Path) -> String {
     let dir = directory.join("cache/lsc/build");
+    let mut keys: Vec<String> = Vec::new();
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         let meta = std::fs::read(path.with_extension("meta")).unwrap_or_default();
         if path.extension().is_none() && text(&meta).lines().next() == Some("lsc2-codec-pointer 1") {
-            return text(&std::fs::read(&path).unwrap()).trim().to_string();
+            keys.push(text(&std::fs::read(&path).unwrap()).trim().to_string());
         }
     }
-    panic!("no codec pointer in {}", dir.display());
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), 1, "the codec pointers in {} name one key: {keys:?}", dir.display());
+    keys.remove(0)
 }
 
 #[test]
@@ -493,9 +520,30 @@ fn verify_fails_a_kept_codec_tree_that_is_not_the_parse() {
     // The new key's entry made to hold the old tree, whole and sealed: a
     // kept tree that is not the parse of the text its key names. Moved, not
     // copied, so its meta file still names the program's size, inode and
-    // time (cache.lsc, `programIdentity`), as a whole entry's does.
+    // modification time (cache.lsc, `programIdentity`), as a whole entry's
+    // does; the move sets its status change time, which the meta file is
+    // made to name too, as a program that could write the cache could.
     std::fs::rename(build.join(&old), build.join(&new)).unwrap();
     std::fs::rename(build.join(format!("{old}.meta")), build.join(format!("{new}.meta"))).unwrap();
+    {
+        use std::os::unix::fs::MetadataExt;
+        let info = std::fs::metadata(build.join(&new)).unwrap();
+        let meta = build.join(format!("{new}.meta"));
+        let kept = std::fs::read_to_string(&meta).unwrap();
+        let mut lines: Vec<&str> = kept.splitn(3, '\n').collect();
+        let named = format!(
+            "{} {} {} {}",
+            info.size(),
+            info.ino(),
+            info.mtime() * 1_000_000_000 + info.mtime_nsec(),
+            info.ctime() * 1_000_000_000 + info.ctime_nsec()
+        );
+        lines[1] = &named;
+        std::fs::write(&meta, lines.join("\n")).unwrap();
+        // And its seal made for it, as such a program could (cache.lsc,
+        // `cacheSealedWrite`).
+        cache_seal::reseal_meta(&meta);
+    }
     edit_codecs(&directory, &changed, 1);
     let output = build_with(&directory, &[("LSC_CODEC_TREE", "verify")]);
     let err = text(&output.stderr);
@@ -515,6 +563,115 @@ fn the_codecs_tree_survives_the_prune() {
     std::fs::write(directory.join("main.lsc"), format!("{CODEC_MAIN}\n// edit 2\n")).unwrap();
     let (_, third) = outcome(&directory, &[]);
     assert_eq!(codec_tree(&third), "read", "the prune at 1 byte kept the tree and its pointer: {third}");
+}
+
+/// The json-using module every program of
+/// `a_program_reads_the_codecs_tree_another_program_kept` imports, whose
+/// codecs are named by its own tag, so each program writes the same codec
+/// source.
+const SHAPES: &str = "import lsc/json
+
+pub struct P:
+  name: str
+
+pub fn encoded() -> str:
+  r = json.encode<P>(P(name: \"ada\"))
+  if r is str: return r
+  \"error\"
+";
+
+/// A program that imports `SHAPES`, with a function of its own (`n`), as
+/// `p<n>.lsc` in a folder of its own, `directory/p<n>`, built under the
+/// cache `cache`: so each is another program, at another path, that asks
+/// for the same codecs. The bytes it wrote, its log, and the bytes the same
+/// program gives built with no cache.
+fn across_outcome(
+    directory: &Path,
+    cache: &Path,
+    n: usize,
+    vars: &[(&str, &str)],
+) -> (Vec<u8>, String, Vec<u8>) {
+    let folder = directory.join(format!("p{n}"));
+    let program = format!("p{n}.lsc");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::create_dir_all(folder.join("shapes")).unwrap();
+    std::fs::write(folder.join("shapes/shapes.lsc"), SHAPES).unwrap();
+    let source =
+        format!("import shapes\n\nfn main[log]():\n  log(shapes.encoded())\n\nfn other() -> int:\n  {n}\n");
+    std::fs::write(folder.join(&program), source).unwrap();
+    let output = build_in(&folder, cache, &program, vars);
+    let err = text(&output.stderr);
+    assert!(output.status.success(), "the build of program {n} ({vars:?}) failed: {err}");
+    let bytes = std::fs::read(folder.join("out")).unwrap();
+    let fresh = build_in(&folder, &folder.join("cache"), &program, &[("LSC_BUILD_CACHE", "off")]);
+    assert!(fresh.status.success(), "the build of program {n} with no cache failed: {}", text(&fresh.stderr));
+    (bytes, err, std::fs::read(folder.join("out")).unwrap())
+}
+
+/// Programs at other paths that ask for the same codecs, built one after
+/// another in one cache: the first parses the codecs and stores their
+/// tree; the next (`LSC_LINK_ACROSS` unset, `closure`) reads that tree,
+/// though it never built before, says so, and gives a build's bytes with
+/// no cache; `LSC_LINK_ACROSS=off` parses; `LSC_CODEC_TREE=verify`
+/// compares the other program's tree with the parse; another
+/// `LSC_LINK_ACROSS` value is refused. A program that asks for other
+/// codecs parses them, though the cache holds the others' tree, and the
+/// first program built again reads its own tree, though the last kept is
+/// another's: both give a build's bytes with no cache.
+#[test]
+fn a_program_reads_the_codecs_tree_another_program_kept() {
+    let directory = scratch("codecs-across");
+    let cache = directory.join("cache");
+    let (bytes, first, fresh) = across_outcome(&directory, &cache, 1, &[]);
+    assert!(bytes == fresh, "the first program gave other bytes");
+    assert_eq!(codec_tree(&first), "parsed", "the first program parsed the codecs: {first}");
+    let (bytes, second, fresh) = across_outcome(&directory, &cache, 2, &[]);
+    assert!(bytes == fresh, "the second program gave other bytes");
+    assert_eq!(
+        codec_tree(&second),
+        "read, from another program",
+        "the second program read the first one's tree: {second}"
+    );
+    let (_, closure, _) = across_outcome(&directory, &cache, 3, &[("LSC_LINK_ACROSS", "closure")]);
+    assert_eq!(codec_tree(&closure), "read, from another program", "closure is the unset mode: {closure}");
+    let (bytes, off, fresh) = across_outcome(&directory, &cache, 4, &[("LSC_LINK_ACROSS", "off")]);
+    assert!(bytes == fresh, "LSC_LINK_ACROSS=off gave other bytes");
+    assert_eq!(codec_tree(&off), "parsed", "LSC_LINK_ACROSS=off parsed the codecs: {off}");
+    let (bytes, verify, fresh) = across_outcome(&directory, &cache, 5, &[("LSC_CODEC_TREE", "verify")]);
+    assert!(bytes == fresh, "verify gave other bytes");
+    assert_eq!(codec_tree(&verify), "compared, from another program", "verify compared it: {verify}");
+    let p6 = directory.join("p6");
+    std::fs::create_dir_all(&p6).unwrap();
+    std::fs::write(p6.join("p6.lsc"), CODEC_MAIN).unwrap();
+    let refused = build_in(&p6, &cache, "p6.lsc", &[("LSC_LINK_ACROSS", "of")]);
+    let err = text(&refused.stderr);
+    assert!(!refused.status.success(), "LSC_LINK_ACROSS=of built: {err}");
+    assert!(err.contains("LSC_LINK_ACROSS=of is not a mode"), "{err}");
+    // A program that asks for other codecs, with no tree of its own: the
+    // tree the others kept is not its text's, so it parses, and gives a
+    // build's bytes with no cache.
+    let built = build_in(&p6, &cache, "p6.lsc", &[]);
+    let err = text(&built.stderr);
+    assert!(built.status.success(), "the build of p6 failed: {err}");
+    let bytes = std::fs::read(p6.join("out")).unwrap();
+    assert_eq!(codec_tree(&err), "parsed", "p6, whose codecs are other, parsed them: {err}");
+    let alone = build_in(&p6, &p6.join("cache"), "p6.lsc", &[("LSC_BUILD_CACHE", "off")]);
+    assert!(alone.status.success(), "p6 with no cache failed: {}", text(&alone.stderr));
+    assert!(bytes == std::fs::read(p6.join("out")).unwrap(), "p6 gave other bytes than with no cache");
+    // The first program edited and built again, the last tree kept now
+    // p6's: it reads its own, and gives a build's bytes with no cache.
+    let p1 = directory.join("p1");
+    let source =
+        "import shapes\n\nfn main[log]():\n  log(shapes.encoded())\n\nfn other() -> int:\n  1\n\n// edit\n";
+    std::fs::write(p1.join("p1.lsc"), source).unwrap();
+    let built = build_in(&p1, &cache, "p1.lsc", &[]);
+    let err = text(&built.stderr);
+    assert!(built.status.success(), "the second build of p1 failed: {err}");
+    let bytes = std::fs::read(p1.join("out")).unwrap();
+    assert_eq!(codec_tree(&err), "read", "p1 read its own tree: {err}");
+    let alone = build_in(&p1, &p1.join("cache"), "p1.lsc", &[("LSC_BUILD_CACHE", "off")]);
+    assert!(alone.status.success(), "p1 with no cache failed: {}", text(&alone.stderr));
+    assert!(bytes == std::fs::read(p1.join("out")).unwrap(), "p1 gave other bytes than with no cache");
 }
 
 /// The log's `codecs tree read: <early|in place>` line's rest, or "".

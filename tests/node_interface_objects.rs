@@ -9,21 +9,16 @@
 //!
 //! The host runs plain and under `tests/golden_node.rs`'s poisoned prelude.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 #[path = "support/tsc.rs"]
 mod tsc;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 fn lsc() -> Command {
     Command::new(lsc_test_compiler::path())
@@ -1193,7 +1188,7 @@ fn run_host(built: &Built, mode: &str, host: &str) -> (String, String) {
 #[test]
 fn a_js_object_with_the_methods_is_an_interface_value() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let built = build("node_interface_objects");
@@ -1207,7 +1202,7 @@ fn a_js_object_with_the_methods_is_an_interface_value() {
 #[test]
 fn a_throwing_method_in_a_waiting_export_rejects_only_that_call() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     for (name, host, expected) in [
@@ -1251,7 +1246,7 @@ plain x g 0
 #[test]
 fn a_promise_hook_inside_a_step_calls_an_export_as_a_host_call() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let built = build("node_interface_objects_hook");
@@ -1263,7 +1258,7 @@ fn a_promise_hook_inside_a_step_calls_an_export_as_a_host_call() {
 #[test]
 fn a_handle_from_another_instance_keeps_its_hint() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let built = build("node_interface_objects_others");
@@ -1425,7 +1420,7 @@ out(tryCall("nameOf Shape", () => m.nameOf(m.square())));
 #[test]
 fn a_dependency_interface_keeps_its_names() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("node_interface_objects_dep");
@@ -1470,7 +1465,7 @@ nameOf Shape refused TypeError nameOf: n: expected a Named handle, not a pacific
 #[test]
 fn an_absent_field_that_admits_null_reads_as_null() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let built = build_of("node_interface_objects_props", PROPS_LIBRARY);

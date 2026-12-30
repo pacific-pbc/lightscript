@@ -11,7 +11,10 @@ pr: 36288
    wait: `_ <= log.out(x)`, a statement `await log.out(x)` or
    `log.out(x).await`, and `_ = log.out(x).await` become `log(x)`; the
    same forms of `log.err(x)` become `log.error(x)`, and of
-   `log.debug(x)` become `log.debug(x)`. It takes `--check` and
+   `log.debug(x)` become `log.debug(x)`. Through an optional `log?`
+   the same forms become `log?.info(x)`, `log?.error(x)` and
+   `log?.debug(x)`: an optional capability stays optional, and there
+   is no bare `log?(x)`. It takes `--check` and
    `--exit-changed` as `lsc fix --str` does, and mixes with no other
    mode. docs/reference.md, `lsc fix`, item 18, has the whole rule.
 2. What it reads. Each file's syntax and scopes, not its types, so it

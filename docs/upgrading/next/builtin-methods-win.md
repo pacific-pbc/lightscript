@@ -45,16 +45,17 @@ this item covers every built-in method.
       commit. Not for String's `compact`
       (docs/upgrading/next/string-compact.md), a Map's `reserve`
       (docs/upgrading/next/a-map-takes-reserve.md), a List's `reserve`
-      (docs/upgrading/next/a-list-takes-reserve.md), a Bytes' `wipe`, a
+      (docs/upgrading/next/a-list-takes-reserve.md), a List's `truncate`
+      (docs/upgrading/next/a-list-truncate.md), a Bytes' `wipe`, a
       Stream's `peer` or `closeWrite`, a DirHandle's `listRaw`, a
       FileLock's `readText` or `writeText`, a Process's `killTree` or
-      `waitTree`, a Listener's `port`, a FileHandle's `info`, `flock` or `unflock`, a call outside the root module of a DirHandle's methods, or a Process's
+      `waitTree`, a Listener's `port`, a FileHandle's `info`, `flock`, `unflock` or `setModifiedNs`, a call outside the root module of a DirHandle's methods, or a Process's
       `groupSize` (docs/upgrading/next/p-group-size-counts-a-groups-members.md)
       or `resizePty` (docs/upgrading/next/proc-start-pty.md): lsc's last
       Rust release, which makes this rule, has none of them, and lsc2
-      makes no migration. Beside `compact`, `reserve`, `wipe`, `peer`,
+      makes no migration. Beside `compact`, `reserve`, a List's `truncate`, `wipe`, `peer`,
       `closeWrite`, `listRaw`, `readText`, `writeText`, `killTree`,
-      `waitTree`, `port`, `info`, `flock`, `unflock` and those DirHandle calls the help says `lsc migrate` does not rewrite it; beside `groupSize` and `resizePty`, new in
+      `waitTree`, `port`, `info`, `flock`, `unflock`, `setModifiedNs` and those DirHandle calls the help says `lsc migrate` does not rewrite it; beside `groupSize` and `resizePty`, new in
       this release, `lsc fix`'s `own-group-size` and `own-resize-pty`
       write the plain call.
    2. `new-methods-plain-call`, main's (1f5e44d6): a root module's call

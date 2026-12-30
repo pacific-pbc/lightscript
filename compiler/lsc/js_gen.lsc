@@ -25,6 +25,7 @@ struct JsPlainUse:
 struct JsView:
   label: str
   result: str
+  ret_ty: int
   loops: List<List<str>>
   caps: List<str>
   group_marks: List<str>
@@ -265,12 +266,17 @@ struct JsGen:
   trace_ids: Map<str, int>
   trace_kinds: Map<str, bool>
   trace_read: bool
+  // Whether any code can read a trace (`jsTraceWanted`): when not, no location
+  // is added and no trace is kept, since nothing could tell.
+  trace_on: bool
   // The block call inlined around the code being
   // compiled: its region's label and result temp,
   // "" for none, and the view outside each region,
   // by its number, kept while the region runs.
   region_label: str
   region_result: str
+  ret_ty: int
+  collection_elem_ty: int
   outer_views: Map<int, JsView>
   // The labels of each loop in view, innermost last: none for a loop whose
   // `break` and `continue` need none, else its `break`'s and its
@@ -391,6 +397,7 @@ struct JsGen:
     old = JsView(
       label: self.region_label
       result: self.region_result
+      ret_ty: self.ret_ty
       loops: self.loop_labels
       caps: self.caps
       group_marks: self.group_marks
@@ -402,6 +409,7 @@ struct JsGen:
   fn setView(mut self, view: JsView):
     now self.region_label = view.label
     now self.region_result = view.result
+    now self.ret_ty = view.ret_ty
     now self.loop_labels = view.loops
     now self.caps = view.caps
     now self.group_marks = view.group_marks
@@ -418,7 +426,15 @@ struct JsGen:
     now self.outer_views = Map<int, JsView>()
     view = (
       views.get(region)
-      ?: JsView(label: "", result: "", loops: [], caps: [], group_marks: [], group_stops: [])
+      ?: JsView(
+        label: ""
+        result: ""
+        ret_ty: -1
+        loops: []
+        caps: []
+        group_marks: []
+        group_stops: []
+      )
     )
     now views.remove(region)
     now self.outer_views = views
@@ -522,6 +538,7 @@ struct JsGen:
     region = JsView(
       label: label
       result: result
+      ret_ty: ret
       loops: []
       caps: caps
       group_marks: []
@@ -530,7 +547,7 @@ struct JsGen:
     outer = now self.swapView(region)
     now self.setOuter(n.value, outer)
     tail = if result != "": result else: "discard"
-    done = now self.statementsTail(mut env, rest, tail, true)
+    done = now self.statementsTail(mut env, rest, tail, true, ret)
     view = now self.takeOuter(n.value)
     now self.setView(view)
     now self.indent = self.indent.sub(1, saturate)
@@ -554,7 +571,11 @@ struct JsGen:
     while i < params.length() and i < count:
       now args.push(n.kids.get(i) ?: -1)
       now i = i.add(1, saturate)
-    values = (now self.operands(mut env, args, "binding", false))!
+    mut bound: List<int> = []
+    for declared in types:
+      if bound.length() >= args.length(): break
+      now bound.push(now env.substitute(declared.ty, self.subst))
+    values = (now self.operandsAdapted(mut env, args, bound, "binding", false))!
     // A receiver block with no lines makes an empty list, and binding a
     // name or a new struct with no fields runs nothing.
     if jsNoItems(self.program, n.kids.get(count) ?: -1):
@@ -562,10 +583,6 @@ struct JsGen:
       for v in values:
         if not jsIsLocalRead(v) and not jsIsNewStruct(v): now pure = false
       if pure: return "[]"
-    mut bound: List<int> = []
-    for declared in types:
-      if bound.length() >= values.length(): break
-      now bound.push(now env.substitute(declared.ty, self.subst))
     caller = now self.takeOuter(n.value)
     callee = now self.swapView(caller)
     let result = ""
@@ -573,15 +590,18 @@ struct JsGen:
     if result != "": now self.emit(f'let ${result};')
     now self.emit("{")
     now self.indent = self.indent.add(1, saturate)
+    now self.openScope()
     let j = 0
     for name in params:
       v = values.get(j) ?: break
       t = bound.get(j) ?: break
       now j = j.add(1, saturate)
       now self.bindLocal(name, t)
+      if env.kind(t) == "closure": now self.noteClosure(name, t)
       now self.emit(f'let ${jsVar(name)} = ${v};')
     tail = if result != "": result else: "discard"
-    done = now self.blockTail(mut env, n.kids.get(count) ?: -1, tail, true)
+    done = now self.blockTail(mut env, n.kids.get(count) ?: -1, tail, true, target)
+    now self.closeScope()
     now self.indent = self.indent.sub(1, saturate)
     now self.emit("}")
     back = now self.swapView(callee)
@@ -619,7 +639,8 @@ struct JsGen:
       or (vk == "list" and vn.kids.length() == 0)
     )
     if literal:
-      v = (now self.bindingValue(mut env, value))!
+      raw_v = (now self.bindingValue(mut env, value))!
+      v = (now self.adaptValue(mut env, raw_v, self.ty(value), declared, value))!
       now self.bindLocal(n.text, declared)
       if jsIsConstant(v):
         now self.setKnown(n.text, v)
@@ -670,6 +691,7 @@ struct JsGen:
     otherwise: int
     tail: str
     copy_lists: bool
+    target_ty: int = -1
   ) -> null | Diagnostic:
     branch = if fold.kind == "else": otherwise else: then
     if branch < 0:
@@ -681,28 +703,40 @@ struct JsGen:
       now self.emit("{")
       now self.indent = self.indent.add(1, saturate)
     let saved = false
+    let saved_ty = false
     old = self.known.get(fold.name)
+    old_ty = self.types.get(fold.name)
     if fold.kind == "then" and fold.name != "":
       now self.markLocal(fold.name)
       now self.setKnown(fold.name, fold.text)
       now saved = true
     if bound:
       read = (now self.bindingValue(mut env, fold.value))!
-      now self.markLocal(fold.name)
+      fty = self.ty(fold.value)
+      if jsIsCollidingUnion(env, fty):
+        now self.bindLocal(fold.name, fty)
+        now saved_ty = true
+      else:
+        now self.markLocal(fold.name)
       now self.setKnown(fold.name, null)
       now saved = true
       now self.emit(f'let ${jsVar(fold.name)} = ${read};')
-    done = now self.blockTail(mut env, branch, tail, copy_lists)
+    done = now self.blockTail(mut env, branch, tail, copy_lists, target_ty)
     if saved: now self.setKnown(fold.name, old)
+    if saved_ty:
+      mut types = self.types
+      now self.types = Map<str, int>()
+      if t := old_ty: now types[fold.name] = t else: now types.remove(fold.name)
+      now self.types = types
     if scoped:
       now self.indent = self.indent.sub(1, saturate)
       now self.emit("}")
     done
 
-  // whether a `log.out` or `log.outBytes` argument `id` is a read of a
+  // whether a byte write to standard output's (`LogOutBytes`) argument `id` is a read of a
   // `Secret`'s `value` field, which only the hidden `secret` module's
-  // `outSecret` and `writeSecret` write: their write goes through the
-  // scrub's permit, as native's (lower_io.lsc, `permittedWrite`).
+  // `writeSecret` writes: its write goes through the scrub's permit, as
+  // native's (lower_io.lsc, `permittedWrite`).
   fn permittedWrite(self, env: Env, id: int) -> bool:
     n = self.nodeAt(id)
     if n.kind != "field" or n.text != "value": return false
@@ -958,9 +992,11 @@ struct JsGen:
     if k == "Set": return f'$setCopy(${v})'
     if env.info(ty).name == "Hasher" and k != "adt": return f'$hasherCopy(${v})'
     if k == "union":
+      colliding = jsIsCollidingUnion(env, ty)
       for m in env.parts(ty):
         mk = env.kind(m.ty)
-        if mk == "List" or mk == "Map" or mk == "Set": return f'$copyContainer(${v})'
+        if mk == "List" or mk == "Map" or mk == "Set":
+          return (if colliding: f'$copyTagged(${v})' else: f'$copyContainer(${v})')
     v
 
   // The prefix of the runtime's helpers for a map with `k` keys
@@ -1014,8 +1050,9 @@ struct JsGen:
   ) -> str | Diagnostic:
     if kind == "SetAdd" or kind == "SetRemove" or kind == "SetHas":
       place = if kind == "SetHas": recv_ty else: -1
+      arg = args.get(0) ?: -1
       before = self.lines.length()
-      x = (now self.bindingValue(mut env, args.get(0) ?: -1))!
+      x = (now self.bindingValue(mut env, arg))!
       held = now self.afterFirst(env, r, place, before)
       return f'$set${kind.slice(3, kind.length()) ?: ""}(${held}, ${x})'
     if kind == "SetIsEmpty": return f'$setIsEmpty(${r})'
@@ -1147,6 +1184,143 @@ struct JsGen:
       now out.push(op.value)
     out
 
+  // Like `operands`, adapting each operand `i` to `targets[i]` when >= 0.
+  fn operandsAdapted(
+    mut self
+    mut env: Env
+    ids: List<int>
+    targets: List<int>
+    how: str
+    want: bool
+  ) -> List<str> | Diagnostic:
+    mut ops: List<JsOperand> = []
+    let i = 0
+    for id in ids:
+      target = targets.get(i) ?: -1
+      now i = i.add(1, saturate)
+      before = self.lines.length()
+      raw = (now self.compileAs(mut env, id, how, want))!
+      v = (if target >= 0: (now self.adaptValue(mut env, raw, self.ty(id), target, id))! else: raw)
+      now self.settle(env, mut ops, before)
+      now ops.push(JsOperand(value: v, ty: if target >= 0: target else: self.ty(id)))
+    mut out: List<str> = []
+    for op in ops:
+      now out.push(op.value)
+    out
+
+  // The declared type of `field` on `base_ty`, or -1 when not applicable.
+  fn declaredFieldType(self, mut env: Env, base_ty: int, field: str) -> int:
+    k = env.kind(base_ty)
+    if k == "adt" or k == "interface":
+      for f in now env.fields(base_ty):
+        if f.name == field: return f.declared.ty
+      return -1
+    if k == "union":
+      mut found: List<Declared> = []
+      for m in env.nodeMembers(base_ty):
+        if env.kind(m) == "adt" or env.kind(m) == "interface":
+          for f in now env.fields(m):
+            if f.name == field: now found.push(f.declared)
+      if found.length() == 1: return (found.get(0) ?: env.plain(-1)).ty
+      if found.length() > 1: return now env.union(found)
+    -1
+
+  // Adapts a JS value `v` from its runtime representation (`from`) to the
+  // representation expected by `to`, adding, removing, or rewriting `$Union`
+  // wrappers only for colliding internal union members (and recursively
+  // across tuple slots). Returns `v` unchanged when `jsUnionNeedsAdapt` is
+  // false.
+  fn adaptValue(mut self, mut env: Env, v: str, from: int, to: int, id: int) -> str | Diagnostic:
+    if not jsUnionNeedsAdapt(env, from, to): return v
+    fk = env.kind(from)
+    tk = env.kind(to)
+    if fk == "tuple" and tk == "tuple":
+      fp = env.parts(from)
+      tp = env.parts(to)
+      held = now self.once(v)
+      t = held.get(1) ?: ""
+      mut fields: List<str> = []
+      let i = 0
+      for a in fp:
+        b = tp.get(i) ?: break
+        slot = (now self.adaptValue(mut env, f'${t}[${i}]', a.ty, b.ty, id))!
+        now fields.push(f'${i}: ${slot}')
+        now i = i.add(1, saturate)
+      return f'(${held.get(0) ?: ""}$tuple({ __proto__: $NoProto, ${joinTexts(fields, ", ")} }))'
+    if fk != "union" and tk == "union":
+      m = jsUnionTargetMember(env, from, to)
+      if m < 0: return v
+      inner = (now self.adaptValue(mut env, v, from, m, id))!
+      if jsMemberTagged(env, to, m): return f'$tag(${jsStr(jsTagOf(env, m))}, ${inner})'
+      return inner
+    if fk == "union" and tk != "union":
+      mut active: List<int> = []
+      for m in env.nodeMembers(from):
+        if env.fits(to, m) or env.fits(m, to): now active.push(m)
+      if active.length() == 0: return v
+      if active.length() == 1:
+        m = active.get(0) ?: -1
+        unwrapped = if jsMemberTagged(env, from, m): f'$untag(${v})' else: v
+        return now self.adaptValue(mut env, unwrapped, m, to, id)
+      held = now self.once(v)
+      t = held.get(1) ?: ""
+      mut tests: List<str> = []
+      mut exprs: List<str> = []
+      for m in active:
+        tagged = jsMemberTagged(env, from, m)
+        c = if tagged: "tag:" + jsTagOf(env, m) else: (jsClassOf(env, m) ?: "")
+        if c == "": continue
+        inner = if tagged: f'${t}.v' else: t
+        adapted = (now self.adaptValue(mut env, inner, m, to, id))!
+        now tests.push(jsClassTestOf(t, c))
+        now exprs.push(adapted)
+      if exprs.length() == 0: return v
+      let at = exprs.length().sub(1, saturate)
+      let out = exprs.get(at) ?: t
+      while at > 0:
+        now at = at.sub(1, saturate)
+        now out = f'(${tests.get(at) ?: ""} ? ${exprs.get(at) ?: ""} : ${out})'
+      return f'(${held.get(0) ?: ""}${out})'
+    // union -> union: check fast path first (pure untagging) before allocating a temp.
+    let all_untag_only = true
+    let any_from_tagged = false
+    for m in env.nodeMembers(from):
+      target = jsUnionTargetMember(env, m, to)
+      if target < 0: continue
+      if jsMemberTagged(env, from, m): now any_from_tagged = true
+      if jsMemberTagged(env, to, target) or jsUnionNeedsAdapt(env, m, target):
+        now all_untag_only = false
+    if all_untag_only and any_from_tagged: return f'$untag(${v})'
+    held = now self.once(v)
+    t = held.get(1) ?: ""
+    mut changed_tests: List<str> = []
+    mut changed_exprs: List<str> = []
+    for m in env.nodeMembers(from):
+      target = jsUnionTargetMember(env, m, to)
+      if target < 0: continue
+      from_tagged = jsMemberTagged(env, from, m)
+      to_tagged = jsMemberTagged(env, to, target)
+      inner_needs = jsUnionNeedsAdapt(env, m, target)
+      same_tag = from_tagged and to_tagged and jsTagOf(env, m) == jsTagOf(env, target)
+      if not inner_needs and ((not from_tagged and not to_tagged) or same_tag): continue
+      c = if from_tagged: "tag:" + jsTagOf(env, m) else: (jsClassOf(env, m) ?: "")
+      if c == "": continue
+      inner = if from_tagged: f'${t}.v' else: t
+      adapted_inner = (now self.adaptValue(mut env, inner, m, target, id))!
+      expr = if to_tagged:
+        f'$tag(${jsStr(jsTagOf(env, target))}, ${adapted_inner})'
+      else:
+        adapted_inner
+      now changed_tests.push(jsClassTestOf(t, c))
+      now changed_exprs.push(expr)
+    if changed_tests.length() == 0: return v
+    let out = t
+    let i = changed_tests.length()
+    while i > 0:
+      now i = i.sub(1, saturate)
+      now out = f'(${changed_tests.get(i) ?: ""} ? ${changed_exprs.get(i) ?: ""} : ${out})'
+    f'(${held.get(0) ?: ""}${out})'
+
   // Two operands, `l` then `r`, each through `expr` (`pair`).
   fn pair(mut self, mut env: Env, l: int, r: int) -> List<str> | Diagnostic:
     now self.operands(mut env, [l, r], "expr", false)
@@ -1188,8 +1362,9 @@ struct JsGen:
     m == target
 
   // Whether a `ty` value held in `v` is one of the members `pred` selects
-  // (`memberMatches`): the untagged union test (`member_test`). A value
-  // that is not a union is tested statically.
+  // (`memberMatches`): the union test (`member_test`), by runtime class, or
+  // by `$Union` tag for a colliding member (`jsMemberTagged`). A value that
+  // is not a union is tested statically.
   fn memberTest(
     self
     env: Env
@@ -1206,8 +1381,11 @@ struct JsGen:
     mut yes: List<str> = []
     mut no: List<str> = []
     for m in env.nodeMembers(from):
-      c = jsClassOf(env, m)
-      if c is null: return self.unsupported(id, f'${what} on a `${env.text(from)}` value')
+      raw_c = (
+        jsClassOf(env, m)
+        ?: return self.unsupported(id, f'${what} on a `${env.text(from)}` value')
+      )
+      c = if jsMemberTagged(env, from, m): "tag:" + jsTagOf(env, m) else: raw_c
       if self.memberMatches(env, m, pred):
         (if not yes.contains(c): now yes.push(c))
       else:
@@ -1262,9 +1440,22 @@ struct JsGen:
 
   // `e` in a tail position (`tail_expr`): `tail` is `return`, `discard`,
   // or the local or temp that takes the value.
-  fn tailExpr(mut self, mut env: Env, id: int, tail: str, copy_lists: bool) -> null | Diagnostic:
+  fn tailExpr(
+    mut self
+    mut env: Env
+    id: int
+    tail: str
+    copy_lists: bool
+    target_ty: int = -1
+  ) -> null | Diagnostic:
     n = self.nodeAt(id)
     k = n.kind
+    want = if tail == "return" or tail == "discard":
+      -1
+    elif target_ty >= 0:
+      target_ty
+    else:
+      self.ty(id)
     if k == "pipe-if":
       has_subject = n.value == 1
       subject = if has_subject: n.kids.get(0) ?: -1 else: -1
@@ -1283,7 +1474,7 @@ struct JsGen:
         now self.emit(f'const ${t} = ${v};')
         now held = t
       unit = self.ty(id) == tyUnit()
-      done = now self.pipeCases(mut env, subject, held, cases, 0, tail, copy_lists, unit)
+      done = now self.pipeCases(mut env, subject, held, cases, 0, tail, copy_lists, unit, want)
       done!
       now self.closeHeads(opened)
       return null
@@ -1298,6 +1489,7 @@ struct JsGen:
           n.kids.get(2) ?: -1
           tail
           copy_lists
+          want
         )
       mut names: List<str> = []
       jsWalrusNames(self.program, cond, mut names)
@@ -1305,7 +1497,7 @@ struct JsGen:
       c = (now self.condition(mut env, cond))!
       now self.emit(f'if (${c}) {')
       now self.indent = self.indent.add(1, saturate)
-      done = now self.blockTail(mut env, n.kids.get(1) ?: -1, tail, copy_lists)
+      done = now self.blockTail(mut env, n.kids.get(1) ?: -1, tail, copy_lists, want)
       done!
       now self.indent = self.indent.sub(1, saturate)
       // An `if` whose value nothing reads needs no `else` of its own.
@@ -1317,7 +1509,7 @@ struct JsGen:
       now self.indent = self.indent.add(1, saturate)
       otherwise = n.kids.get(2) ?: -1
       if otherwise >= 0:
-        rest = now self.blockTail(mut env, otherwise, tail, copy_lists)
+        rest = now self.blockTail(mut env, otherwise, tail, copy_lists, want)
         rest!
       else:
         now self.emitTail("undefined", tail)
@@ -1325,7 +1517,7 @@ struct JsGen:
       now self.emit("}")
       now self.closeHeads(opened)
       return null
-    if k == "now": return now self.tailExpr(mut env, n.kids.get(0) ?: -1, tail, copy_lists)
+    if k == "now": return now self.tailExpr(mut env, n.kids.get(0) ?: -1, tail, copy_lists, want)
     if k == "break":
       now self.loopExit(false)
       return null
@@ -1351,6 +1543,10 @@ struct JsGen:
       now v = (now self.returned(mut env, id))!
     else:
       now v = (now self.committed(mut env, id, copy_lists and not moved))!
+      if tail == "return" and self.ret_ty >= 0:
+        now v = (now self.adaptValue(mut env, v, self.ty(id), self.ret_ty, id))!
+      elif want >= 0:
+        now v = (now self.adaptValue(mut env, v, self.ty(id), want, id))!
     now self.emitTail(v, tail)
     null
 
@@ -1370,21 +1566,27 @@ struct JsGen:
   fn returned(mut self, mut env: Env, id: int) -> str | Diagnostic:
     if self.returnsNumber(env, id): return now self.intExprAs(mut env, id, true)
     n = self.nodeAt(id)
+    let v = ""
     if n.kind == "struct-lit":
       mut moves = Map<int, bool>()
       for f in n.kids:
-        v = self.nodeAt(f).kids.get(0) ?: -1
-        vn = self.nodeAt(v)
+        val = self.nodeAt(f).kids.get(0) ?: -1
+        vn = self.nodeAt(val)
         if vn.kind == "name" and self.owned.has(vn.text) and jsReadOnce(self.program, id, vn.text):
-          now moves[v] = true
+          now moves[val] = true
       if moves.length() > 0:
         outer = self.moves
         now self.moves = moves
         done = now self.committed(mut env, id, true)
         now self.moves = outer
-        return done
-    moved = n.kind == "name" and self.owned.has(n.text)
-    now self.committed(mut env, id, not moved)
+        now v = done!
+      else:
+        now v = (now self.committed(mut env, id, true))!
+    else:
+      moved = n.kind == "name" and self.owned.has(n.text)
+      now v = (now self.committed(mut env, id, not moved))!
+    if self.ret_ty >= 0: return now self.adaptValue(mut env, v, self.ty(id), self.ret_ty, id)
+    v
 
   // The fallback `f` of `?:` or `catch`, whose result is of type `out`.
   // Where `out` has one integer representation (`jsIntRepr`), the whole
@@ -1442,8 +1644,9 @@ struct JsGen:
     block: int
     tail: str
     copy_lists: bool
+    target_ty: int = -1
   ) -> null | Diagnostic:
-    now self.statementsTail(mut env, self.nodeAt(block).kids, tail, copy_lists)
+    now self.statementsTail(mut env, self.nodeAt(block).kids, tail, copy_lists, target_ty)
 
   // The statements `stmts` as a block of their own (`block_tail`).
   fn statementsTail(
@@ -1452,9 +1655,10 @@ struct JsGen:
     stmts: List<int>
     tail: str
     copy_lists: bool
+    target_ty: int = -1
   ) -> null | Diagnostic:
     now self.openScope()
-    result = now self.statements(mut env, stmts, tail, copy_lists)
+    result = now self.statements(mut env, stmts, tail, copy_lists, target_ty)
     now self.closeScope()
     result
 
@@ -1467,8 +1671,9 @@ struct JsGen:
     block: int
     tail: str
     copy_lists: bool
+    target_ty: int = -1
   ) -> null | Diagnostic:
-    now self.statements(mut env, self.nodeAt(block).kids, tail, copy_lists)
+    now self.statements(mut env, self.nodeAt(block).kids, tail, copy_lists, target_ty)
 
   // A block's statements, `stmts`, the last one's value given to `tail`
   // (`block_statements`).
@@ -1478,6 +1683,7 @@ struct JsGen:
     stmts: List<int>
     tail: str
     copy_lists: bool
+    target_ty: int = -1
   ) -> null | Diagnostic:
     // The enclosing statement's place comes back when the block ends, so
     // the rest of that statement's lines map to it (js_map.lsc).
@@ -1498,7 +1704,7 @@ struct JsGen:
         // result (`tailExpr`).
         now self.moving = ""
         if n.kind == "name" and dying.contains(n.text): now self.moving = n.text
-        done = now self.tailExpr(mut env, s, tail, copy_lists)
+        done = now self.tailExpr(mut env, s, tail, copy_lists, target_ty)
         now self.moving = ""
         now self.markDying(dying, false)
         done!
@@ -1587,13 +1793,14 @@ struct JsGen:
       vk = self.nodeAt(value).kind
       if vk == "if" or vk == "pipe-if" or vk == "now":
         now self.emit(f'let ${jname};')
-        return now self.tailExpr(mut env, value, jname, true)
+        return now self.tailExpr(mut env, value, jname, true, declared)
       // A local in `numbers` holds a `number` (js_int_locals.lsc).
       let v = ""
       if self.numbers.has(n.text):
         now v = (now self.intExprAs(mut env, value, true))!
       else:
-        now v = (now self.bindingValue(mut env, value))!
+        raw_v = (now self.bindingValue(mut env, value))!
+        now v = (now self.adaptValue(mut env, raw_v, value_ty, declared, value))!
       now self.emit(f'let ${jname} = ${v};')
       if self.u8_decls.has(id) and declared == tyBytes(): now self.bindU8(n.text)
       return null
@@ -1614,30 +1821,34 @@ struct JsGen:
             ?: return aside("a field assignment without its root type")
           )
         )
-        rebuilt = (self.rebuild(mut env, jname, root, path, v, id))!
+        rebuilt = (now self.rebuild(mut env, jname, root, path, v, self.ty(value), id))!
         now self.emit(f'${jname} = ${rebuilt};')
         return null
+      target_ty = self.types.get(n.text) ?: self.ty(value)
       if vn.kind == "if" or vn.kind == "pipe-if" or vn.kind == "now":
-        return now self.tailExpr(mut env, value, jname, true)
+        return now self.tailExpr(mut env, value, jname, true, target_ty)
       let v = ""
       if self.numbers.has(n.text):
         now v = (now self.intExprAs(mut env, value, true))!
       else:
-        now v = (now self.committed(mut env, value, not moved))!
+        raw_v = (now self.committed(mut env, value, not moved))!
+        now v = (now self.adaptValue(mut env, raw_v, self.ty(value), target_ty, value))!
       now self.emit(f'${jname} = ${v};')
       return null
     if k == "coalesce-assign":
       jname = jsVar(n.text)
+      val_id = n.kids.get(0) ?: -1
+      held = (
+        self.types.get(n.text)
+        ?: return self.unsupported(id, "`?=` on a local of no recorded type")
+      )
       before = self.lines.length()
-      v = (now self.committed(mut env, n.kids.get(0) ?: -1, true))!
+      raw_v = (now self.committed(mut env, val_id, true))!
+      v = (now self.adaptValue(mut env, raw_v, self.ty(val_id), held, val_id))!
       // The value runs only when the local is null, as native's
       // `coalesce_assign`: statements it needs move into the `if`.
       if self.ranStatements(before):
         hoisted = now self.drain(before)
-        held = (
-          self.types.get(n.text)
-          ?: return self.unsupported(id, "`?=` on a local of no recorded type")
-        )
         null_test = (self.memberTest(env, jname, held, id, "`?=` assignment", f'same|${tyNull()}'))!
         now self.emit(f'if (${null_test}) {')
         mut shifted: List<str> = []
@@ -1652,13 +1863,18 @@ struct JsGen:
       now self.emit(f'${jname} = ${jname} ?? (${v});')
       return null
     if k == "index-assign":
+      steps = indexAssignSteps(self.program.names, id)
+      held = self.types.get(n.text) ?: -1
+      if not isPlainIndexSteps(steps) or env.kind(held) == "union":
+        return now self.chainedIndexAssign(mut env, id, n, steps)
       jname = jsVar(n.text)
       index = n.kids.get(0) ?: -1
       value = n.kids.get(1) ?: -1
-      held = self.types.get(n.text) ?: -1
       if env.kind(held) == "Map":
-        p = (self.mapKeyType(env, env.part(held, 0).ty, id))!
-        both = (now self.operands(mut env, [index, value], "binding", false))!
+        key_ty = env.part(held, 0).ty
+        val_ty = env.part(held, 1).ty
+        p = (self.mapKeyType(env, key_ty, id))!
+        both = (now self.operandsAdapted(mut env, [index, value], [-1, val_ty], "binding", false))!
         now self.emit(f'${p}Set(${jname}, ${both.get(0) ?: ""}, ${both.get(1) ?: ""});')
         return null
       mut ops: List<JsOperand> = []
@@ -1667,9 +1883,11 @@ struct JsGen:
       now self.settle(env, mut ops, before)
       now ops.push(JsOperand(value: i, ty: self.ty(index)))
       after = self.lines.length()
-      v = (now self.committed(mut env, value, true))!
+      raw_v = (now self.committed(mut env, value, true))!
+      elem_ty = if env.kind(held) == "List": env.part(held, 0).ty else: self.ty(value)
+      v = (now self.adaptValue(mut env, raw_v, self.ty(value), elem_ty, value))!
       now self.settle(env, mut ops, after)
-      now ops.push(JsOperand(value: v, ty: self.ty(value)))
+      now ops.push(JsOperand(value: v, ty: elem_ty))
       at = (ops.get(0) ?: JsOperand(value: "", ty: -1)).value
       if held == tyBytes():
         now self.emit(f'${jname} = $bytesSetAt(${jname}, ${at}, ${v});')
@@ -1848,7 +2066,7 @@ struct JsGen:
         and not self.locals.has(n.text)
       )
       if unbound: return diagnostic(n.line, n.col, f'internal: unbound name `${n.text}`')
-      return self.localAs(mut env, n.text, self.ty(id))
+      return now self.localAs(mut env, n.text, self.ty(id), id)
     if k == "now": return now self.expr(mut env, n.kids.get(0) ?: -1)
     // `fs != null`, `fs is null` and `fs?.op(...)` on an optional
     // capability: a test of the mask (js_optional.lsc).
@@ -1923,7 +2141,7 @@ struct JsGen:
       // A non-tail `if`: a temp, and real branches.
       t = now self.newTemp()
       now self.emit(f'let ${t};')
-      done = now self.tailExpr(mut env, id, t, false)
+      done = now self.tailExpr(mut env, id, t, false, self.ty(id))
       done!
       return t
     unported = [
@@ -2106,29 +2324,43 @@ struct JsGen:
     if intTypeId(callee) is int:
       return now self.intExprAs(mut env, args.get(0) ?: -1, self.safe(env, id))
     // `f(true)`, where the local `f` holds a JS function:
-    // `ForeignCall|<its function type>`, as the checker narrowed it.
+    // `ForeignCall|<its function type>`, as the checker narrowed it, made
+    // concrete under `self.subst` in a generic function's instance (as
+    // `callClosureType` does a `ClosureCall`).
     foreign = self.typed.methods.get(id) ?: ""
     if foreign.startsWith("ForeignCall|"):
+      held_ty = typedCallType(foreign) ?: -1
       function = (
-        (boundOfText(foreign.slice(12, foreign.length()) ?: "") ?: boundOf(-1)).toInt()
-        ?: -1
+        if held_ty >= 0 and self.subst.length() > 0:
+          now env.substitute(held_ty, self.subst)
+        else:
+          held_ty
       )
-      mut rendered: List<JsOperand> = [JsOperand(value: jsVar(callee), ty: function)]
+      callee_val = (now self.localAs(mut env, callee, function, id))!
+      mut rendered: List<JsOperand> = [JsOperand(value: callee_val, ty: function)]
       for a in args:
         before = self.lines.length()
         v = (now self.bindingValue(mut env, a))!
         now self.settle(env, mut rendered, before)
         now rendered.push(JsOperand(value: v, ty: self.ty(a)))
-      held = (rendered.get(0) ?: JsOperand(value: jsVar(callee), ty: function)).value
+      held = (rendered.get(0) ?: JsOperand(value: callee_val, ty: function)).value
       return now self.foreignCall(mut env, id, function, held, callee, rendered, args)
-    // A closure-typed local in scope, which hides a function of its name
+    // A closure-typed local in scope (or a union local narrowed to a
+    // closure at this call), which hides a function of its name
     // (`call`'s closure branch).
     // A service resolves before a local of its name, in both checkers.
     local = not self.typed.calls.has(id) and not env.services.contains(callee)
-    if local and self.inScopeClosure(callee):
-      values = (now self.operands(mut env, args, "binding", false))!
-      call = f'${jsVar(callee)}(${joinTexts(values, ", ")})'
-      return now self.callClosure(env, self.closureType(callee), call)
+    if local:
+      found = self.callClosureType(mut env, id, callee)
+      if ty := found:
+        mut targets: List<int> = []
+        for p in closureParams(env, ty):
+          now targets.push(p.ty)
+        callee_val = (now self.localAs(mut env, callee, ty, id))!
+        values = (now self.operandsAdapted(mut env, args, targets, "binding", false))!
+        target = if callee_val == jsVar(callee): callee_val else: f'(${callee_val})'
+        call = f'${target}(${joinTexts(values, ", ")})'
+        return now self.callClosure(env, ty, call)
     if env.kind(self.ty(id)) == "service" and env.services.contains(callee):
       return now self.serviceNew(id, callee, args)
     // `TimedOut()`: a built-in error, every field its default (S1-01).
@@ -2244,15 +2476,22 @@ struct JsGen:
     // A generic callee's instance, by the call's type arguments with this
     // instance's own substituted in.
     let callee = ""
+    mut callee_subst = Map<str, Declared>()
     if inst := self.typed.calls.get(id):
       if inst.args.length() > 0:
         mut concrete: List<Declared> = []
         for a in inst.args:
           now concrete.push(now env.substituteDeclared(a, self.subst))
         for c in concrete:
-          if env.hasParams(c.ty):
+          if hasOpenParam(env, c.ty):
             return self.unsupported(id, f'calling generic `${name}` with an unresolved type')
         now callee = now self.instance(inst.name, concrete)
+        f = self.functionNode(inst.name)
+        if f >= 0:
+          let pi = 0
+          for tp in self.program.names.get(f) ?: []:
+            if c := concrete.get(pi): now callee_subst[tp] = c
+            now pi = pi.add(1, saturate)
     if callee == "":
       f = self.functionNode(name)
       if f >= 0 and (self.program.names.get(f) ?: []).length() > 0:
@@ -2260,8 +2499,17 @@ struct JsGen:
       let resolved = name
       if inst := self.typed.calls.get(id): now resolved = inst.name
       now callee = jsFn(resolved)
+    let resolved = name
+    if inst := self.typed.calls.get(id): now resolved = inst.name
     let modes: List<bool> = []
-    if sig := self.typed.sigs.get(name): now modes = sig.mutables
+    mut param_types: List<int> = []
+    if sig := self.typed.sigs.get(resolved) ?: self.typed.sigs.get(name):
+      now modes = sig.mutables
+      for p in sig.params:
+        let pt = p.ty
+        if callee_subst.length() > 0 and env.hasParams(pt):
+          now pt = now env.substitute(pt, callee_subst)
+        now param_types.push(pt)
     lends = self.lendsArguments(mut env, id, name)
     // The arguments from a rest parameter on are one list literal, as
     // `modules::link` gathers them.
@@ -2273,8 +2521,6 @@ struct JsGen:
     // Ordinary code calls an entry point through its checks
     // (`jsGpuEntry`); a `gpu` function passes its fault word on.
     mut caps = self.passedCaps(id)
-    let resolved = name
-    if inst := self.typed.calls.get(id): now resolved = inst.name
     if self.gpu.entry_calls.has(id):
       now callee = "$e_" + jsName(resolved)
     elif self.gpu.faulting.has(resolved):
@@ -2292,6 +2538,7 @@ struct JsGen:
       caps
       resolved
       self.fnNums(env, name)
+      param_types
     )
 
   // The JS name of `name` instantiated with `args` (`Ctx::instance`),
@@ -2414,11 +2661,9 @@ struct JsGen:
     if link == "null": "" else: link
 
   // The write of `text` as one line, to `helper`'s descriptor or, where
-  // `link` is a value, through it to channel `which` (0 `out`, 1 `err`):
-  // a secret's write is refused there (`$logIntoSecretOr`).
+  // `link` is a value, through it to channel `which` (0 `out`, 1 `err`).
   fn logLine(self, link: str, which: int, helper: str, text: str, plain: bool = false) -> str:
     if link == "": return f'${helper}(${text})'
-    if helper == "$logOutSecret": return f'$logIntoSecretOr(${link}, ${text}, ${helper})'
     // A plain log call counts a line it could not send (`$logIntoPlainOr`).
     if plain:
       return f'$logIntoPlainOr(${link}, ${which}, ${text}, ${helper})'
@@ -2445,7 +2690,7 @@ struct JsGen:
 
   // `clock.nowMs()`, `random.int(lo, hi)`, `random.bytes(n)`,
   // `random.token(bytes: n)`, `random.hex(bytes: n)`, `env.get(name)`,
-  // `args.list()`, `log.err(x)`, and the waiting `clock.sleepMs(ms)`, `fs`,
+  // `args.list()`, a log line, and the waiting `clock.sleepMs(ms)`, `fs`,
   // `net`, `listen` and `proc` operations (`capability_operation`). The
   // receiver is the capability's name, which has no value.
   fn capabilityOperation(
@@ -2566,6 +2811,12 @@ struct JsGen:
     if op == "DomWait":
       sent = (now self.expr(mut env, first))!
       return now self.yieldValue(f'$pageWait(${sent}, ${self.safe(env, id)})')
+    // `dom.media(query, last)`: lsc/page's `page.media`, whose query the
+    // checker took only as a literal (typer_operations.lsc, `mediaQueryCheck`).
+    if op == "DomMedia":
+      query = (now self.expr(mut env, first))!
+      last = (now self.expr(mut env, args.get(1) ?: -1))!
+      return now self.yieldValue(f'$pageMedia(${query}, ${last}, ${self.safe(env, id)})')
     // `dom.links`: the path given as written; `next` waits for Back
     // or Forward. `load` and `leave`, the page's full
     // loads.
@@ -2580,6 +2831,21 @@ struct JsGen:
       return f'${helper}(${v})'
     if op == "LinksPath": return "$linksPath()"
     if op == "LinksNext": return now self.yieldValue("$linksNext()")
+    // `dom.page` and a classic script's synchronous `storage.local`
+    // (carried/jsgen-runtime-page.js, which a script build carries when a function lists
+    // `dom.page` or `storage.local`: `scriptUsesPage`).
+    if self.program.target == "script":
+      entry = pageEntry(op)
+      if entry != "":
+        values = (now self.operands(mut env, args, "expr", false))!
+        return f'${entry}(${joinTexts(values, ", ")})'
+      if op == "LocalGet" or op == "LocalSet" or op == "LocalRemove":
+        values = (now self.operands(mut env, args, "expr", false))!
+        kind = if:
+          | op == "LocalGet": 0
+          | op == "LocalSet": 1
+          | else: 2
+        return f'$pgStore(${kind}, ${values.get(0) ?: ""}, ${values.get(1) ?: "null"})'
     // The title, the page's status and notifications
     // (carried/jsgen-runtime-dom.js).
     if op == "TitleGet":
@@ -2612,10 +2878,22 @@ struct JsGen:
       values = (now self.operands(mut env, args, "expr", false))!
       helper = if op == "HtmlSet": "$htmlSet" else: "$htmlRemove"
       return f'${helper}(${joinTexts(values, ", ")})'
+    // Browser WebRTC, mic and remote audio (`dom.rtc`; carried/jsgen-runtime-rtc.js).
+    if op.startsWith("Rtc") and rtcEntry(op) != "":
+      values = (now self.operands(mut env, args, "expr", false))!
+      call = f'${rtcEntry(op)}(${joinTexts(values, ", ")})'
+      if op == "RtcOpenMic" or op == "RtcCreateOffer" or op == "RtcSetAnswer" or op == "RtcNext":
+        return now self.yieldValue(call)
+      return call
     // A page's `net.get` and `net.post` and its `storage` run on
     // the capability value the checker chose: the page's own, or a
     // narrowing of it.
-    storage_op = op == "StorageGet" or op == "StorageSet" or op == "StorageRemove"
+    storage_op = (
+      op == "StorageGet"
+      or op == "StorageSet"
+      or op == "StorageRemove"
+      or op == "StorageSetIf"
+    )
     if op == "NetGet" or op == "NetPost" or storage_op:
       cap = (
         self.passedCaps(id).get(0)
@@ -2626,6 +2904,11 @@ struct JsGen:
       second = values.get(1) ?: "null"
       if op == "NetGet" or op == "NetPost":
         return now self.yieldValue(f'$pageFetch(${cap}, ${path}, ${second})')
+      if op == "StorageSetIf":
+        // `storage.setIf(key, expected, value)`: the runtime takes the
+        // value before the text it expects.
+        value = values.get(2) ?: "null"
+        return now self.yieldValue(f'$storageOp(${cap}, 3, ${path}, ${value}, ${second})')
       kind = if:
         | op == "StorageGet": 0
         | op == "StorageSet": 1
@@ -2650,22 +2933,25 @@ struct JsGen:
         | else: 2
       return now self.yieldValue(f'$sharedOp(${cap}, ${session_op}, ${kind}, ${key}, ${value})')
     // lsc/page's own `net`: `page.send`'s `net.request` (F26), and
-    // `page.stream`'s `net.open`, `net.chunk`, `net.take` and `net.close`
-    // (F11), on the page's `net`; `take` and `close` answer at once.
+    // `page.sendBytes`'s `net.requestBytes`, the same helper with its
+    // `raw` flag; and `page.stream`'s `net.open`, `net.chunk`, `net.take`
+    // and `net.close` (F11), on the page's `net`; `take` and `close`
+    // answer at once.
     page_stream = op == "NetOpen" or op == "NetChunk" or op == "NetTake" or op == "NetClose"
-    if op == "NetRequest" or page_stream:
+    if op == "NetRequest" or op == "NetRequestBytes" or page_stream:
       cap = (
         self.passedCaps(id).get(0)
         ?: return self.unsupported(id, "a capability operation with no capability value")
       )
       values = (now self.operands(mut env, args, "expr", false))!
       helper = if:
-        | op == "NetRequest": "$pageRequest"
+        | op == "NetRequest" or op == "NetRequestBytes": "$pageRequest"
         | op == "NetOpen": "$pageStreamOpen"
         | op == "NetChunk": "$pageStreamChunk"
         | op == "NetTake": "$pageStreamTake"
         | else: "$pageStreamClose"
-      call = f'${helper}(${cap}, ${joinTexts(values, ", ")})'
+      raw = if op == "NetRequestBytes": ", true" else: ""
+      call = f'${helper}(${cap}, ${joinTexts(values, ", ")}${raw})'
       if op == "NetTake" or op == "NetClose": return call
       return now self.yieldValue(call)
     if op == "ArgsList": return "$argsList()"
@@ -2673,11 +2959,8 @@ struct JsGen:
     if op == "ArgsExecutableIdentity": return "$argsExecutableIdentity()"
     if op == "ArgsScript": return "$argsScript()"
     if op == "LogErr" or op == "LogOut":
-      name = if op == "LogErr": "log.err" else: "log.out"
-      let helper = if op == "LogErr": "$logErr" else: "$logOut"
-      // `log.outSecret(s)`'s write, through the scrub's permit.
-      if op == "LogOut" and self.permittedWrite(env, first):
-        now helper = "$logOutSecret"
+      name = if op == "LogErr": "log.error" else: "log"
+      helper = if op == "LogErr": "$logErr" else: "$logOut"
       ty = self.ty(first)
       v = (now self.expr(mut env, first))!
       k = env.kind(ty)
@@ -2696,7 +2979,7 @@ struct JsGen:
         return self.logLine(link, which, helper, f'$String(${v})', plain)
       return self.unsupported(id, f'`${name}` of a `${env.text(ty)}` value')
     // S1-15: `log.debug(x)`: any value that holds data, in
-    // `print`'s form, on standard error as `log.err` writes it.
+    // `print`'s form, on standard error as `log.error` writes it.
     if op == "LogDebug":
       ty = self.ty(first)
       v = (now self.expr(mut env, first))!
@@ -2738,7 +3021,17 @@ struct JsGen:
         ?: return self.unsupported(id, "a capability operation with no capability value")
       )
       write = caps.get(1) ?: "null"
-      values = (now self.operands(mut env, args, "expr", false))!
+      // `setTimes: true` (operand 4, written out) is native only: the
+      // handle it gives may only set times, which node can't do exactly
+      // (`jsNodeMethodRefused`). `false` opens as before.
+      timed = self.program.nodes.get(args.get(4) ?: -1) ?: noNode()
+      if timed.kind == "bool" and timed.value == 1:
+        return diagnostic(
+          timed.line
+          timed.col
+          "`fs.open` with `setTimes: true` is native only: node can't set a modified time exactly\n  help: node's futimes takes seconds as a double and sets the access time too: build for native Linux or Apple Silicon macOS, or keep it out of the code the node target builds"
+        )
+      values = (now self.operands(mut env, args.slice(0, 4) ?: args, "expr", false))!
       return now self.yieldValue(f'$fsOpOpen(${read}, ${write}, ${joinTexts(values, ", ")})')
     // L3.5: `fs.removeOnExit(path)` does no I/O and
     // does not wait: the runtime checks the path's
@@ -2757,9 +3050,11 @@ struct JsGen:
     if op == "ProcDisableCoreDumps": return jsNodeCoreDumpsRefusal(self.program, id)
     if op == "ProcSessionOf": return jsNodeSessionRefusal(self.program, id)
     if op == "ProcExec": return jsNodeExecRefusal(self.program, id)
+    if op == "ProcFork": return jsNodeForkRefusal(self.program, id)
     if op == "ProcSelfIds": return jsNodeSelfIdsRefusal(self.program, id)
     if op == "NetSendUdp": return jsNodeSendUdpRefusal(self.program, id)
     if op == "ListenInherited": return jsNodeInheritedRefusal(self.program, id)
+    if op == "StdioInherited": return jsNodeStdioInheritedRefusal(self.program, id)
     // a signal to the child `p`, only while node has not reaped it
     // (`$procSendSignal`), after the `proc` value, which the runtime
     // checks. The name is a String literal the typer took from
@@ -2794,8 +3089,12 @@ struct JsGen:
       )
       pid = (now self.expr(mut env, first))!
       return f'$procOpAlive(${cap}, ${pid})'
-    // node's `process.pid` and `process.umask`, after the `proc` value,
-    // which the runtime checks.
+    if op == "ProcContainSlots":
+      cap = (
+        self.passedCaps(id).get(0)
+        ?: return self.unsupported(id, "a capability operation with no capability value")
+      )
+      return f'$procContainSlots(${cap}, ${self.safe(env, id)})'
     // carried/proc_grants.lsc's `sandboxWarnings`: node holds none of
     // `confine:`'s OS rules (jsgen-runtime-proc.js).
     if op == "ProcSandboxSupport":
@@ -2804,6 +3103,8 @@ struct JsGen:
         ?: return self.unsupported(id, "a capability operation with no capability value")
       )
       return f'$procSandboxSupport(${cap}, ${self.safe(env, id)})'
+    // node's `process.pid` and `process.umask`, after the `proc` value,
+    // which the runtime checks.
     if op == "ProcPid" or op == "ProcParentPid" or op == "ProcUmask":
       cap = (
         self.passedCaps(id).get(0)
@@ -2833,10 +3134,11 @@ struct JsGen:
     mut values = caps.slice(0, taken_caps) ?: []
     // S1-12: `net.connect(host, port, timeout_ms: t)` takes all three, and
     // `net.unix(path, timeout_ms: t)` both; `listen.unix` and `listen.tcp`
-    // take their `backlog:` when it is given (jsgen-runtime-net.js,
-    // `$listenOpUnix` and `$listenOpTcp`).
+    // take their `backlog:` when it is given, and `listen.tcp` its
+    // `reusePort:` after it, the backlog then the parser's `null` where it
+    // is left out (jsgen-runtime-net.js, `$listenOpUnix` and `$listenOpTcp`).
     timed = (op == "NetConnect" and args.length() == 3) or (op == "NetUnix" and args.length() == 2)
-    queued = (op == "ListenUnix" or op == "ListenTcp") and args.length() == 2
+    queued = (op == "ListenUnix" or op == "ListenTcp") and args.length() >= 2
     count = if timed or queued: args.length() else: jsFsCount(op)
     taken = args.slice(0, count.min(args.length())) ?: []
     rendered = (now self.operands(mut env, taken, "expr", false))!
@@ -2883,13 +3185,20 @@ struct JsGen:
   // `detach:` is `false`; `inherit:`, `unset:` and `cwd:` are `false`,
   // `null` and `null` when none is given; `terminal:` goes last.
   fn procStartOperands(mut self, mut env: Env, id: int, args: List<int>) -> List<str> | Diagnostic:
+    hidden_proc = isHiddenProcOutput(self.root)
     // The parser gives all fourteen operands for any label; node has no
     // `stdin:`, `stdout:`, `stderr:`, `append:`, `group:` or `session:` yet.
+    // Inside `carried/proc_output.lsc`, `jsFlaggedOutput` (js.lsc) has
+    // already refused any user `proc.output` call with non-default `group:`,
+    // `contain:`, `nice:` or `stop_grace_ms:`, so those four forwarded
+    // `OutputCall` fields are guaranteed default on node without rewriting
+    // the hidden module's source.
     if args.length() > 7:
       let labeled = false
       for i in [7, 8, 9]:
         if self.nodeAt(args.get(i) ?: -1).kind != "null": now labeled = true
       for i in [10, 11, 13]:
+        if hidden_proc and i == 11: continue
         b = self.nodeAt(args.get(i) ?: -1)
         if b.kind != "bool" or b.text != "false": now labeled = true
       if labeled:
@@ -2899,14 +3208,14 @@ struct JsGen:
         )
     // node has no cgroups, so `contain:` other than the literal `false`
     // is a compile error that names it.
-    if args.length() > 15:
+    if not hidden_proc and args.length() > 15:
       c = self.nodeAt(args.get(15) ?: -1)
       if c.kind != "bool" or c.text != "false":
         return jsNodeTreeRefusal(self.program, id, "contain")
     // node's child_process has no nice value to set before the child
     // runs, so `nice:` other than the literal `null` is a compile error
     // that names it.
-    if args.length() > 16 and self.nodeAt(args.get(16) ?: -1).kind != "null":
+    if not hidden_proc and args.length() > 16 and self.nodeAt(args.get(16) ?: -1).kind != "null":
       return jsNodeSettingRefusal(self.program, id, "nice")
     // `tied:` other than the literal `false`: node's child_process cannot
     // have the kernel end a child with its parent either.
@@ -2916,7 +3225,7 @@ struct JsGen:
         return jsNodeSettingRefusal(self.program, id, "tied")
     // `stop_grace_ms:` other than the literal `0`: node's child_process
     // has no stop of a task that would send it SIGTERM first.
-    if args.length() > 18:
+    if not hidden_proc and args.length() > 18:
       grace = self.nodeAt(args.get(18) ?: -1)
       if grace.kind != "int" or grace.value != 0:
         return jsNodeSettingRefusal(self.program, id, "stop_grace_ms")
@@ -2950,8 +3259,11 @@ struct JsGen:
     confined = args.length() > 14
     if terminal: now exprs.push(args.get(12) ?: -1)
     if confined: now exprs.push(args.get(14) ?: -1)
+    extra_pipes = args.length() >= 24
+    if extra_pipes: now exprs.push(args.get(23) ?: -1)
     rendered = (now self.writtenOperands(mut env, exprs))!
     let count = rendered.length()
+    if extra_pipes: now count = count.sub(1, saturate)
     if terminal: now count = count.sub(1, saturate)
     if confined: now count = count.sub(1, saturate)
     mut values = [cap]
@@ -2966,7 +3278,8 @@ struct JsGen:
       now values.push("null")
       now values.push("null")
     now values.push(if terminal: rendered.get(count) ?: "false" else: "false")
-    if confined: now values.push(rendered.get(count.add(1, saturate)) ?: "null")
+    now values.push(if confined: rendered.get(count.add(1, saturate)) ?: "null" else: "null")
+    if extra_pipes: now values.push(rendered.last() ?: "[]")
     values
 
   // `task clock.sleepMs(ms)`, `task s.read(max: n)`, `task s.write(b)`,
@@ -3021,8 +3334,8 @@ struct JsGen:
     elif kind == "WatchNext" and self.ty(receiver) == tyWatch():
       w = (now self.expr(mut env, receiver))!
       now frame = f'$watchNextTask(${w})'
-    elif kind == "File" and self.ty(receiver) == tyFileHandle() and jsNodeLock(op):
-      return jsNodeLockRefused(
+    elif kind == "File" and self.ty(receiver) == tyFileHandle() and jsNodeRefusedMethod(op):
+      return jsNodeMethodRefused(
         self.unsupported(call, "`task` on " + self.methodLabel(env, call, receiver))
         op
       )
@@ -3081,6 +3394,7 @@ struct JsGen:
       if kind == "HandleClose": return f'$watchClose(${r})'
       return self.unsupported(id, self.methodLabel(env, id, receiver))
     if rt == tyProcess():
+      hidden_proc = isHiddenProcOutput(self.root)
       // `p.wait(timeout_ms: t)`.
       if kind == "ProcessWait" and args.length() == 1:
         before = self.lines.length()
@@ -3091,25 +3405,50 @@ struct JsGen:
       // S1-12: `p.tryWait()`, which never parks.
       if kind == "ProcessTryWait":
         return now self.yieldValue(f'$procTryWait(${r})')
-      if kind == "ProcessKill" and args.length() == 1:
+      if (
+        (kind == "ProcessKill" or (hidden_proc and kind == "ProcessKillGroup"))
+        and args.length() == 1
+      ):
         before = self.lines.length()
         force = (now self.expr(mut env, first))!
         held = now self.afterFirst(env, r, rt, before)
         return f'$procKill(${held}, ${force})'
-      if kind == "ProcessKill": return f'$procKill(${r}, false)'
+      if kind == "ProcessKill" or (hidden_proc and kind == "ProcessKillGroup"):
+        return f'$procKill(${r}, false)'
       if kind == "HandleClose": return f'$procClose(${r})'
-      if kind == "ProcessKillTree": return jsNodeTreeRefusal(self.program, id, "killTree")
-      if kind == "ProcessWaitTree": return jsNodeTreeRefusal(self.program, id, "waitTree")
+      if kind == "ProcessKillTree":
+        if hidden_proc:
+          if args.length() == 1:
+            before = self.lines.length()
+            force = (now self.expr(mut env, first))!
+            held = now self.afterFirst(env, r, rt, before)
+            return f'($procKill(${held}, ${force}), null)'
+          return f'($procKill(${r}, false), null)'
+        return jsNodeTreeRefusal(self.program, id, "killTree")
+      if kind == "ProcessWaitTree":
+        if hidden_proc:
+          if args.length() == 1:
+            before = self.lines.length()
+            ms = (now self.expr(mut env, first))!
+            held = now self.afterFirst(env, r, rt, before)
+            waited = now self.yieldValue(f'$procWait(${held}, ${ms})')
+            return f'(typeof ${waited} === "object" ? ${waited} : null)'
+          waited = now self.yieldValue(f'$procWait(${r})')
+          return f'(typeof ${waited} === "object" ? ${waited} : null)'
+        return jsNodeTreeRefusal(self.program, id, "waitTree")
       if kind == "ProcessResizePty": return jsNodePtyRefusal(self.program, id, "`p.resizePty`")
       if kind == "ProcessGroupSize": return jsNodeGroupSizeRefusal(self.program, id)
+      if kind == "ProcessPipeReader" or kind == "ProcessPipeWriter":
+        fd = (now self.expr(mut env, first))!
+        return f'$procPipeEnd(${r}, ${fd}, ${if kind == "ProcessPipeReader": "true" else: "false"})'
       return self.unsupported(id, self.methodLabel(env, id, receiver))
     if rt == tyFileHandle():
       // Each method but `close` waits, its operands in source order
       // after the handle.
       if kind != "File":
         return self.unsupported(id, self.methodLabel(env, id, receiver))
-      if jsNodeLock(op):
-        return jsNodeLockRefused(self.unsupported(id, self.methodLabel(env, id, receiver)), op)
+      if jsNodeRefusedMethod(op):
+        return jsNodeMethodRefused(self.unsupported(id, self.methodLabel(env, id, receiver)), op)
       name = jsFileRuntime(op)
       // A waited close gives its result (docs/file-handle.md, "Closing").
       if name == "" and self.ty(id) != tyUnit():
@@ -3186,6 +3525,7 @@ struct JsGen:
     caps: List<str>
     takes: str
     nums: JsNums = noNums()
+    param_types: List<int> = []
   ) -> str | Diagnostic:
     // Taken before any argument compiles, so a call inside an argument
     // never starts the task.
@@ -3282,8 +3622,11 @@ struct JsGen:
         now v = (now self.intExprAs(mut env, a, true))!
       else:
         now v = (now self.compileAs(mut env, a, how, false))!
+      param_ty = param_types.get(i) ?: -1
+      if param_ty >= 0: now v = (now self.adaptValue(mut env, v, self.ty(a), param_ty, a))!
       now self.settle(env, mut rendered, before)
-      now rendered.push(JsOperand(value: v, ty: if lent: -1 else: self.ty(a)))
+      op_ty = if lent: -1 elif param_ty >= 0: param_ty else: self.ty(a)
+      now rendered.push(JsOperand(value: v, ty: op_ty))
       now i = i.add(1, saturate)
     let k = 0
     for slot in late_slots:
@@ -3320,14 +3663,12 @@ struct JsGen:
       return result
     if boxes.length() == 0: return call
     result = now self.newTemp()
-    now self.emit(f'let ${result};')
-    mut seq: List<str> = [f'${result} = ${call}']
+    now self.emit(f'const ${result} = ${call};')
     now i = 0
     for b in boxes:
-      now seq.push(f'${locals.get(i) ?: ""} = ${b}.v')
+      now self.emit(f'${locals.get(i) ?: ""} = ${b}.v;')
       now i = i.add(1, saturate)
-    now seq.push(result)
-    "(" + joinTexts(seq, ", ") + ")"
+    result
 
   // The box of the `mut` argument `local`, as the next operand after
   // `earlier` (`box_operand`): it reads the local here, in a statement, so
@@ -3460,39 +3801,82 @@ struct JsGen:
       return f'$floatTextAs(${value}, ${env.info(recv_ty).bits}, ${object})'
     f'$intText(${value}, ${object})'
 
-  // A changing method on a field of a
-  // binding, as in `now self.out.push(b)` (typer.lsc, `placeReceiver`).
-  // A struct is frozen and no code changes a field's array in place
-  // (`rebuild`), so the method changes a copy of the field, a binding
-  // of its own, and the root is rebuilt around it, as `now p.f = v`
-  // rebuilds it. The copy is `$place<n>`, where `n` is the function's
-  // next temp number (`newTemp`), so its name depends only on the
+  // A changing method on a field or indexed element of a binding, as in
+  // `now self.out.push(b)`, `now xs[i].push(v)` or `now a.xs[i].push(v)`
+  // (typer.lsc, `placeReceiver`). A struct is frozen and no code changes a
+  // field's or element's container in place (`rebuild`, `writeChainedPlace`),
+  // so the method changes a copy of the place, a binding of its own, and the
+  // root is rebuilt around it. The copy is `$place<n>`, where `n` is the
+  // function's next temp number (`newTemp`), so its name depends only on the
   // function, never on the modules parsed before it. While the call
-  // compiles, a name node of that binding stands in for the receiver
-  // under the receiver's own id (`nodeAt`). Owner tokens: on a field of
-  // a binding that holds an owner token (js_owners.lsc), the copy is
-  // the field's own list once it carries the token, and the root is
-  // rebuilt only when the field changed.
+  // compiles, a name node of that binding stands in for the receiver under
+  // the receiver's own id (`nodeAt`). Owner tokens: on a pure field path of
+  // a binding that holds an owner token (js_owners.lsc), the copy is the
+  // field's own list once it carries the token, and the root is rebuilt
+  // only when the field changed.
   fn placeMethod(mut self, mut env: Env, id: int, receiver: int) -> str | Diagnostic:
     rn = self.nodeAt(receiver)
     now self.temp = self.temp.add(1, saturate)
     name = f'$place${self.temp}'
     local = jsVar(name)
-    // The path's fields, the last first, down to the root's name.
-    mut fields: List<str> = []
+    // The path's steps, the last first, down to the root's name: field name
+    // for `.f`, "" for `[i]`.
+    mut rev_steps: List<str> = []
+    mut rev_indices: List<int> = []
     let base = receiver
-    while self.nodeAt(base).kind == "field":
-      now fields.push(self.nodeAt(base).text)
-      now base = self.kid(base, 0)
+    while true:
+      bk = self.nodeAt(base).kind
+      if bk == "field":
+        now rev_steps.push(self.nodeAt(base).text)
+        now base = self.kid(base, 0)
+      elif bk == "index":
+        now rev_steps.push("")
+        now rev_indices.push(self.kid(base, 1))
+        now base = self.kid(base, 0)
+      else:
+        break
     root_name = self.nodeAt(base).text
-    // Owner tokens: on a field of a binding that holds an owner token
-    // (js_owners.lsc), a list is changed in place once it is the binding's
-    // own (`$listOwn`), and a `mut self` method's box carries the token
-    // (`callWith`); the root is rebuilt only when the field changed.
-    owned = self.own.has(root_name)
+    root = jsVar(root_name)
+    decl_ty = self.types.get(root_name) ?: -1
+    let root_ty = (
+      self.typed.place_receivers.get(receiver)
+      ?: return aside("a changing method on a place without its root type")
+    )
+    now root_ty = now env.substitute(root_ty, self.subst)
+    mut steps: List<str> = []
+    let si = rev_steps.length()
+    while si > 0:
+      now si = si.sub(1, saturate)
+      now steps.push(rev_steps.get(si) ?: "")
+    has_index = rev_indices.length() > 0
+    // Pure field path: keep the existing fast path (and owner tokens).
+    owned = (not has_index) and self.own.has(root_name)
     let read = ""
     let copy = ""
-    if owned:
+    mut idx_temps: List<str> = []
+    if has_index:
+      let ii = rev_indices.length()
+      while ii > 0:
+        now ii = ii.sub(1, saturate)
+        idx_node = rev_indices.get(ii) ?: -1
+        t_idx = now self.newTemp()
+        i_expr = (now self.expr(mut env, idx_node))!
+        now self.emit(f'const ${t_idx} = ${i_expr};')
+        now idx_temps.push(t_idx)
+      let read_expr = if decl_ty >= 0 and decl_ty != root_ty:
+        (now self.adaptValue(mut env, root, decl_ty, root_ty, id))!
+      else:
+        root
+      let ic = 0
+      for step in steps:
+        if step != "":
+          now read_expr = read_expr + "." + jsField(step)
+        else:
+          t_idx = idx_temps.get(ic) ?: ""
+          now ic = ic.add(1, saturate)
+          now read_expr = f'${read_expr}[$Number(${t_idx})]'
+      now copy = self.copyValue(env, self.ty(receiver), read_expr)
+    elif owned:
       now read = (now self.expr(mut env, receiver))!
       if env.kind(self.ty(receiver)) == "List":
         now copy = f'$listOwn(${read}, ${jsOwnVar(root_name)})'
@@ -3523,18 +3907,27 @@ struct JsGen:
       t = now self.newTemp()
       now self.emit(f'const ${t} = ${v};')
       now result = t
-    mut path: List<str> = []
-    let i = fields.length()
-    while i > 0:
-      now i = i.sub(1, saturate)
-      now path.push(fields.get(i) ?: "")
-    root = jsVar(root_name)
-    let root_ty = (
-      self.typed.place_receivers.get(receiver)
-      ?: return aside("a changing method on a field without its root type")
-    )
-    now root_ty = now env.substitute(root_ty, self.subst)
-    rebuilt = (self.rebuild(mut env, root, root_ty, path, local, id))!
+    if has_index:
+      (
+        now self.writeChainedPlace(
+          mut env
+          id
+          root
+          decl_ty
+          root_ty
+          steps
+          idx_temps
+          local
+          self.ty(receiver)
+          true
+        )
+      )!
+      return result
+    rebuilt_raw = (now self.rebuild(mut env, root, root_ty, steps, local, self.ty(receiver), id))!
+    rebuilt = if decl_ty >= 0 and decl_ty != root_ty:
+      (now self.adaptValue(mut env, rebuilt_raw, root_ty, decl_ty, id))!
+    else:
+      rebuilt_raw
     if owned:
       now self.emit(f'if (${local} !== ${read}) ${root} = ${rebuilt};')
     else:
@@ -3765,8 +4158,11 @@ struct JsGen:
       return f'$listGet(${held}, ${i})'
     if rk == "List" and kind == "Push":
       // `push` changes the list in place: its receiver is a place.
+      arg = args.get(0) ?: -1
+      elem_ty = env.part(rt, 0).ty
       before = self.lines.length()
-      v = (now self.bindingValue(mut env, args.get(0) ?: -1))!
+      raw_v = (now self.bindingValue(mut env, arg))!
+      v = (now self.adaptValue(mut env, raw_v, self.ty(arg), elem_ty, arg))!
       held = now self.afterFirst(env, r, -1, before)
       return f'$listPush(${held}, ${v})'
     if rk == "List" and kind == "Pop": return f'$listPop(${r})'
@@ -3778,6 +4174,18 @@ struct JsGen:
       room = (now self.expr(mut env, args.get(0) ?: -1))!
       held = now self.afterFirst(env, r, -1, before)
       return f'(${held}, ${room}, null)'
+    // `now xs.truncate(n)`: a JS array keeps no room to give back, so the
+    // call sets its length where `n` is from 0 to the length, and gives
+    // true; else it changes nothing and gives false, as `Bytes`' does. The
+    // receiver is read, then `n`, as native does.
+    if rk == "List" and kind == "ListTruncate":
+      before = self.lines.length()
+      keep = (now self.expr(mut env, args.get(0) ?: -1))!
+      held = now self.afterFirst(env, r, -1, before)
+      list_t = now self.newTemp()
+      count_t = now self.newTemp()
+      now self.emit(f'let ${list_t}, ${count_t};')
+      return f'((${list_t} = ${held}), (${count_t} = $Number(${keep})), (${count_t} >= 0 && ${count_t} <= ${list_t}.length ? (${list_t}.length = ${count_t}, true) : false))'
     // S2-18: `xs.parallelMap(f, limit: n)`. A closure that
     // waits runs in `n` tasks of its own, as native's
     // workers do; one that never waits runs in the caller,
@@ -3862,8 +4270,9 @@ struct JsGen:
       p = (self.mapKeyType(env, env.part(rt, 0).ty, id))!
       // `remove` changes the map in place: its receiver is a place.
       place = if kind == "MapRemove": -1 else: recv_ty
+      arg = args.get(0) ?: -1
       before = self.lines.length()
-      key = (now self.bindingValue(mut env, args.get(0) ?: -1))!
+      key = (now self.bindingValue(mut env, arg))!
       held = now self.afterFirst(env, r, place, before)
       return f'${p}${kind.slice(3, kind.length()) ?: ""}(${held}, ${key})'
     // `now m.reserve(n)`: a JS Map has no capacity to give, so the call
@@ -4036,17 +4445,24 @@ struct JsGen:
       and rk == "List"
     ):
       changing = kind == "ListInsert" or kind == "ListRemove"
+      elem_ty = env.part(rt, 0).ty
       mut ops = [JsOperand(value: r, ty: if changing: -1 else: recv_ty)]
       let i = 0
       for a in args:
         before = self.lines.length()
         let v = ""
+        let target_ty = -1
         if kind == "ListInsert" and i == 1:
           now v = (now self.bindingValue(mut env, a))!
+          now target_ty = elem_ty
+        elif (kind == "ListContains" or kind == "ListIndexOf") and i == 0:
+          now v = (now self.expr(mut env, a))!
+          now target_ty = elem_ty
         else:
           now v = (now self.expr(mut env, a))!
+        if target_ty >= 0: now v = (now self.adaptValue(mut env, v, self.ty(a), target_ty, a))!
         now self.settle(env, mut ops, before)
-        now ops.push(JsOperand(value: v, ty: self.ty(a)))
+        now ops.push(JsOperand(value: v, ty: if target_ty >= 0: target_ty else: self.ty(a)))
         now i = i.add(1, saturate)
       mut v: List<str> = []
       for op in ops:
@@ -4087,12 +4503,34 @@ struct JsGen:
     // type would, so the closure always sees one; a closure that waits
     // takes the waiting form, as `map`'s does (`list_fold`).
     if kind == "ListFold":
-      v = (now self.receiverThen(mut env, r, recv_ty, args, ["lent", "expr"]))!
+      total_ty = self.ty(id)
+      v = (now self.receiverThen(mut env, r, recv_ty, args, ["lent", "expr"], [total_ty, -1]))!
       let waiting = ""
-      if u := self.closureUnit(env, self.ty(args.get(1) ?: -1)):
+      fn_arg = args.get(1) ?: -1
+      fn_ty = self.ty(fn_arg)
+      if u := self.closureUnit(env, fn_ty):
         now self.factEdge(self.unit, u)
         if self.waits(u): now waiting = "Waiting"
-      call = f'$listFold${waiting}(${joinTexts(v, ", ")})'
+      let fn_val = v.get(2) ?: ""
+      res_ty = closureResult(env, fn_ty).ty
+      if jsUnionNeedsAdapt(env, res_ty, total_ty):
+        held_fn = now self.once(fn_val)
+        saved_lines = self.lines
+        now self.lines = []
+        raw_call = if waiting != "":
+          f'yield* (${held_fn.get(1) ?: ""})($acc, $el)'
+        else:
+          f'(${held_fn.get(1) ?: ""})($acc, $el)'
+        adapted = (now self.adaptValue(mut env, raw_call, res_ty, total_ty, fn_arg))!
+        body_lines = self.lines
+        now self.lines = saved_lines
+        let body = ""
+        for bl in body_lines:
+          now body = body + bl + "\n"
+        now body = body + f'return ${adapted};'
+        hdr = if waiting != "": "function* ($acc, $el)" else: "($acc, $el) =>"
+        now fn_val = f'(${held_fn.get(0) ?: ""}${hdr} { ${body} })'
+      call = f'$listFold${waiting}(${v.get(0) ?: ""}, ${v.get(1) ?: ""}, ${fn_val})'
       return if waiting != "": now self.yieldValue(call) else: call
     // An integer total is exact (a `bigint` past 2**52), then the mode's,
     // in the call's representation; a float total adds in order from the
@@ -4143,8 +4581,10 @@ struct JsGen:
     // The key as `get`'s, and the fallback in the value type's
     // representation, as a stored value is (`map_get_or`).
     if kind == "MapGetOr":
-      p = (self.mapKeyType(env, env.part(recv_ty, 0).ty, id))!
-      v = (now self.receiverThen(mut env, r, recv_ty, args, ["binding", "lent"]))!
+      key_ty = env.part(recv_ty, 0).ty
+      val_ty = env.part(recv_ty, 1).ty
+      p = (self.mapKeyType(env, key_ty, id))!
+      v = (now self.receiverThen(mut env, r, recv_ty, args, ["binding", "lent"], [-1, val_ty]))!
       return f'${p}GetOr(${joinTexts(v, ", ")})'
     null
 
@@ -4158,14 +4598,17 @@ struct JsGen:
     recv_ty: int
     args: List<int>
     hows: List<str>
+    targets: List<int> = []
   ) -> List<str> | Diagnostic:
     mut ops = [JsOperand(value: r, ty: recv_ty)]
     let i = 0
     for a in args:
+      target = targets.get(i) ?: -1
       before = self.lines.length()
-      v = (now self.compileAs(mut env, a, hows.get(i) ?: "expr", false))!
+      raw = (now self.compileAs(mut env, a, hows.get(i) ?: "expr", false))!
+      v = (if target >= 0: (now self.adaptValue(mut env, raw, self.ty(a), target, a))! else: raw)
       now self.settle(env, mut ops, before)
-      now ops.push(JsOperand(value: v, ty: self.ty(a)))
+      now ops.push(JsOperand(value: v, ty: if target >= 0: target else: self.ty(a)))
       now i = i.add(1, saturate)
     mut out: List<str> = []
     for op in ops:
@@ -4221,7 +4664,10 @@ struct JsGen:
         now self.emit(f'let ${t};')
         return f'((${t} = $bytesLast(${r})) === null ? null : (${local} = $bytesDrop(${local}), ${t}))'
       a = (now self.bytesArgs(mut env, r, -1, args))!
-      return f'(${local} = $bytesPush(${a.get(0) ?: ""}, 1, false, $intBits(${a.get(1) ?: ""}, 8)), null)'
+      now self.emit(
+        f'${local} = $bytesPush(${a.get(0) ?: ""}, 1, false, $intBits(${a.get(1) ?: ""}, 8));'
+      )
+      return "null"
     if kind == "Get" or kind == "BytesGet":
       // The index in its own representation, as a list's `get` takes it:
       // `$bytesFits` reads a `number` or a `bigint` (batch gzip).
@@ -4330,13 +4776,27 @@ struct JsGen:
     codec = (boundOfText(parts.get(2) ?: "") ?: boundOf(-1)).toInt() ?: -1
     width = env.info(codec).bits / 8
     little = (parts.get(3) ?: "") == "le"
-    if op == "append": return f'(${local} = $bytesAppend(${held}, ${first}), null)'
-    if op == "pushUtf8": return f'(${local} = $bytesPushUtf8(${held}, ${first}), null)'
-    if op == "clear": return f'(${local} = $bytesTruncate(${held}, 0), null)'
-    if op == "pushVarint": return f'(${local} = $bytesPushVarint(${held}, ${first}), null)'
+    if op == "append":
+      now self.emit(f'${local} = $bytesAppend(${held}, ${first});')
+      return "null"
+    if op == "pushUtf8":
+      now self.emit(f'${local} = $bytesPushUtf8(${held}, ${first});')
+      return "null"
+    if op == "pushCodePoint":
+      t = now self.newTemp()
+      now self.emit(f'const ${t} = $bytesPushCodePoint(${held}, ${first});')
+      now self.emit(f'if (${t} !== null) ${local} = ${t};')
+      return f'(${t} !== null ? null : $builtinStruct("OutOfRange"))'
+    if op == "clear":
+      now self.emit(f'${local} = $bytesTruncate(${held}, 0);')
+      return "null"
+    if op == "pushVarint":
+      now self.emit(f'${local} = $bytesPushVarint(${held}, ${first});')
+      return "null"
     if op == "push":
       bits = jsCodecBits(env, codec, first)
-      return f'(${local} = $bytesPush(${held}, ${width}, ${little}, ${bits}), null)'
+      now self.emit(f'${local} = $bytesPush(${held}, ${width}, ${little}, ${bits});')
+      return "null"
     let next = ""
     if op == "set":
       now next = f'$bytesWrite(${held}, ${first}, 1, false, $intBits(${second}, 8))'
@@ -4352,8 +4812,9 @@ struct JsGen:
     else:
       return self.unsupported(id, f'method `Bytes.${self.nodeAt(id).text}`')
     t = now self.newTemp()
-    now self.emit(f'let ${t};')
-    f'((${t} = ${next}) === null ? false : (${local} = ${t}, true))'
+    now self.emit(f'const ${t} = ${next};')
+    now self.emit(f'if (${t} !== null) ${local} = ${t};')
+    f'(${t} !== null)'
 
   // The local that a `Bytes` edit rebinds: its receiver must be a name.
   fn bytesLocal(self, id: int, receiver: int) -> str | Diagnostic:
@@ -4647,9 +5108,12 @@ struct JsGen:
     // `methodCall`'s, with its representation.
     if op == "takeBytes":
       return f'$strTakeBytes(${s}, ${a})'
+    if op == "takeUtf16": return f'$strTakeUtf16(${s}, ${a})'
     if op == "repeat": return f'$strRepeat(${s}, ${a})'
     if op == "takeChars": return f'$strSliceChars(${s}, 0, ${a})'
     if op == "sliceChars": return f'$strSliceChars(${s}, ${a}, ${b})'
+    if op == "byteAt": return f'$strByteAt(${s}, ${a})'
+    if op == "charAt": return f'$strCharAt(${s}, ${a})'
     if op == "lastChar": return f'$strLastChar(${s})'
     // JavaScript has no way to force a string's copy, and V8 may keep a
     // sliced string's parent alive as it chooses: `compact` is the text
@@ -4781,7 +5245,7 @@ struct JsGen:
     mut concrete: List<Declared> = []
     for p in sig.type_params:
       a = subst.get(p) ?: return self.unsupported(id, f'method `${name}`')
-      if env.hasParams(a.ty):
+      if hasOpenParam(env, a.ty):
         return self.unsupported(id, f'method `${name}` with an unresolved type')
       now concrete.push(a)
     now self.instance(name, concrete)
@@ -4909,7 +5373,14 @@ struct JsGen:
         payload = now self.newTemp()
         now self.emit(f'const ${payload} = new $Box(${held}.v);')
         mut rendered = [JsOperand(value: payload, ty: -1)]
-        passed = now self.callOperands(mut env, mut rendered, args, requirement.mutables, method)
+        passed = now self.callOperands(
+          mut env
+          mut rendered
+          args
+          requirement.mutables
+          requirement.params
+          method
+        )
         passed!
         caps = self.interfaceValueCaps(
           mut env
@@ -4934,7 +5405,14 @@ struct JsGen:
           now result = f'(${out} = ${held}.t.m_${method}(${payload}${tail}), ${local} = $iface(${payload}.v, ${held}.t, ${own_js}), ${out})'
       else:
         mut rendered = [JsOperand(value: r, ty: source)]
-        passed = now self.callOperands(mut env, mut rendered, args, requirement.mutables, method)
+        passed = now self.callOperands(
+          mut env
+          mut rendered
+          args
+          requirement.mutables
+          requirement.params
+          method
+        )
         passed!
         caps = self.interfaceValueCaps(
           mut env
@@ -4957,6 +5435,12 @@ struct JsGen:
           now result = now self.yieldValue(f'${t}.t.m_${method}(${t}.v${tail})')
         else:
           now result = f'(${held.get(0) ?: ""}${t}.t.m_${method}(${t}.v${tail}))'
+      if own != contract:
+        held_opt = self.requirement(mut env, own, method, source)
+        if held_req := held_opt:
+          now result = (
+            now self.adaptValue(mut env, result, held_req.ret.ty, requirement.ret.ty, id)
+          )!
     else:
       callee = (now self.methodFnRaw(mut env, source, contract, method, id))!
       mut all = [receiver]
@@ -4967,9 +5451,27 @@ struct JsGen:
         jsRemapCaps(requirement.capabilities, self.passedCaps(id), own, self.program.env_values)
         ?: return self.unsupported(id, f'the capabilities of `${env.text(source)}.${method}`')
       )
+      mut req_types: List<int> = []
+      for p in requirement.params:
+        now req_types.push(p.ty)
       now result = (
-        now self.callWith(mut env, callee, method, requirement.mutables, all, false, r, caps, "")
+        now self.callWith(
+          mut env
+          callee
+          method
+          requirement.mutables
+          all
+          false
+          r
+          caps
+          ""
+          noNums()
+          req_types
+        )
       )!
+      actual_ret = self.implementationReturn(mut env, source, method)
+      if actual_ret >= 0:
+        now result = (now self.adaptValue(mut env, result, actual_ret, requirement.ret.ty, id))!
     ret = requirement.ret.ty
     if env.kind(ret) == "int":
       return self.coerce(result, jsTypeFitsNumber(env, ret), self.safe(env, id))
@@ -5044,17 +5546,20 @@ struct JsGen:
     mut rendered: List<JsOperand>
     args: List<int>
     modes: List<bool>
+    params: List<Declared>
     method: str
   ) -> null | Diagnostic:
     let i = 1
     for a in args:
       if modes.get(i) ?: false:
         return self.unsupported(a, f'a `mut` argument to interface method `${method}`')
+      target = if p := params.get(i): p.ty else: -1
       now i = i.add(1, saturate)
       before = self.lines.length()
-      v = (now self.bindingValue(mut env, a))!
+      raw = (now self.bindingValue(mut env, a))!
+      v = (if target >= 0: (now self.adaptValue(mut env, raw, self.ty(a), target, a))! else: raw)
       now self.settle(env, mut rendered, before)
-      now rendered.push(JsOperand(value: v, ty: self.ty(a)))
+      now rendered.push(JsOperand(value: v, ty: if target >= 0: target else: self.ty(a)))
     null
 
   // An interface's declared method names, in declaration order
@@ -5100,10 +5605,10 @@ struct JsGen:
     mut entries: List<str> = []
     contract = env.info(target).name
     sk = env.kind(source)
-    // The concrete type inside, as lsc's marker names
-    // it, for a struct test on the interface value.
+    // The concrete type inside, as a downcast names it
+    // (`Env.downcastMarker`), for a struct test on the interface value.
     if sk != "interface":
-      now entries.push("$c: " + jsStr(env.markerName(source)))
+      now entries.push("$c: " + jsStr(env.downcastMarker(source)))
     for field in now env.fields(target):
       let getter = ""
       if sk == "interface":
@@ -5151,12 +5656,50 @@ struct JsGen:
     sig = self.typed.sigs.get(f'${env.info(source).name}.${method}') ?: return []
     sig.capabilities
 
+  // The concrete return type of `source`'s own `method` (with `source`'s type
+  // arguments substituted), or -1 for derived/non-struct methods. Used when an
+  // `impl` omits an error struct from a colliding interface return union.
+  fn implementationReturn(self, mut env: Env, source: int, method: str) -> int:
+    if env.kind(source) != "adt" or env.isDerivedMethod(source, method): return -1
+    sig = methodSignature(mut env, self.typed.sigs, source, method) ?: return -1
+    sig.ret.ty
+
+  // Renders `expr` adapted from `from` to `to` as the body lines of a
+  // standalone JS helper function at `indent`, isolated from `self.lines`.
+  fn adaptHelperReturn(
+    mut self
+    mut env: Env
+    expr: str
+    from: int
+    to: int
+    id: int
+    indent: int = 1
+  ) -> str | Diagnostic:
+    saved_lines = self.lines
+    saved_indent = self.indent
+    saved_temp = self.temp
+    now self.lines = []
+    now self.indent = indent
+    now self.temp = 0
+    adapted = now self.adaptValue(mut env, expr, from, to, id)
+    body_lines = self.lines
+    now self.lines = saved_lines
+    now self.indent = saved_indent
+    now self.temp = saved_temp
+    out = adapted!
+    let text = ""
+    for line in body_lines:
+      now text = text + line + "\n"
+    text + f'${jsIndent(indent)}return ${out};\n'
+
   // A vtable's entry for `source`'s `contract.method`, `f`
   // (`remapped_entry`): a call through the vtable passes the
   // requirement's runtime capabilities, and a struct's method that lists
   // others (fewer, narrower, or in another order) takes its own from
-  // them, as native's interface thunk does. The entry returns whatever `f`
-  // returns, so a waiting `f`'s generator object reaches the caller.
+  // them, as native's interface thunk does. Also adapts the return value
+  // when `source`'s method omits a colliding generic error struct from
+  // `requirement.ret`. Otherwise the entry returns whatever `f` returns,
+  // so a waiting `f`'s generator object reaches the caller.
   fn remappedEntry(
     mut self
     mut env: Env
@@ -5172,7 +5715,10 @@ struct JsGen:
       ?: return self.unsupported(id, f'method `${contract}.${method}`')
     )
     own = self.implementationCaps(env, source, method)
-    if jsIdentityCaps(requirement.capabilities, own, self.program.env_values): return f
+    actual_ret = self.implementationReturn(mut env, source, method)
+    needs_ret = actual_ret >= 0 and jsUnionNeedsAdapt(env, actual_ret, requirement.ret.ty)
+    if jsIdentityCaps(requirement.capabilities, own, self.program.env_values) and not needs_ret:
+      return f
     let args = ""
     let i = 0
     while i < requirement.params.length().sub(1, saturate):
@@ -5190,6 +5736,16 @@ struct JsGen:
     name = now self.claimHelper(key)
     params = "p" + args + jsCapsTail(held)
     call = "p" + args + jsCapsTail(passed)
+    if needs_ret:
+      waiting = self.waits(jsDispatchUnit(contract, method))
+      fn_kw = if waiting: "function*" else: "function"
+      call_expr = if waiting: f'yield* ${f}(${call})' else: f'${f}(${call})'
+      ret_lines = (now self.adaptHelperReturn(mut env, "$r", actual_ret, requirement.ret.ty, id))!
+      now self.helpers = (
+        self.helpers
+        + f'${fn_kw} ${name}(${params}) {\n  const $r = ${call_expr};\n${ret_lines}}\n'
+      )
+      return name
     now self.helpers = self.helpers + f'function ${name}(${params}) {\n  return ${f}(${call});\n}\n'
     name
 
@@ -5239,9 +5795,21 @@ struct JsGen:
     key = f'adapter ${inner} ${contract} ${method}'
     if found := self.helperName(key): return found
     name = now self.claimHelper(key)
+    needs_ret = jsUnionNeedsAdapt(env, inner_req.ret.ty, requirement.ret.ty)
     let text = f'function ${name}(p${params}) {\n  return p.t.m_${method}(p.v${call_tail});\n}\n'
+    if needs_ret:
+      ret_lines = (
+        now self.adaptHelperReturn(mut env, "$r", inner_req.ret.ty, requirement.ret.ty, id)
+      )!
+      now text = f'function ${name}(p${params}) {\n  const $r = p.t.m_${method}(p.v${call_tail});\n${ret_lines}}\n'
     if requirement.mutables.get(0) ?: false:
-      now text = f'function ${name}(b${params}) {\n  const i = b.v;\n  const c = new $Box(i.v);\n  try {\n    return i.t.m_${method}(c${call_tail});\n  } finally {\n    b.v = $iface(c.v, i.t, ${jsStr(inner)});\n  }\n}\n'
+      if needs_ret:
+        ret_lines = (
+          now self.adaptHelperReturn(mut env, "$r", inner_req.ret.ty, requirement.ret.ty, id, 2)
+        )!
+        now text = f'function ${name}(b${params}) {\n  const i = b.v;\n  const c = new $Box(i.v);\n  try {\n    const $r = i.t.m_${method}(c${call_tail});\n${ret_lines}  } finally {\n    b.v = $iface(c.v, i.t, ${jsStr(inner)});\n  }\n}\n'
+      else:
+        now text = f'function ${name}(b${params}) {\n  const i = b.v;\n  const c = new $Box(i.v);\n  try {\n    return i.t.m_${method}(c${call_tail});\n  } finally {\n    b.v = $iface(c.v, i.t, ${jsStr(inner)});\n  }\n}\n'
     now self.helpers = self.helpers + text
     name
 
@@ -5287,14 +5855,20 @@ struct JsGen:
     mut boxes: List<str> = []
     mut seen: List<str> = []
     for m in env.parts(source):
-      c = jsClassOf(env, m.ty)
-      if c is null or seen.contains(c):
+      tagged = jsMemberTagged(env, source, m.ty)
+      raw_c = (
+        jsClassOf(env, m.ty)
+        ?: return self.unsupported(id, f'`as ${contract}` on a `${env.text(source)}` value')
+      )
+      c = if tagged: "tag:" + jsTagOf(env, m.ty) else: raw_c
+      if seen.contains(c):
         return self.unsupported(id, f'`as ${contract}` on a `${env.text(source)}` value')
       now seen.push(c)
-      let boxed = t
+      inner = if tagged: f'${t}.v' else: t
+      let boxed = inner
       if m.ty != target:
         table = (now self.vtable(mut env, m.ty, target, id))!
-        now boxed = f'$iface(${t}, ${table}, ${stamp})'
+        now boxed = f'$iface(${inner}, ${table}, ${stamp})'
       now tests.push(jsClassTestOf(t, c))
       now boxes.push(boxed)
     let at = boxes.length().sub(1, saturate)
@@ -5322,7 +5896,7 @@ struct JsGen:
     written = writtenSourceIn(self.program.nodes, value)
     test = if c := written: f'`${c} as ${shown}`' else: f'this `as ${shown}`'
     tail = f'the build of `${writtenName(self.trace_place)}` gives it those arguments, on a route the checker does not follow'
-    narrowingRefusal(mut env, test, wanted, tail, self.nodeAt(id))
+    narrowingRefusal(mut env, self.typed.sigs, test, self.ty(value), wanted, tail, self.nodeAt(id))
 
   // A closure literal (`closure_expr`): an arrow function with its own
   // locals and temps. One that captures bindings is made by an arrow
@@ -5371,8 +5945,17 @@ struct JsGen:
     outer_u8s = self.u8s
     outer_u8_decls = self.u8_decls
     // A closure is a function of its own: no region or loop is in view.
+    closure_ret_ty = now env.substitute(info.result.ty, self.subst)
     outer_view = now self.swapView(
-      JsView(label: "", result: "", loops: [], caps: self.caps, group_marks: [], group_stops: [])
+      JsView(
+        label: ""
+        result: ""
+        ret_ty: closure_ret_ty
+        loops: []
+        caps: self.caps
+        group_marks: []
+        group_stops: []
+      )
     )
     outer_regions = self.outer_views
     now self.outer_views = Map<int, JsView>()
@@ -5497,19 +6080,28 @@ struct JsGen:
     mut values: List<str> = []
     now j = 0
     for c in info.captures:
+      cap_ty = capture_types.get(j) ?: -1
+      read = self.known.get(c.name) ?: jsVar(c.name)
+      orig_ty = self.types.get(c.name) ?: -1
+      cap_val = if orig_ty >= 0 and jsIsCollidingUnion(env, orig_ty):
+        (now self.adaptValue(mut env, read, orig_ty, cap_ty, id))!
+      else:
+        read
       now captured.push(jsVar(c.name))
-      now values.push(
-        self.copyValue(env, capture_types.get(j) ?: -1, self.known.get(c.name) ?: jsVar(c.name))
-      )
+      now values.push(self.copyValue(env, cap_ty, cap_val))
       now j = j.add(1, saturate)
     f'((${joinTexts(captured, ", ")}) => ${func})(${joinTexts(values, ", ")})'
 
   // `f(x)` on a closure value that is not a local's name (`Invoke`).
   fn invoke(mut self, mut env: Env, id: int) -> str | Diagnostic:
-    values = (now self.operands(mut env, self.nodeAt(id).kids, "binding", false))!
+    closure_ty = self.ty(self.kid(id, 0))
+    mut targets: List<int> = [-1]
+    for p in closureParams(env, closure_ty):
+      now targets.push(p.ty)
+    values = (now self.operandsAdapted(mut env, self.nodeAt(id).kids, targets, "binding", false))!
     rest = values.slice(1, values.length()) ?: []
     call = f'(${values.get(0) ?: ""})(${joinTexts(rest, ", ")})'
-    now self.callClosure(env, self.ty(self.kid(id, 0)), call)
+    now self.callClosure(env, closure_ty, call)
 
   // A struct literal (`struct_lit`): the factory's call, with the fields
   // in declared order.
@@ -5559,11 +6151,7 @@ struct JsGen:
     // `g:<js>` (`jsGenerator`), so the test reads the function's name after
     // that mark.
     process_output = env.kind(ty) == "adt" and info.name == "ProcessOutput" and s < 0
-    root_fn = if self.root.startsWith("g:"):
-      self.root.slice(2, self.root.length()) ?: ""
-    else:
-      self.root
-    hidden = root_fn.startsWith(jsFn(procOutputPrefix()))
+    hidden = isHiddenProcOutput(self.root)
     if process_output and self.library and not hidden:
       return withHelp(
         diagnostic(
@@ -5612,16 +6200,21 @@ struct JsGen:
       if (names.get(i) ?: "") != d.name: now in_order = false
       now i = i.add(1, saturate)
     // A field that is a `number` (`fieldNumber`) takes its value as one.
+    mut field_targets: List<int> = []
     now i = 0
     for name in names:
       value_at = values_at.get(i) ?: -1
+      let target_ty = -1
+      for d in declared:
+        if d.name == name: now target_ty = d.declared.ty
+      now field_targets.push(target_ty)
       if self.fieldNumber(env, ty, name) and env.kind(self.ty(value_at)) == "int":
         mut numbered = self.numbered
         now self.numbered = Map<int, bool>()
         now numbered[value_at] = true
         now self.numbered = numbered
       now i = i.add(1, saturate)
-    values = (now self.operands(mut env, values_at, "stored", false))!
+    values = (now self.operandsAdapted(mut env, values_at, field_targets, "stored", false))!
     if in_order: return f'${make}(${joinTexts(values, ", ")})'
     mut assigns: List<str> = []
     mut temps = Map<str, str>()
@@ -5726,19 +6319,27 @@ struct JsGen:
       iv = (now self.expr(mut env, base))!
       held = now self.once(iv)
       t = held.get(1) ?: ""
-      return f'(${held.get(0) ?: ""}${t}.t.g_${n.text}(${t}.v))'
+      raw = f'(${held.get(0) ?: ""}${t}.t.g_${n.text}(${t}.v))'
+      declared_ty = self.declaredFieldType(mut env, bt, n.text)
+      if declared_ty >= 0: return now self.adaptValue(mut env, raw, declared_ty, self.ty(id), id)
+      return raw
     // A `Process`'s pipes: the same `Stream` each time, as native's
-    // `lsc_process_stream`; its `pid`, as native's `lsc_process_pid`.
+    // `lsc_process_stream`; its `pid`, as native's `lsc_process_pid`;
+    // its `identity`, null.
     if bt == tyProcess():
       p = (now self.expr(mut env, base))!
       return self.processField(env, id, p, n.text)
     v = (now self.expr(mut env, base))!
-    f'${v}.${jsField(n.text)}'
+    raw = f'${v}.${jsField(n.text)}'
+    declared_ty = self.declaredFieldType(mut env, bt, n.text)
+    if declared_ty >= 0: return now self.adaptValue(mut env, raw, declared_ty, self.ty(id), id)
+    raw
 
   // Field `name` of the `Process` that
   // JavaScript `p` gives, for node `id`: a
-  // pipe's `Stream`, or the child's process id.
+  // pipe's `Stream`, the child's process id, or null for `identity`.
   fn processField(self, env: Env, id: int, p: str, name: str) -> str | Diagnostic:
+    if name == "identity" or name == "containKind": return f'(${p}, null)'
     if name == "pid": return f'$procPid(${p}, ${self.safe(env, id)})'
     let index = -1
     if name == "stdin": now index = 0
@@ -5771,13 +6372,18 @@ struct JsGen:
     held = now self.once(v)
     t = held.get(1) ?: ""
     absent = (self.memberTest(env, t, source, id, "optional field `?.`", f'same|${tyNull()}'))!
-    let read = f'${t}.${jsField(n.text)}'
+    recv = (now self.adaptValue(mut env, t, source, narrowed, base))!
+    let read = f'${recv}.${jsField(n.text)}'
     // A field that is a `number` is a `bigint` in the `int | null` this makes.
     if self.fieldNumber(env, narrowed, n.text):
       now read = f'$BigInt(${read})'
-    if boxed: now read = f'${t}.t.g_${n.text}(${t}.v)'
-    if process: now read = (self.processField(env, id, t, n.text))!
-    f'(${held.get(0) ?: ""}${absent} ? null : ${read})'
+    if boxed: now read = f'${recv}.t.g_${n.text}(${recv}.v)'
+    if process: now read = (self.processField(env, id, recv, n.text))!
+    declared_ty = self.declaredFieldType(mut env, narrowed, n.text)
+    if declared_ty >= 0:
+      now read = (now self.adaptValue(mut env, read, declared_ty, self.ty(id), id))!
+    null_val = (now self.adaptValue(mut env, "null", tyNull(), self.ty(id), id))!
+    f'(${held.get(0) ?: ""}${absent} ? ${null_val} : ${read})'
 
   // `x?.m(args)` and `x?.m[caps](args)`: the receiver runs
   // once, first. When it is null, the value is null, and
@@ -5802,6 +6408,7 @@ struct JsGen:
       self.memberTest(env, t, source, id, "optional method call `?.`", f'same|${tyNull()}')
     )!
     before = self.lines.length()
+    recv_adapted = (now self.adaptValue(mut env, t, source, narrowed, receiver))!
     mut types = self.type_overrides
     now self.type_overrides = Map<int, int>()
     now types[receiver] = narrowed
@@ -5809,7 +6416,7 @@ struct JsGen:
     now self.type_overrides = types
     mut values = self.value_overrides
     now self.value_overrides = Map<int, str>()
-    now values[receiver] = t
+    now values[receiver] = recv_adapted
     now self.value_overrides = values
     let call: str | Diagnostic = ""
     if caps >= 0:
@@ -5836,17 +6443,20 @@ struct JsGen:
       if kind == "Function" or kind == "MutFunction":
         if self.fnNums(env, parts.get(1) ?: "").ret:
           now c = self.coerce(raw, true, jsTypeFitsNumber(env, result))
+    out_ty = self.ty(id)
+    if result >= 0: now c = (now self.adaptValue(mut env, c, result, out_ty, id))!
+    null_val = (now self.adaptValue(mut env, "null", tyNull(), out_ty, id))!
     if not self.ranStatements(before):
       let read = ""
       if assign != "": now read = assign + ", "
-      return f'(${read}${absent} ? null : ${c})'
+      return f'(${read}${absent} ? ${null_val} : ${c})'
     body = now self.drain(before)
     if assign != "": now self.emit(assign + ";")
     out = now self.newTemp()
     now self.emit(f'let ${out};')
     now self.emit(f'if (${absent}) {')
     now self.indent = self.indent.add(1, saturate)
-    now self.emit(f'${out} = null;')
+    now self.emit(f'${out} = ${null_val};')
     now self.indent = self.indent.sub(1, saturate)
     now self.emit("} else {")
     mut indented: List<str> = []
@@ -5887,16 +6497,26 @@ struct JsGen:
   // A list literal without collection clauses.
   fn listLit(mut self, mut env: Env, id: int) -> str | Diagnostic:
     n = self.nodeAt(id)
+    list_ty = self.ty(id)
+    elem_ty = if env.kind(list_ty) == "List": env.part(list_ty, 0).ty else: -1
     for k in n.kids:
       kk = self.nodeAt(k).kind
       if kk == "collection-for" or kk == "collection-if" or kk == "null-skip":
-        return now self.listWithClauses(mut env, n.kids)
-    items = (now self.operands(mut env, n.kids, "binding", false))!
+        return now self.listWithClauses(mut env, n.kids, elem_ty)
+    mut targets: List<int> = []
+    for _ in n.kids:
+      now targets.push(elem_ty)
+    items = (now self.operandsAdapted(mut env, n.kids, targets, "binding", false))!
     "[" + joinTexts(items, ", ") + "]"
 
   // A tuple literal: a frozen, null-prototype object keyed by position.
   fn tupleLit(mut self, mut env: Env, id: int) -> str | Diagnostic:
-    values = (now self.operands(mut env, self.nodeAt(id).kids, "binding", false))!
+    tuple_ty = self.ty(id)
+    mut targets: List<int> = []
+    if env.kind(tuple_ty) == "tuple":
+      for p in env.parts(tuple_ty):
+        now targets.push(p.ty)
+    values = (now self.operandsAdapted(mut env, self.nodeAt(id).kids, targets, "binding", false))!
     mut fields: List<str> = []
     let i = 0
     for v in values:
@@ -5904,19 +6524,29 @@ struct JsGen:
       now i = i.add(1, saturate)
     f'$tuple({ __proto__: $NoProto, ${joinTexts(fields, ", ")} })'
 
-  // Whether no code changes the list `iter` reads while a `for` loop walks
-  // it (`unchanging_list`). No code changes a computed constant's kept
-  // value, waiting or not (`jsReadsKept`): no live owner token matches the
-  // stamp on any of its lists. Otherwise a generator and code that can
-  // wait keep the snapshot: other code runs while they are suspended. A
-  // field's list changes in place only through a binding that holds an
-  // owner token (js_owners.lsc), and a `for` over a field of
-  // a binding gives that binding no token.
-  fn unchangingList(self, iter: int) -> bool:
+  // Whether no code changes the list `iter` reads while `for` /
+  // `collection-for` node `loop_id` walks it (`unchanging_list`). No code
+  // changes a computed constant's kept value, waiting or not (`jsReadsKept`):
+  // no live owner token matches the stamp on any of its lists. Otherwise a
+  // generator and code that can wait keep the snapshot: other code runs while
+  // they are suspended. A field's list changes in place only through a binding
+  // that holds an owner token (js_owners.lsc); when `iter`'s root holds one
+  // here, the loop skips the snapshot only when no non-iterable subtree of
+  // `loop_id` can write that root (`jsWrittenRoots`).
+  fn unchangingList(self, iter: int, loop_id: int) -> bool:
     n = self.nodeAt(iter)
     if jsReadsKept(n): return true
     if self.gen_item >= 0 or self.waits(self.unit) or self.waits(self.root): return false
-    if n.kind == "field": return true
+    if n.kind == "field":
+      root = jsChainRoot(self.program, iter)
+      if root == "" or not self.own.has(root): return true
+      mut written = Map<str, bool>()
+      kids = self.nodeAt(loop_id).kids
+      let i = 1
+      while i < kids.length():
+        jsWrittenRoots(self.program, kids.get(i) ?: -1, false, mut written)
+        now i = i.add(1, saturate)
+      return not written.has(root)
     if n.kind == "name": return self.frozen.has(n.text)
     false
 
@@ -5947,7 +6577,7 @@ struct JsGen:
         return now self.enumerateFor(mut env, id, iter, listed, out, labels)
     raw = (now self.expr(mut env, iter))!
     if ik == "Bytes": return now self.bytesFor(mut env, id, raw, out, labels)
-    snapshot = not self.unchangingList(iter)
+    snapshot = not self.unchangingList(iter, id)
     element = env.part(iter_ty, 0).ty
     let first_ty = element
     let second_ty = -1
@@ -6136,7 +6766,7 @@ struct JsGen:
     index_ty = env.part(pair, 0).ty
     element_ty = env.part(pair, 1).ty
     raw = (now self.expr(mut env, listed))!
-    snapshot = not self.unchangingList(listed)
+    snapshot = not self.unchangingList(listed, id)
     committed = self.commit(env, listed, raw, snapshot)
     items = now self.newTemp()
     now self.emit(f'const ${items} = ${committed};')
@@ -6243,15 +6873,24 @@ struct JsGen:
   ) -> str | Diagnostic:
     // A struct or union value of one operand's own type is always a value
     // of the other's type too, so the two compare as the wider type,
-    // whichever side it is on; anything else
-    // must be exactly one type.
+    // whichever side it is on. A tuple that fits the other with a
+    // colliding-union slot (`env.fits` and `jsUnionNeedsAdapt`) compares
+    // as the wider tuple; anything else must be exactly one type.
     let ty = lty
-    if not holdsMember(env, lty, rty):
-      if not holdsMember(env, rty, lty):
-        return self.unsupported(id, f'`${op}` on `${env.text(lty)}` and `${env.text(rty)}` values')
+    if holdsMember(env, lty, rty):
+      now ty = lty
+    elif holdsMember(env, rty, lty):
       now ty = rty
-    left = now self.once(lv)
-    right = now self.once(rv)
+    elif env.fits(lty, rty) and jsUnionNeedsAdapt(env, rty, lty):
+      now ty = lty
+    elif env.fits(rty, lty) and jsUnionNeedsAdapt(env, lty, rty):
+      now ty = rty
+    else:
+      return self.unsupported(id, f'`${op}` on `${env.text(lty)}` and `${env.text(rty)}` values')
+    lv_adapted = (now self.adaptValue(mut env, lv, lty, ty, id))!
+    rv_adapted = (now self.adaptValue(mut env, rv, rty, ty, id))!
+    left = now self.once(lv_adapted)
+    right = now self.once(rv_adapted)
     a = left.get(1) ?: ""
     b = right.get(1) ?: ""
     work = now self.newTemp()
@@ -6281,35 +6920,39 @@ struct JsGen:
         now all.push(same)
       return if all.length() == 0: "true" else: joinTexts(all, " && ")
     if k == "union":
-      // A union carries no tag on this target: `a`'s member is told by its
-      // class, and `b` must be of that same member. Two integer members
-      // would need two classes for one value. An error family among them
-      // is its member's own object, so it stands for each member the build
-      // holds (`nodeMembers`).
+      // Colliding members carry a `$Union` tag (`jsMemberTagged`) and compare
+      // their unwrapped `.v` values; non-colliding members are told apart by
+      // their JS class as before. An error family stands for each member the
+      // build holds (`nodeMembers`).
       what = f'`==` on `${env.text(ty)}` values'
       members = env.nodeMembers(ty)
       let ints = 0
       for m in members:
-        if env.kind(m) == "int": now ints = ints.add(1, saturate)
+        if not jsMemberTagged(env, ty, m) and env.kind(m) == "int": now ints = ints.add(1, saturate)
       if ints > 1: return self.unsupported(id, what)
       mut seen: List<str> = []
       mut tests: List<str> = []
       mut sames: List<str> = []
       for m in members:
-        c = jsClassOf(env, m) ?: return self.unsupported(id, what)
+        tagged = jsMemberTagged(env, ty, m)
+        raw_c = jsClassOf(env, m) ?: return self.unsupported(id, what)
+        c = if tagged: "tag:" + jsTagOf(env, m) else: raw_c
         if seen.contains(c): return self.unsupported(id, what)
         now seen.push(c)
-        number = env.kind(m) == "int"
+        number = not tagged and env.kind(m) == "int"
         a_test = if number: jsIntTest(a) else: jsClassTestOf(a, c)
         b_test = if number: jsIntTest(b) else: jsClassTestOf(b, c)
-        same = (now self.eqValue(mut env, m, a, b, work, id))!
+        a_val = if tagged: f'${a}.v' else: a
+        b_val = if tagged: f'${b}.v' else: b
+        same = (now self.eqValue(mut env, m, a_val, b_val, work, id))!
         now tests.push(a_test)
         now sames.push(f'(${b_test} && ${same})')
-      // An integer member's test also takes the other integer
-      // representation, so no float member may share `number`.
+      // An untagged integer member's test also takes the other integer
+      // representation, so no untagged float member may share `number`.
       if ints == 1:
         for m in members:
-          if env.kind(m) == "float": return self.unsupported(id, what)
+          if not jsMemberTagged(env, ty, m) and env.kind(m) == "float":
+            return self.unsupported(id, what)
       let out = "false"
       let i = tests.length()
       while i > 0:
@@ -6574,18 +7217,22 @@ struct JsGen:
       // A family among the members stands for each member the build holds
       // (`nodeMembers`).
       for m in env.nodeMembers(ty):
-        c = jsClassOf(env, m)
-        if c is null: return self.unsupported(id, f'printing a `${env.text(ty)}` value')
+        tagged = jsMemberTagged(env, ty, m)
+        raw_c = (
+          jsClassOf(env, m)
+          ?: return self.unsupported(id, f'printing a `${env.text(ty)}` value')
+        )
+        c = if tagged: "tag:" + jsTagOf(env, m) else: raw_c
         if seen.contains(c): return self.unsupported(id, f'printing a `${env.text(ty)}` value')
         now seen.push(c)
         mk = env.kind(m)
-        if mk == "int": now has_int = true
-        if mk == "float": now has_float = true
-        test = if mk == "int":
+        if not tagged and mk == "int": now has_int = true
+        if not tagged and mk == "float": now has_float = true
+        test = if not tagged and mk == "int":
           "(typeof v === \"number\" || typeof v === \"bigint\")"
         else:
           jsClassTestOf("v", c)
-        shown = (now self.showPart(mut env, m, "v", id))!
+        shown = (now self.showPart(mut env, m, if tagged: "v.v" else: "v", id))!
         now arms = arms + f'\n  if (${test}) return ${shown};'
       if has_int and has_float: return self.unsupported(id, f'printing a `${env.text(ty)}` value')
       return arms.trimStart() + "\n  return \"\";"
@@ -6635,10 +7282,22 @@ struct JsGen:
         f = (now self.intExprAs(mut env, fallback, value_safe))!
         now self.emit(f'${t} = ${f};')
       else:
-        f = (now self.fallbackValue(mut env, fallback, out))!
+        raw_f = (now self.fallbackValue(mut env, fallback, out))!
+        f = (now self.adaptValue(mut env, raw_f, self.ty(fallback), out, fallback))!
         now self.emit(f'${t} = ${f};')
       now self.indent = self.indent.sub(1, saturate)
-      now self.emit("}")
+      if not leaves and jsUnionNeedsAdapt(env, source, out):
+        now self.emit("} else {")
+        now self.indent = self.indent.add(1, saturate)
+        adapted_t = (now self.adaptValue(mut env, t, source, out, value))!
+        now self.emit(f'${t} = ${adapted_t};')
+        now self.indent = self.indent.sub(1, saturate)
+        now self.emit("}")
+      else:
+        now self.emit("}")
+        if leaves and jsUnionNeedsAdapt(env, source, out):
+          adapted_t = (now self.adaptValue(mut env, t, source, out, value))!
+          now self.emit(f'${t} = ${adapted_t};')
       if jsIntRepr(env, out) < 0: return t
       out_safe = self.safe(env, id)
       if paired: return self.coerce(t, value_safe, out_safe)
@@ -6648,6 +7307,7 @@ struct JsGen:
     if fk == "return" or fk == "break" or fk == "continue":
       // `x ?: return y`: the fallback leaves, so it is a statement.
       source = self.ty(value)
+      out = self.ty(id)
       v = (now self.expr(mut env, value))!
       t = now self.newTemp()
       now self.emit(f'const ${t} = ${v};')
@@ -6658,7 +7318,7 @@ struct JsGen:
       done!
       now self.indent = self.indent.sub(1, saturate)
       now self.emit("}")
-      return t
+      return now self.adaptValue(mut env, t, source, out, value)
     // An `int` result from an `int | null` value and an `int` fallback:
     // the fallback is written in the value's own representation, so the
     // two sides agree and the result converts only where the value's
@@ -6685,9 +7345,11 @@ struct JsGen:
     if paired:
       now f = (now self.intExprAs(mut env, fallback, value_safe))!
     else:
-      now f = (now self.fallbackValue(mut env, fallback, out))!
+      raw_f = (now self.fallbackValue(mut env, fallback, out))!
+      now f = (now self.adaptValue(mut env, raw_f, self.ty(fallback), out, fallback))!
+    non_null_needs = jsUnionNeedsAdapt(env, source, out)
     let combined = f'(${v} ?? ${f})'
-    if self.ranStatements(before):
+    if self.ranStatements(before) or non_null_needs:
       hoisted = now self.drain(before)
       t = now self.newTemp()
       now self.emit(f'let ${t} = ${v};')
@@ -6700,6 +7362,12 @@ struct JsGen:
       now self.indent = self.indent.add(1, saturate)
       now self.emit(f'${t} = ${f};')
       now self.indent = self.indent.sub(1, saturate)
+      if non_null_needs:
+        now self.emit("} else {")
+        now self.indent = self.indent.add(1, saturate)
+        adapted_t = (now self.adaptValue(mut env, t, source, out, value))!
+        now self.emit(f'${t} = ${adapted_t};')
+        now self.indent = self.indent.sub(1, saturate)
       now self.emit("}")
       now combined = t
     if jsIntRepr(env, out) < 0: return combined
@@ -6727,8 +7395,9 @@ struct JsGen:
 
   // `v is target`, with `v` a `from` (`type_test`): the members' class tests,
   // and for an interface member that may hold a struct `target` names, a test
-  // of the concrete type inside it (`$ifaceType`), by the name lsc's marker
-  // gives it, so a `Box<String>` is no `Box<int>`.
+  // of the concrete type inside it (`$ifaceType`), by its downcast marker
+  // (`Env.downcastMarker`), so a `Box<String>` is no `Box<int>` and a
+  // `Pipe<int in 0..5>` no `Pipe<int>`.
   fn typeTest(
     mut self
     mut env: Env
@@ -6747,7 +7416,7 @@ struct JsGen:
       if targets.length() == 0: continue
       mut held: List<str> = []
       for t in targets:
-        now held.push(f'$ifaceType(${v}) === ${jsStr(env.markerName(t))}')
+        now held.push(f'$ifaceType(${v}) === ${jsStr(env.downcastMarker(t))}')
       joined = joinTexts(held, " || ")
       if members.length() == 1:
         now tests.push(f'(${joined})')
@@ -6766,7 +7435,7 @@ struct JsGen:
   // that may hold a struct of `ty` is unwrapped: `x: Left | Right | Item`
   // narrowed to `Left | Item` keeps a `Left` value and reads the `Item`
   // inside a `Right` one.
-  fn localAs(self, mut env: Env, name: str, ty: int) -> str:
+  fn localAs(mut self, mut env: Env, name: str, ty: int, id: int) -> str | Diagnostic:
     // A local read as a constant (`known`) is read as that text.
     read = self.known.get(name) ?: jsVar(name)
     declared = self.types.get(name) ?: return read
@@ -6778,8 +7447,11 @@ struct JsGen:
       // The stamp names the instance, `Store[int]`, as `$iface` stamps it.
       if targets.length() > 0:
         now looked.push(jsStr(env.markerName(m.ty)))
-    if looked.length() == 0: return read
-    f'$ifaceInnerOf(${read}, [${joinTexts(looked, ", ")}])'
+    base = if looked.length() > 0:
+      f'$ifaceInnerOf(${read}, [${joinTexts(looked, ", ")}])'
+    else:
+      read
+    now self.adaptValue(mut env, base, declared, ty, id)
 
   // `value fits T` (`expr_inner`'s `Fits`): each member that structurally
   // conforms to `T`.
@@ -6807,15 +7479,27 @@ struct JsGen:
       stops = self.failureStops()
       if self.gen_item < 0 and stops != "": now self.emit(stops)
       // L3.3: the `!` that passes the error up adds its location.
-      returned = now self.traceBubble(env, v, source, id)
+      traced = now self.traceBubble(env, v, source, id)
+      returned = (
+        if self.ret_ty >= 0:
+          (now self.adaptValue(mut env, traced, source, self.ret_ty, id))!
+        else:
+          traced
+      )
       now self.emitReturn(returned)
       return "undefined"
     t = now self.newTemp()
     now self.emit(f'const ${t} = ${v};')
     test = (self.memberTest(env, t, source, id, "`?` error bubbling", "error"))!
-    returned = now self.traceBubble(env, t, source, id)
+    traced = now self.traceBubble(env, t, source, id)
+    returned = (
+      if self.ret_ty >= 0:
+        (now self.adaptValue(mut env, traced, source, self.ret_ty, id))!
+      else:
+        traced
+    )
     now self.returnIf(test, returned)
-    t
+    now self.adaptValue(mut env, t, source, self.ty(id), id)
 
   // `.then!` inside a continuation (`ThenBubble`): as `!`, except that a
   // result with no error member passes through, as native's `bubble`.
@@ -6854,6 +7538,19 @@ struct JsGen:
       now self.indent = self.indent.sub(1, saturate)
       now self.emit("}")
 
+  // Records a walrus head binding's declared type only when it is a colliding
+  // union (keeping non-colliding walrus emission identical to `main`), and
+  // clears any stale colliding type left by an earlier sibling head of the
+  // same name.
+  fn bindHeadType(mut self, env: Env, name: str, ty: int):
+    if jsIsCollidingUnion(env, ty):
+      now self.bindLocal(name, ty)
+    elif self.types.has(name):
+      mut types = self.types
+      now self.types = Map<str, int>()
+      now types.remove(name)
+      now self.types = types
+
   // `pattern := value`, inside a head `openHeads` declared (`walrus`).
   fn walrus(mut self, mut env: Env, id: int) -> str | Diagnostic:
     n = self.nodeAt(id)
@@ -6864,7 +7561,10 @@ struct JsGen:
     value = n.kids.get(0) ?: -1
     if n.text == "name":
       v = (now self.bindingValue(mut env, value))!
-      return f'(${jsVar(names.get(0) ?: "")} = ${v})'
+      bound_name = names.get(0) ?: ""
+      if bound_name != "" and bound_name != "_":
+        now self.bindHeadType(env, bound_name, self.ty(value))
+      return f'(${jsVar(bound_name)} = ${v})'
     original = self.ty(value)
     narrowed = now env.without(original, tyNull())
     v = (now self.expr(mut env, value))!
@@ -6875,6 +7575,7 @@ struct JsGen:
     if narrowed != original:
       null_test = (self.memberTest(env, t, original, id, "`:=` binding", f'same|${tyNull()}'))!
       now conds.push("!" + null_test)
+    src = (now self.adaptValue(mut env, t, original, narrowed, value))!
     if n.text == "fields":
       if env.kind(narrowed) != "adt":
         return self.unsupported(id, f'`{...} :=` binding of a `${env.text(narrowed)}` value')
@@ -6883,7 +7584,8 @@ struct JsGen:
         if name == "_": continue
         for f in fields:
           if f.name == name:
-            let read = f'${t}.${jsField(name)}'
+            now self.bindHeadType(env, name, f.declared.ty)
+            let read = f'${src}.${jsField(name)}'
             if self.fieldNumber(env, narrowed, name): now read = f'$BigInt(${read})'
             now binds.push(f'${jsVar(name)} = ${self.copyValue(env, f.declared.ty, read)}')
     else:
@@ -6892,30 +7594,283 @@ struct JsGen:
       element = env.part(narrowed, 0).ty
       rest = n.text == "items-rest"
       count = if rest: names.length().sub(1, saturate) else: names.length()
-      now conds.push(f'${t}.length >= ${count}')
+      now conds.push(f'${src}.length >= ${count}')
       let i = 0
       while i < count:
         name = names.get(i) ?: "_"
         if name != "_":
-          read = f'$listElem(${t}, ${i}, "a list")'
+          now self.bindHeadType(env, name, element)
+          read = f'$listElem(${src}, ${i}, "a list")'
           now binds.push(f'${jsVar(name)} = ${self.copyValue(env, element, read)}')
         now i = i.add(1, saturate)
       if rest:
         last = names.get(count) ?: "_"
-        if last != "_": now binds.push(f'${jsVar(last)} = $listSlice(${t}, ${count}, ${t}.length)')
+        if last != "_":
+          now self.bindHeadType(env, last, narrowed)
+          now binds.push(f'${jsVar(last)} = $listSlice(${src}, ${count}, ${src}.length)')
     now binds.push("true")
     now conds.push("(" + joinTexts(binds, ", ") + ")")
     f'(${t} = ${v}, ${joinTexts(conds, " && ")})'
 
+  // `now s.f[k] = v`, `now a.b.m[k] = v`, `now xs[i].f = v`,
+  // `now s.entries[p].next = n`, `now s.grid[i][j] = v`, etc.
+  fn chainedIndexAssign(
+    mut self
+    mut env: Env
+    id: int
+    n: Node
+    steps: List<str>
+  ) -> null | Diagnostic:
+    jname = jsVar(n.text)
+    value_id = n.kids.get(1) ?: -1
+    index_ids = indexAssignIndexKids(n)
+    let root_ty = (
+      self.inst_roots.get(value_id)
+      ?: (
+        self.typed.assignment_roots.get(value_id)
+        ?: (self.types.get(n.text) ?: return aside("an index assignment without its root type"))
+      )
+    )
+    now root_ty = now env.substitute(root_ty, self.subst)
+    // Walk types first so each index and the RHS are evaluated and adapted
+    // in source order before reading or copying any container on the target.
+    let probe_ty = root_ty
+    mut idx_map_key_tys: List<int> = []
+    let goal_ty = -1
+    let leaf_is_field = false
+    let all_fields_before_last = steps.length() >= 2
+    let leaf_is_list = false
+    let si = 0
+    for step in steps:
+      is_last = si == steps.length().sub(1, saturate)
+      if step != "":
+        let found_ty = -1
+        for f in now env.fields(probe_ty):
+          if f.name == step and found_ty < 0: now found_ty = f.declared.ty
+        if found_ty < 0:
+          return self.unsupported(id, f'writing field `${step}` of a `${env.text(probe_ty)}` value')
+        now probe_ty = found_ty
+        if is_last:
+          now goal_ty = found_ty
+          now leaf_is_field = true
+          now all_fields_before_last = false
+      else:
+        pk = env.kind(probe_ty)
+        if not is_last: now all_fields_before_last = false
+        if pk == "Map":
+          now idx_map_key_tys.push(env.part(probe_ty, 0).ty)
+          now goal_ty = env.part(probe_ty, 1).ty
+          now probe_ty = goal_ty
+        elif pk == "List":
+          now idx_map_key_tys.push(-1)
+          now probe_ty = env.part(probe_ty, 0).ty
+          if is_last:
+            now goal_ty = probe_ty
+            now leaf_is_list = true
+        elif probe_ty == tyBytes():
+          now idx_map_key_tys.push(-1)
+          now probe_ty = intTypeId("uint8") ?: tyInt()
+          if is_last: now goal_ty = probe_ty
+        else:
+          return self.unsupported(id, f'indexing a `${env.text(probe_ty)}` value')
+      now si = si.add(1, saturate)
+    mut idx_temps: List<str> = []
+    let ii = 0
+    for idx_node in index_ids:
+      key_ty = idx_map_key_tys.get(ii) ?: -1
+      now ii = ii.add(1, saturate)
+      t_idx = now self.newTemp()
+      if key_ty >= 0:
+        raw_k = (now self.bindingValue(mut env, idx_node))!
+        adapted_k = (now self.adaptValue(mut env, raw_k, self.ty(idx_node), key_ty, idx_node))!
+        now self.emit(f'const ${t_idx} = ${adapted_k};')
+      else:
+        i_expr = (now self.expr(mut env, idx_node))!
+        now self.emit(f'const ${t_idx} = ${i_expr};')
+      now idx_temps.push(t_idx)
+    raw_v = (now self.committed(mut env, value_id, true))!
+    t_val = now self.newTemp()
+    if leaf_is_field:
+      now self.emit(f'const ${t_val} = ${raw_v};')
+    else:
+      adapted_v = (now self.adaptValue(mut env, raw_v, self.ty(value_id), goal_ty, value_id))!
+      now self.emit(f'const ${t_val} = ${adapted_v};')
+    decl_ty = self.types.get(n.text) ?: root_ty
+    if all_fields_before_last and leaf_is_list and self.own.has(n.text):
+      field_steps = steps.slice(0, steps.length().sub(1, saturate)) ?: []
+      let base_expr = jname
+      if decl_ty >= 0 and decl_ty != root_ty:
+        unwrapped = (now self.adaptValue(mut env, jname, decl_ty, root_ty, id))!
+        t_base = now self.newTemp()
+        now self.emit(f'const ${t_base} = ${unwrapped};')
+        now base_expr = t_base
+      let read_expr = base_expr
+      for step in field_steps:
+        now read_expr = read_expr + "." + jsField(step)
+      t_read = now self.newTemp()
+      t_list = now self.newTemp()
+      t_idx = idx_temps.get(0) ?: ""
+      now self.emit(f'const ${t_read} = ${read_expr};')
+      now self.emit(f'const ${t_list} = $listOwn(${t_read}, ${jsOwnVar(n.text)});')
+      now self.emit(f'$listSet(${t_list}, ${t_idx}, ${t_val});')
+      rebuilt_raw = (now self.rebuild(mut env, base_expr, root_ty, field_steps, t_list, -1, id))!
+      rebuilt = if decl_ty >= 0 and decl_ty != root_ty:
+        (now self.adaptValue(mut env, rebuilt_raw, root_ty, decl_ty, id))!
+      else:
+        rebuilt_raw
+      now self.emit(f'if (${t_list} !== ${t_read}) ${jname} = ${rebuilt};')
+      return null
+    now self.writeChainedPlace(
+      mut env
+      id
+      jname
+      decl_ty
+      root_ty
+      steps
+      idx_temps
+      t_val
+      self.ty(value_id)
+      false
+    )
+
+  // Writes `leaf_in` back through `steps` (`""` for `[idx]`, field name for
+  // `.f`) on root `jname` (declared `decl_ty`, narrowed `root_ty`), copying
+  // each container step and rebuilding each frozen struct, then re-wrapping
+  // `jname` if `decl_ty` is a colliding union. Shared by `chainedIndexAssign`
+  // (`replace_leaf: false`, where the final `""` step may be a Map, Bytes, or
+  // List) and `placeMethod` (`replace_leaf: true`, where the final `""` step
+  // replaces a List element with the mutated copy).
+  fn writeChainedPlace(
+    mut self
+    mut env: Env
+    id: int
+    jname: str
+    decl_ty: int
+    root_ty: int
+    steps: List<str>
+    idx_temps: List<str>
+    leaf_in: str
+    leaf_in_ty: int
+    replace_leaf: bool
+  ) -> null | Diagnostic:
+    mut frame_kinds: List<str> = []
+    mut frame_bases: List<str> = []
+    mut frame_tys: List<int> = []
+    mut frame_paths: List<List<str>> = []
+    mut frame_indices: List<str> = []
+    let cur_expr = if decl_ty >= 0 and decl_ty != root_ty:
+      (now self.adaptValue(mut env, jname, decl_ty, root_ty, id))!
+    else:
+      jname
+    let cur_ty = root_ty
+    let mut field_run: List<str> = []
+    let field_base = cur_expr
+    let field_ty = root_ty
+    let idx_cursor = 0
+    let leaf_val = leaf_in
+    let leaf_val_ty = leaf_in_ty
+    let wi = 0
+    for step in steps:
+      is_last = wi == steps.length().sub(1, saturate)
+      if step != "":
+        if field_run.length() == 0:
+          now field_base = cur_expr
+          now field_ty = cur_ty
+        now field_run.push(step)
+        let ft = -1
+        for f in now env.fields(cur_ty):
+          if f.name == step and ft < 0: now ft = f.declared.ty
+        now cur_expr = cur_expr + "." + jsField(step)
+        now cur_ty = ft
+        if is_last:
+          now frame_kinds.push("fields")
+          now frame_bases.push(field_base)
+          now frame_tys.push(field_ty)
+          now frame_paths.push(field_run)
+          now frame_indices.push("")
+          now leaf_val = leaf_in
+          now leaf_val_ty = leaf_in_ty
+      else:
+        if field_run.length() > 0:
+          now frame_kinds.push("fields")
+          now frame_bases.push(field_base)
+          now frame_tys.push(field_ty)
+          now frame_paths.push(field_run)
+          now frame_indices.push("")
+          now field_run = []
+        t_idx = idx_temps.get(idx_cursor) ?: ""
+        now idx_cursor = idx_cursor.add(1, saturate)
+        ck = env.kind(cur_ty)
+        if not is_last:
+          t_list = now self.newTemp()
+          now self.emit(f'const ${t_list} = $listCopy(${cur_expr});')
+          now frame_kinds.push("list")
+          now frame_bases.push(t_list)
+          now frame_tys.push(cur_ty)
+          now frame_paths.push([])
+          now frame_indices.push(t_idx)
+          t_elem = now self.newTemp()
+          now self.emit(f'const ${t_elem} = ${t_list}[$Number(${t_idx})];')
+          now cur_expr = t_elem
+          now cur_ty = env.part(cur_ty, 0).ty
+        elif (not replace_leaf) and ck == "Map":
+          p = (self.mapKeyType(env, env.part(cur_ty, 0).ty, id))!
+          t_map = now self.newTemp()
+          now self.emit(f'const ${t_map} = ${p}Copy(${cur_expr});')
+          now self.emit(f'${p}Set(${t_map}, ${t_idx}, ${leaf_in});')
+          now leaf_val = t_map
+          now leaf_val_ty = -1
+        elif (not replace_leaf) and cur_ty == tyBytes():
+          t_bytes = now self.newTemp()
+          now self.emit(f'const ${t_bytes} = $bytesSetAt(${cur_expr}, ${t_idx}, ${leaf_in});')
+          now leaf_val = t_bytes
+          now leaf_val_ty = -1
+        else:
+          t_list = now self.newTemp()
+          now self.emit(f'const ${t_list} = $listCopy(${cur_expr});')
+          elem_ty = env.part(cur_ty, 0).ty
+          elem_val = if replace_leaf and leaf_in_ty >= 0 and leaf_in_ty != elem_ty:
+            (now self.adaptValue(mut env, leaf_in, leaf_in_ty, elem_ty, id))!
+          else:
+            leaf_in
+          now self.emit(f'$listSet(${t_list}, ${t_idx}, ${elem_val});')
+          now leaf_val = t_list
+          now leaf_val_ty = -1
+      now wi = wi.add(1, saturate)
+    let cur_val = leaf_val
+    let cur_val_ty = leaf_val_ty
+    let fi = frame_kinds.length()
+    while fi > 0:
+      now fi = fi.sub(1, saturate)
+      fk = frame_kinds.get(fi) ?: ""
+      fb = frame_bases.get(fi) ?: ""
+      if fk == "fields":
+        ft = frame_tys.get(fi) ?: -1
+        fp = frame_paths.get(fi) ?: []
+        now cur_val = (now self.rebuild(mut env, fb, ft, fp, cur_val, cur_val_ty, id))!
+        now cur_val_ty = -1
+      else:
+        fidx = frame_indices.get(fi) ?: ""
+        now self.emit(f'$listSet(${fb}, ${fidx}, ${cur_val});')
+        now cur_val = fb
+        now cur_val_ty = -1
+    final_val = if decl_ty >= 0 and decl_ty != root_ty:
+      (now self.adaptValue(mut env, cur_val, root_ty, decl_ty, id))!
+    else:
+      cur_val
+    now self.emit(f'${jname} = ${final_val};')
+    null
+
   // A struct value rebuilt with the field at `path` set to `new_value`,
   // through each level's factory (`rebuild`).
   fn rebuild(
-    self
+    mut self
     mut env: Env
     base: str
     ty: int
     path: List<str>
     new_value: str
+    value_ty: int
     id: int
   ) -> str | Diagnostic:
     if path.length() == 0: return new_value
@@ -6928,7 +7883,11 @@ struct JsGen:
     for f in fields:
       current = base + "." + jsField(f.name)
       if f.name == first:
-        rebuilt = (self.rebuild(mut env, current, f.declared.ty, rest, new_value, id))!
+        let rebuilt = (
+          now self.rebuild(mut env, current, f.declared.ty, rest, new_value, value_ty, id)
+        )!
+        if rest.length() == 0 and value_ty >= 0:
+          now rebuilt = (now self.adaptValue(mut env, rebuilt, value_ty, f.declared.ty, id))!
         // A field that is a `number` (`fieldNumber`) takes the new value as one.
         if rest.length() == 0 and self.fieldNumber(env, ty, f.name):
           now args.push(self.coerce(rebuilt, false, true))
@@ -6938,18 +7897,28 @@ struct JsGen:
         now args.push(current)
     made = f'${jsMake(env.info(ty).name)}(${joinTexts(args, ", ")})'
     // L3.3: an error keeps its trace through a field write.
-    if env.isError(ty):
+    if env.isError(ty) and self.trace_on:
       return f'$traceKeep(${made}, ${base})'
     made
 
   // A list literal with a collection clause (`list_with_clauses`), built
   // in statements into a fresh array.
-  fn listWithClauses(mut self, mut env: Env, items: List<int>) -> str | Diagnostic:
+  fn listWithClauses(
+    mut self
+    mut env: Env
+    items: List<int>
+    elem_ty: int = -1
+  ) -> str | Diagnostic:
     out = now self.newTemp()
     now self.emit(f'const ${out} = new $Array(0);')
+    outer_elem = self.collection_elem_ty
+    now self.collection_elem_ty = elem_ty
     for item in items:
       done = now self.collectionItem(mut env, out, item)
-      done!
+      if done is Diagnostic:
+        now self.collection_elem_ty = outer_elem
+        return done
+    now self.collection_elem_ty = outer_elem
     out
 
   fn collectionItem(mut self, mut env: Env, out: str, item: int) -> null | Diagnostic:
@@ -6978,10 +7947,35 @@ struct JsGen:
       t = now self.newTemp()
       now self.emit(f'const ${t} = ${v};')
       what = "null-skipping list item `x?`"
-      null_test = (self.memberTest(env, t, self.ty(x), item, what, f'same|${tyNull()}'))!
-      now self.emit(f'if (!${null_test}) $listPush(${out}, ${t});')
+      src_ty = self.ty(x)
+      null_test = (self.memberTest(env, t, src_ty, item, what, f'same|${tyNull()}'))!
+      non_null = now env.without(src_ty, tyNull())
+      before = self.lines.length()
+      pushed = (
+        if self.collection_elem_ty >= 0:
+          (now self.adaptValue(mut env, t, non_null, self.collection_elem_ty, x))!
+        else:
+          t
+      )
+      if self.ranStatements(before):
+        hoisted = now self.drain(before)
+        now self.emit(f'if (!${null_test}) {')
+        for line in hoisted:
+          now self.appendLines(["  " + line])
+        now self.indent = self.indent.add(1, saturate)
+        now self.emit(f'$listPush(${out}, ${pushed});')
+        now self.indent = self.indent.sub(1, saturate)
+        now self.emit("}")
+      else:
+        now self.emit(f'if (!${null_test}) $listPush(${out}, ${pushed});')
       return null
-    v = (now self.bindingValue(mut env, item))!
+    raw_v = (now self.bindingValue(mut env, item))!
+    v = (
+      if self.collection_elem_ty >= 0:
+        (now self.adaptValue(mut env, raw_v, self.ty(item), self.collection_elem_ty, item))!
+      else:
+        raw_v
+    )
     now self.emit(f'$listPush(${out}, ${v});')
     null
 
@@ -6998,6 +7992,7 @@ struct JsGen:
     tail: str
     copy_lists: bool
     unit: bool
+    target_ty: int = -1
   ) -> null | Diagnostic:
     case = cases.get(i) ?: -1
     if case < 0:
@@ -7007,17 +8002,27 @@ struct JsGen:
     body = c.kids.get(c.kids.length().sub(1, saturate)) ?: -1
     last = i.add(1, saturate) >= cases.length()
     if (last and not unit) or c.text == "else":
-      return now self.blockTail(mut env, body, tail, copy_lists)
+      return now self.blockTail(mut env, body, tail, copy_lists, target_ty)
     test = (now self.caseTest(mut env, subject, held, case))!
     now self.emit(f'if (${test}) {')
     now self.indent = self.indent.add(1, saturate)
-    done = now self.blockTail(mut env, body, tail, copy_lists)
+    done = now self.blockTail(mut env, body, tail, copy_lists, target_ty)
     done!
     now self.indent = self.indent.sub(1, saturate)
     now self.emit("} else {")
     now self.indent = self.indent.add(1, saturate)
     next = i.add(1, saturate)
-    rest = now self.pipeCases(mut env, subject, held, cases, next, tail, copy_lists, unit)
+    rest = now self.pipeCases(
+      mut env
+      subject
+      held
+      cases
+      next
+      tail
+      copy_lists
+      unit
+      target_ty
+    )
     rest!
     now self.indent = self.indent.sub(1, saturate)
     now self.emit("}")
@@ -7038,33 +8043,36 @@ struct JsGen:
       return test
     op = (self.program.names.get(case) ?: []).get(0) ?: "=="
     value = c.kids.get(0) ?: -1
-    remaining = self.inst_cases.get(case) ?: self.typed.case_types.get(case) ?: self.ty(subject)
+    subj_ty = self.ty(subject)
+    remaining = self.inst_cases.get(case) ?: self.typed.case_types.get(case) ?: subj_ty
     vt = self.ty(value)
     if vt == tyNull() or vt == tyEnd():
       what = if vt == tyNull(): "pipe-case `== null`" else: "pipe-case `== End`"
-      let test = (self.memberTest(env, held, remaining, case, what, f'same|${vt}'))!
+      test_ty = if jsIsCollidingUnion(env, subj_ty): subj_ty else: remaining
+      let test = (self.memberTest(env, held, test_ty, case, what, f'same|${vt}'))!
       if op == "!=": now test = "!" + test
       return test
     rv = (now self.expr(mut env, value))!
+    lhs = (now self.adaptValue(mut env, held, subj_ty, remaining, case))!
     eq = op == "==" or op == "!="
     // `| < "m"` orders by code point, as `<` on two Strings does.
     if remaining == tyString() and not eq:
-      return f'($strCmp(${held}, ${rv}, false) ${op} 0n)'
+      return f'($strCmp(${lhs}, ${rv}, false) ${op} 0n)'
     if eq:
       negated = if op == "!=": "!" else: ""
       if walks(env, remaining, vt):
-        return now self.structuralEqValues(mut env, op, remaining, held, vt, rv, case)
+        return now self.structuralEqValues(mut env, op, remaining, lhs, vt, rv, case)
       if env.kind(remaining) == "tuple" and env.kind(vt) == "tuple":
         right = now self.once(rv)
-        test = (self.tupleEq(env, held, remaining, right.get(1) ?: "", vt, case))!
+        test = (self.tupleEq(env, lhs, remaining, right.get(1) ?: "", vt, case))!
         return f'(${right.get(0) ?: ""}${negated}${test})'
-      if remaining == tyBytes() and vt == tyBytes(): return f'${negated}$bytesEqual(${held}, ${rv})'
+      if remaining == tyBytes() and vt == tyBytes(): return f'${negated}$bytesEqual(${lhs}, ${rv})'
     rk = env.kind(remaining)
     let strict = true
     // The subject holds what `expr` gave: an `int` subject in the
     // representation `safe` says (a `number` local, a fresh value), a
     // union's integer member in its own type's.
-    if rk == "int" and env.kind(self.ty(subject)) == "int":
+    if rk == "int" and env.kind(subj_ty) == "int":
       now strict = self.safe(env, subject) == self.safe(env, value)
     elif rk == "int":
       now strict = jsTypeFitsNumber(env, remaining) == self.safe(env, value)
@@ -7075,7 +8083,7 @@ struct JsGen:
     let sym = op
     if op == "==": now sym = (if strict: "===" else: "==")
     if op == "!=": now sym = (if strict: "!==" else: "!=")
-    f'(${held} ${sym} ${rv})'
+    f'(${lhs} ${sym} ${rv})'
 
   // Integers: a value rendered straight in the representation its
   // user needs, as a `number` or a `bigint`, with integer
@@ -7223,6 +8231,16 @@ struct JsGen:
       if ty := scope.get(name): return ty
     -1
 
+  // The closure type of local call `id` of `callee`: the narrowed closure
+  // type recorded by the checker (`ClosureCall|<ty>`), made concrete under
+  // `self.subst`, or the in-scope closure binding's own type.
+  fn callClosureType(self, mut env: Env, id: int, callee: str) -> int | null:
+    if ty := closureCallResolved(self.typed.methods.get(id) ?: ""):
+      concrete = if self.subst.length() > 0: now env.substitute(ty, self.subst) else: ty
+      if env.kind(concrete) == "closure": return concrete
+    if self.inScopeClosure(callee): return self.closureType(callee)
+    null
+
   // The unit of a closure value of type `ty` (`closure_unit`): its
   // definition, inside this function instance. No written type names a
   // closure, so a closure value never leaves the function that made it.
@@ -7362,14 +8380,24 @@ struct JsGen:
         v = (now self.functionCall(mut env, call, callee, n.kids, ""))!
         return self.spawned(call, v)
       local = not self.typed.calls.has(call) and not env.services.contains(callee)
-      if local and self.inScopeClosure(callee):
-        rendered = (now self.operands(mut env, n.kids, "binding", false))!
-        return now self.spawnClosure(env, self.closureType(callee), jsVar(callee), rendered)
+      if local:
+        found = self.callClosureType(mut env, call, callee)
+        if ty := found:
+          mut targets: List<int> = []
+          for p in closureParams(env, ty):
+            now targets.push(p.ty)
+          callee_val = (now self.localAs(mut env, callee, ty, call))!
+          rendered = (now self.operandsAdapted(mut env, n.kids, targets, "binding", false))!
+          return now self.spawnClosure(env, ty, callee_val, rendered)
       return self.unsupported(call, f'`task` on a call to `${callee}`')
     if k == "invoke":
-      all = (now self.operands(mut env, n.kids, "binding", false))!
+      closure_ty = self.ty(self.kid(call, 0))
+      mut targets: List<int> = [-1]
+      for p in closureParams(env, closure_ty):
+        now targets.push(p.ty)
+      all = (now self.operandsAdapted(mut env, n.kids, targets, "binding", false))!
       rest = all.slice(1, all.length()) ?: []
-      return now self.spawnClosure(env, self.ty(self.kid(call, 0)), f'(${all.get(0) ?: ""})', rest)
+      return now self.spawnClosure(env, closure_ty, f'(${all.get(0) ?: ""})', rest)
     // `task fs?.op(...)` on an optional capability: the operation's task
     // where the mask holds it, else a task whose value is null
     // (js_optional.lsc).
@@ -7488,7 +8516,6 @@ struct JsGen:
     value = self.kid(id, 0)
     // L3.2: on node a log write or a draw is a synchronous call, so its
     // wait is no scheduling point and makes no unit wait.
-    // `_ <= log?.out(x)` too, on an optional `log` (js_optional.lsc).
     value_kind = self.nodeAt(value).kind
     if value_kind == "method" or value_kind == "optional-method-call":
       waited = (self.typed.methods.get(value) ?: "").split("|")
@@ -7575,14 +8602,22 @@ struct JsGen:
       else:
         now raw = now self.yieldValue(f'${request}(${h})')
       let bound = vt
+      let adapted_raw = raw
       if call:
         if self.nodeAt(value).kind == "bubble":
           source = self.ty(self.kid(value, 0))
           let test = (self.memberTest(env, raw, source, value, "`?` error bubbling", "error"))!
           if group != "": now test = f'${raw} !== $SKIP && (${test})'
           // L3.3: the element's `!` adds its location.
-          returned = now self.traceBubble(env, raw, source, value)
+          traced = now self.traceBubble(env, raw, source, value)
+          returned = (
+            if self.ret_ty >= 0:
+              (now self.adaptValue(mut env, traced, source, self.ret_ty, value))!
+            else:
+              traced
+          )
           now self.returnIf(test, returned)
+          now adapted_raw = (now self.adaptValue(mut env, raw, source, bound, value))!
       elif env.kind(vt) == "Task":
         now bound = env.part(vt, 0).ty
       elif list and env.kind(env.part(vt, 0).ty) == "Task":
@@ -7591,7 +8626,7 @@ struct JsGen:
         return self.unsupported(value, f'a grouped wait on a `${env.text(vt)}`')
       if name == "_": continue
       now self.bindLocal(name, bound)
-      now self.emit(f'let ${jsVar(name)} = ${raw};')
+      now self.emit(f'let ${jsVar(name)} = ${adapted_raw};')
     null
 
   // S1-13: `r <= h.cancel()` (`task_cancel`): asks the task to stop and
@@ -7741,9 +8776,12 @@ struct JsGen:
   ) -> List<str> | Diagnostic:
     recv_ty = self.ty(receiver)
     if kind == "ChannelSend":
+      arg = args.get(0) ?: -1
+      elem_ty = env.part(recv_ty, 0).ty
       mut ops = [JsOperand(value: r, ty: recv_ty)]
       before = self.lines.length()
-      v = (now self.bindingValue(mut env, args.get(0) ?: -1))!
+      raw_v = (now self.bindingValue(mut env, arg))!
+      v = (now self.adaptValue(mut env, raw_v, self.ty(arg), elem_ty, arg))!
       now self.settle(env, mut ops, before)
       h = (ops.get(0) ?: JsOperand(value: r, ty: recv_ty)).value
       return [f'$chanSend(${h}, ${v})', f'$chanSendTask(${h}, ${v})']
@@ -7758,9 +8796,12 @@ struct JsGen:
       return [f'$chanRecvUntil(${h}, ${ms})', f'$chanRecvUntilTask(${h}, ${ms})']
     if kind == "ChannelReceive": return [f'$chanRecv(${r})', f'$chanRecvTask(${r})']
     if kind == "ChannelTrySend":
+      arg = args.get(0) ?: -1
+      elem_ty = env.part(recv_ty, 0).ty
       mut ops = [JsOperand(value: r, ty: recv_ty)]
       before = self.lines.length()
-      v = (now self.bindingValue(mut env, args.get(0) ?: -1))!
+      raw_v = (now self.bindingValue(mut env, arg))!
+      v = (now self.adaptValue(mut env, raw_v, self.ty(arg), elem_ty, arg))!
       now self.settle(env, mut ops, before)
       h = (ops.get(0) ?: JsOperand(value: r, ty: recv_ty)).value
       return [f'$chanTrySend(${h}, ${v})', f'$chanTrySendTask(${h}, ${v})']
@@ -7781,15 +8822,23 @@ struct JsGen:
     args: List<int>
     name: str
   ) -> List<str> | Diagnostic:
+    let svc_params: List<Declared> = []
     if sig := self.typed.sigs.get(name):
       if sig.mutables.contains(true):
         return self.unsupported(id, f'a `mut` argument to service method `${name}`')
+      now svc_params = sig.params
     mut ops = [JsOperand(value: r, ty: recv_ty)]
+    let pi = 0
     for a in args:
+      target = if p := svc_params.get(pi): p.ty else: -1
+      now pi = pi.add(1, saturate)
       before = self.lines.length()
-      v = (now self.bindingValue(mut env, a))!
+      raw_v = (now self.bindingValue(mut env, a))!
+      v = (
+        if target >= 0: (now self.adaptValue(mut env, raw_v, self.ty(a), target, a))! else: raw_v
+      )
       now self.settle(env, mut ops, before)
-      now ops.push(JsOperand(value: v, ty: self.ty(a)))
+      now ops.push(JsOperand(value: v, ty: if target >= 0: target else: self.ty(a)))
     mut values: List<str> = []
     for op in ops:
       if jsIsLiteral(op.value) or jsIsSettled(op.value):
@@ -7901,7 +8950,8 @@ struct JsGen:
     if env.kind(self.ty(value)) == "int" and rep >= 0:
       now v = (now self.intExprAs(mut env, value, jsTypeFitsNumber(env, rep)))!
     else:
-      now v = (now self.committed(mut env, value, true))!
+      raw_v = (now self.committed(mut env, value, true))!
+      now v = (now self.adaptValue(mut env, raw_v, self.ty(value), item, value))!
     now self.joinTasks()
     now self.emit(f'yield ${v};')
     if self.gen_mark != "": now self.emit(f'${self.gen_mark} = $mark();')
@@ -8175,6 +9225,7 @@ struct JsGen:
   // one (`addsLocationAt`). A struct literal's value is a new struct, so
   // its trace starts in place (`$traceNew`).
   fn traced(mut self, env: Env, id: int, v: str) -> str:
+    if not self.trace_on: return v
     if not self.addsLocationAt(env, id): return v
     ty = self.ty(id)
     helper = self.traceHelper(env, ty)
@@ -8191,6 +9242,7 @@ struct JsGen:
   // (S1-01), with its trace started at node `id`, as a literal's is
   // (`trace_new`).
   fn traceNew(mut self, v: str, id: int) -> str:
+    if not self.trace_on: return v
     at = now self.locationId(id)
     if at < 0: return v
     f'$traceNew(${v}, ${at})'
@@ -8200,6 +9252,7 @@ struct JsGen:
   // it, and so does the member an error family holds, its own object
   // (`trace_bubble`).
   fn traceBubble(mut self, env: Env, v: str, source: int, id: int) -> str:
+    if not self.trace_on: return v
     let errors = false
     for m in env.members(source):
       if env.isError(m.ty): now errors = true
@@ -8212,6 +9265,7 @@ struct JsGen:
   // (S2-18), with the arm's location added to the error it holds, as a
   // wait's or a `receive`'s is (`trace_received`).
   fn traceReceived(mut self, env: Env, ty: int, v: str, id: int) -> str:
+    if not self.trace_on: return v
     helper = self.traceHelper(env, ty)
     if helper == "": return v
     at = now self.locationId(id)
@@ -8223,6 +9277,7 @@ struct JsGen:
   // call's location to the error its result holds, as native's task body
   // passes its call through the chokepoint (`trace_spawn`).
   fn traceSpawn(mut self, env: Env, call: int, h: str) -> str:
+    if not self.trace_on: return h
     let c = call
     while self.nodeAt(c).kind == "now" or self.nodeAt(c).kind == "capabilities":
       now c = self.kid(c, 0)
@@ -8237,6 +9292,17 @@ struct JsGen:
     if kinds != "": return f'$traceSpawn(${h}, ${at}, ${kinds})'
     now self.recordKinds(env, ty)
     f'$traceSpawn(${h}, ${at})'
+
+// Whether the program can read a trace: it calls `e.trace()` somewhere, or its
+// `main` returns something that can hold an error (reported with its trace). Else no
+// location is added to any error and no trace is kept.
+fn jsTraceWanted(typed: Typed) -> bool:
+  for id in typed.methods.keys():
+    if (typed.methods.get(id) ?: "") == "ErrorTrace": return true
+  sig = typed.sigs.get("main") ?: return false
+  // A returned value that can hold no error has no trace to read.
+  typed.env.isError(sig.ret.ty) or
+  typed.env.holdsError(sig.ret.ty)
 
 fn jsGen(program: Program, typed: Typed) -> JsGen:
   JsGen(
@@ -8323,8 +9389,11 @@ fn jsGen(program: Program, typed: Typed) -> JsGen:
     trace_ids: Map<str, int>()
     trace_kinds: Map<str, bool>()
     trace_read: false
+    trace_on: jsTraceWanted(typed)
     region_label: ""
     region_result: ""
+    ret_ty: -1
+    collection_elem_ty: -1
     outer_views: Map<int, JsView>()
     loop_labels: []
     exports_caps: false
@@ -8593,6 +9662,7 @@ fn jsIsFreshCopy(v: str) -> bool:
     "$setCopy("
     "$hasherCopy("
     "$copyContainer("
+    "$copyTagged("
   ]:
     if v.startsWith(p):
       now rest = v.slice(p.length(), v.length()) ?: ""
@@ -9200,6 +10270,7 @@ fn jsFunction(
   nums = g.fnNums(env, name)
   now g.numbers = jsIntLocals(g.program, g.typed, mut env, fid, nums.params)
   now g.ret_number = nums.ret
+  now g.ret_ty = sig.ret.ty
   // A generator declares `Seq<T>`. A generic function whose `T` is a `Seq`
   // in this instance only passes one on.
   if env.kind(declared_sig.ret.ty) == "Seq" and env.kind(sig.ret.ty) == "Seq":
@@ -9517,6 +10588,8 @@ fn jsFresh(mut g: JsGen, unit: str, indent: int):
   now g.caps = []
   now g.region_label = ""
   now g.region_result = ""
+  now g.ret_ty = -1
+  now g.collection_elem_ty = -1
   now g.outer_views = Map<int, JsView>()
   now g.loop_labels = []
   now g.explicit_caps = Map<int, List<str>>()
@@ -9581,7 +10654,7 @@ fn jsServiceConstructor(mut g: JsGen, mut env: Env, sid: int) -> str | Diagnosti
     vk = g.nodeAt(value).kind
     if vk == "if" or vk == "pipe-if" or vk == "now":
       now g.emit(f'let ${local};')
-      done = now g.tailExpr(mut env, value, local, true)
+      done = now g.tailExpr(mut env, value, local, true, ty)
       if done is Diagnostic:
         kept = now g.record(done)
         if not kept: return done
@@ -9591,7 +10664,12 @@ fn jsServiceConstructor(mut g: JsGen, mut env: Env, sid: int) -> str | Diagnosti
         kept = now g.record(v)
         if not kept: return v
       else:
-        now g.emit(f'let ${local} = ${v};')
+        adapted = now g.adaptValue(mut env, v, g.ty(value), ty, value)
+        if adapted is Diagnostic:
+          kept = now g.record(adapted)
+          if not kept: return adapted
+        else:
+          now g.emit(f'let ${local} = ${adapted};')
     now g.bindLocal(field.text, ty)
     now keys.push(f'${local}: ${local}')
   // The constructor runs in the caller, where no wait can happen.
@@ -9631,6 +10709,7 @@ fn jsServiceMethod(mut g: JsGen, mut env: Env, sid: int, fid: int) -> str | Diag
     elif not jsNodeCapability(c):
       return aside(f'the `${c}` capability on the node target')
   jsFresh(mut g, name, 2)
+  now g.ret_ty = sig.ret.ty
   now g.mapped = jsMappedFunction(g.codecs, f.text)
   mut fields: List<int> = []
   for k in g.nodeAt(sid).kids:
@@ -9792,7 +10871,7 @@ fn jsFsCount(op: str) -> int:
 // The runtime function of a `FileHandle` method that waits, which takes
 // the handle, then the method's operands; "" for `close`, which does not
 // wait (`file_runtime`), and for `lock`, `unlock`, `flock` and `unflock`,
-// which node refuses (`jsNodeLock`).
+// and `setModifiedNs`, which node refuses (`jsNodeRefusedMethod`).
 fn jsFileRuntime(op: str) -> str:
   if:
     | op == "readAt": "$fileReadAt"
@@ -9890,6 +10969,16 @@ fn jsNodeExecRefusal(program: Program, id: int) -> Diagnostic:
     "`proc.exec` is native only: node's `process.execve` aborts the process on a failed exec, where `proc.exec` gives an `IoError`\n  help: build for native Linux or macOS, or start the program as a child with `proc.start` and wait for it"
   )
 
+// Node cannot fork its own process: `proc.fork()` at node `id` is a
+// compile error that names it, as `proc.exec`'s is.
+fn jsNodeForkRefusal(program: Program, id: int) -> Diagnostic:
+  n = program.nodes.get(id) ?: noNode()
+  diagnostic(
+    n.line
+    n.col
+    "`proc.fork` is native only: node cannot fork its own process\n  help: build for native Linux, or start the program as a child with `proc.start` and wait for it"
+  )
+
 // node has no SO_PEERCRED, so `s.peer()` at node `id` is a compile
 // error on the node target, never a peer it made up.
 fn jsNodePeerRefusal(program: Program, id: int) -> Diagnostic:
@@ -9908,7 +10997,7 @@ fn jsNodeHeldRefusal(program: Program, id: int, method: str) -> Diagnostic:
   diagnostic(
     n.line
     n.col
-    f'`proc.${method}` of a held process is native only: node has no pidfd\n  help: build for native Linux (macOS gives `UnsupportedError` for now), or keep the call out of the code the node target builds'
+    f'`proc.${method}` of a held process is native only: node has no pidfd\n  help: build for native Linux (macOS gives `UnsupportedError` for this send), or keep the call out of the code the node target builds'
   )
 
 // `proc.selfIds()` at node `id` is a compile error on the node target
@@ -9920,6 +11009,18 @@ fn jsNodeSelfIdsRefusal(program: Program, id: int) -> Diagnostic:
     n.line
     n.col
     "`proc.selfIds` is native only for now: node's runtime has no call for it\n  help: build for native Linux or macOS, or keep the call out of the code the node target builds"
+  )
+
+// `stdio.inherited(fd: n)` at node `id` is a compile error on the node
+// target: node cannot tell a descriptor it was handed from one it opened
+// itself, which the native runtime's start record does
+// (runtime/io.lsc, `inheritedRecord`).
+fn jsNodeStdioInheritedRefusal(program: Program, id: int) -> Diagnostic:
+  n = program.nodes.get(id) ?: noNode()
+  diagnostic(
+    n.line
+    n.col
+    "`stdio.inherited` is native only for now: node's runtime does not record which descriptors the process started with\n  help: build for native Linux or macOS, or keep the call out of the code the node target builds"
   )
 
 // node can serve on a descriptor (`server.listen({fd})`), but it cannot
@@ -9944,6 +11045,14 @@ fn jsNodeSessionRefusal(program: Program, id: int) -> Diagnostic:
     n.col
     "`proc.sessionOf` is native only: node has no getsid call\n  help: node has no getsid call: build for native Linux or macOS, or keep the call out of the code the node target builds"
   )
+
+// Whether JS function unit `root` belongs to `proc.output`'s hidden
+// module (`carried/proc_output.lsc`). A generator's body is its own unit,
+// `g:<js>` (`jsGenerator`), so the test reads the function's name after
+// that mark.
+fn isHiddenProcOutput(root: str) -> bool:
+  root_fn = if root.startsWith("g:"): root.slice(2, root.length()) ?: "" else: root
+  root_fn.startsWith(jsFn(procOutputPrefix()))
 
 // `proc.start(..., contain:)`, `now p.killTree(...)` and `p.waitTree(...)`
 // at node `id` are a compile error on the node target, which has no cgroups
@@ -9999,18 +11108,22 @@ fn jsNodeGroupSizeRefusal(program: Program, id: int) -> Diagnostic:
 
 // S1-03 (C7): node has no byte-range lock call, so `f.lock(...)` and
 // `f.unlock(...)` are a compile error on the node target (`is_node_lock`);
-// nor a flock call, so `f.flock(...)` and `f.unflock()` are too.
-fn jsNodeLock(op: str) -> bool:
-  op == "lock" or op == "unlock" or op == "flock" or op == "unflock"
+// nor a flock call, so `f.flock(...)` and `f.unflock()` are too; and its
+// futimes takes seconds as a double and leaves no time as it is, so
+// `f.setModifiedNs(ns)` is too (docs/file-handle.md, "Times").
+fn jsNodeRefusedMethod(op: str) -> bool:
+  op == "lock" or op == "unlock" or op == "flock" or op == "unflock" or op == "setModifiedNs"
 
 // `d`, node's refusal of `f.lock`, `f.unlock`,
-// `f.flock` or `f.unflock` (`op`), with the help
+// `f.flock`, `f.unflock` or `f.setModifiedNs` (`op`), with the help
 // lsc gives it, so that a build, a check's list
 // of gaps and `caps --target node` all print it.
-fn jsNodeLockRefused(d: Diagnostic, op: str) -> Diagnostic:
+fn jsNodeMethodRefused(d: Diagnostic, op: str) -> Diagnostic:
   let help = "node has no byte-range lock call, and a lock that locked nothing would let two writers in at once: build for native Linux or Apple Silicon macOS, where `f.lock` is `fcntl`'s, or keep the lock out of the code the node target builds"
   if op == "flock" or op == "unflock":
     now help = "node has no flock call, and a lock that locked nothing would let two writers in at once: build for native Linux or Apple Silicon macOS, where `f.flock` is flock(2)'s, or keep the lock out of the code the node target builds"
+  if op == "setModifiedNs":
+    now help = "node's futimes takes seconds as a double, which holds no exact nanosecond past a few months from 1970, and sets the access time too: build for native Linux or Apple Silicon macOS, where `f.setModifiedNs` is futimens', or keep it out of the code the node target builds"
   Diagnostic(...d, message: f'${d.message}\n  help: ${help}')
 
 // Whether method kind `kind` is a `Stream`, `Listener`, `Process`,
@@ -10038,6 +11151,8 @@ fn jsHandleMethod(kind: str) -> bool:
     or kind == "ProcessWaitTree"
     or kind == "ProcessResizePty"
     or kind == "ProcessGroupSize"
+    or kind == "ProcessPipeReader"
+    or kind == "ProcessPipeWriter"
     or kind == "File"
   )
 
@@ -10173,6 +11288,7 @@ fn jsGenerator(mut g: JsGen, mut env: Env, fid: int, js: str, sig: Sig) -> str |
     now g.emit(f'let ${m} = $mark();')
     now g.gen_mark = m
   now g.gen_item = item
+  now g.ret_ty = item
   let body = -1
   for k in f.kids:
     if g.nodeAt(k).kind == "block": now body = k

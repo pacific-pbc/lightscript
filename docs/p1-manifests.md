@@ -58,7 +58,7 @@ question on it is answered. The lock file is P1b.
    `` two packages are named `pacific/one`, in `one` and `two`: rename one in its package.lsc ``;
    packages that depend on each other in a cycle,
    `` packages depend on each other in a cycle, `pacific/bb` -> `pacific/cc` -> `pacific/bb`: move the shared code into a package that both depend on ``;
-   a directory named like a dependency (P0).
+   a directory with `.lsc` sources named like a dependency (P0).
 6. A path dependency is trusted local code, as a `--dep` directory is in
    P0: `path:` may be absolute or leave the package's directory. Its own
    files are the ones `lsc pkg lock` hashes, so the loader refuses a symbolic

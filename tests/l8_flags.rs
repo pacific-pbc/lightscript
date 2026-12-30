@@ -5,11 +5,14 @@
 //! hand-written loop it replaces, `import lsc/flags` from a script with no
 //! manifest, and the help lines misuse gets.
 
+#[path = "support/ci.rs"]
+mod ci;
 mod cpu_limit;
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -31,14 +34,6 @@ fn succeeded(output: Output) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 /// A fresh directory for each call. Under `cargo test` the tests run as
@@ -96,7 +91,7 @@ fn poisoned(script: &Path) -> PathBuf {
 fn same_on_native_and_node(directory: &Path) -> String {
     let native = succeeded(invoke(directory, &["run", "--dev", "."]));
     if !node_available() {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
         return native;
     }
     let script = directory.join("program.mjs");
@@ -502,4 +497,63 @@ fn a_local_named_flags_beside_the_import_names_the_alias() {
         stderr.contains("help: or keep the local and import the module under another name, as in `import lsc/flags as flagsModule`"),
         "{stderr}"
     );
+}
+
+const COMPLETED: &str = "import lsc/flags
+
+fn cli() -> flags.Command:
+  ship = flags.command(\"ship\", \"Ship it.\").flag(flags.stringFlag(\"mode\", \"\", \"how\").optionalValue(\"fast\").choices([\"fast\", \"slow\"]))
+  (
+    flags.command(\"tool\", \"A tool.\")
+    .flag(flags.stringFlag(\"pack\", \"\", \"what to pack\").optionalValue(\"all\").choices([\"all\", \"none\"]))
+    .flag(flags.stringFlag(\"format\", \"text\", \"the format\").choices([\"json\", \"text\"]))
+    .subcommand(ship)
+    .subcommand(flags.command(\"show\", \"Show it.\"))
+  )
+
+fn main[log]() -> null | flags.FlagError:
+  log(flags.completion(cli(), \"bash\")!)
+  null
+";
+
+/// The bash script lsc/flags writes, run by bash against COMP_WORDS as
+/// bash splits them: COMP_WORDBREAKS holds `=`, so `--pack=n` is the
+/// words `--pack`, `=` and `n`. An `.optionalValue(...)` flag's choices
+/// come with the flags and after its `=`; a value flag's choices after its
+/// `=` too; and a `--name=value` the walk has read leaves the subcommands
+/// offered.
+#[test]
+fn bash_completes_after_a_flag_and_its_equals_sign() {
+    if Command::new("bash").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+        eprintln!("skipped: no bash");
+        return;
+    }
+    let built = build("completed", COMPLETED);
+    let ran = built.run(&[]);
+    assert_eq!(ran.status, Some(0), "{ran:?}");
+    let path = scratch("completed-bash").join("tool.bash");
+    std::fs::write(&path, &ran.stdout).unwrap();
+    for (words, want) in [
+        (&["tool", "--pa"][..], "--pack\n--pack=all\n--pack=none\n"),
+        (&["tool", "--pack", "="][..], "all\nnone\n"),
+        (&["tool", "--pack", "=", "n"][..], "none\n"),
+        (&["tool", "--pack", "=", "all", ""][..], "ship\nshow\n"),
+        (&["tool", "--format", "=", "j"][..], "json\n"),
+        (&["tool", "--format", "=", "json", "s"][..], "ship\nshow\n"),
+        (&["tool", "--format", "json", "sh"][..], "ship\nshow\n"),
+        (&["tool", "ship", "--mode", "="][..], "fast\nslow\n"),
+        (&["tool", "ship", "--mo"][..], "--mode\n--mode=fast\n--mode=slow\n"),
+        (&["tool", "--pack", ""][..], "ship\nshow\n"),
+    ] {
+        let quoted: Vec<String> = words.iter().map(|w| format!("'{w}'")).collect();
+        let line = format!(
+            "source '{}'; COMP_WORDS=({}); COMP_CWORD={}; _tool_complete; printf '%s\\n' \"${{COMPREPLY[@]}}\"",
+            path.display(),
+            quoted.join(" "),
+            words.len() - 1
+        );
+        let output = Command::new("bash").arg("--norc").arg("-c").arg(&line).output().unwrap();
+        let got = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(got, want, "{words:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
 }

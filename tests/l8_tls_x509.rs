@@ -28,15 +28,21 @@
 //! A second program, lib/tls/harness/x509/bounds.lsc, builds the worst
 //! chains within the bounds of docs/l8-tls.md, and the test holds the CPU
 //! time of each, natively and on node, to a multiple of a baseline's.
+
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 #[path = "support/sha256.rs"]
 mod sha256;
+#[path = "support/tls_harness.rs"]
+mod tls_harness;
 
 #[path = "crdt/json.rs"]
 #[allow(dead_code)]
 mod json;
 
+use ci::node_available;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::os::raw::c_long;
@@ -62,14 +68,6 @@ fn succeeded(output: Output) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 /// tests/golden_node.rs's poisoned prelude, read from that file so that
@@ -283,75 +281,31 @@ fn write_shard(directory: &Path, index: usize, count: usize) {
     std::fs::write(directory.join("shard.txt"), format!("{index} {count}\n")).unwrap();
 }
 
-/// The program's directory: lib/tls's sources as one program, `pub`
-/// dropped (a program has no exports), with stub.lsc beside signature.lsc
-/// (`stubbed_signature`), the harness's build.lsc and `main` (a file of
-/// lib/tls/harness/x509) as main.lsc, and a manifest with lib/tls's
-/// dependencies and `capabilities`.
-fn program(name: &str, main: &str, capabilities: &str) -> PathBuf {
-    let directory = library_program(name, false, capabilities);
-    let harness = root().join("lib/tls/harness/x509");
-    stubbed_signature(&directory);
-    std::fs::copy(harness.join("build.lsc"), directory.join("build.lsc")).unwrap();
-    std::fs::copy(harness.join(main), directory.join("main.lsc")).unwrap();
-    succeeded(invoke(&directory, &["pkg", "lock", "."]));
+/// The program's directory: staged via `tests/support/tls_harness.rs`
+/// (`lib/tls`'s sources as one program, `pub` dropped, with `stub.lsc` beside
+/// stubbed `signature.lsc`, `build.lsc`, and `spec.main_file` as `main.lsc`).
+fn program(name: &str, spec: &tls_harness::X509HarnessSpec) -> PathBuf {
+    let directory = scratch(name);
+    tls_harness::stage_x509_program(&root(), &directory, spec, |dir| {
+        succeeded(invoke(dir, &["pkg", "lock", "."]));
+    });
     directory
 }
 
-/// Writes lib/tls/signature.lsc into `directory` with its `verify` named
-/// `realVerify` and its `checkServerKey` named `realCheckServerKey`, and
-/// lib/tls/harness/x509/stub.lsc beside it, whose `verify` checks the
-/// handmade certificates' test signatures and gives every other signature
-/// to `realVerify`.
-fn stubbed_signature(directory: &Path) {
-    let library = root().join("lib/tls");
-    let source = std::fs::read_to_string(library.join("signature.lsc")).unwrap();
-    let source = format!("\n{source}").replace("\npub ", "\n");
-    assert_eq!(source.matches("\nfn verify(").count(), 1, "signature.lsc defines `verify` once");
-    assert_eq!(
-        source.matches("\nfn checkServerKey(").count(),
-        1,
-        "signature.lsc defines `checkServerKey` once"
-    );
-    let source = source
-        .replace("\nfn verify(", "\nfn realVerify(")
-        .replace("\nfn checkServerKey(", "\nfn realCheckServerKey(");
-    std::fs::write(directory.join("signature.lsc"), &source[1..]).unwrap();
-    std::fs::copy(library.join("harness/x509/stub.lsc"), directory.join("stub.lsc")).unwrap();
+fn scratch(name: &str) -> PathBuf {
+    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("l8-tls-x509")
+        .join(format!("{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    directory
 }
 
 /// A directory with lib/tls's sources as one program, `pub` dropped, and
 /// its manifest, which declares `capabilities`; `signature` keeps lib/tls's
 /// own signature.lsc. The caller adds main.lsc and locks it.
 fn library_program(name: &str, signature: bool, capabilities: &str) -> PathBuf {
-    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join("l8-tls-x509")
-        .join(format!("{name}-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
-    let library = root().join("lib/tls");
-    for entry in std::fs::read_dir(&library).unwrap() {
-        let path = entry.unwrap().path();
-        let file = path.file_name().unwrap().to_str().unwrap().to_string();
-        if !file.ends_with(".lsc") || file == "package.lsc" || (file == "signature.lsc" && !signature) {
-            continue;
-        }
-        let source = std::fs::read_to_string(&path).unwrap();
-        let source = format!("\n{source}").replace("\npub ", "\n");
-        std::fs::write(directory.join(&file), &source[1..]).unwrap();
-    }
-    // lib/tls's manifest, as a program's, with its dependencies' paths
-    // made absolute.
-    let manifest = std::fs::read_to_string(library.join("package.lsc")).unwrap();
-    let mut manifest = manifest
-        .replace("name: \"lsc/tls\"", "name: \"lsc/tls_x509_test\"")
-        .replace("capabilities: []", &format!("capabilities: [{capabilities}]"));
-    while let Some(at) = manifest.find("path: \"../") {
-        let from = at + "path: \"".len();
-        let end = from + manifest[from..].find('"').unwrap();
-        let absolute = library.join(&manifest[from..end]).canonicalize().unwrap();
-        manifest.replace_range(from..end, absolute.to_str().unwrap());
-    }
-    std::fs::write(directory.join("package.lsc"), manifest).unwrap();
+    let directory = scratch(name);
+    tls_harness::stage_tls_library_program(&root(), &directory, "lsc/tls_x509_test", signature, capabilities);
     directory
 }
 
@@ -360,7 +314,7 @@ fn library_program(name: &str, signature: bool, capabilities: &str) -> PathBuf {
 fn same_on_native_and_node(directory: &Path) -> String {
     let native = succeeded(invoke(directory, &["run", "--dev", "."]));
     if !node_available() {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
         return native;
     }
     let script = directory.join("program.mjs");
@@ -464,7 +418,7 @@ fn certificates_shard(shard: usize) {
         "tests/x509-limbo/skipped.txt has {} lines, more than {MAX_SKIPPED}: the list may only shrink",
         skips.len()
     );
-    let directory = program(&format!("certificates-{shard}"), "main.lsc", "fs.read, log");
+    let directory = program(&format!("certificates-{shard}"), &tls_harness::X509_MAIN);
     let cases = shard_of(limbo_cases(&limbo_json(), &skips, true), shard);
     write_cases(&directory, &cases);
     write_shard(&directory, shard, SHARDS);
@@ -594,7 +548,7 @@ fn lib_tls_as_it_ships_gives_the_harness_verdicts() {
     write_cases(&shipped, &cases);
     let output = succeeded(invoke(&shipped, &["run", "--dev", "."]));
     assert_eq!(output.lines().count(), cases.len(), "one verdict per case:\n{output}");
-    let harness = program("as-shipped-harness", "main.lsc", "fs.read, log");
+    let harness = program("as-shipped-harness", &tls_harness::X509_MAIN);
     write_cases(&harness, &cases);
     write_shard(&harness, 0, 1);
     let stubbed = succeeded(invoke(&harness, &["run", "--dev", "."]));
@@ -763,7 +717,7 @@ fn whole_upstream_limbo() {
     let suite =
         PathBuf::from(std::env::var_os("LIMBO_JSON").expect("LIMBO_JSON names upstream's limbo.json"));
     let skips = skipped();
-    let directory = program("whole-limbo", "main.lsc", "fs.read, log");
+    let directory = program("whole-limbo", &tls_harness::X509_MAIN);
     let cases = limbo_cases(&suite, &skips, false);
     write_cases(&directory, &cases);
     write_shard(&directory, 0, 1);
@@ -917,7 +871,7 @@ fn bound_runs(target: &str, command: &dyn Fn(&str) -> Command) -> (Vec<(String, 
 /// same on both targets.
 #[test]
 fn the_worst_chains_in_the_bounds_end_quickly() {
-    let directory = program("bounds", "bounds.lsc", "log, clock, args");
+    let directory = program("bounds", &tls_harness::X509_BOUNDS);
     let executable = directory.join("bounds");
     succeeded(invoke(&directory, &["build", "--dev", ".", "-o", executable.to_str().unwrap()]));
     let native = |name: &str| {
@@ -957,7 +911,7 @@ fn the_worst_chains_in_the_bounds_end_quickly() {
             }
         }
     } else {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
     }
     assert!(slow.is_empty(), "chains past their CPU limits:\n{}", slow.join("\n"));
 }

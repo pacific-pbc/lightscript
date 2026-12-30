@@ -661,8 +661,8 @@ fn a_proc_grant_leaves_the_sandbox_warnings_as_they_are() {
 /// --grant log` and `--home --` before a grant are refused, where
 /// the build would otherwise go on with the grant taken as `--home`'s file
 /// and none given to `main`. Before
-/// the one parse, a second read of lsc's words refused these as disagreeing; now
-/// the one parse is all there is, so `--home` refuses a flag as its value.
+/// the one parse, a second read of lsc's words refused these as disagreeing;
+/// now the one parse is all there is, so `--home` refuses a flag as its value.
 /// lsc's own build form, `lsc [flags] x.lsc -o out`, refuses a one-word
 /// `--grant=<grant>`, which `--main-grants` or `-o` would take as
 /// its file.
@@ -716,8 +716,8 @@ fn a_flag_that_takes_a_value_never_swallows_a_grant() {
 /// keys. No other code of lsc parses a grant, and no root program reads
 /// the grants from lsc's words a second time, which could give another
 /// list than the command took. It is a textual check of lsc's sources, a
-/// tripwire for the two shapes an earlier version had, not a proof: the behaviour is
-/// held by the tests above and by tests/compiler_lsc_front.rs and
+/// tripwire for the two shapes an earlier version had, not a proof: the
+/// behaviour is held by the tests above and by tests/compiler_lsc_front.rs and
 /// tests/compiler_lsc_build_cache.rs.
 #[test]
 fn lsc_parses_the_grants_once() {

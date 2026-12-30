@@ -1,0 +1,196 @@
+// xpeer: a real /usr/bin/sqlite3 as a peer process that reads statements
+// on stdin, and the hang limit and watchdog its groups run under. Shared
+// by lib/sqlite/tests's xproc_test and by lib/sqlite/xgate/tests, the
+// xproc wait gate, so the two keep one copy of the peer protocol and the
+// hang diagnostics. After each script the peer prints a marker, so the
+// caller knows the script ran. `suite` names the caller in the lines these
+// print (`xproc`, `xgate`).
+import sqlite/api
+
+pub fn sqlite3Path() -> str:
+  "/usr/bin/sqlite3"
+
+pub fn errText(e: api.SqlError) -> str:
+  f'${api.errorCode(e)}: ${api.errorMessage(e)}'
+
+// Each row's columns as text, joined by commas, rows by spaces.
+pub fn rowsText(r: api.Rows | api.SqlError) -> str:
+  if r is api.SqlError: return errText(r)
+  let out = ""
+  for row in r.rows:
+    let s = ""
+    let i = 0
+    while i < row.length():
+      t = row.text(i) ?: "NULL"
+      now s = if i == 0: t else: s + "," + t
+      now i = i.add(1, saturate)
+    now out = if out == "": s else: out + " " + s
+  if out == "": return "no rows"
+  out
+
+// ---- the hang limit and watchdog ----
+
+// Each group of cases gets at most this long, so a hang fails fast
+// with its group named (one run never finished inside lsc test's 5 m).
+// A normal group takes a few seconds.
+pub fn caseLimitMs() -> int:
+  60000
+
+// A group's watchdog: past caseLimitMs less 10 s, while the group is
+// still stuck, it prints what every process holds and waits for on
+// every file in `dir`, earlier groups' files included (dumpState), so
+// one hang in CI says whether a lock is held by this process, a sqlite3
+// child or nobody. The group's end cancels it (endGroup).
+pub fn watchdog[log, proc, clock](suite: str, name: str, dir: str) waits -> int:
+  await clock.sleepMs(caseLimitMs().sub(10000, saturate))
+  await dumpState(suite, name, dir)
+  0
+
+// /proc/locks by inode for each file in `dir` (each fcntl lock and, after
+// "->", each waiter: process, type and byte range on the database and its
+// -shm), the files, each -shm's nBackfill and read marks (the u32s at
+// offset 96: nBackfill, aReadMark[0..4]), and the processes with their
+// wait channels: this process and its children (sqlite3 writers, peers).
+// The engine's own last statement is not in it.
+pub fn dumpState[log, proc](suite: str, name: str, dir: str) waits:
+  script = (
+    "d=\"$1\"; echo \"== files\"; ls -li \"$d\";"
+    + " echo \"== /proc/locks\"; for i in $(ls -i \"$d\" | awk '{print $1}'); do grep \":$i \" /proc/locks; done;"
+    + " echo \"== -shm nBackfill, aReadMark[0..4]\"; for f in \"$d\"/*-shm; do [ -f \"$f\" ] && echo \"$f\" && od -A d -t u4 -j 96 -N 24 \"$f\"; done;"
+    + " echo \"== processes\"; ps -o pid,ppid,stat,wchan:24,etimes,args --pid $PPID --ppid $PPID | head -40"
+  )
+  out <= proc.output("/bin/sh", args: ["-c", script, "dump", dir], timeout_ms: 10000)
+  text = if out is ProcessOutput:
+    out.stdout.textLossy() + out.stderr.textLossy()
+  else:
+    "the dump did not run"
+  log(
+    f'${suite}: ${name}: still running after ${caseLimitMs().sub(10000, saturate)} ms; state:\n${text}'
+  )
+
+// A group's end: cancels its watchdog `dog` and, when the group ran past
+// caseLimitMs (`timed_out`), prints its FAIL line. True when it did; the
+// caller counts that as one failed case in its own tally.
+pub fn endGroup[log](suite: str, name: str, timed_out: bool, dog: Task<int>) waits -> bool:
+  _ <= dog.cancel()
+  if timed_out:
+    log(f'FAIL ${suite}: ${name}: not done within ${caseLimitMs()} ms, stopped')
+    return true
+  false
+
+// ---- the writer: a real sqlite3 ----
+
+pub fn marker() -> str:
+  "@@xproc-done@@"
+
+// A sqlite3 process on `path`, reading statements from stdin. `lost`
+// once a script's marker did not come back.
+pub struct Peer:
+  p: Process
+  mut lost: bool
+
+// What the writer has printed so far, read without waiting, added to
+// `got`. `say`, between its 2 KB writes, and a caller that does other
+// work while a script runs (xproc_test's wait case's engine phases) call
+// it as they go, so the writer never blocks on a full stdout pipe: once a
+// user's pipes pass fs.pipe-user-pages-soft, a new pipe gets 8 KB (4 KB
+// on older kernels), and a `.timer` script of xproc_test's spaced(300)
+// prints about 30 KB.
+pub fn pump(mut w: Peer, mut got: Bytes) waits:
+  if w.lost: return
+  chunk <= w.p.stdout.read(max: 65536, timeout_ms: 1)
+  if chunk is Bytes: now got.append(chunk)
+
+// What the writer printed before the marker, trimmed, given what `pump`
+// already read.
+pub fn finishFrom(mut w: Peer, start: Bytes) waits -> str:
+  if w.lost: return "writer: lost"
+  mut got = start
+  while true:
+    text = got.text()
+    if text is str and text.contains(marker() + "\n"):
+      at = text.indexOf(marker()) ?: 0
+      cut = text.slice(0, at) ?: ""
+      return cut.trim()
+    chunk <= w.p.stdout.read(max: 65536, timeout_ms: 300000)
+    if chunk is null or chunk is IoError:
+      now w.lost = true
+      return "writer: no answer"
+    now got.append(chunk)
+  ""
+
+// One script, run to its end: what it printed.
+// The script goes in 2 KB at a time, with the output read between
+// writes (`pump`): with small pipes, a write that waited for all of a
+// long script (xproc_test's wait case's spaced(300) is 61.5 KB, and under
+// `.timer` it prints about 30 KB) would stop the writer on a full stdout
+// pipe first. While one 2 KB write waits, the writer may also take what
+// was already in its stdin pipe, so at most about half of (pipe + 2 KB) of
+// output builds up between two reads: about 5 KB with 8 KB pipes, 3 KB
+// with 4 KB ones, each under the pipe, and `pump` takes all of it.
+pub fn say(mut w: Peer, sql: str) waits -> str:
+  if w.lost: return "writer: lost"
+  script = (sql + "\n.print " + marker() + "\n").bytes()
+  mut got = Bytes.withCapacity(256)
+  let at = 0
+  while at < script.length():
+    upto = (
+      if script.length().sub(at, saturate) > 2048: at.add(2048, saturate) else: script.length()
+    )
+    wrote <= w.p.stdin.write(script.slice(at, upto) ?: Bytes.withCapacity(0))
+    if wrote is IoError:
+      now w.lost = true
+      return "writer: " + wrote.message
+    await pump(mut w, mut got)
+    now at = upto
+  out <= finishFrom(mut w, got)
+  out
+
+// The writer ends: `.quit` when `clean`, as a closing program does (the
+// last connection checkpoints and removes the -wal if it can), else
+// killed, as a crash leaves the -wal and -shm.
+pub fn stopWriter(mut w: Peer, clean: bool) waits -> str:
+  if clean and not w.lost:
+    q <= w.p.stdin.write(".quit\n".bytes())
+    now w.p.stdin.close()
+  else:
+    now w.p.kill()
+  code <= w.p.wait()
+  if code is IoError: return code.message
+  "stopped"
+
+// ---- the reader: the engine, with shared_index ----
+
+// The channels a reader's busy handler and wal.c's retry sleeps sleep
+// through. The case starts registry.sleepLoop (or xproc_test's
+// instantLoop, where only the sleeps asked for matter) on them itself, in
+// its own scope, and waits for it after the reader's close: a task a
+// helper started would be waited when the helper returns.
+pub struct Sleep:
+  req: Channel<int>
+  reply: Channel<int>
+
+pub fn sleep() -> Sleep:
+  Sleep(req: Channel<int>(capacity: 1), reply: Channel<int>(capacity: 1))
+
+// Both rows' counters, which every commit moves together: "a,b".
+pub fn pair(mut db: api.Database) waits -> str:
+  rowsText(
+    (now db.query("SELECT (SELECT n FROM c WHERE id=1), (SELECT n FROM c WHERE id=2)", [])).await
+  )
+
+// The table the cases use: two rows on different pages (each with 3,000
+// bytes of padding, on 4,096-byte pages), whose counters every commit
+// moves together, so a read that mixes pages from two moments shows two
+// different counters.
+pub fn schema() -> str:
+  "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE c(id INTEGER PRIMARY KEY, n INTEGER, pad BLOB); INSERT INTO c VALUES(1, 0, zeroblob(3000)); INSERT INTO c VALUES(2, 0, zeroblob(3000));"
+
+// `k` commits, each moving both counters by one.
+pub fn commits(k: int) -> str:
+  let s = ""
+  let i = 0
+  while i < k:
+    now s = s + "BEGIN; UPDATE c SET n=n+1 WHERE id=1; UPDATE c SET n=n+1 WHERE id=2; COMMIT;\n"
+    now i = i.add(1, saturate)
+  s

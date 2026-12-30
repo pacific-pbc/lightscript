@@ -1,0 +1,490 @@
+// `stdio.inherited(fd: n)` and `fs.info`'s `"pipe"` kind, natively on
+// Linux and macOS. compiler/lsc/stdio_inherited.test.lsc builds this with
+// the tree's compiler and runs it, and builds it for arm64-macos, which a
+// Mac runs as it is. With no arguments it is the parent: it starts itself
+// again, once for each case, with descriptor 9 set up by a shell's
+// redirection or `proc.start`'s `secret_fd:`, and returns 0 when every
+// child does. A child's three arguments are its case, the `fs.info` kind
+// descriptor 9 must have (`-` for none) and the text it must read.
+
+// The name of `e`'s member, as this program's lines give it.
+fn kindOf(e: IoError) -> str:
+  if e:
+    | is NotFoundError: "notFound"
+    | is InvalidError: "invalid"
+    | is TimedOutError: "timedOut"
+    | is TooLargeError: "tooLarge"
+    | is ClosedError: "closed"
+    | else: "other"
+
+// "stream", or the error's member name and message.
+fn describe(got: Stream | IoError) -> str:
+  if got is IoError: return kindOf(got) + " (" + got.message + ")"
+  "stream"
+
+// Descriptor 9's kind after links: /proc/self/fd/9 on Linux, /dev/fd/9
+// on macOS, which has no /proc.
+fn kindOfNine[fs.read]() waits -> str:
+  linux <= fs.info("/proc/self/fd/9", follow: true)
+  if linux is FileInfo: return linux.kind
+  mac <= fs.info("/dev/fd/9", follow: true)
+  if mac is FileInfo: return mac.kind
+  "error " + mac.message
+
+// Whether descriptor 9's open file description is non-blocking now, on
+// Linux, from /proc/self/fdinfo/9's `flags:` line (octal; O_NONBLOCK is
+// 04000): "on" or "off"; "none" where there is no fdinfo (macOS), so the
+// check is Linux's alone; "error ..." where Linux's can't be read. No
+// read or write of the Stream comes first, as each makes it non-blocking
+// again.
+fn nineNonBlocking[fs.read]() waits -> str:
+  linux <= fs.info("/proc/self/fdinfo")
+  if linux is IoError: return "none"
+  info <= fs.readTextStrict("/proc/self/fdinfo/9")
+  if info is IoError: return "error " + info.message
+  for line in info.lines():
+    value = line.stripPrefix("flags:")
+    if value is str:
+      flags = int.parse(value.trim(), radix: 8)
+      if flags is int: return (if flags.bitAnd(2048) != 0: "on" else: "off")
+      return "error flags " + value
+  "error no flags line"
+
+// Every byte of `s` to its end, each read with a 5 s deadline.
+fn readToEnd(s: Stream) waits -> str | IoError:
+  let text = ""
+  while true:
+    got <= s.read(max: 64, timeout_ms: 5000)
+    if got is IoError: return got
+    if got == null: break
+    now text = text + got.textLossy()
+  text
+
+// Whether `got` is `want` ("stream" or a member name); says so when not.
+fn expectKind[log](label: str, got: Stream | IoError, want: str) -> bool:
+  seen = if got is IoError: kindOf(got) else: "stream"
+  if seen == want: return true
+  log.error(f'${label}: wanted ${want}, got ${describe(got)}')
+  false
+
+// The refusals that need no descriptor: 7 was not open at the start, and
+// -1, 0, 2, 10 and 64 are outside 3 to 9. And a file this program opens
+// itself, `own`, which lands at the lowest free number, 3 here, is never
+// taken: 3 was not open at the start either.
+fn badDescriptors[stdio, fs.read, log](own: str) waits -> int in 0..255:
+  opened <= fs.open(own)
+  if opened is IoError:
+    log.error("open " + own + ": " + opened.message)
+    return 22
+  mine <= stdio.inherited(fd: 3)
+  if not expectKind("fd 3, this program's own file", mine, "notFound"): return 23
+  now opened.close()
+  closed <= stdio.inherited(fd: 7)
+  if not expectKind("fd 7, not open", closed, "notFound"): return 20
+  for fd in [-1, 0, 2, 10, 64]:
+    got <= stdio.inherited(fd: fd)
+    if not expectKind(f'fd ${fd}', got, "invalid"): return 21
+  0
+
+// A child: case `mode` on descriptor 9.
+fn child[stdio, fs.read, proc, clock, log](
+  mode: str
+  kind: str
+  expected: str
+) waits -> int in 0..255:
+  if mode == "bad":
+    code <= badDescriptors(expected)
+    return code
+  if kind != "-":
+    seen <= kindOfNine()
+    if seen != kind:
+      log.error(f'${mode}: fd 9 is ${seen}, not ${kind}')
+      return 10
+  if mode == "restore-stdin-first":
+    // Under `9<&0`: standard input, the same pipe, is read first, which
+    // turns O_NONBLOCK on before the take sees the flags.
+    early <= stdio.input.read(max: 64, timeout_ms: 300)
+    if early is not TimedOutError:
+      log.error("restore-stdin-first: standard input gave something other than a timeout")
+      return 30
+  got <= stdio.inherited(fd: 9)
+  // A character device, /dev/null here, as a terminal is: refused.
+  if mode == "device":
+    if expectKind("a device on fd 9", got, "invalid"): return 0
+    return 11
+  if got is IoError:
+    log.error(f'${mode}: stdio.inherited(fd: 9): ${describe(got)}')
+    return 12
+  s = got
+  if mode == "held":
+    // The writer stays open: the read ends at its deadline, not when the
+    // writer closes.
+    start = clock.monoMs()
+    r <= s.read(max: 64, timeout_ms: 2000)
+    took = clock.monoMs().sub(start, saturate)
+    if r is TimedOutError:
+      if took < 1500 or took > 4000:
+        log.error(f'held: timed out after ${took} ms, wanted about 2000')
+        return 13
+      log.error(f'held: timed out after ${took} ms')
+      return 0
+    log.error("held: the read gave something other than a timeout")
+    return 14
+  if mode.startsWith("restore"):
+    // Nothing is written yet: the read times out, so the take really
+    // turned O_NONBLOCK on. Then the flags go back: at the close
+    // ("restore"), at exit with the Stream still open ("restore-exit"),
+    // at the close with standard output used after the take, under
+    // `9<&0` so that descriptor 0 shares the pipe ("restore-stdio"), at
+    // `proc.exec` ("restore-exec"), or
+    // when `proc.start` hands the Stream to a child `cat`, which must
+    // then block for the parent's next line ("restore-child").
+    r <= s.read(max: 64, timeout_ms: 300)
+    if r is not TimedOutError:
+      log.error(f'${mode}: the read gave something other than a timeout')
+      return 24
+    if mode == "restore-exit" or mode == "restore-stdin-first": return 0
+    if mode == "restore-start-failed" or mode == "restore-exec-failed":
+      // A start handed the Stream, or an exec, that fails: the Stream is
+      // this program's again, non-blocking (runtime/processes.lsc,
+      // `giveStream`, and `execNow`'s unwind), with the start flags still
+      // saved for its close, which then puts them back.
+      if mode == "restore-start-failed":
+        started <= proc.start("/nonexistent", args: [], stdin: s)
+        if started is not IoError:
+          log.error("restore-start-failed: /nonexistent started")
+          return 33
+      else:
+        _ <= proc.exec("/nonexistent", args: [])
+      mode_now <= nineNonBlocking()
+      if mode_now == "off":
+        log.error(f'${mode}: descriptor 9 is blocking after the failure')
+        return 34
+      if mode_now.startsWith("error"):
+        log.error(f'${mode}: fdinfo: ${mode_now}')
+        return 35
+      again <= s.read(max: 64, timeout_ms: 300)
+      if again is not TimedOutError:
+        log.error(f'${mode}: the read after the failure gave something other than a timeout')
+        return 36
+      now s.close()
+      return 0
+    if mode == "restore-two" or mode == "restore-two-reversed":
+      // Under `8<&0 9<&0`: one pipe under two numbers, both taken, closed
+      // 8 first ("restore-two") or 9 first: either way the pipe ends as
+      // the parent left it, since each puts back the start flags.
+      other <= stdio.inherited(fd: 8)
+      if other is IoError:
+        log.error(f'${mode}: stdio.inherited(fd: 8): ${describe(other)}')
+        return 31
+      o = other
+      r8 <= o.read(max: 64, timeout_ms: 300)
+      if r8 is not TimedOutError:
+        log.error(f'${mode}: the read of 8 gave something other than a timeout')
+        return 32
+      if mode == "restore-two":
+        now o.close()
+        now s.close()
+      else:
+        now s.close()
+        now o.close()
+      return 0
+    if mode == "restore-exec":
+      // No exit hook runs after an exec: only the exec's own step puts
+      // the flags back. The new program says "taken".
+      failed <= proc.exec("/bin/sh", args: ["-c", "echo taken"])
+      log.error("restore-exec: exec: " + failed.message)
+      return 29
+    if mode == "restore-stdio":
+      wrote <= stdio.output.write("".bytes(), timeout_ms: 1000)
+      if wrote is IoError:
+        log.error("restore-stdio: write: " + wrote.message)
+        return 25
+    if mode == "restore-child":
+      cat <= proc.start("/bin/sh", args: ["-c", "cat"], stdin: s, stdout: stdio.output)
+      if cat is IoError:
+        log.error("restore-child: start: " + cat.message)
+        return 26
+      said <= stdio.output.write("taken\n".bytes(), timeout_ms: 5000)
+      if said is IoError:
+        log.error("restore-child: write: " + said.message)
+        return 27
+      status <= cat.wait(timeout_ms: 20000)
+      if status is not int or status != 0:
+        log.error("restore-child: the child cat did not exit 0")
+        return 28
+      return 0
+    now s.close()
+    return 0
+  if mode == "max":
+    first <= s.read(max: 4, timeout_ms: 5000)
+    if first is Bytes:
+      (
+        if first.length() < 1 or first.length() > 4:
+          log.error(f'max: read(max: 4) gave ${first.length()} bytes')
+          return 15
+      )
+    else:
+      log.error("max: read(max: 4) gave no bytes")
+      return 15
+    rest <= s.reader().readAll(max_bytes: 4, timeout_ms: 5000)
+    if rest is TooLargeError: return 0
+    log.error("max: readAll(max_bytes: 4) of 6 or more bytes was not too large")
+    return 16
+  if mode == "twice":
+    again <= stdio.inherited(fd: 9)
+    if not expectKind("fd 9 again", again, "invalid"): return 17
+  text <= readToEnd(s)
+  if text is IoError:
+    log.error(f'${mode}: read: ${describe(text)}')
+    return 18
+  now s.close()
+  if text != expected:
+    log.error(f'${mode}: read "${text}", wanted "${expected}"')
+    return 19
+  0
+
+// Waits for a child at most 20 s; true when it exits 0.
+fn finish[log](label: str, started: Process | IoError) waits -> bool:
+  if started is IoError:
+    log.error(label + ": start: " + started.message)
+    return false
+  status <= started.wait(timeout_ms: 20000)
+  if status is IoError:
+    log.error(label + ": wait: " + status.message)
+    now started.kill(force: true)
+    return false
+  if status != 0:
+    log.error(f'${label}: exit ${status}')
+    return false
+  log(label + ": ok")
+  true
+
+// This program again, through /bin/sh with `redirect` on its exec, as
+// `9<&0 </dev/null`: standard input, a pipe unless `input` is a Stream,
+// becomes descriptor 9. `$4` is `extra`.
+fn viaShell[proc, stdio](
+  exe: str
+  redirect: str
+  words: List<str>
+  extra: str
+) waits -> Process | IoError:
+  script = "exec \"$0\" \"$1\" \"$2\" \"$3\" " + redirect
+  mut all = ["-c", script, exe]
+  for word in words:
+    now all.push(word)
+  now all.push(extra)
+  await proc.start("/bin/sh", args: all, stdout: "/dev/null", stderr: stdio.error)
+
+// Writes `text` to the child's standard input and, when `close`, closes
+// it, so its descriptor 9 reads to the end.
+fn feed(started: Process | IoError, text: str, close: bool) waits:
+  if started is Process:
+    _ <= started.stdin.write(text.bytes(), timeout_ms: 5000)
+    if close: now started.stdin.close()
+
+// Cases 11 to 20: `sh -c '"$0" restore pipe - 9<&0 </dev/null && echo
+// taken; cat'` (or the `script` given) with standard input a pipe this
+// program holds. Once "taken" comes (the child took 9, timed out and put
+// the flags back), it waits 300 ms, so that a `cat` is reading, then
+// writes "after" and closes; the `cat` must echo it.
+fn flagsRestored[stdio, proc, clock, log](exe: str, label: str, script: str) waits -> bool:
+  started <= proc.start("/bin/sh", args: ["-c", script, exe], stderr: stdio.error)
+  if started is IoError:
+    log.error(label + ": start: " + started.message)
+    return false
+  p = started
+  let seen = ""
+  while not seen.contains("taken\n"):
+    got <= p.stdout.read(max: 64, timeout_ms: 10000)
+    if got is not Bytes:
+      log.error(label + ": no \"taken\" from the shell: " + seen)
+      now p.kill(force: true)
+      return false
+    now seen = seen + got.textLossy()
+  await clock.sleepMs(300)
+  _ <= p.stdin.write("after\n".bytes(), timeout_ms: 5000)
+  now p.stdin.close()
+  rest <= readToEnd(p.stdout)
+  status <= p.wait(timeout_ms: 20000)
+  if rest is IoError or not (seen + rest).contains("after"):
+    log.error(label + ": cat did not read \"after\", so the pipe stayed non-blocking")
+    return false
+  if status is not int or status != 0:
+    log.error(label + ": the shell did not exit 0")
+    return false
+  log(label + ": ok")
+  true
+
+fn parent[stdio, fs, proc, net, listen, args, clock, log]() waits -> int in 0..255:
+  exe = args.executable() ?: return 2
+  made <= fs.makeTempDir("stdio-inherited-")
+  if made is IoError:
+    log.error("temp dir: " + made.message)
+    return 3
+  dir = made
+  let failed = 0
+  // 1. A pipe whose writer closed reads to the end.
+  closed <= viaShell(exe, "9<&0 </dev/null", ["end", "pipe", "pipe bytes"], "")
+  await feed(closed, "pipe bytes", true)
+  let ok <= finish("pipe, writer closed", closed)
+  if not ok: now failed = failed.add(1, saturate)
+  // 2. A pipe whose writer this program holds open: the child's
+  // read(timeout_ms: 2000) times out in about 2 s and the child exits,
+  // with the writer still open.
+  held <= viaShell(exe, "9<&0 </dev/null", ["held", "pipe", "-"], "")
+  start = clock.monoMs()
+  now ok <= finish("pipe, writer held open", held)
+  took = clock.monoMs().sub(start, saturate)
+  if not ok: now failed = failed.add(1, saturate)
+  if took > 8000:
+    log.error(f'pipe, writer held open: the child took ${took} ms')
+    now failed = failed.add(1, saturate)
+  await feed(held, "", true)
+  // 3. A connected Unix socket, one end of a pair, reads to the end.
+  sock = dir + "/s.sock"
+  listening <= listen.unix(sock)
+  if listening is Listener:
+    dialed <= net.unix(sock, timeout_ms: 5000)
+    accepted <= listening.accept(timeout_ms: 5000)
+    if dialed is Stream and accepted is Stream:
+      script = "exec \"$0\" end socket \"socket bytes\" 9<&0 </dev/null"
+      paired <= proc.start(
+        "/bin/sh"
+        args: ["-c", script, exe]
+        stdin: accepted
+        stdout: "/dev/null"
+        stderr: stdio.error
+      )
+      _ <= dialed.write("socket bytes".bytes(), timeout_ms: 5000)
+      now dialed.close()
+      now ok <= finish("socket pair", paired)
+      if not ok: now failed = failed.add(1, saturate)
+    else:
+      log.error("socket pair: no connection")
+      now failed = failed.add(1, saturate)
+    now listening.close()
+  else:
+    log.error("socket pair: " + listening.message)
+    now failed = failed.add(1, saturate)
+  // 4. A regular file reads to the end.
+  key = dir + "/key.txt"
+  wrote <= fs.writeText(key, "file bytes")
+  if wrote is IoError:
+    log.error("key file: " + wrote.message)
+    now failed = failed.add(1, saturate)
+  file <= viaShell(exe, "9<\"$4\"", ["end", "file", "file bytes"], key)
+  now ok <= finish("regular file", file)
+  if not ok: now failed = failed.add(1, saturate)
+  // 5. `proc.start`'s `secret:` on `secret_fd: 9`, the sending side.
+  secret <= proc.start(
+    exe
+    args: ["end", "-", "secret bytes"]
+    stdout: "/dev/null"
+    stderr: stdio.error
+    secret: "secret bytes".bytes()
+    secret_fd: 9
+  )
+  now ok <= finish("secret_fd: 9", secret)
+  if not ok: now failed = failed.add(1, saturate)
+  // 6. `read(max: 4)` gives at most 4 bytes; a Reader's cap holds.
+  capped <= viaShell(exe, "9<&0 </dev/null", ["max", "pipe", "-"], "")
+  await feed(capped, "0123456789", true)
+  now ok <= finish("max", capped)
+  if not ok: now failed = failed.add(1, saturate)
+  // 7. A second take of one descriptor is refused.
+  twice <= viaShell(exe, "9<&0 </dev/null", ["twice", "pipe", "twice"], "")
+  await feed(twice, "twice", true)
+  now ok <= finish("taken twice", twice)
+  if not ok: now failed = failed.add(1, saturate)
+  // 8. A device, /dev/null, is refused, and is still "other".
+  device <= viaShell(exe, "9</dev/null </dev/null", ["device", "other", "-"], "")
+  now ok <= finish("device", device)
+  if not ok: now failed = failed.add(1, saturate)
+  // 9. Descriptors out of range or not open.
+  bad <= proc.start(exe, args: ["bad", "-", exe], stdout: "/dev/null", stderr: stdio.error)
+  now ok <= finish("bad descriptors", bad)
+  if not ok: now failed = failed.add(1, saturate)
+  // 10. A FIFO on disk is "pipe" too.
+  fifo = dir + "/fifo"
+  fifo_made <= fs.makeFifo(fifo)
+  if fifo_made is IoError:
+    log.error("fifo: " + fifo_made.message)
+    now failed = failed.add(1, saturate)
+  else:
+    info <= fs.info(fifo)
+    if info is FileInfo and info.kind == "pipe":
+      log("fifo kind: ok")
+    else:
+      log.error("fifo: fs.info's kind is not pipe")
+      now failed = failed.add(1, saturate)
+  // 11. The pipe's flags go back once the child is done: the shell's
+  // `cat`, which reads the same pipe after the child, blocks for the
+  // bytes written after it starts, where a pipe left non-blocking would
+  // give it EAGAIN at once.
+  restored = "\"$0\" restore pipe - 9<&0 </dev/null && echo taken; cat"
+  now ok <= flagsRestored(exe, "flags restored at close", restored)
+  if not ok: now failed = failed.add(1, saturate)
+  // 12. The same with the Stream left open: the flags go back at exit.
+  at_exit = "\"$0\" restore-exit pipe - 9<&0 </dev/null && echo taken; cat"
+  now ok <= flagsRestored(exe, "flags restored at exit", at_exit)
+  if not ok: now failed = failed.add(1, saturate)
+  // 13. Descriptor 0 shares the pipe and standard output is used after
+  // the take: the standard descriptors' modes saved at exit must be the
+  // ones from before the take, or exit turns O_NONBLOCK back on.
+  with_stdio = "\"$0\" restore-stdio pipe - 9<&0 && echo taken; cat"
+  now ok <= flagsRestored(exe, "flags restored with standard output used", with_stdio)
+  if not ok: now failed = failed.add(1, saturate)
+  // 14. Handed to a child by `proc.start`: the child's `cat` reads the
+  // pipe while this program's child is still running, so only the
+  // hand-off can have put the flags back. The child says "taken" itself.
+  handed = "\"$0\" restore-child pipe - 9<&0 </dev/null"
+  now ok <= flagsRestored(exe, "flags restored at the hand-off", handed)
+  if not ok: now failed = failed.add(1, saturate)
+  // 15. `proc.exec` with the Stream still open: the exec's own step puts
+  // the flags back, since no exit hook runs after it.
+  exec_after = "\"$0\" restore-exec pipe - 9<&0 </dev/null; cat"
+  now ok <= flagsRestored(exe, "flags restored at exec", exec_after)
+  if not ok: now failed = failed.add(1, saturate)
+  // 16. Standard input, the same pipe, read before the take, and exit
+  // with the Stream open: the take saved the start flags, not the ones
+  // standard input's use left, so the pipe ends blocking.
+  stdin_first = "\"$0\" restore-stdin-first pipe - 9<&0 && echo taken; cat"
+  now ok <= flagsRestored(exe, "flags restored with standard input used first", stdin_first)
+  if not ok: now failed = failed.add(1, saturate)
+  // 17 and 18. One pipe under two taken numbers, 8 and 9, closed in each
+  // order: each close puts back the start flags, so the pipe ends as the
+  // parent left it either way.
+  two = "\"$0\" restore-two pipe - 8<&0 9<&0 </dev/null && echo taken; cat"
+  now ok <= flagsRestored(exe, "flags restored with two numbers, 8 closed first", two)
+  if not ok: now failed = failed.add(1, saturate)
+  two_reversed = "\"$0\" restore-two-reversed pipe - 8<&0 9<&0 </dev/null && echo taken; cat"
+  now ok <= flagsRestored(exe, "flags restored with two numbers, 9 closed first", two_reversed)
+  if not ok: now failed = failed.add(1, saturate)
+  // 19. A `proc.start` handed the Stream fails: the Stream comes back
+  // non-blocking, its start flags saved again, so the close puts them
+  // back (`giveStream`'s re-save; without it the pipe stays non-blocking
+  // and `cat` gets EAGAIN).
+  start_failed = "\"$0\" restore-start-failed pipe - 9<&0 </dev/null && echo taken; cat"
+  now ok <= flagsRestored(exe, "flags restored after a failed start", start_failed)
+  if not ok: now failed = failed.add(1, saturate)
+  // 20. A `proc.exec` fails: the Stream is non-blocking again (on Linux,
+  // /proc/self/fdinfo/9 says so before any read; `execNow`'s unwind),
+  // and the close still puts the start flags back.
+  exec_failed = "\"$0\" restore-exec-failed pipe - 9<&0 </dev/null && echo taken; cat"
+  now ok <= flagsRestored(exe, "flags restored after a failed exec", exec_failed)
+  if not ok: now failed = failed.add(1, saturate)
+  _ <= fs.removeTree(dir)
+  if failed > 0:
+    log.error(f'${failed} failed')
+    return 1
+  log("stdio.inherited: every case passed")
+  0
+
+fn main[stdio, fs, proc, net, listen, args, clock, log]() -> int in 0..255:
+  words = args.list()
+  if words.length() >= 3:
+    code <= child(words.get(0) ?: "", words.get(1) ?: "", words.get(2) ?: "")
+    return code
+  code <= parent()
+  code

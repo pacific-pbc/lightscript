@@ -4,8 +4,8 @@
 //! function writes and a later one reads must either start afresh at each
 //! function (`startFunction`) or be joined back in order (`mergeJob`).
 //! Otherwise a split would drop what an earlier job wrote, and the bytes
-//! would depend on where the jobs fall: an earlier `tasked` was such a field until it was merged. A new `mut` field fails here until it is one of
-//! those, or is listed below with why neither is needed.
+//! would depend on where the jobs fall: an earlier `tasked` was such a field until it was merged. A new `mut`
+//! field fails here until it is one of those, or is listed below with why neither is needed.
 //!
 //! A reset is enough only while no serial code after a split stage reads a
 //! per-function field the stage left, except to overwrite it, as is so
@@ -56,7 +56,10 @@ fn each_mut_lowering_field_starts_afresh_or_is_merged() {
     // Neither reset nor merged, and why that is safe.
     let exempt: &[(&str, &str)] = &[
         ("ops", "each function's ops are taken out of the lowering when it ends (`takeOps`)"),
-        ("facts", "whatever narrows it restores it before the function ends"),
+        (
+            "instance_naming",
+            "pure memoization cache of `canonicalTypeArgDigest` over immutable `facts.env` and `facts.sigs`; each split job warms its own copy with identical results",
+        ),
     ];
     let lower = source("compiler/lsc/lower.lsc");
     let jobs = source("compiler/lsc/lower_jobs.lsc");

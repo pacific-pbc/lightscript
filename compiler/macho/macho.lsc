@@ -67,13 +67,23 @@ pub struct Layout:
   text_offset: int in 0..16384
   text_addr: int in 4294967296..4294983680
   text_size: Size
-  data_offset: int in 0..2147500032
-  data_addr: int in 4294967296..6442467328
+  data_offset: int in 0..2214625280
+  data_addr: int in 4294967296..6509592576
   data_size: Size
 
 // Where __TEXT, and so the file's first byte, loads.
 fn base() -> int in 4294967296..4294967296:
   0x100000000
+
+// The largest Info.plist a file carries in __TEXT,__info_plist: 64 MiB,
+// which keeps __TEXT under the 1 GiB `alignPage` takes alongside up to
+// 512 MiB of text.
+pub fn mostInfoPlist() -> int in 67108864..67108864:
+  67108864
+
+// Refusal message when an Info.plist exceeds `mostInfoPlist()`.
+pub fn infoPlistTooLarge() -> str:
+  "the Info.plist is larger than 64 MiB"
 
 // The library every file loads, ordinal 1 of its imports.
 pub fn libSystem() -> str:
@@ -88,19 +98,21 @@ fn align16(n: int in 0..16384) -> int in 0..16384:
   (n + 15) / 16 * 16
 
 // The load commands, in order, and their sizes: four LC_SEGMENT_64
-// (__PAGEZERO, __TEXT with one section, __DATA with one section,
-// __LINKEDIT), LC_DYLD_CHAINED_FIXUPS, LC_SYMTAB, LC_DYSYMTAB,
-// LC_LOAD_DYLINKER, LC_BUILD_VERSION, LC_MAIN, LC_LOAD_DYLIB and
-// LC_CODE_SIGNATURE; with a region (`carries`), a fifth LC_SEGMENT_64 with
-// one section, before __LINKEDIT's; and an LC_LOAD_DYLIB for each of
-// `libraries`, after libSystem's.
+// (__PAGEZERO, __TEXT with one section, or two when `has_plist` embeds
+// __info_plist, __DATA with one section, __LINKEDIT),
+// LC_DYLD_CHAINED_FIXUPS, LC_SYMTAB, LC_DYSYMTAB, LC_LOAD_DYLINKER,
+// LC_BUILD_VERSION, LC_MAIN, LC_LOAD_DYLIB and LC_CODE_SIGNATURE; with a
+// region (`carries`), a fifth LC_SEGMENT_64 with one section, before
+// __LINKEDIT's; and an LC_LOAD_DYLIB for each of `libraries`, after
+// libSystem's.
 fn commandCount(carries: bool, libraries: List<str>) -> uint32:
   plain = if carries: 13 else: 12
   plain.add(libraries.length(), saturate).to(uint32, wrap)
 
-fn commandsSize(carries: bool, libraries: List<str>) -> int in 0..2048:
+fn commandsSize(carries: bool, libraries: List<str>, has_plist: bool = false) -> int in 0..2048:
   plain = 72 + 152 + 152 + 72 + 16 + 24 + 80 + 32 + 24 + 24 + 56 + 16
-  let size = if carries: plain + 152 else: plain
+  with_plist = if has_plist: plain + 80 else: plain
+  let size = if carries: with_plist + 152 else: with_plist
   for path in libraries:
     now size = size.add(dylibSize(path), saturate)
   // `checkImports` holds the libraries to four of at most 200 bytes each,
@@ -141,12 +153,25 @@ fn dylibSize(path: str) -> int in 0..256:
 pub fn layout(text_size: Size, data_size: Size) -> Layout:
   layoutLoading(text_size, data_size, [])
 
-// `layout`, for a file that loads `libraries` too (`importing`): their
-// load commands come before the text, which starts later by their size.
-pub fn layoutLoading(text_size: Size, data_size: Size, libraries: List<str>) -> Layout:
-  text_offset = align16(32 + commandsSize(false, libraries))
-  // The data starts on the first 16 KiB page after the text.
-  data_offset = (text_offset + text_size + 16383) / 16384 * 16384
+// `layout`, for a file that loads `libraries` too (`importing`) and
+// optionally embeds an Info.plist of `info_plist_size` bytes in
+// __TEXT,__info_plist: their load commands come before the text, which
+// starts later by their size, and the Info.plist sits in __TEXT after the
+// text on a 16-byte boundary before __DATA starts on the next 16 KiB page.
+pub fn layoutLoading(
+  text_size: Size
+  data_size: Size
+  libraries: List<str>
+  info_plist_size: int in 0..67108864 = 0
+) -> Layout:
+  has_plist = info_plist_size > 0
+  text_offset = align16(32 + commandsSize(false, libraries, has_plist))
+  // The data starts on the first 16 KiB page after __TEXT's sections.
+  text_end = if has_plist:
+    (text_offset + text_size + 15) / 16 * 16 + info_plist_size
+  else:
+    text_offset + text_size
+  data_offset = (text_end + 16383) / 16384 * 16384
   Layout(
     text_offset: text_offset
     text_addr: base() + text_offset
@@ -172,7 +197,7 @@ struct Segment:
   offset: int in 0..17179869184
   file_size: int in 0..17179869184
   prot: uint32
-  sections: int in 0..1
+  sections: int in 0..2
 
 fn pushSegment(mut out: Bytes, s: Segment):
   now out.pushU32Le(0x19)  // LC_SEGMENT_64
@@ -404,9 +429,10 @@ fn fixupsSize() -> int in 0..56:
 
 // The identifier `executable` signs every file under: the CodeDirectory
 // names the code it signs. lsc signs each program it writes again under
-// its file's name (`signedAs`) after its build cache, so the programs the
-// cache keeps name nothing of their own.
-fn defaultIdentifier() -> str:
+// its file's name (`signedAs`, or `prepareSignedAs` and `finishSigned` in
+// `signedFor`) after its build cache, so the programs the cache keeps name
+// nothing of their own.
+pub fn defaultIdentifier() -> str:
   "lsc"
 
 // The most bytes of an identifier `signedAs` takes: a file's name, which
@@ -427,65 +453,84 @@ fn identifierSize(identifier: str) -> int in 0..1024:
 fn directoryOffset() -> int in 24..24:
   24
 
-// Where the CodeDirectory's hashes start, from its own start: after its
-// 88-byte header (version 0x20400), the `size` bytes of its identifier and
-// a NUL, padded so the hashes start on 16 bytes in the SuperBlob, as
-// `ld64.lld` pads them: 104 for `lsc`, and for any name of 15 bytes or
-// fewer.
-fn hashOffset(size: int in 0..1024) -> int in 104..1128:
-  (24 + 88 + size + 1 + 15) / 16 * 16 - 24
+// Where the CodeDirectory's code hashes (slot 0) start, from its own
+// start: after its 88-byte header (version 0x20400), the `size` bytes of
+// its identifier and a NUL, padded to 16 bytes in the SuperBlob, plus any
+// `special_slots` 32-byte special hashes immediately before slot 0 (slot
+// -1 holds SHA-256(__TEXT,__info_plist) when an Info.plist is embedded).
+fn hashOffset(size: int in 0..1024, special_slots: int in 0..1 = 0) -> int in 104..1160:
+  (24 + 88 + size + 1 + 15) / 16 * 16 - 24 + 32 * special_slots
 
-// The CodeDirectory: its header and an identifier of `size` bytes, then
-// one 32-byte hash per page.
-fn codeDirectorySize(pages: int in 0..524288, size: int in 0..1024) -> int in 0..16778344:
-  hashOffset(size) + 32 * pages
+// The CodeDirectory: its header, an identifier of `size` bytes, any
+// special slots, and then one 32-byte hash per page.
+fn codeDirectorySize(
+  pages: int in 0..524288
+  size: int in 0..1024
+  special_slots: int in 0..1 = 0
+) -> int in 0..16778376:
+  hashOffset(size, special_slots) + 32 * pages
 
-fn signatureSize(pages: int in 0..524288, size: int in 0..1024) -> int in 0..16778368:
-  directoryOffset() + codeDirectorySize(pages, size)
+fn signatureSize(
+  pages: int in 0..524288
+  size: int in 0..1024
+  special_slots: int in 0..1 = 0
+) -> int in 0..16778400:
+  directoryOffset() + codeDirectorySize(pages, size, special_slots)
 
 // The number of 4 KiB pages in `n` bytes, the last one perhaps partial.
-fn pageCount(n: int in 0..2147483647) -> int in 0..524288:
+pub fn pageCount(n: int in 0..2147483647) -> int in 0..524288:
   (n + 4095) / 4096
+
+// The SHA-256 of each 4 KiB page of `file` in `[first_page, end_page)`, the
+// last page of `file` perhaps partial, 32 bytes each, in order. Out-of-range
+// bounds are clamped to `[0, pageCount(file.length())]`.
+pub fn pageHashesRange(file: Bytes, first_page: int, end_page: int) -> Bytes:
+  code_limit = file.length()
+  total_pages = pageCount(code_limit)
+  lo = if first_page < 0: 0 elif first_page > total_pages: total_pages else: first_page
+  hi = if end_page < lo: lo elif end_page > total_pages: total_pages else: end_page
+  count = hi.sub(lo, saturate)
+  if count == 0: return Bytes.withCapacity(0)
+  mut out = Bytes.withCapacity(count.mul(32, saturate))
+  let p = lo
+  while p < hi:
+    start = p.mul(4096, saturate)
+    next = start.add(4096, saturate)
+    end = if next < code_limit: next else: code_limit
+    page = file.slice(start, end) ?: Bytes.withCapacity(0)
+    now out.append(sha256.sha256(page))
+    now p = p.add(1, saturate)
+  out
 
 // The SHA-256 of each 4 KiB page of `file`, the last one perhaps partial,
 // 32 bytes each, in order.
 fn pageHashes(file: Bytes) -> Bytes:
-  code_limit = file.length()
-  mut out = Bytes.withCapacity(32 * pageCount(code_limit))
-  let at = 0
-  while at < code_limit:
-    end = if at + 4096 < code_limit: at + 4096 else: code_limit
-    page = file.slice(at, end) ?: Bytes.withCapacity(0)
-    now out.append(sha256.sha256(page))
-    now at = at + 4096
-  out
-
-// The ad-hoc signature of `file`, which ends where the signature begins,
-// under `defaultIdentifier()`. `text_size` is the size of __TEXT in the
-// file, which the CodeDirectory's exec segment fields name.
-fn signature(file: Bytes, text_size: int in 0..4294967295) -> Bytes:
-  signatureOf(file.length(), pageHashes(file), text_size, defaultIdentifier())
+  pageHashesRange(file, 0, pageCount(file.length()))
 
 // The ad-hoc signature, under `identifier`, of a file that ends where the
 // signature begins, `code_limit` bytes, whose pages' SHA-256 `hashes`
 // holds (`pageHashes`). Every field is big-endian. `text_size` is the size
 // of __TEXT in the file, which the CodeDirectory's exec segment fields
 // name. The identifier is at most `longestIdentifier()` bytes, with no
-// NUL (`signedAs`).
+// NUL (`signedAs`). When `info_plist_hash` is non-null (32 bytes),
+// `nSpecialSlots` is 1 and `info_plist_hash` is written at slot -1
+// (`hash_offset - 32`).
 fn signatureOf(
   code_limit: int in 0..2147483647
   hashes: Bytes
   text_size: int in 0..4294967295
   identifier: str
+  info_plist_hash: Bytes | null = null
 ) -> Bytes:
+  special_slots = if info_plist_hash is Bytes: 1 else: 0
   pages = pageCount(code_limit)
   size = identifierSize(identifier)
-  cd_size = codeDirectorySize(pages, size)
-  hash_offset = hashOffset(size)
-  mut out = Bytes.withCapacity(signatureSize(pages, size))
+  cd_size = codeDirectorySize(pages, size, special_slots)
+  hash_offset = hashOffset(size, special_slots)
+  mut out = Bytes.withCapacity(signatureSize(pages, size, special_slots))
   // SuperBlob: CSMAGIC_EMBEDDED_SIGNATURE, length, one blob.
   now out.pushU32Be(0xfade0cc0)
-  now out.pushU32Be(uint32(signatureSize(pages, size)))
+  now out.pushU32Be(uint32(signatureSize(pages, size, special_slots)))
   now out.pushU32Be(1)
   // Its index: CSSLOT_CODEDIRECTORY, then padding to the directory.
   now out.pushU32Be(0)
@@ -499,7 +544,7 @@ fn signatureOf(
   now out.pushU32Be(0x20002)
   now out.pushU32Be(uint32(hash_offset))
   now out.pushU32Be(88)  // identOffset
-  now out.pushU32Be(0)  // nSpecialSlots
+  now out.pushU32Be(uint32(special_slots))  // nSpecialSlots
   now out.pushU32Be(uint32(pages))  // nCodeSlots
   now out.pushU32Be(uint32(code_limit))
   now out.push(32)  // hashSize
@@ -514,8 +559,12 @@ fn signatureOf(
   now out.pushU64Be(0)  // execSegBase
   now out.pushU64Be(uint64(text_size))  // execSegLimit
   now out.pushU64Be(1)  // execSegFlags: CS_EXECSEG_MAIN_BINARY
-  // The identifier, then its NUL and the padding to the hashes.
+  // The identifier, then its NUL, padding, any special slot -1, then the
+  // code page hashes.
   now out.append(identifier.bytes())
+  if info_hash := info_plist_hash:
+    padTo(mut out, directoryOffset() + hash_offset - 32)
+    now out.append(info_hash)
   padTo(mut out, directoryOffset() + hash_offset)
   now out.append(hashes)
   out
@@ -526,12 +575,24 @@ fn signatureOf(
 // file, so `-o build/app` gives `Identifier=app` in `codesign -dvvv`
 // (compiler/lsc/home_file.lsc, `signedFor`). Only the signature and the
 // two header fields that hold its size change, LC_CODE_SIGNATURE's size
-// and __LINKEDIT's, so the code limit stays and every page's hash but the
-// first, which holds the header, is the one `image` has. Under the
-// identifier `image` has, it is `image`. An identifier with a NUL or of
+// and __LINKEDIT's, so the code limit stays. Every page is hashed again,
+// so a page changed since `image` was signed gets its right hash. A file
+// signed right, under the identifier it has, is `image`. An identifier
+// with a NUL or of
 // more than `longestIdentifier()` bytes is an error, and so is an image
 // whose signature is not one this file writes (`signatureOf`).
 pub fn signedAs(image: Bytes, identifier: str) -> Bytes | MachoError:
+  u = prepareSignedAs(image, identifier)!
+  finishSigned(u, pageHashes(u.file))
+
+// Validates `image` (an executable compiler/macho wrote) and patches page 0's
+// `LC_CODE_SIGNATURE` and `__LINKEDIT` size fields for `identifier`, returning
+// an `UnsignedMacho` whose `file` covers `0..sig_at` ready for full-file page
+// hashing (`pageHashes` or parallel `pageHashesRange`) and `finishSigned`.
+// Every page must be hashed again before `finishSigned` so a page mutated
+// after signing still gets its right hash (seen on a Mac CI host, Nov 26 2026:
+// two __DATA pages).
+pub fn prepareSignedAs(image: Bytes, identifier: str) -> UnsignedMacho | MachoError:
   name = identifier.bytes()
   if name.contains(Bytes([0])): return MachoError(message: "the identifier holds a NUL")
   if name.length() > longestIdentifier():
@@ -546,6 +607,7 @@ pub fn signedAs(image: Bytes, identifier: str) -> Bytes | MachoError:
   let i = 0
   let signature_command = -1
   let linkedit_command = -1
+  let text_command = -1
   while i < count:
     kind = image.u32Le(at) ?: return bad
     size = int(image.u32Le(at.add(4, saturate)) ?: 0)
@@ -553,13 +615,42 @@ pub fn signedAs(image: Bytes, identifier: str) -> Bytes | MachoError:
     if kind == 0x1d: now signature_command = at
     segment_name = image.slice(at.add(8, saturate), at.add(24, saturate)) ?: Bytes()
     if kind == 0x19 and segment_name == linkeditName(): now linkedit_command = at
+    if kind == 0x19 and segment_name == textName(): now text_command = at
     now at = at.add(size, saturate)
     now i = i.add(1, saturate)
-  if signature_command < 0 or linkedit_command < 0: return bad
+  if signature_command < 0 or linkedit_command < 0 or text_command < 0: return bad
+  if (
+    signature_command.add(16, saturate) > commands_end
+    or linkedit_command.add(56, saturate) > commands_end
+  ):
+    return bad
   sig_at = int(image.u32Le(signature_command.add(8, saturate)) ?: 0)
   sig_size = int(image.u32Le(signature_command.add(12, saturate)) ?: 0)
   if sig_at > 0x7fffffff: return bad
   if sig_at + sig_size != image.length(): return bad
+  // Check __TEXT for an embedded __info_plist section; when present, the
+  // CodeDirectory binds its SHA-256 in special slot -1.
+  text_cmd_size = int(image.u32Le(text_command.add(4, saturate)) ?: 0)
+  text_sects = int(image.u32Le(text_command.add(64, saturate)) ?: 0)
+  if (text_sects != 1 and text_sects != 2) or text_cmd_size != 72 + 80 * text_sects: return bad
+  let info_plist_hash: Bytes | null = null
+  let special_slots: int in 0..1 = 0
+  if text_sects == 2:
+    sec2 = text_command.add(152, saturate)
+    sec_name = image.slice(sec2, sec2.add(16, saturate)) ?: return bad
+    seg_name = image.slice(sec2.add(16, saturate), sec2.add(32, saturate)) ?: return bad
+    if sec_name != infoPlistName() or seg_name != textName(): return bad
+    // Reject non-zero high 32 bits of the 64-bit `section_64.size` field
+    // (offset 44) before reading the low 32 bits (offset 40).
+    if (image.u32Le(sec2.add(44, saturate)) ?: 1) != 0:
+      return bad
+    plist_size = int(image.u32Le(sec2.add(40, saturate)) ?: 0)
+    plist_offset = int(image.u32Le(sec2.add(48, saturate)) ?: 0)
+    if plist_size < 1 or plist_size > mostInfoPlist(): return bad
+    if plist_offset < 0 or plist_offset.add(plist_size, saturate) > sig_at: return bad
+    plist_bytes = image.slice(plist_offset, plist_offset.add(plist_size, saturate)) ?: return bad
+    now info_plist_hash = sha256.sha256(plist_bytes)
+    now special_slots = 1
   // The SuperBlob: one CodeDirectory, at 24; the CodeDirectory: version
   // 0x20400, the identifier at 88, a hash for each page up to the
   // signature, and __TEXT's size in the 32 bits `laidOut` gives it.
@@ -569,21 +660,23 @@ pub fn signedAs(image: Bytes, identifier: str) -> Bytes | MachoError:
   cd = sig_at + 24
   if (image.u32Be(cd) ?: 0) != 0xfade0c02 or (image.u32Be(cd + 8) ?: 0) != 0x20400: return bad
   if (image.u32Be(cd + 20) ?: 0) != 88 or int(image.u32Be(cd + 32) ?: 0) != sig_at: return bad
+  if int(image.u32Be(cd + 24) ?: 0) != special_slots: return bad
   pages = pageCount(sig_at)
   if pages < 1 or int(image.u32Be(cd + 28) ?: 0) != pages: return bad
   if (image.u32Be(cd + 72) ?: 1) != 0: return bad
   text_size = int(image.u32Be(cd + 76) ?: 0)
   hash_offset = int(image.u32Be(cd + 16) ?: 0)
   if 24 + hash_offset + 32 * pages != sig_size: return bad
-  // The identifier it has: from 88 to its NUL.
-  head = image.slice(cd + 88, cd + hash_offset) ?: return bad
+  if hash_offset < 88 + 32 * special_slots: return bad
+  // The identifier it has: from 88 to its NUL, before any special slots.
+  head = image.slice(cd + 88, cd + hash_offset - 32 * special_slots) ?: return bad
   if (head.indexOf(Bytes([0])) ?: -1) < 0: return bad
   // __LINKEDIT ends with the signature: its file size, and its size in
   // memory, the whole pages that hold it, as `laidOut` writes them.
   if (image.u32Le(linkedit_command.add(44, saturate)) ?: 1) != 0:
     return bad
   linkedit_offset = int(image.u32Le(linkedit_command.add(40, saturate)) ?: 0)
-  new_size = signatureSize(pages, identifierSize(identifier))
+  new_size = signatureSize(pages, identifierSize(identifier), special_slots)
   linkedit_size = sig_at - linkedit_offset + new_size
   if linkedit_size < 0: return bad
   if linkedit_size > 1073741824: return bad
@@ -592,18 +685,27 @@ pub fn signedAs(image: Bytes, identifier: str) -> Bytes | MachoError:
   filed = now out.setU64Le(linkedit_command.add(48, saturate), uint64(linkedit_size))
   mapped = now out.setU64Le(linkedit_command.add(32, saturate), uint64(alignPage(linkedit_size)))
   if not (sized and filed and mapped): return bad
-  // Every page is hashed again, not only the first: a page that changed
-  // after the file was signed (a region written over its zeros) would
-  // keep its old hash, and macOS kills the program with "Code Signature
-  // Invalid" when it first touches that page (seen on a Mac CI host,
-  // Nov 26 2026: two __DATA pages). A file signed right hashes the same.
-  now out.append(signatureOf(sig_at, pageHashes(out), text_size, identifier))
-  out
+  UnsignedMacho(
+    file: out
+    text_size: text_size
+    info_plist_hash: info_plist_hash
+    identifier: identifier
+  )
 
-// __LINKEDIT's name as a load command holds it: 16 bytes, NUL padded.
+// 16-byte NUL-padded Mach-O segment and section names.
 fn linkeditName() -> Bytes:
   mut out = Bytes.withCapacity(16)
   pushName(mut out, "__LINKEDIT")
+  out
+
+fn textName() -> Bytes:
+  mut out = Bytes.withCapacity(16)
+  pushName(mut out, "__TEXT")
+  out
+
+fn infoPlistName() -> Bytes:
+  mut out = Bytes.withCapacity(16)
+  pushName(mut out, "__info_plist")
   out
 
 fn padTo(mut out: Bytes, size: int):
@@ -611,17 +713,26 @@ fn padTo(mut out: Bytes, size: int):
     now out.push(0)
 
 // The executable file: `text` runs from its byte `entry`, and `data`
-// follows in its own segment, as `layout` places them. The file is signed.
+// follows in its own segment, as `layout` places them. When `info_plist`
+// is non-null, its bytes go into __TEXT,__info_plist and its SHA-256 into
+// the CodeDirectory's special slot -1; the code must be linked to
+// `layoutLoading(text, data, [], info_plist.length())`. The file is signed.
 // Each of the text and the data may be up to 512 MiB, which keeps the whole
 // file under 2 GiB and every file offset in the 32 bits Mach-O gives it.
-pub fn executable(text: Bytes, data: Bytes, entry: Size) -> Bytes | MachoError:
-  laidOut(text, data, entry, null, [], [], [])
+pub fn executable(
+  text: Bytes
+  data: Bytes
+  entry: Size
+  info_plist: Bytes | null = null
+) -> Bytes | MachoError:
+  laidOut(text, data, entry, null, [], [], [], info_plist)
 
 // `executable`, loading `libraries` after libSystem and binding `imports`
 // (the head comment), with the symbol table of `symbols` as `withSymbols`
-// gives it, and each import in it too. The code must be linked to
-// `layoutLoading(text, data, libraries)`'s addresses. With no library, import
-// or symbol, it is `executable`.
+// gives it, and each import in it too, and optional `__TEXT,__info_plist`
+// bytes in `info_plist`. The code must be linked to
+// `layoutLoading(text, data, libraries, info_plist_size)`'s addresses.
+// With no library, import, symbol or Info.plist, it is `executable`.
 pub fn importing(
   text: Bytes
   data: Bytes
@@ -629,15 +740,44 @@ pub fn importing(
   libraries: List<str>
   imports: List<Import>
   symbols: List<Symbol>
+  info_plist: Bytes | null = null
 ) -> Bytes | MachoError:
-  laidOut(text, data, entry, null, symbols, libraries, imports)
+  laidOut(text, data, entry, null, symbols, libraries, imports, info_plist)
 
 // A region a file carries: its segment's and its section's names, and its
 // bytes.
-struct Region:
+pub struct Region:
   segment: str
   section: str
   bytes: Bytes
+
+// A Mach-O executable laid out up to `LC_CODE_SIGNATURE`'s offset, before
+// its page hashes and ad-hoc signature are appended (`layoutUnsigned`,
+// `withSegmentUnsigned`, `prepareSignedAs`, `finishSigned`). Callers with
+// `[task]` can hash `file`'s 4 KiB pages in parallel via `pageHashesRange`
+// and pass the concatenated hashes to `finishSigned`.
+pub struct UnsignedMacho:
+  file: Bytes
+  text_size: int in 0..4294967295
+  info_plist_hash: Bytes | null
+  identifier: str = defaultIdentifier()
+
+// Unsigned layout of `withSegment`, so callers with `[task]` can hash pages
+// in parallel before calling `finishSigned`.
+pub fn withSegmentUnsigned(
+  image: Bytes
+  segment: str
+  section: str
+  region: Bytes
+) -> UnsignedMacho | MachoError:
+  if segment.bytes().length() > 16 or section.bytes().length() > 16:
+    return MachoError(message: "a segment's or a section's name is over 16 bytes")
+  parts = executableParts(image)!
+  no_symbols: List<Symbol> = []
+  no_libraries: List<str> = []
+  no_imports: List<Import> = []
+  carried = Region(segment: segment, section: section, bytes: region)
+  layoutUnsigned(parts.text, parts.data, parts.entry, carried, no_symbols, no_libraries, no_imports)
 
 // `image`, an executable that `executable` wrote, carrying `region` as a
 // segment `segment` with one section `section`, mapped read only, between
@@ -646,16 +786,10 @@ struct Region:
 // and entry are `image`'s, 16 KiB later in the file and in memory. The
 // region may be up to 512 MiB, and each name up to 16 bytes. An image not
 // laid out as `executable` lays one out, such as one that carries a region
-// or has a symbol table already, is an error.
+// or has a symbol table or an Info.plist already, is an error.
 pub fn withSegment(image: Bytes, segment: str, section: str, region: Bytes) -> Bytes | MachoError:
-  if segment.bytes().length() > 16 or section.bytes().length() > 16:
-    return MachoError(message: "a segment's or a section's name is over 16 bytes")
-  parts = executableParts(image)!
-  no_symbols: List<Symbol> = []
-  no_libraries: List<str> = []
-  no_imports: List<Import> = []
-  carried = Region(segment: segment, section: section, bytes: region)
-  laidOut(parts.text, parts.data, parts.entry, carried, no_symbols, no_libraries, no_imports)
+  u = withSegmentUnsigned(image, segment, section, region)!
+  finishSigned(u, pageHashes(u.file))
 
 // A function in the text, for a symbol table (`withSymbols`): its name,
 // and its first byte, in bytes from the text's start. Mach-O's nlist_64
@@ -677,7 +811,7 @@ pub struct Symbol:
 // entry keep their places and the program runs as `image` does; the
 // signature, made again, covers the table. A symbol outside the text, or an
 // image not laid out as `executable` lays one out, such as one that carries
-// a region or has a symbol table already, is an error.
+// a region or has a symbol table or an Info.plist already, is an error.
 pub fn withSymbols(image: Bytes, symbols: List<Symbol>) -> Bytes | MachoError:
   parts = executableParts(image)!
   laidOut(parts.text, parts.data, parts.entry, null, symbols, [], [])
@@ -690,7 +824,7 @@ struct Parts:
   entry: Size
 
 // The text, data and entry of `image`, an executable that `executable`
-// wrote: one with no region and no symbols, which `withSegment` and
+// wrote: one with no region, no symbols and no Info.plist, which `withSegment` and
 // `withSymbols` lay out again. Any other image is an error.
 fn executableParts(image: Bytes) -> Parts | MachoError:
   bad = MachoError(message: "the executable is not one compiler/macho wrote")
@@ -786,7 +920,8 @@ fn symbolTable(
 
 // The file `executable` writes, carrying `region` (`withSegment`) where it
 // is not null, with the symbol table of `symbols` (`withSymbols`), loading
-// `libraries` and binding `imports` (`importing`).
+// `libraries` and binding `imports` (`importing`), and embedding
+// `info_plist` as __TEXT,__info_plist where it is not null.
 fn laidOut(
   text: Bytes
   data: Bytes
@@ -795,11 +930,37 @@ fn laidOut(
   symbols: List<Symbol>
   libraries: List<str>
   imports: List<Import>
+  info_plist: Bytes | null = null
 ) -> Bytes | MachoError:
+  u = layoutUnsigned(text, data, entry, region, symbols, libraries, imports, info_plist)!
+  finishSigned(u, pageHashes(u.file))
+
+// Lays out the unsigned Mach-O bytes up to `LC_CODE_SIGNATURE`'s offset, ready
+// for `pageHashesRange` + `finishSigned`.
+pub fn layoutUnsigned(
+  text: Bytes
+  data: Bytes
+  entry: Size
+  region: Region | null
+  symbols: List<Symbol>
+  libraries: List<str>
+  imports: List<Import>
+  info_plist: Bytes | null = null
+) -> UnsignedMacho | MachoError:
   text_size = text.length()
   data_size = data.length()
   if text_size > 0x20000000 or data_size > 0x20000000:
     return MachoError(message: "the text or the data is larger than 512 MiB")
+  let plist = Bytes.withCapacity(0)
+  let has_plist = false
+  let plist_size: int in 0..67108864 = 0
+  if p := info_plist:
+    size = p.length()
+    if size == 0: return MachoError(message: "the Info.plist is empty")
+    if size > mostInfoPlist(): return MachoError(message: infoPlistTooLarge())
+    now plist = p
+    now has_plist = true
+    now plist_size = size
   checkImports(libraries, imports, data_size)!
   if entry >= text_size:
     return MachoError(
@@ -819,12 +980,15 @@ fn laidOut(
   // A file that carries a region starts its text and data one page later
   // (the head comment).
   head = if carries: 16384 else: 0
-  l = layoutLoading(text_size, data_size, libraries)
+  l = layoutLoading(text_size, data_size, libraries, plist_size)
   text_offset = l.text_offset + head
   text_addr = l.text_addr + head
+  plist_offset = if has_plist: (text_offset + text_size + 15) / 16 * 16 else: 0
+  plist_addr = base() + plist_offset
+  text_end = if has_plist: plist_offset + plist_size else: text_offset + text_size
   // `l.data_offset`, one page later with a region, in the range the size
   // check above gives it.
-  data_offset = alignPage(text_offset + text_size)
+  data_offset = alignPage(text_end)
   data_addr = base() + data_offset
   // __DATA is at least one page, even with no data.
   data_segment_size = alignPage(if data_size == 0: 1 else: data_size)
@@ -861,8 +1025,10 @@ fn laidOut(
     linkedit_offset.add(fixups_size + entries_size, saturate).to(uint32, checked)
     ?: return too_big
   )
+  info_plist_hash = if has_plist: sha256.sha256(plist) else: null
+  special_slots = if has_plist: 1 else: 0
   pages = pageCount(signature_offset)
-  signature_size = signatureSize(pages, identifierSize(defaultIdentifier()))
+  signature_size = signatureSize(pages, identifierSize(defaultIdentifier()), special_slots)
   linkedit_size = signature_gap + signature_size
   mut out = Bytes.withCapacity(signature_offset + signature_size)
   // The header: MH_MAGIC_64, CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL,
@@ -873,7 +1039,7 @@ fn laidOut(
   now out.pushU32Le(0)
   now out.pushU32Le(2)
   now out.pushU32Le(commandCount(carries, libraries))
-  now out.pushU32Le(uint32(commandsSize(carries, libraries)))
+  now out.pushU32Le(uint32(commandsSize(carries, libraries, has_plist)))
   now out.pushU32Le(if imports.length() == 0: 0x00200085 else: 0x00200084)
   now out.pushU32Le(0)  // reserved
   pushSegment(
@@ -897,11 +1063,14 @@ fn laidOut(
       offset: 0
       file_size: data_offset
       prot: 5  // read, execute
-      sections: 1
+      sections: if has_plist: 2 else: 1
     )
   )
   // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS, aligned on 4.
   pushSection(mut out, "__text", "__TEXT", text_addr, text_size, text_offset, 2, 0x80000400)
+  if has_plist:
+    // S_REGULAR, 1-byte aligned (placed on a 16-byte offset in the file).
+    pushSection(mut out, "__info_plist", "__TEXT", plist_addr, plist_size, plist_offset, 0, 0)
   pushSegment(
     mut out
     Segment(
@@ -1034,13 +1203,16 @@ fn laidOut(
   // The load commands must fill exactly the space commandsSize() reserves;
   // `padTo` below does nothing on an overrun, so catch it here rather than
   // write a file whose text starts in the wrong place.
-  reserved = 32 + commandsSize(carries, libraries)
+  reserved = 32 + commandsSize(carries, libraries, has_plist)
   if out.length() != reserved:
     return MachoError(
       message: f'the load commands wrote ${out.length()} bytes, not the ${reserved} reserved'
     )
   padTo(mut out, text_offset)
   now out.append(text)
+  if has_plist:
+    padTo(mut out, plist_offset)
+    now out.append(plist)
   padTo(mut out, data_offset)
   now out.append(boundData(data, ordered))
   padTo(mut out, region_offset)
@@ -1050,6 +1222,21 @@ fn laidOut(
   now out.append(table.entries)
   now out.append(table.strings)
   padTo(mut out, signature_offset)
-  sig = signature(out, data_offset)
+  if linkedit_offset > 0x7fffffff: return too_big
+  UnsignedMacho(file: out, text_size: data_offset, info_plist_hash: info_plist_hash)
+
+// Finishes signing `u` (`layoutUnsigned` / `withSegmentUnsigned` /
+// `prepareSignedAs`) using the concatenated 32-byte SHA-256 page `hashes`
+// of `u.file`.
+pub fn finishSigned(u: UnsignedMacho, hashes: Bytes) -> Bytes | MachoError:
+  sig_at = u.file.length()
+  if sig_at > 0x7fffffff: return MachoError(message: "the file would be 2 GiB or more")
+  pages = pageCount(sig_at)
+  if hashes.length() != 32 * pages:
+    return MachoError(
+      message: f'expected ${32 * pages} bytes of page hashes for ${pages} pages, got ${hashes.length()}'
+    )
+  mut out = u.file
+  sig = signatureOf(sig_at, hashes, u.text_size, u.identifier, u.info_plist_hash)
   now out.append(sig)
   out

@@ -20,7 +20,7 @@ use forge::*;
 
 /// The lsc these tests run (forge.rs, `tool`): the lsc under test here
 /// (tests/support/lsc_test_compiler.rs). Unused
-/// where tests/compiler_lsc_update.rs includes this file, which names lsc2.
+/// where tests/compiler_lsc_update.rs includes this file, which names lsc-bound.
 #[allow(dead_code)]
 fn lsc_under_test() -> PathBuf {
     PathBuf::from(lsc_test_compiler::path())
@@ -258,8 +258,8 @@ fn run_just_written(command: &mut Command) -> std::process::Output {
 /// file busy" (ETXTBSY): for a few ms on an idle host, and under load past
 /// the next lsc run. `replace_file` renames a new file over it instead.
 /// With an in-place append in its place, this test fails only on such a
-/// kernel, such as a CI host's 7.0; on an older one, such as the build hosts' 6.8,
-/// it passes either way.
+/// kernel, such as a CI host's 7.0; on an older one, such as the build hosts'
+/// 6.8, it passes either way.
 #[test]
 fn a_binary_that_just_ran_can_be_changed_at_once() {
     let dir = fresh_dir("just-ran");
@@ -594,6 +594,40 @@ fn project_pins_are_never_written() {
         (after.ino(), after.mtime(), after.mtime_nsec()),
         (before.ino(), before.mtime(), before.mtime_nsec())
     );
+}
+
+/// `--status` reads the nearest pin's commit as lsc/pin does (`lsc pin path`,
+/// docs/update.md, "Finding the pinned lsc", item 6): only above the first
+/// table, so a `commit` key or a bare line under a table names nothing.
+#[test]
+fn the_status_line_reads_a_pins_commit_as_lsc_pin_does() {
+    let setup = Setup::new("pin-status");
+    let a = Release::fake(A);
+    setup.publish(&[&a], Some(&a));
+    let c = "68307e3600000000000000000000000000000000";
+    let d = "0123456789abcdef0123456789abcdef01234567";
+    let sha = "4222f7c668a1557d99b418921753d2b2777e7f05ece7cbae30c63d036c135881";
+    let cases: Vec<(&str, String, Option<&str>)> = vec![
+        ("keys", format!("# note\ncommit = \"{c}\"\nlsc_sha256 = \"{sha}\"\n"), Some(c)),
+        ("above-a-table", format!("commit = \"{c}\"\n[vendored]\ncommit = \"{d}\"\n"), Some(c)),
+        ("bare-among-keys", format!("lsc_sha256 = \"{sha}\"\n{c}\n"), Some(c)),
+        ("under-a-table", format!("[vendored]\ncommit = \"{c}\"\n"), None),
+        ("bare-under-a-table", format!("[vendored]\n{c}\n"), None),
+        ("not-quoted", format!("commit = {c}\n"), None),
+    ];
+    for (name, pin, names) in cases {
+        let project = setup.work.join(name);
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(project.join("lightscript.pin"), pin).unwrap();
+        let status = succeeded(&finish(
+            setup.command(&["--status"]).current_dir(project.join("src")).spawn().unwrap(),
+        ));
+        let want = match names {
+            Some(commit) => format!("names {commit}: not the system lsc"),
+            None => "names no commit lsc update can read".to_string(),
+        };
+        assert!(status.contains(&want), "{name}: {status}");
+    }
 }
 
 /// A `lightscript.migrated` or `lightscript.pin` that is a link counts by what
@@ -1315,7 +1349,8 @@ fn release_keys_from_the_environment_are_for_another_forge_only() {
     }
 }
 
-/// More release commits, for the tests of rules 4 and 5 (docs/update.md, "Signed manifests").
+/// More release commits, for the tests of rules 4 and 5 (docs/update.md,
+/// "Signed manifests").
 const C: &str = "c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5";
 const D: &str = "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4";
 const E: &str = "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5";

@@ -8,7 +8,7 @@
 //! the header, every load command, the segments, the code and data, the
 //! empty chained fixups, and the ad-hoc signature, whose page hashes must
 //! be the SHA-256 that `sha256sum` (or `shasum -a 256`) gives for each 4 KiB
-//! page. Without either tool the hash check fails in CI (`CI` set) and
+//! page. Without either tool the hash check fails in CI (`CI` or `LSC_CI_HOME` set and non-empty) and
 //! skips elsewhere.
 //!
 //! The layout matches what `ld64.lld` 18 gives for the same program, less
@@ -18,6 +18,8 @@
 //! never calls it. Nothing here runs `hi`: the macOS startup check
 //! runs that shape on the Mac first.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
@@ -316,7 +318,7 @@ fn hi_has_an_ad_hoc_signature_over_every_page() {
     assert_eq!(&bytes[directory + 88..directory + 104], b"lsc\0\0\0\0\0\0\0\0\0\0\0\0\0");
     assert_eq!(directory + 104 + 32 * pages, bytes.len(), "the hashes end the file");
     let Some(_) = sha256_hex(b"") else {
-        assert!(std::env::var_os("CI").is_none(), "neither `sha256sum` nor `shasum` runs, and `CI` is set");
+        assert!(!ci::on_ci(), "neither `sha256sum` nor `shasum` runs, and `CI` or `LSC_CI_HOME` is set");
         eprintln!("skipping the page hash check: neither `sha256sum` nor `shasum` runs");
         return;
     };
@@ -441,6 +443,71 @@ fn signed_as_names_a_file_and_gives_it_back() {
         "symbols back as lsc: same",
         "signed imports: ok",
         "imports back as lsc: same",
+    ] {
+        assert!(lines.contains(&expected), "no line `{expected}`:\n{}", error_cases());
+    }
+}
+
+/// Embedding `__TEXT,__info_plist` adds the second section to `__TEXT`,
+/// writes exact plist bytes on a 16-byte offset, binds its SHA-256 into
+/// CodeDirectory special slot -1 (`cdInfoSlot`), round-trips through
+/// `signedAs`, advances `__DATA` across 16 KiB boundaries for large plists,
+/// combines with imports and symbols, refuses an empty plist, and leaves
+/// null output byte-for-byte identical.
+#[test]
+fn info_plist_embeds_section_binds_code_directory_and_refuses_empty() {
+    let lines: Vec<&str> = error_cases().lines().collect();
+    for expected in [
+        "plist null: same",
+        "plist empty: the Info.plist is empty",
+        "plist executable: ok",
+        "plist sizeofcmds: 800",
+        "plist text segment: 232 2",
+        "plist section: __info_plist __TEXT aligned=true align=0 flags=0 exact=true",
+        "plist cdInfoSlot: special=1 match=true",
+        "signed info_plist: ok",
+        "info_plist back as lsc: same",
+        "signed high plist size: the executable is not one compiler/macho wrote",
+        "region after plist: the executable is not one compiler/macho wrote",
+        "symbols after plist: the executable is not one compiler/macho wrote",
+        "plist large: ok",
+        "plist large data_offset: 32768 matches=true",
+        "plist importing+symbols: ok",
+        "signed imports_symbols_plist: ok",
+        "imports_symbols_plist back as lsc: same",
+    ] {
+        assert!(lines.contains(&expected), "no line `{expected}`:\n{}", error_cases());
+    }
+}
+
+/// `prepareSignedAs` + split `pageHashesRange` + `finishSigned` matches
+/// `signedAs` byte-for-byte across plain, region, symbols, imports, Info.plist,
+/// large Info.plist, combined executables, and mutated __DATA pages (including
+/// 1024-byte identifiers and error cases), and `pageHashesRange` +
+/// `layoutUnsigned`/`withSegmentUnsigned` + `finishSigned` match serial signing
+/// across empty, exact 4 KiB boundary, and partial last page inputs.
+#[test]
+fn prepare_signed_as_and_parallel_sign_match_serial_signing_byte_for_byte() {
+    let lines: Vec<&str> = error_cases().lines().collect();
+    for expected in [
+        "prepareSignedAs plain: same",
+        "prepareSignedAs region: same",
+        "prepareSignedAs symbols: same",
+        "prepareSignedAs imports: same",
+        "prepareSignedAs info_plist: same",
+        "prepareSignedAs large_plist: same",
+        "prepareSignedAs imports_symbols_plist: same",
+        "prepareSignedAs changed page: same",
+        "prepareSignedAs with a NUL: the identifier holds a NUL",
+        "prepareSignedAs as 1025 bytes: the identifier is longer than 1024 bytes",
+        "prepareSignedAs text: the executable is not one compiler/macho wrote",
+        "range hash 0: same",
+        "range hash 4096: same",
+        "range hash 8192: same",
+        "range hash 8193: same",
+        "range hash 12287: same",
+        "unsigned plain: same",
+        "unsigned region: same",
     ] {
         assert!(lines.contains(&expected), "no line `{expected}`:\n{}", error_cases());
     }

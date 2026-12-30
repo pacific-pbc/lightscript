@@ -104,7 +104,8 @@ fn lsc_fix_takes_out_a_catch_whose_fallback_spans_lines() {
 /// larger condition, a dead `if` alone in its block (taking it out would
 /// leave the `for` empty), and a block holding a `###` comment block. (A
 /// `catch` whose fallback carries on to the next line after an operator
-/// goes whole since the fallback is parsed as an expression: `lsc_fix_takes_a_fallback_by_its_parsed_expression`.)
+/// goes whole since the fallback is parsed as an expression:
+/// `lsc_fix_takes_a_fallback_by_its_parsed_expression`.)
 #[test]
 fn lsc_fix_leaves_tests_it_cannot_place() {
     for (name, body) in [
@@ -580,4 +581,76 @@ fn an_errors_only_fix_repairs_a_dead_bang_on_a_sure_encode() {
     let after = read(&dir);
     assert!(after.contains("  x = two()\n"), "the build's own error is repaired: {said}\n{after}");
     assert!(after.contains("  t = json.encode<P>(P(x: 1))\n"), "the dead `!` is repaired: {said}\n{after}");
+}
+
+/// Guards the output of `lsc fix --root-only` around `deadTypeTest`'s
+/// String-test check: a sure-encode `if t is not str:` is still simplified, a
+/// root needless wait on a dependency's interface method is still repaired,
+/// the dependency's files stay untouched, and ordinary `is str` / `is not str`
+/// checks stay intact. It checks no timing and passes without the speed fix
+/// too; the speed fix is verified separately by benchmarks.
+#[test]
+fn lsc_fix_root_only_guards_settled_if_head_on_non_encode_string_tests() {
+    let dir =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fix_encode_bridge").join("root-only-string-tests");
+    let _ = std::fs::remove_dir_all(&dir);
+    let dep = dir.join("dep");
+    std::fs::create_dir_all(&dep).unwrap();
+    std::fs::write(dep.join("lightscript.toml"), "name = \"dep\"\n").unwrap();
+
+    // Pad the dependency module with many nodes before the root module so any
+    // whole-program scan in `settledIfHead` would walk every dependency node.
+    let mut dep_src = String::from(
+        "pub interface PipeIo:\n  fn read(self) -> str\n\npub struct MemIo impl PipeIo:\n  value: str\n\n  fn read(self) -> str:\n    self.value\n\n",
+    );
+    for i in 0..200 {
+        dep_src.push_str(&format!(
+            "pub fn pad_{i}(a: int, b: int) -> int:\n  x = a.add(b, saturate).add({i}, saturate)\n  y = x.add(a, saturate).add(1, saturate)\n  y.add(b, saturate)\n\n"
+        ));
+    }
+    let dep_file = dep.join("mod.lsc");
+    std::fs::write(&dep_file, &dep_src).unwrap();
+
+    std::fs::write(
+        dir.join("lightscript.toml"),
+        "name = \"app\"\n\n[dependencies]\ndep = { path = \"dep\" }\n",
+    )
+    .unwrap();
+
+    let mut main_src = String::from(
+        "import dep\nimport lsc/json\n\nstruct P:\n  x: int\n\nfn check_strings(flag: bool, s: str | int) -> int:\n  let n = 0\n",
+    );
+    for _ in 0..60 {
+        main_src.push_str(
+            "  if flag and s is str:\n    now n = n.add(1, saturate)\n  if s is not str:\n    now n = n.add(2, saturate)\n",
+        );
+    }
+    main_src.push_str(
+        "  n\n\nfn use_pipe(io: dep.PipeIo) -> str:\n  text <= io.read()\n  text\n\nfn encoded() -> str:\n  t = json.encode<P>(P(x: 7))\n  if t is not str: return \"\"\n  t\n\nfn main():\n  print(check_strings(true, \"ok\"))\n  print(use_pipe(dep.MemIo(value: \"hi\") as dep.PipeIo))\n  print(encoded())\n",
+    );
+    std::fs::write(dir.join("main.lsc"), &main_src).unwrap();
+
+    let fixed = lsc(&dir, &["fix", "--root-only", "."]);
+    let said = text(&fixed.stdout) + &text(&fixed.stderr);
+    assert!(fixed.status.success(), "lsc fix --root-only failed: {said}");
+
+    let after_main = std::fs::read_to_string(dir.join("main.lsc")).unwrap();
+    let after_dep = std::fs::read_to_string(&dep_file).unwrap();
+    assert_eq!(after_dep, dep_src, "--root-only must not edit dependency files");
+    assert!(
+        after_main.contains("  text = io.read()\n"),
+        "expected needless wait on dep interface method to be fixed:\n{after_main}"
+    );
+    assert!(
+        !after_main.contains("if t is not str:"),
+        "expected sure-encode `if t is not str:` to be simplified:\n{after_main}"
+    );
+    assert!(
+        after_main.contains("if flag and s is str:") && after_main.contains("if s is not str:"),
+        "ordinary non-encode `is str` / `is not str` checks must stay intact:\n{after_main}"
+    );
+
+    let ran = lsc(&dir, &["run", "--dev", "."]);
+    assert!(ran.status.success(), "fixed program did not run: {}", text(&ran.stderr));
+    assert_eq!(text(&ran.stdout), "60\nhi\n{\"x\":7}\n");
 }

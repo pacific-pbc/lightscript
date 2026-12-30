@@ -15,6 +15,13 @@
 //! `lsc test` holds a test's lease until the test ends, so a test program
 //! that runs the second actor itself acts between its check and its end.
 
+#[path = "support/base64.rs"]
+mod base64;
+#[path = "support/sha256.rs"]
+mod sha256;
+
+#[path = "support/cache_seal.rs"]
+mod cache_seal;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
@@ -113,15 +120,15 @@ fn key_of(dir: &Path, name: &str) -> String {
     keys[0].clone()
 }
 
-/// The meta file of `key`'s entry: line 1 the cache's version, line 2 the
-/// program's identity, then each warning ended by a NUL
+/// The meta file of `key`'s entry for `a`: line 1 the cache's version,
+/// line 2 the program's identity, then each warning ended by a NUL
 /// (compiler/lsc/cache.lsc). Its warnings become `MARKER` and then 512
 /// lines of 1,023 bytes, far more than a pipe holds (64 KiB on Linux), so
 /// `lsc run`'s hit stops on its standard error after the marker. It is
 /// written under another name and moved over, as the cache moves a meta
 /// file in.
 fn pad_warnings(dir: &Path, key: &str) {
-    let meta = run_dir(dir).join(format!("{key}.meta"));
+    let meta = run_dir(dir).join(format!("{key}.a.meta"));
     let bytes = std::fs::read(&meta).unwrap();
     let second = bytes.iter().enumerate().filter(|(_, b)| **b == b'\n').nth(1).map(|(at, _)| at).unwrap();
     // The warnings are sets (run.lsc, `runWarningSet`): the run's sources
@@ -140,6 +147,9 @@ fn pad_warnings(dir: &Path, key: &str) {
     let staged = run_dir(dir).join(format!(".build-pad-{key}"));
     std::fs::write(&staged, &padded).unwrap();
     std::fs::rename(&staged, &meta).unwrap();
+    // Sealed again, as the cache seals what it writes (cache.lsc,
+    // `cacheSealedWrite`), so the hit takes the padded warnings.
+    cache_seal::reseal_record(&meta);
 }
 
 /// `lsc run a.lsc` in `dir`, held after its check of A's padded entry
@@ -215,7 +225,8 @@ fn an_older_prune_between_the_check_and_the_start_builds_again_once() {
     let key = padded_entry(&dir);
     let ran = run_a_with_a_step_between_check_and_start(&dir, || {
         std::fs::remove_dir_all(run_dir(&dir).join(&key)).unwrap();
-        std::fs::remove_file(run_dir(&dir).join(format!("{key}.meta"))).unwrap();
+        std::fs::remove_file(run_dir(&dir).join(format!("{key}.a.meta"))).unwrap();
+        let _ = std::fs::remove_file(run_dir(&dir).join(format!("{key}.a.meta.id")));
     });
     assert!(ran.status.success(), "{}", shown(&ran));
     assert_eq!(text(&ran.stdout), "a ran\n", "{}", shown(&ran));
@@ -582,6 +593,64 @@ fn lsc_test_builds_a_test_whose_kept_program_went_before_it_started_again_once()
         shown(&tested)
     );
     assert!(program.exists(), "the test was not kept again: {}", shown(&tested));
+}
+
+/// A program that, run in place of a kept test program, says so in the
+/// file `SWAPPED_RAN` names and fails.
+const SWAPPED: &str = r#"fn main[env, fs.write]() -> int in 0..255:
+  ran = env.getRaw("SWAPPED_RAN")?.textLossy()
+  if ran is str: _ <= fs.appendText(ran, "swapped\n")
+  3
+"#;
+
+/// `lsc test` checks a kept test program again just before each start
+/// (tester.lsc, `testRunOnceIn`; run.lsc, `keptAsChecked`). run.lsc's test
+/// hook (`LSC_TEST_RUN_TAMPER=kept`, `keptTamper`) writes another program
+/// over it between its hit and that check, before each start, as a writer
+/// holding a descriptor on it would: in place, at the same size, mode and
+/// modified time, past the clock's tick. The test builds again once, as for
+/// a program removed (`keptLost` takes `keptChanged`), and the rebuilt
+/// program, written over the same way, does not start either: the test
+/// fails, saying the kept program changed after its check. Neither the
+/// program written over it nor lsc's own ran. A run after it, without the
+/// hook, finds the written-over program changed since its install, builds
+/// again and runs lsc's program.
+#[test]
+fn lsc_test_never_starts_a_kept_test_program_written_after_its_check() {
+    let (dir, program) = losing_test_entry("lsc-test-changed");
+    std::fs::write(dir.join("swapped.lsc"), SWAPPED).unwrap();
+    let swapped = dir.join("swapped");
+    let built = lsc(&dir, &["build", "swapped.lsc", "-o", swapped.to_str().unwrap()], &[]);
+    assert!(built.status.success(), "{}", shown(&built));
+    let runs = dir.join("runs");
+    let marker = dir.join("swapped-ran");
+    let env = [
+        ("LEASE_RUNS", runs.to_str().unwrap()),
+        ("SWAPPED_RAN", marker.to_str().unwrap()),
+        ("LSC_TEST_COMPILER", lsc_test_compiler::path()),
+        ("LSC_TEST_RUN_TAMPER", "kept"),
+        ("LSC_TEST_RUN_TAMPER_WITH", swapped.to_str().unwrap()),
+    ];
+    let tested = lsc(&dir, &["test", "--timeout", "10m", "t"], &env);
+    assert!(!marker.exists(), "the program written over the kept one ran: {}", shown(&tested));
+    assert!(!runs.exists(), "a written-over program started: {}", shown(&tested));
+    assert!(!tested.status.success(), "{}", shown(&tested));
+    let changed = "changed after its check, before it started";
+    let line = format!("lsc test: cache miss: the kept program {} {changed}\n", program.display());
+    assert_eq!(
+        text(&tested.stderr).matches(&line).count(),
+        1,
+        "no `{}` once: {}",
+        line.trim_end(),
+        shown(&tested)
+    );
+    let all = text(&tested.stdout) + &text(&tested.stderr);
+    let phrase = format!("could not start: the kept program {} {changed}", program.display());
+    assert!(all.contains(&phrase), "no `{phrase}`: {}", shown(&tested));
+    let again = lsc(&dir, &["test", "--timeout", "10m", "t"], &[("LEASE_RUNS", runs.to_str().unwrap())]);
+    assert!(again.status.success(), "{}", shown(&again));
+    assert_eq!(std::fs::read_to_string(&runs).unwrap(), "ran\n", "{}", shown(&again));
+    assert!(!marker.exists(), "{}", shown(&again));
 }
 
 /// The same, where the program built again goes before its start too: the

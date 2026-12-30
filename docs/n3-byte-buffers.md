@@ -82,7 +82,7 @@ surface.
       encoding: a last byte of `0x00` after the first byte. So each value
       has one encoding.
 8. Hex, for tests and logs:
-   1. `b.hex() -> String` gives lowercase hex with no separators.
+   1. `b.hex() -> str` gives lowercase hex with no separators.
    2. `Bytes.fromHex(s) -> Bytes | null` accepts either case. It returns
       `null` for an odd length or a non-hex character.
 9. Unchanged: `length`, `get`, `b[i]` reads, `a + b`, `slice` (which
@@ -122,7 +122,7 @@ surface.
 
 ## Implementation notes
 
-1. `Bytes` already shares the `%lsc.seq` layout and header with `String`
+1. `Bytes` already shares the `%lsc.seq` layout and header with `str`
    and `List` (M4). The edits reuse the `List<uint8>` paths for append,
    uniqueness and growth. Do not write a new allocator path.
 2. The codecs read and write through byte loads and stores, with no
@@ -138,11 +138,12 @@ surface.
 1. Closed by the friction log, Compiler 8 (Nov 4 2026): a container field
    changes in place under `now p.f = v`'s rule. `now frame.body.push(1)`
    on a `mut frame` appends to the field; it was "a changing method
-   requires a `mut` binding". An index write, `now frame.body[i] = x`,
-   still takes a binding: copy the field into a `mut` local, edit the
-   local, and assign it back. `tests/programs/n3-copy-on-write.lsc` tests
-   that pattern, and `tests/programs/field-in-place.lsc` the change in
-   place, each checking that an earlier copy stays unchanged.
+   requires a `mut` binding". An index write through a field,
+   `now frame.body[i] = x`, also changes the field in place (Dec 18 2026).
+   `tests/programs/n3-copy-on-write.lsc` tests copy-on-write,
+   `tests/programs/field-in-place.lsc` the change in place, and
+   `tests/programs/field-index-assign.lsc` chained field/index writes,
+   each checking that an earlier copy stays unchanged.
 2. Closed by value-copy Q6 (Sep 30 2026): `Bytes` can be a `mut`
    parameter, as `List` can. `fn putHeader(mut b: Bytes)` changes the
    caller's binding, called as `putHeader(mut buf)`. The rules are in
@@ -198,9 +199,10 @@ surface.
 7. If a program defines a function with the same name as a new `Bytes`
    method, a call of that method gives the error "`name` is both a method
    of `Bytes` and a function in scope; rename the function".
-8. `lib/json/doc.lsc` builds UTF-8 with `Bytes.withCapacity(4)` and one
-   `push` for each byte. The `lsc/json` tree hash changed, so
-   `apps/replay/package.lock` was relocked.
+8. `lib/json/doc.lsc` built UTF-8 with `Bytes.withCapacity(4)` and one
+   `push` for each byte (it now calls the built-in `int.codePointText()`).
+   The `lsc/json` tree hash changed, so `apps/replay/package.lock` was
+   relocked.
 9. On September 28, 2026, the Mac mini ran 10,000,000 `push` calls in
    **10 ms** in a release build under a 64 MiB memory budget
    (`tests/n3_bytes.rs`).
@@ -261,16 +263,16 @@ surface.
        over `b[i]` (a loaded Mac, November 2, 2026).
     3. `indexOf`, `lastIndexOf`, `contains`, `startsWith`, `endsWith` and
        `split` take a `Bytes` needle and compare exact bytes. Native calls
-       the `String` searches in `runtime/strings.lsc` (`lsc_string_find`,
+       the `str` searches in `runtime/strings.lsc` (`lsc_string_find`,
        and `lsc_string_list` with a new kind 3 that steps one byte, not
        one character, when the separator is empty). Node has
        `$bytesIndexOf` and its neighbours in
        `src/jsgen-runtime-bytes.js`.
     4. An empty needle matches at 0 (`lastIndexOf`: at the length), as
-       for `String`. `split` with an empty separator gives each byte as
+       for `str`. `split` with an empty separator gives each byte as
        its own `Bytes`; an empty value split by a non-empty separator
        gives one empty piece.
-    5. A `String` needle gets help to pass `s.bytes()`, and an integer
+    5. A `str` needle gets help to pass `s.bytes()`, and an integer
        needle help to build a one-byte `Bytes`.
     6. Tests: `tests/programs/s1-bytes-for.lsc`,
        `tests/programs/s1-bytes-search.lsc` and

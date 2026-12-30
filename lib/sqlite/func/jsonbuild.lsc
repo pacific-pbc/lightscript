@@ -31,38 +31,61 @@ struct JsonStr:
   mut st: JsonOut
   mut msg: str
 
-fn newJsonStr() -> JsonStr:
-  JsonStr(out: Bytes.withCapacity(32), st: JsonOut(err: 0, depth: 0), msg: "")
+fn newJsonStr(limit: int) -> JsonStr:
+  JsonStr(
+    out: Bytes.withCapacity(32.min(limit))
+    st: JsonOut(err: 0, depth: 0, limit: limit)
+    msg: ""
+  )
 
 // jsonAppendRaw, jsonAppendChar, jsonAppendSeparator and jsonAppendString
-// on a JsonStr.
+// on a JsonStr, stopping early if output exceeds st.limit.
 fn jsRaw(mut s: JsonStr, z: Bytes):
+  if s.st.err.bitAnd(jsonTooBig()) != 0: return
+  if s.out.length().add(z.length(), saturate) > s.st.limit:
+    mut st = s.st
+    now st.err = st.err.bitOr(jsonTooBig())
+    now s.st = st
+    now s.out = Bytes.withCapacity(0)
+    return
   mut out = s.out
   now s.out = Bytes.withCapacity(0)
   now out.append(z)
   now s.out = out
 
 fn jsChar(mut s: JsonStr, c: int):
+  if s.st.err.bitAnd(jsonTooBig()) != 0: return
+  if s.out.length().add(1, saturate) > s.st.limit:
+    mut st = s.st
+    now st.err = st.err.bitOr(jsonTooBig())
+    now s.st = st
+    now s.out = Bytes.withCapacity(0)
+    return
   mut out = s.out
   now s.out = Bytes.withCapacity(0)
   jsonPush(mut out, c)
   now s.out = out
 
 fn jsSep(mut s: JsonStr):
-  mut out = s.out
-  now s.out = Bytes.withCapacity(0)
-  jsonAppendSeparator(mut out)
-  now s.out = out
+  if s.st.err.bitAnd(jsonTooBig()) != 0: return
+  if s.out.length() == 0: return
+  c = jsonAt(s.out, s.out.length().sub(1, saturate))
+  if c == 0x5b or c == 0x7b: return
+  jsChar(mut s, 0x2c)
 
 fn jsString(mut s: JsonStr, z: Bytes):
+  if s.st.err.bitAnd(jsonTooBig()) != 0: return
   mut out = s.out
   now s.out = Bytes.withCapacity(0)
-  jsonAppendString(mut out, z)
+  mut st = s.st
+  jsonAppendStringBounded(mut out, z, mut st)
   now s.out = out
+  now s.st = st
 
 // jsonTranslateBlobToText into a JsonStr: jsonStringTooDeep gives the
 // context its message.
 fn jsonStrBlob(mut s: JsonStr, b: Bytes, i: int):
+  if s.st.err.bitAnd(jsonTooBig()) != 0: return
   before = s.st.err
   mut out = s.out
   now s.out = Bytes.withCapacity(0)
@@ -79,11 +102,13 @@ fn jsonStrBlob(mut s: JsonStr, b: Bytes, i: int):
 // gives it (setResultStrOrError, vdbeapi.c 396-425).
 fn jsonStrResult(mut ctx: Context, s: JsonStr) -> value.Value | FuncError:
   if s.st.err == 0:
-    if s.out.length() > lengthLimit(): return tooBig()
+    if s.out.length() > ctx.length_limit: return tooBig()
     now ctx.result_subtype = jsonSubtype()
     return value.SqlText(v: s.out)
   if s.st.err.bitAnd(jsonTooDeep()) != 0: return FuncError(code: 1, message: s.msg)
   if s.st.err.bitAnd(jsonMalformed()) != 0: return jsonMalformedError()
+  if s.st.err.bitAnd(jsonStrErr()) != 0: return FuncError(code: 1, message: s.msg)
+  if s.st.err.bitAnd(jsonTooBig()) != 0: return tooBig()
   FuncError(code: 1, message: s.msg)
 
 // "%!0.17g" (812): realText, but an infinity is 9.0e+999, as the 0 flag
@@ -137,7 +162,7 @@ fn jsonScalar(id: int, mut ctx: Context, args: List<value.Value>) -> value.Value
 
 // jsonArrayFunc (4150-4167).
 fn jsonArrayFn(mut ctx: Context, args: List<value.Value>) -> value.Value | FuncError:
-  mut s = newJsonStr()
+  mut s = newJsonStr(ctx.length_limit)
   jsChar(mut s, 0x5b)
   let i = 0
   while i < args.length():
@@ -152,7 +177,7 @@ fn jsonArrayFn(mut ctx: Context, args: List<value.Value>) -> value.Value | FuncE
 fn jsonObjectFn(mut ctx: Context, args: List<value.Value>) -> value.Value | FuncError:
   if args.length().bitAnd(1) != 0:
     return FuncError(code: 1, message: "json_object() requires an even number of arguments")
-  mut s = newJsonStr()
+  mut s = newJsonStr(ctx.length_limit)
   jsChar(mut s, 0x7b)
   let i = 0
   while i < args.length():
@@ -170,14 +195,14 @@ fn jsonObjectFn(mut ctx: Context, args: List<value.Value>) -> value.Value | Func
 
 // jsonQuoteFunc (4131-4143).
 fn jsonQuoteFn(mut ctx: Context, args: List<value.Value>) -> value.Value | FuncError:
-  mut s = newJsonStr()
+  mut s = newJsonStr(ctx.length_limit)
   jsonAppendSqlValue(mut s, args.get(0) ?: value.SqlNull(), argSub(ctx.arg_subtypes, 0))
   jsonStrResult(mut ctx, s)
 
 // jsonReturnParse (3946-3971) for text: the JSONB as minified JSON text,
 // with JSON_SUBTYPE.
 fn jsonReturnParse(mut ctx: Context, b: Bytes) -> value.Value | FuncError:
-  mut s = newJsonStr()
+  mut s = newJsonStr(ctx.length_limit)
   jsonStrBlob(mut s, b, 0)
   jsonStrResult(mut ctx, s)
 
@@ -552,6 +577,13 @@ fn jsonInsertIntoBlob(
       now b = ax
     if rc == jsonLookupNotFound(): continue
     if rc < 0: return jsonBadPathError(path, rc)
+    // Early TooBig before the text pass: JSONB is never more than about the
+    // size of its minified text (one header byte per element, up to 9 for a
+    // large container, against at least one byte of text), so a blob past
+    // 2*limit+64 cannot translate to text within the limit; jsonReturnParse
+    // still checks the exact text.
+    if b.length() > ctx.length_limit.mul(2, saturate).add(64, saturate):
+      return tooBig()
   jsonReturnParse(mut ctx, b)
 
 // jsonRemoveFunc (4637-4684), which is also json(X): each path's element
@@ -617,11 +649,13 @@ fn jsonArrayLengthFn(args: List<value.Value>) -> value.Value | FuncError:
 // JSONB argument waits for the final.
 fn jsonGroupStep(
   object: bool
+  limit: int
   mut acc: Acc
   args: List<value.Value>
   subs: List<int>
 ) -> null | FuncError:
-  mut s = JsonStr(out: acc.text, st: JsonOut(err: acc.json_err, depth: 0), msg: "")
+  if acc.too_big: return null
+  mut s = JsonStr(out: acc.text, st: JsonOut(err: acc.json_err, depth: 0, limit: limit), msg: "")
   now acc.text = Bytes.withCapacity(0)
   if not acc.terms:
     jsChar(mut s, if object: 0x7b else: 0x5b)
@@ -635,11 +669,15 @@ fn jsonGroupStep(
       jsChar(mut s, 0x3a)
       jsonAppendSqlValue(mut s, args.get(1) ?: value.SqlNull(), argSub(subs, 1))
     else:
-      now s.out = spliceBytes(s.out, 0, 1, "@".bytes())
+      if s.st.err.bitAnd(jsonTooBig()) == 0: now s.out = spliceBytes(s.out, 0, 1, "@".bytes())
       jsChar(mut s, 0x40)
   else:
     jsonAppendSqlValue(mut s, args.get(0) ?: value.SqlNull(), argSub(subs, 0))
-  now acc.text = s.out
+  if s.st.err.bitAnd(jsonTooBig()) != 0 and s.msg == "":
+    now acc.too_big = true
+    now acc.text = Bytes.withCapacity(0)
+  else:
+    now acc.text = s.out
   now acc.json_err = s.st.err
   if s.msg != "": return FuncError(code: 1, message: s.msg)
   null
@@ -663,12 +701,19 @@ fn jsonGroupFinal(object: bool, mut ctx: Context, acc: Acc) -> value.Value | Fun
     now ctx.result_subtype = 0
     return jsonStrResult(
       mut ctx
-      JsonStr(out: acc.text, st: JsonOut(err: acc.json_err, depth: 0), msg: "")
+      JsonStr(
+        out: acc.text
+        st: JsonOut(err: acc.json_err, depth: 0, limit: ctx.length_limit)
+        msg: ""
+      )
     )
+  if acc.too_big:
+    now ctx.result_subtype = 0
+    return tooBig()
   let mut out = acc.text
   if object and jsonAt(out, 0) != 0x7b: now out = jsonDropNullLabels(out)
   jsonPush(mut out, if object: 0x7d else: 0x5d)
-  if out.length() > lengthLimit():
+  if out.length() > ctx.length_limit:
     now ctx.result_subtype = 0
     return tooBig()
   value.SqlText(v: out)

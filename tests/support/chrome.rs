@@ -6,6 +6,10 @@
 //! `--dump-dom` prints it.
 #![allow(dead_code)]
 
+// support/ci.rs, loaded once at each test binary's crate root
+// (`#[path = "support/ci.rs"] mod ci;`), avoiding `clippy::duplicate_mod`.
+use crate::ci;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -39,9 +43,10 @@ const CHROME_FOR_TESTING: &str = "/opt/chrome-for-testing/chrome-linux64/chrome"
 /// prints which Chrome, on which host.
 ///
 /// None only when `LSC_SKIP_CHROME=1` asks to skip the Chrome tests on
-/// purpose, which it says; on CI (`CI` or `LSC_CI_HOME` set) that fails too.
+/// purpose, which it says; on CI (`CI` or `LSC_CI_HOME` set and non-empty)
+/// that fails too.
 pub fn chrome() -> Option<PathBuf> {
-    let ci = std::env::var_os("CI").is_some() || std::env::var_os("LSC_CI_HOME").is_some();
+    let ci = ci::on_ci();
     if std::env::var_os("LSC_SKIP_CHROME").is_some_and(|v| v == "1") {
         assert!(
             !ci,
@@ -414,16 +419,51 @@ pub fn chrome_dump_url_with(
     output
 }
 
+/// The stderr substring Chrome prints when a Linux kernel refuses its sandbox
+/// (as on Ubuntu 24.04 with unprivileged user namespaces disabled).
+pub const NO_USABLE_SANDBOX: &str = "No usable sandbox";
+
+/// Runs `attempt(true)` (with Chrome's sandbox) and, if it fails while Chrome's
+/// stderr contains [`NO_USABLE_SANDBOX`], retries once with `attempt(false)`
+/// (`--no-sandbox`).
+///
+/// `attempt` must stop Chrome and return `(outcome, stderr)` for that run.
+/// On success, returns `Ok((value, stderr))`; on failure, returns `Err`
+/// formatted as `"{err}\nstderr:\n{stderr}"`.
+pub fn retry_without_sandbox<T>(
+    mut attempt: impl FnMut(bool) -> (Result<T, String>, String),
+) -> Result<(T, String), String> {
+    let (outcome, stderr) = attempt(true);
+    let (outcome, stderr) = match outcome {
+        Ok(value) => return Ok((value, stderr)),
+        Err(_) if stderr.contains(NO_USABLE_SANDBOX) => attempt(false),
+        Err(e) => return Err(format!("{e}\nstderr:\n{stderr}")),
+    };
+    match outcome {
+        Ok(value) => Ok((value, stderr)),
+        Err(e) => Err(format!("{e}\nstderr:\n{stderr}")),
+    }
+}
+
+/// Runs `attempt(true)` (with Chrome's sandbox) and, if Chrome's stderr
+/// contains [`NO_USABLE_SANDBOX`], retries once with `attempt(false)`
+/// (`--no-sandbox`).
+pub fn retry_output_without_sandbox(mut attempt: impl FnMut(bool) -> Output) -> Output {
+    let run = attempt(true);
+    if String::from_utf8_lossy(&run.stderr).contains(NO_USABLE_SANDBOX) {
+        return attempt(false);
+    }
+    run
+}
+
 /// `run_url` with a profile the caller keeps, so that one Chrome after
 /// another shares its service workers, caches and storage
 /// (tests/dom_offline.rs).
 pub fn run_url_in(chrome: &Path, directory: &Path, url: &str, profile: &ShortFolder) -> Output {
     const BUDGET: &str = "--virtual-time-budget=100000000";
-    let run = chrome_dump_in(Command::new(chrome), directory, url, true, &[BUDGET], profile);
-    if String::from_utf8_lossy(&run.stderr).contains("No usable sandbox") {
-        return chrome_dump_in(Command::new(chrome), directory, url, false, &[BUDGET], profile);
-    }
-    run
+    retry_output_without_sandbox(|sandbox| {
+        chrome_dump_in(Command::new(chrome), directory, url, sandbox, &[BUDGET], profile)
+    })
 }
 
 fn chrome_dump_in(
@@ -481,11 +521,7 @@ pub fn run_page(chrome: &Path, directory: &Path, page: &str) -> Output {
 /// loopback server is dumped once its fetches are done too.
 pub fn run_url(chrome: &Path, directory: &Path, url: &str) -> Output {
     const BUDGET: &str = "--virtual-time-budget=100000000";
-    let run = chrome_dump_url_with(chrome, directory, url, true, &[BUDGET]);
-    if String::from_utf8_lossy(&run.stderr).contains("No usable sandbox") {
-        return chrome_dump_url_with(chrome, directory, url, false, &[BUDGET]);
-    }
-    run
+    retry_output_without_sandbox(|sandbox| chrome_dump_url_with(chrome, directory, url, sandbox, &[BUDGET]))
 }
 
 /// Runs Chrome until it has written the whole DOM (`</html>`), then gives

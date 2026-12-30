@@ -7,7 +7,7 @@ recommendations on Oct 1 2026, by the maintainers; they can be overruled. The re
 
 ## Scope
 
-1. `s.slice(a, b)` by byte offsets, returning `String | null` when an
+1. `s.slice(a, b)` by byte offsets, returning `str | null` when an
    offset is out of range or not on a UTF-8 boundary.
 2. Searches: `contains`, `startsWith`, `endsWith`, `indexOf` (byte offset
    or null), `split`, `trim` and its variants, `replace`.
@@ -21,7 +21,7 @@ recommendations on Oct 1 2026, by the maintainers; they can be overruled. The re
    operations below), where the value's type implements the
    `Text` interface (M22); built-in types implement it; `Secret<T>` does not
    exist yet, so no secrecy rule is needed now.
-6. `String in LO..HI` length refinements in bytes, checked like M2 ranges.
+6. `str in LO..HI` length refinements in bytes, checked like M2 ranges.
 7. `length()` stays bytes. No `s[i]`.
 8. Names in "names zig" style.
 
@@ -36,7 +36,7 @@ recommendations on Oct 1 2026, by the maintainers; they can be overruled. The re
 ## Interpolation and Text choices
 
 1. `Text` is a reserved builtin interface with the pure method
-   `fn text(self) -> String`. All integer types, `bool`, and `String`
+   `fn text(self) -> str`. All integer types, `bool`, and `str`
    implement it, and since M24 the float types do too. `Bytes`, containers, `null`, and unions do not have an
    implicit textual representation. Narrow a union before interpolation.
 2. Custom structs must declare `impl Text`; a matching method alone does
@@ -60,10 +60,10 @@ recommendations on Oct 1 2026, by the maintainers; they can be overruled. The re
    renaming and semantic checks as other expressions.
 6. A plain `"..."` does not interpolate. A `${` in it is a compile error,
    so a missing `f` cannot print `${name}` silently: ``a plain `"..."` does
-   not interpolate: `lsc fmt --write <file>` rewrites every old
-   interpolating `"..."` in the file as `f'...'`; or write `f'...'` to
-   interpolate `${...}`, or `\${` to keep the text``. `"\${name}"` is the
-   text `${name}`; `\$` is an escape in both forms.
+   not interpolate: write `f'...'` to interpolate `${...}`, or `\${` to
+   keep the text``. `"\${name}"` is the text `${name}`; `\$` is an escape
+   in both forms. `lsc fmt` refuses plain `"..."` containing `${` rather
+   than silently turning literal text into `f'...'`.
 
 ## String operations and Unicode choices
 
@@ -86,7 +86,7 @@ recommendations on Oct 1 2026, by the maintainers; they can be overruled. The re
    matches at `length()`. Matches may overlap: `"aaa".lastIndexOf("aa")` is
    1. `contains`,
    `startsWith`, and `endsWith` return `bool` and accept the empty pattern.
-4. `split(separator)` returns `List<String>` and preserves empty fields for
+4. `split(separator)` returns `List<str>` and preserves empty fields for
    a nonempty separator. The empty separator returns individual code points,
    without extra empty fields; splitting an empty string this way returns `[]`.
 5. `replace(old, new)` replaces every non-overlapping match, from left to
@@ -94,8 +94,8 @@ recommendations on Oct 1 2026, by the maintainers; they can be overruled. The re
    both ends. An empty input therefore produces `new` once.
 6. `trim()`, `trimStart()`, and `trimEnd()` remove Unicode `White_Space`
    characters from both ends, the start, or the end. They take no arguments.
-7. `chars()` returns `List<String>`, with one Unicode scalar value per string.
-   There is no separate `Char` type. `graphemes()` returns `List<String>` with
+7. `chars()` returns `List<str>`, with one Unicode scalar value per string.
+   There is no separate `Char` type. `graphemes()` returns `List<str>` with
    Unicode extended grapheme clusters. Both use linear passes over the input;
    the first pass measures the list and the second fills it.
 8. Unicode behavior is pinned to **17.0.0**. Graphemes follow
@@ -138,7 +138,7 @@ recommendations on Oct 1 2026, by the maintainers; they can be overruled. The re
     5. `lsc fmt` writes every other character as itself: `"\u{e9}"` formats
        to `"é"`. The fixture is `tests/fmt/string-escapes.in.lsc`.
     6. An escape error points at the escape's backslash.
-12. `raw'...'` is a raw string, of type `String`: no escapes and no
+12. `raw'...'` is a raw string, of type `str`: no escapes and no
     `${...}` interpolation. `raw'\${name}'` is the text `\${name}`, as
     written.
     1. `raw#'...'#` allows a `'` inside: `raw#'.items[] | select(.name ==
@@ -168,14 +168,17 @@ recommendations on Oct 1 2026, by the maintainers; they can be overruled. The re
        ways: `if c == "."` where `c` is a `str` (as `s.chars()` gives),
        and `if c == char'.'` where it is an `int` (as `s.bytes()` or
        `s.codePoints()` gives).
-    3. Its last line names `lsc fix <file>` where it rewrites any of
-       them: it rewrites every one but a one-character `'a'` or `'\''`,
-       and writes an escape such as `'\n'` as `"\n"`; it names no `lsc
-       fix` where the file holds only quotes it leaves. Where it writes
-       such an escape, the line says so and leaves the `int` spelling,
-       `char'\n'`, to you, so the first line doesn't say `lsc fix`
-       repairs the error: for a byte, its `"\n"` would be wrong.
-14. `<`, `<=`, `>` and `>=` order two `String`s by code point, the same
+    3. Its last line names `lsc fix <file>`: "`lsc fix <file>` rewrites
+       them" where every quote is longer, and otherwise "`lsc fix <file>`
+       rewrites them as `"..."`, and then a one-character one as `char'x'`
+       where it is compared with an integer or subtracted from a byte or a
+       code point". `lsc fix` writes each plain quote as `"..."`, and an
+       escape such as `'\n'` as `"\n"`. `char-literals` then writes a
+       one-character one as `char'x'` where the check finds an integer
+       there: the whole operand of a comparison, or the right operand of a
+       `-` whose left is a byte or a code point
+       (compiler/lsc/fix_char_literal.lsc).
+14. `<`, `<=`, `>` and `>=` order two `str`s by code point, the same
     order as `a.compare(b)`. No locale is involved: `"B" < "a"`, and
     `"z" < "é"`. A prefix sorts first: `"" < "a"` and `"ab" < "abc"`.
     1. Native code compares the UTF-8 bytes, as `compare` does; byte order
@@ -183,8 +186,8 @@ recommendations on Oct 1 2026, by the maintainers; they can be overruled. The re
     2. The node target uses `compare`'s `$strCmp`, which walks code points.
        JavaScript's own `<` compares UTF-16 units and would put
        `"\u{10000}"` before `"\u{FFFF}"`.
-    3. A `String` compared with another type stays a type error:
-       ``expected `String`, found `int` ``.
+    3. A `str` compared with another type stays a type error:
+       ``expected `str`, found `int` ``.
 15. The literal spellings changed on Oct 10 2026 (ruling: "for stuff that
     isn't super-super common, I think better to be more explicit. here,
     `char'x'` or `raw'…'` would be more readable"). `char'x'` replaced
@@ -201,17 +204,21 @@ recommendations on Oct 1 2026, by the maintainers; they can be overruled. The re
     4. A prefix is the whole word right before the quote. With a word
        character before it, it is part of a name, so `f`, `raw` and `char`
        stay ordinary names, inside an interpolated expression too.
-16. `lsc fmt` reads the old spellings with their old meaning, and writes
-    the new ones with the same value:
+16. `lsc fmt` reads the unambiguous old spellings (`c'x'`, `r'...'`) with
+    their old meaning, and writes the new ones with the same value:
     1. `c'x'` as `char'x'`, and `r#'...'#` as `raw#'...'#`, byte for byte
        after the prefix.
-    2. An interpolating `"..."` as `f'...'`: a `'` in its text becomes
-       `\'`, and a `\"` becomes `"`. Interpolated expressions keep their
-       text, and the old spellings nested inside them are rewritten too.
-    3. `lsc fmt --write` parses the old source with the old spellings and
-       the new source without them, and writes only when the syntax tree
-       is the same (friction log, toolchain 12). Until then it compiled
-       the program before and after and required the same LLVM IR.
+    2. A plain `"..."` containing `${` is refused by `lsc fmt` (and
+       `lsc fmt --write`) with the lexer's error, leaving the file
+       untouched, because it is ambiguous between an old interpolating
+       string (`f'...'`) and literal text (`\${`). `lsc fix` still rewrites
+       an old interpolating `"..."` to `f'...'` where every `${...}`
+       expression is comment-free, parses, and names only what the file
+       writes elsewhere; it leaves any other with the lexer's error.
+    3. `lsc fmt --write` parses the old source with those unambiguous old
+       spellings and the new source without them, and writes only when the
+       syntax tree is the same (friction log, toolchain 12). Until then it
+       compiled the program before and after and required the same LLVM IR.
     4. The formatter keeps the source text of an interpolated expression
        that it would break over lines, such as an `if` in the last `else`
        branch; the literals in that text still get their new spellings.
@@ -287,7 +294,7 @@ recommendations on Oct 1 2026, by the maintainers; they can be overruled. The re
 
 ## Byte-length refinement choices
 
-1. `String in LO..HI` uses inclusive byte-length bounds. The M2 exclusive
+1. `str in LO..HI` uses inclusive byte-length bounds. The M2 exclusive
    spelling `LO..<HI` also works. Bounds must fit `0..2147483647`, the
    existing `length()` result range. Aliases and nested generic arguments
    preserve the bounds.
@@ -295,13 +302,13 @@ recommendations on Oct 1 2026, by the maintainers; they can be overruled. The re
    against a named string's `length()` carry length proofs. Reassignment
    replaces the proof. Lists, struct fields, arguments, returns, and union
    members enforce the declared bounds like integer refinements.
-3. `input.to(String in 1..64)` returns `(String in 1..64) | null`. It checks
+3. `input.to(str in 1..64)` returns `(str in 1..64) | null`. It checks
    both bounds at runtime without copying the string. `input.to(Title)` also
    accepts a string alias, including an imported alias such as `titles.Title`.
 4. Refinements constrain values, not runtime type identities. A refined
    string target in `is` or a pipe type case is rejected with a conversion
    suggestion. Check the length with `.to(...)` or a `length()` guard.
-5. Interpolation and Unicode transformations return an unrestricted `String`;
+5. Interpolation and Unicode transformations return an unrestricted `str`;
    this milestone does not evaluate them at compile time to infer lengths.
    `length()` still counts bytes, and strings still reject direct indexing.
 

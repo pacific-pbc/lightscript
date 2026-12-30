@@ -27,13 +27,16 @@
 //!    back, so `mem.resident()` falls, under LSC_HEAP_TRIM=0, which stops
 //!    the heap's own trims but not the call's.
 
+#[path = "support/ci.rs"]
+mod ci;
 mod cpu_limit;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use cpu_limit::CheckedOutput;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const MIB: u64 = 1 << 20;
@@ -250,14 +253,6 @@ fn under_a_memory_budget_it_does_nothing() {
     // A call that acted would make the round after it take new blocks.
     let (with, without) = (growth(&called), growth(&control));
     assert!(with.abs_diff(without) <= MIB, "after the call {with}, without {without}\n{called}{control}");
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 #[test]

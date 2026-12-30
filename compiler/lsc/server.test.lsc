@@ -2,6 +2,8 @@
 // rules (server.lsc). `lsc test compiler/lsc` runs them
 // (tests/compiler_lsc_unit.rs).
 
+import codegen
+
 error struct ServerCheck:
   message: str
 
@@ -12,6 +14,42 @@ fn svSame(what: str, got: str, want: str) -> null | ServerCheck:
 fn svTrue(what: str, held: bool) -> null | ServerCheck:
   if held: return null
   ServerCheck(message: what)
+
+fn svRemoveAfter[clock, fs.write](path: str, delay_ms: int) waits -> null:
+  await clock.sleepMs(delay_ms)
+  _ <= fs.remove(path)
+  null
+
+fn svReplaceWithBusyAfter[clock, fs.write](
+  busy_path: str
+  resetting_path: str
+  delay_ms: int
+) waits -> null:
+  await clock.sleepMs(delay_ms)
+  _ <= fs.writeText(busy_path, "")
+  _ <= fs.remove(resetting_path)
+  null
+
+fn svHoldLockAndRelease[clock, fs.write](
+  lock_path: str
+  locked: Channel<bool>
+  delay_ms: int
+) waits -> null:
+  held <= fs.tryLock(lock_path)
+  _ <= locked.send(held is FileLock)
+  await clock.sleepMs(delay_ms)
+  if l := held:
+    if l is FileLock: now l.close()
+  null
+
+fn svBindPeerSocketAfter[clock, listen](socket_path: str, delay_ms: int) waits -> null:
+  await clock.sleepMs(delay_ms)
+  listening <= listen.unix(socket_path)
+  if listening is Listener:
+    accepted <= listening.accept(timeout_ms: 2000)
+    if accepted is Stream: now accepted.close()
+    now listening.close()
+  null
 
 describe "the build server's wire":
   it "carries a build's words, any text but a NUL, and the terminal bit, both ways":
@@ -110,7 +148,8 @@ describe "the build server's state and memory":
       _ <= p.wait()
       return null
     let mut h = held!
-    own = h.identity
+    named: str | null = h.identity
+    own = named ?: ""
     now h.close()
     cut = own.lastIndexOf(":") ?: 0
     number = int.parse(own.slice(cut.add(1, saturate), own.length()) ?: "") catch 0
@@ -542,6 +581,35 @@ describe "the build server's idle tick":
     svSame("waits", serverIdleStopOf(599999, 600000, false), "")!
     svSame("replaced before idle", serverIdleStopOf(600000, 600000, true), "replaced")!
 
+describe "the build server's forked builds":
+  it "counts each module changed since the prime once, and primes again at 8 to 12":
+    m = serverForkReprimeModules()
+    svTrue(f'the bound ${m} is within 8 to 12', m >= 8 and m <= 12)!
+    prime = [
+      ServerPrimeFile(module: "a", path: "a/one.lsc", stamp: "1")
+      ServerPrimeFile(module: "a", path: "a/two.lsc", stamp: "2")
+      ServerPrimeFile(module: "b", path: "b/b.lsc", stamp: "3")
+      ServerPrimeFile(module: "", path: "main.lsc", stamp: "4")
+    ]
+    svSame("none changed", f'${serverForkDriftOf(prime, ["1", "2", "3", "4"])}', "0")!
+    svSame(
+      "both of a's files: one module"
+      f'${serverForkDriftOf(prime, ["9", "9", "3", "4"])}'
+      "1"
+    )!
+    svSame("a and the root", f'${serverForkDriftOf(prime, ["1", "9", "3", "9"])}', "2")!
+    svSame("one removed, stamp empty", f'${serverForkDriftOf(prime, ["1", "2", "", "4"])}', "1")!
+    svSame("all", f'${serverForkDriftOf(prime, ["0", "0", "0", "0"])}', "3")!
+    svSame("no prime", f'${serverForkDriftOf([], ["1"])}', "0")!
+
+  it "forks only from a kept build with a recorded prime, for its words":
+    svTrue("primed", serverForkDue(true, 0, true, 1, true))!
+    svTrue("no prime recorded (a cache hit)", not serverForkDue(true, 0, true, 1, false))!
+    svTrue("switch off", not serverForkDue(false, 0, true, 1, true))!
+    svTrue("daemon shadow", not serverForkDue(true, 2, true, 1, true))!
+    svTrue("other words", not serverForkDue(true, 0, false, 1, true))!
+    svTrue("nothing kept", not serverForkDue(true, 0, true, 0, true))!
+
 describe "the build server's recycling":
   it "exits after its builds, and 0 turns it off":
     d = serverRecycleDefault()
@@ -702,7 +770,6 @@ describe "the build server's admission":
       serverAdmitCouldOf("", 12 * gib, 7 * gib, small, "me", 14 * gib)
       ""
     )!
-    // A budget that does not read leaves the budget's stops at none.
     // A budget that does not read: the budget refuses it by name.
     svSame(
       "a budget that does not read: left to the budget"
@@ -811,3 +878,184 @@ describe "the build server's shadow count":
       now count = f'${next}\n'
       now build = build.add(1, saturate)
     svSame("shadowed builds", shadowed.map(n => n.text()).join(" "), "20")!
+
+describe "the build server's reset, wait, and retained state":
+  it "names resetting and claim marks beside the busy mark":
+    p = serverPathsOf("/run/lsc", "abc")
+    svSame("busy", p.busy, "/run/lsc/abc.busy")!
+    svSame("resetting", p.resetting, "/run/lsc/abc.resetting")!
+    svSame("claim", p.claim, "/run/lsc/abc.claim")!
+
+  it "reads LSC_SERVER_RESET_WAIT_MS or refuses malformed values":
+    svTrue("default", serverResetWaitMsOf("") == serverResetWaitDefaultMs())!
+    svTrue("zero disables wait", serverResetWaitMsOf("0") == 0)!
+    svTrue("custom", serverResetWaitMsOf("500") == 500)!
+    svTrue("max", serverResetWaitMsOf("60000") == 60000)!
+    for bad in ["-1", "60001", "abc", "5ms"]:
+      got = serverResetWaitMsOf(bad)
+      svTrue(
+        f'refused ${bad}',
+        (
+          got is str
+          and got == f'LSC_SERVER_RESET_WAIT_MS=${bad} is not a whole number from 0 to 60000'
+        )
+      )!
+
+  it "retains only the fields the next served build reads and drops dead single-shot fields":
+    mut lowered = Map<str, JobDone>()
+    now lowered["u1"] = JobDone(
+      parts: []
+      labels: 0
+      data: []
+      symbols: Map<int, str>()
+      tls: []
+      thread_symbols: Map<int, str>()
+      made: []
+      traces: []
+      whole: Map<int, List<codegen.Operand>>()
+      suspended: Map<int, List<Suspension>>()
+      passed: Map<int, bool>()
+      tasked: Map<int, int>()
+    )
+    parsed = syntax("pub fn answer() -> int: 11\n")
+    svTrue("resident_trees fixture parses", parsed is Program)!
+    mut programs = Map<int, Program>()
+    if parsed is Program: now programs[1] = parsed
+    unit = ModuleUnit(
+      package: "fixture"
+      path: ["dep"]
+      deps: []
+      files: ["dep/a.lsc"]
+      text: "pub fn answer() -> int: 11\n"
+      first_line: 1
+      file_lines: [1]
+      file_sizes: [1]
+    )
+    trees = ResidentTrees(
+      units: [unit]
+      programs: programs
+      parts: [[FilePart(text: unit.text, first_line: 1)]]
+    )
+    full = KeptBuild(
+      planned: CachedUnits(scheduled: false, done: [], key: "dead-plan", hit: false)
+      resident_trees: trees
+      lowered_by_key: lowered
+      link_patched: true
+      link_patch_why: "kept-why"
+    )
+    retained = serverRetainedKept(full)
+    svTrue("planned dropped", retained.planned is null)!
+    svTrue("front dropped", retained.front is null)!
+    svTrue("generic dropped", retained.generic is null)!
+    svTrue("bound dropped", retained.bound is null)!
+    svTrue("code dropped", retained.code is null)!
+    svTrue("sources dropped", retained.sources is null)!
+    svTrue("lowering dropped", retained.lowering is null)!
+    svTrue("lowered dropped", retained.lowered is null)!
+    svTrue("root dropped", retained.root is null)!
+    svTrue("lowered_by_key kept", retained.lowered_by_key.has("u1"))!
+    svTrue(
+      "resident_trees kept"
+      retained.resident_trees is ResidentTrees and retained.resident_trees == trees
+    )!
+    svTrue("link_patched kept", retained.link_patched)!
+    svSame("link_patch_why kept", retained.link_patch_why, "kept-why")!
+    svTrue("empty building yields null", serverRetainedLast([]) is null)!
+    last = serverRetainedLast([KeptBuild(), full])
+    svTrue("last retained has lowered_by_key", last is KeptBuild and last.lowered_by_key.has("u1"))!
+    svTrue(
+      "last retained has resident_trees"
+      last is KeptBuild and last.resident_trees is ResidentTrees and last.resident_trees == trees
+    )!
+    svTrue("last retained drops planned", last is KeptBuild and last.planned is null)!
+
+  it "waits on resetting, clears stale marks, handles live release or busy handoff, and times out" [
+    clock
+    fs.read
+    fs.write
+    signals
+    task
+  ]:
+    made <= fs.makeTempDir("lsc-server-reset-")
+    dir = made!
+    paths = serverPathsOf(dir, "n")
+    // Absent mark returns ready immediately.
+    absent <= serverWaitResetting(paths, 200)
+    svSame("absent", absent.kind, "ready")!
+    // Stale mark with no live lock is removed and returns ready.
+    _ <= fs.writeText(paths.resetting, "")
+    stale <= serverWaitResetting(paths, 200)
+    svSame("stale", stale.kind, "ready")!
+    still <= fs.exists(paths.resetting)
+    svTrue("stale mark removed", still is bool and not still)!
+    // Live lock holding `.resetting` times out at limit_ms.
+    held <= fs.tryLock(paths.lock)
+    svTrue("took lock", held is FileLock)!
+    _ <= fs.writeText(paths.resetting, "")
+    timed <= serverWaitResetting(paths, 40)
+    svSame("live timeout", timed.kind, "timeout")!
+    // Zero limit falls back immediately.
+    zero <= serverWaitResetting(paths, 0)
+    svSame("zero limit", zero.kind, "timeout")!
+    // Live lock removes `.resetting` mid-wait -> ready.
+    clear_task = task svRemoveAfter(paths.resetting, 50)
+    cleared <= serverWaitResetting(paths, 2000)
+    _ <= clear_task
+    svSame("live cleared", cleared.kind, "ready")!
+    // Live lock hands `.resetting` over to `.busy` mid-wait -> busy.
+    _ <= fs.writeText(paths.resetting, "")
+    busy_task = task svReplaceWithBusyAfter(paths.busy, paths.resetting, 50)
+    handed <= serverWaitResetting(paths, 2000)
+    _ <= busy_task
+    svSame("live handoff to busy", handed.kind, "busy")!
+    _ <= fs.remove(paths.busy)
+    _ <= fs.remove(paths.resetting)
+    if l := held:
+      if l is FileLock: now l.close()
+    _ <= fs.remove(paths.lock)
+    _ <= fs.remove(dir)
+
+  it "waits for a held server lock until free, peer-bound, busy, or timed out" [
+    clock
+    fs.read
+    fs.write
+    listen
+    net
+    signals
+    task
+  ]:
+    made <= fs.makeTempDir("lsc-server-lock-")
+    dir = made!
+    paths = serverPathsOf(dir, "n")
+    // Lock already free -> free immediately.
+    already_free <= serverStartWaitLock(paths, 200)
+    svTrue("already free", already_free is str and already_free == "free")!
+    // Lock held with `.busy` (no `.resetting`) -> busy immediately.
+    held <= fs.tryLock(paths.lock)
+    svTrue("took lock", held is FileLock)!
+    _ <= fs.writeText(paths.busy, "")
+    busy <= serverStartWaitLock(paths, 500)
+    svTrue("busy while lock held", busy is str and busy == "busy")!
+    _ <= fs.remove(paths.busy)
+    // Lock held past limit_ms with no socket -> timeout.
+    timed <= serverStartWaitLock(paths, 60)
+    svTrue("timeout while lock held", timed is str and timed == "timeout")!
+    // Lock held and peer binds socket mid-wait -> connected Stream.
+    peer_task = task svBindPeerSocketAfter(paths.socket, 50)
+    connected <= serverStartWaitLock(paths, 2000)
+    if connected is Stream: now connected.close()
+    _ <= peer_task
+    svTrue("connected to peer socket", connected is Stream)!
+    _ <= fs.remove(paths.socket)
+    if l := held:
+      if l is FileLock: now l.close()
+    // Lock held by another task and released mid-wait -> free.
+    locked = Channel<bool>(capacity: 1)
+    release_task = task svHoldLockAndRelease(paths.lock, locked, 50)
+    got_lock <= locked.receive()
+    freed <= serverStartWaitLock(paths, 2000)
+    _ <= release_task
+    svTrue("helper locked", got_lock is bool and got_lock)!
+    svTrue("released mid-wait", freed is str and freed == "free")!
+    _ <= fs.remove(paths.lock)
+    _ <= fs.remove(dir)

@@ -80,7 +80,7 @@ functions only. Each rule has its own error, and each error has a case in
 
 1. No allocation.
    1. No list literal, `List<T>()`, `Map<K, V>()` or `Map(pairs)`.
-   2. No `String`: no string literal, interpolation or concatenation.
+   2. No `str`: no string literal, interpolation or concatenation.
    3. No `Bytes`.
    4. No struct literal whose fields allocate. A struct of numbers is
       allowed.
@@ -676,7 +676,7 @@ refuses it until the GPU milestone (item 7). The runtime's rules are in
             declared range at the call where it can, as for any call. The
             kernel wrapper still checks it (`lower_gpu::guards`), as in
             G0.
-4. `GpuError` is a built-in error struct, `GpuError(message: String)`. The
+4. `GpuError` is a built-in error struct, `GpuError(message: str)`. The
    messages G1 b gives:
    1. "no Metal device";
    2. "timed out";

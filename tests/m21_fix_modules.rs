@@ -168,17 +168,18 @@ fn root_only_preserves_dependency_bytes_and_deps_flag_is_loudly_removed() {
 }
 
 #[test]
-fn root_deps_file_selects_local_sources_but_dependency_deps_file_is_ignored() {
+fn root_and_transitive_deps_files_select_local_sources_and_fail_on_missing() {
+    // Transitive deps.lsc files are read by `lsc fix`, repairing loaded files
+    // in transitive local dependencies while leaving unloaded files untouched.
     let files = [
         ("app/main.lsc", LOCAL_FIX_MAIN),
         ("app/deps.lsc", "[Dep(name: \"util\", path: \"inner\")]\n"),
-        ("app/inner/util.lsc", LOCAL_FIX_DEP),
-        // The loader syntax-checks this list, but only the invoking root's
-        // list supplies graph edges. Never resolve the missing nested target.
-        ("app/inner/deps.lsc", "[Dep(name: \"unreached\", path: \"missing\")]\n"),
+        ("app/inner/deps.lsc", "[Dep(name: \"leaf\", path: \"../../leaf\")]\n"),
+        ("app/inner/util.lsc", "import leaf\npub fn twice(n: int) -> int: leaf.twice(n)\n"),
+        ("leaf/leaf.lsc", LOCAL_FIX_DEP),
         ("app/inner/unloaded/broken.lsc", "fn ((\n"),
     ];
-    let workspace = Workspace::new("local-root-deps", &files);
+    let workspace = Workspace::new("local-transitive-deps", &files);
     let fixed = workspace.run(&["fix", "app/main.lsc"]);
     assert!(
         fixed.status.success(),
@@ -186,8 +187,24 @@ fn root_deps_file_selects_local_sources_but_dependency_deps_file_is_ignored() {
         String::from_utf8_lossy(&fixed.stdout),
         stderr(&fixed)
     );
-    assert!(workspace.read("app/inner/util.lsc").contains("myWithin"));
-    workspace.assert_unchanged(&files[3..]);
+    assert!(workspace.read("leaf/leaf.lsc").contains("fn myWithin(n: int)"));
+    workspace.assert_unchanged(&files[5..]);
+    let run = workspace.run(&["run", "--dev", "--no-fix", "app/main.lsc"]);
+    assert!(run.status.success(), "{}", stderr(&run));
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "8\n");
+
+    // A broken transitive deps.lsc fails before writing any source.
+    let broken_files = [
+        ("app/main.lsc", LOCAL_FIX_MAIN),
+        ("app/deps.lsc", "[Dep(name: \"util\", path: \"inner\")]\n"),
+        ("app/inner/util.lsc", LOCAL_FIX_DEP),
+        ("app/inner/deps.lsc", "[Dep(name: \"unreached\", path: \"missing\")]\n"),
+    ];
+    let broken_ws = Workspace::new("local-transitive-deps-broken", &broken_files);
+    let broken = broken_ws.run(&["fix", "app/main.lsc"]);
+    assert!(!broken.status.success(), "{}", stderr(&broken));
+    assert!(stderr(&broken).contains("not a directory"), "{}", stderr(&broken));
+    broken_ws.assert_unchanged(&broken_files);
 }
 
 #[test]
@@ -625,22 +642,32 @@ fn a_package_fix_reports_an_error_in_a_module_its_root_does_not_import() {
     );
 }
 
-/// `lsc fix` rewrites the old literal spellings, which the lexer refuses
-/// and says `lsc fmt` rewrites, as `lsc fmt` writes them, beside the
-/// renamed built-ins (the release after 2026-11). Nothing else of
-/// the file changes: not its layout, nor the text of an interpolated
-/// expression but its own old spellings. `lsc fmt --write`, which checks
-/// each file's own syntax tree, rewrites the
-/// literals too, and leaves the renamed built-ins to `lsc fix`.
+/// `lsc fix` rewrites the old literal spellings (`c'x'`, `r'...'`, and a
+/// plain `"..."` that interpolates where the file writes each name it
+/// reads), beside the renamed built-ins (the release after 2026-11). Nothing else of the file changes: not its
+/// layout, nor the text of an interpolated expression but its own old
+/// spellings. `lsc fmt --write`, which checks each file's own syntax tree,
+/// refuses a plain `"..."` containing `${` and leaves the file untouched;
+/// once that string is `f'...'`, `lsc fmt --write` rewrites `c'x'` and
+/// `r'...'` and leaves the renamed built-ins to `lsc fix`.
 #[test]
 fn old_literal_spellings_are_rewritten_with_the_renames_beside_them() {
     let old = "fn main[log, proc]():\n  c = c'x'\n  r = r'a\\b'\n  h = r#'it's'#\n  name = \"bob's\"\n  greeting = \"hi ${name},   it's ${c'y'} and ${[3, 1].sortWith((a, b) => a.compare(b)).length()}\"\n  xs = [3, 1, 2].sortWith((a, b) => a.compare(b))\n  log(f'${c} ${r} ${h} ${greeting} ${xs.length()} ${proc.pid() > 0}')\n";
     let files = [("old.lsc", old)];
-    let formatted = Workspace::new("old-literals-fmt", &files);
+    let refused = Workspace::new("old-literals-fmt-refuse", &files);
+    let written = refused.run(&["fmt", "--write", "old.lsc"]);
+    assert!(!written.status.success(), "{}", stderr(&written));
+    assert!(stderr(&written).contains("a plain `\"...\"` does not interpolate"), "{}", stderr(&written));
+    refused.assert_unchanged(&files);
+    let fmt_only = old.replace(
+        "greeting = \"hi ${name},   it's ${c'y'} and ${[3, 1].sortWith((a, b) => a.compare(b)).length()}\"",
+        "greeting = f'hi ${name},   it\\'s ${c'y'} and ${[3, 1].sortWith((a, b) => a.compare(b)).length()}'",
+    );
+    let formatted = Workspace::new("old-literals-fmt", &[("old.lsc", fmt_only.as_str())]);
     let written = formatted.run(&["fmt", "--write", "old.lsc"]);
     assert!(written.status.success(), "{}", stderr(&written));
     let text = formatted.read("old.lsc");
-    for kept in ["c = char'x'", "raw'a\\b'", ".sortWith(", "proc.pid()"] {
+    for kept in ["c = char'x'", "raw'a\\b'", "raw#'it's'#", "${char'y'}", ".sortWith(", "proc.pid()"] {
         assert!(text.contains(kept), "{kept}: {text}");
     }
     let workspace = Workspace::new("old-literals", &files);

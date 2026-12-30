@@ -4,23 +4,18 @@
 //! standard error and the exit status must match byte for byte. Native's
 //! own output is checked in `tests/json_typed.rs`.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
 #[path = "support/timed_programs.rs"]
 mod timed_programs;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 fn lsc(dir: &Path, args: &[&str]) -> Output {
     Command::new(lsc_test_compiler::path()).current_dir(dir).args(args).output().unwrap()
@@ -67,7 +62,7 @@ fn poisoned(script: &Path) -> PathBuf {
 /// node says what native says. Returns native's standard output.
 fn same_on_node(name: &str, source: &str) -> Option<String> {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return None;
     }
     let dir = scratch(name);
@@ -132,12 +127,101 @@ fn encode_spaced_on_node() {
     }
 }
 
+/// A flat struct's one-interpolation entries on node: the same
+/// 41 lines as native (tests/json_typed.rs,
+/// `encode_flat_writes_what_the_sure_encoder_writes`), every one `same`.
+#[test]
+fn encode_flat_on_node() {
+    if let Some(out) = same_on_node("encode-flat", include_str!("json_typed/encode_flat.lsc")) {
+        assert_eq!(out.matches(" same, depth ").count(), 41, "{out}");
+        assert!(!out.contains(" differs: "), "{out}");
+        assert_eq!(out, include_str!("json_typed/encode_flat.out"));
+    }
+}
+
 /// `indent:` on node: the same json.dumps layout as native
 /// (tests/json_typed.rs, `encode_indent_writes_json_dumps_layout`).
 #[test]
 fn encode_indent_on_node() {
     if let Some(out) = same_on_node("encode-indent", include_str!("json_typed/encode_indent.lsc")) {
         assert_eq!(out, include_str!("json_typed/encode_indent.out"));
+    }
+}
+
+/// `inline_leaves:` on node: the same layout as native
+/// (tests/json_typed.rs, `encode_inline_leaves_keeps_scalar_containers_on_one_line`).
+#[test]
+fn encode_inline_leaves_on_node() {
+    if let Some(out) = same_on_node("encode-leaves", include_str!("json_typed/encode_leaves.lsc")) {
+        assert_eq!(out, include_str!("json_typed/encode_leaves.out"));
+    }
+}
+
+/// `keep_verbatim:` on node: the same bytes as native
+/// (tests/json_typed.rs, `encode_keep_verbatim_keeps_raw_verbatim_bytes`),
+/// spans counted as node's `str.length()` counts them on both sides.
+#[test]
+fn encode_keep_verbatim_on_node() {
+    if let Some(out) =
+        same_on_node("encode-keep-verbatim", include_str!("json_typed/encode_keep_verbatim.lsc"))
+    {
+        assert_eq!(out, include_str!("json_typed/encode_keep_verbatim.out"));
+    }
+}
+
+/// `compact_items:` on node: the same bytes as native
+/// (tests/json_typed.rs, `encode_compact_items_puts_each_list_item_on_its_own_line`).
+#[test]
+fn encode_compact_items_on_node() {
+    if let Some(out) =
+        same_on_node("encode-compact-items", include_str!("json_typed/encode_compact_items.lsc"))
+    {
+        assert_eq!(out, include_str!("json_typed/encode_compact_items.out"));
+    }
+}
+
+/// `json.Codec<T>`'s five layout methods on node: the same bytes as native
+/// (tests/json_typed.rs, `codec_layout_methods_match_encode_calls`).
+#[test]
+fn codec_layout_on_node() {
+    if let Some(out) = same_on_node("codec-layout", include_str!("json_typed/codec_layout.lsc")) {
+        assert_eq!(out, include_str!("json_typed/codec_layout.out"));
+    }
+}
+
+/// `@wire(layout:)` on node: the same layout as native
+/// (tests/json_typed.rs, `layout_lays_a_member_out_on_one_line_over_the_calls_mode`).
+#[test]
+fn encode_layout_on_node() {
+    if let Some(out) = same_on_node("encode-layout", include_str!("json_typed/encode_layout.lsc")) {
+        assert_eq!(out, include_str!("json_typed/encode_layout.out"));
+    }
+}
+
+/// `@extra` on node: the same members written and read as native
+/// (tests/json_typed.rs, `extra_writes_and_reads_the_members_no_field_names`).
+#[test]
+fn extra_on_node() {
+    if let Some(out) = same_on_node("model-extra", include_str!("json_typed/model_extra.lsc")) {
+        assert_eq!(out, include_str!("json_typed/model_extra.out"));
+    }
+}
+
+/// Open ranges and list length ranges on node: the same output as native
+/// (tests/json_typed.rs, `open_ranges_and_list_lengths_decode`).
+#[test]
+fn open_ranges_on_node() {
+    if let Some(out) = same_on_node("open-ranges", include_str!("json_typed/open_ranges.lsc")) {
+        assert_eq!(out, include_str!("json_typed/open_ranges.out"));
+    }
+}
+
+/// `json.schema<T>(...)` on node: the same text as native
+/// (tests/json_typed.rs, `json_schema_writes_a_types_schema_in_place`).
+#[test]
+fn json_schema_on_node() {
+    if let Some(out) = same_on_node("schema-call", include_str!("json_typed/schema_call.lsc")) {
+        assert_eq!(out, include_str!("json_typed/schema_call.out"));
     }
 }
 
@@ -156,6 +240,24 @@ fn repeats_reject_on_node() {
 fn encode_raw_on_node() {
     if let Some(out) = same_on_node("encode-raw", include_str!("json_typed/encode_raw.lsc")) {
         assert_eq!(out, include_str!("json_typed/encode_raw.out"));
+    }
+}
+
+/// `json.jcsRaw(doc, i)` on node: the same output as native
+/// (tests/json_typed.rs, `jcs_raw_gives_a_proven_raw`).
+#[test]
+fn jcs_raw_on_node() {
+    if let Some(out) = same_on_node("jcs-raw", include_str!("json_typed/jcs_raw.lsc")) {
+        assert_eq!(out, include_str!("json_typed/jcs_raw.out"));
+    }
+}
+
+/// `json.jsonRawWriter()` on node: the same output as native
+/// (tests/json_typed.rs, `writer_raw_gives_a_proven_raw`).
+#[test]
+fn writer_raw_on_node() {
+    if let Some(out) = same_on_node("writer-raw", include_str!("json_typed/writer_raw.lsc")) {
+        assert_eq!(out, include_str!("json_typed/writer_raw.out"));
     }
 }
 
@@ -192,6 +294,26 @@ fn tagged_unions_on_node() {
     if let Some(out) = same_on_node("unions", include_str!("json_typed/unions.lsc")) {
         assert!(out.contains("{\"kind\":\"visa\",\"number\":\"4242\",\"expiryMonth\":12}\n"), "{out}");
         assert!(out.contains("found another string\n"), "{out}");
+    }
+}
+
+/// A case's `@wire("...")` name is its JSON name on node as natively
+/// (tests/json_typed.rs, `a_case_wire_name_is_its_json_name`), through the
+/// host reader and the tape reader alike.
+#[test]
+fn case_wire_names_on_node() {
+    if let Some(out) = same_on_node("case-wire", include_str!("json_typed/case_wire.lsc")) {
+        assert!(out.starts_with("{\"status\":\"pr-merged\",\"reason\":\"missing top item\""), "{out}");
+    }
+}
+
+/// A codec's tag key and tag values, and their agreement with `encode`:
+/// the same on node.
+#[test]
+fn codec_tags_on_node() {
+    if let Some(out) = same_on_node("codec-tags", include_str!("json_typed/codec_tags.lsc")) {
+        assert!(out.starts_with("type [Add=add, Remove=rm, ListAll=list_all]\n"), "{out}");
+        assert!(out.ends_with("Either agrees true\n"), "{out}");
     }
 }
 
@@ -442,6 +564,11 @@ fn slice_3_model_labels_on_node() {
             include_str!("json_typed/model_array.out"),
         ),
         (
+            "model-array-omit",
+            include_str!("json_typed/model_array_omit.lsc"),
+            include_str!("json_typed/model_array_omit.out"),
+        ),
+        (
             "model-items",
             include_str!("json_typed/model_items.lsc"),
             include_str!("json_typed/model_items.out"),
@@ -540,7 +667,7 @@ fn whole_numbers_read_as_lib_json_reads_them_on_node() {
 #[test]
 fn the_host_parse_reads_what_lib_json_reads_on_node() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = scratch("host-parity");
@@ -597,7 +724,7 @@ fn the_host_parse_reads_what_lib_json_reads_on_node() {
 #[test]
 fn a_planted_difference_shrinks_to_its_shortest_text() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = scratch("host-parity-shrink");
@@ -662,11 +789,11 @@ fn served_counted(script: &Path) -> PathBuf {
 /// hostable program that decodes two types holds two `typedHostRead`
 /// functions. The `finally` that ends a read's parse,
 /// `$jsonHostDone($jsonMark);`, is in the same builds and no others, one
-/// per read: the switch turns it off with the path.
+/// per `typedHostRead` function: the switch turns it off with the path.
 #[test]
 fn the_host_parse_is_used_where_it_may_be_and_nowhere_else_on_node() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     const PLAIN: &str = r#"import lsc/json
@@ -800,6 +927,70 @@ fn main[log]():
     }
 }
 
+/// A struct with `@wire(omit:)` and `@wire(group:)`, as lsc/outbox's `Saved`
+/// and `Remembered` (the nightly json-queue-bench's type), takes the guarded
+/// `JSON.parse` path (compiler/lsc/json_codec.lsc, `codecHostShape` and
+/// `codecHostDecoder`): json_typed/host_omit.lsc's 11 decodes print on node
+/// what they print natively and on node with the path switched off
+/// (`LSC_JSON_HOST_PARSE=off`), so each `written_default` and
+/// `partial_group` problem is the same, and the path serves exactly the 5
+/// decodes that give no problem (`served_counted`).
+#[test]
+fn omit_and_group_take_the_host_parse_and_refuse_as_before_on_node() {
+    if !node_available() {
+        eprintln!("skipping: `node` does not run here");
+        return;
+    }
+    let dir = scratch("host-omit");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.lsc"), include_str!("json_typed/host_omit.lsc")).unwrap();
+    let native = lsc(&dir, &["run", "main.lsc"]);
+    assert_eq!(native.status.code(), Some(0), "native: {}", text(&native.stderr));
+    let said = text(&native.stdout);
+    for problem in [
+        "/forgot_through written_default ",
+        "/items/0/queued_at written_default ",
+        "/note written_default ",
+        "/forward partial_group ",
+        "/serving partial_group ",
+        "/forward written_default ",
+    ] {
+        assert!(said.contains(problem), "native gives no `{problem}`:\n{said}");
+    }
+    assert_eq!(said.lines().count(), 11, "native: one line a decode\n{said}");
+    assert_eq!(said.lines().filter(|l| l.starts_with("refused ")).count(), 6, "native refusals\n{said}");
+    for (name, envs) in [("on", &[][..]), ("off", &[("LSC_JSON_HOST_PARSE", "off")][..])] {
+        let script = dir.join(format!("{name}.mjs"));
+        let mut build = Command::new(lsc_test_compiler::path());
+        build.current_dir(&dir).env_remove("LSC_JSON_HOST_PARSE").env_remove("LSC_JS_NUMBER_INTS");
+        build.envs(envs.iter().copied());
+        build.args(["build", "--target", "node", "--main", "main.lsc", "-o", script.to_str().unwrap()]);
+        let built = build.output().unwrap();
+        assert!(built.status.success(), "{name}: node build: {}", text(&built.stderr));
+        let js = std::fs::read_to_string(&script).unwrap();
+        let calls = js.matches("$jsonHostParse(").count() - js.matches("function $jsonHostParse(").count();
+        assert_eq!(calls > 0, name == "on", "{name}: calls of $jsonHostParse: {calls}");
+        for run in [script.clone(), poisoned(&script)] {
+            let node = Command::new("node").arg(&run).current_dir(&dir).output().unwrap();
+            assert_eq!(text(&node.stdout), said, "{}: node against native", run.display());
+            assert_eq!(node.status.code(), Some(0), "{}: {}", run.display(), text(&node.stderr));
+        }
+        if name == "on" {
+            let served = served_counted(&script);
+            let counted = Command::new("node").arg(&served).current_dir(&dir).output().unwrap();
+            assert_eq!(text(&counted.stdout), said, "the counted copy's standard output");
+            let tally = text(&counted.stderr);
+            let n: usize = tally
+                .lines()
+                .find_map(|l| l.strip_prefix("host path served "))
+                .and_then(|n| n.trim().parse().ok())
+                .unwrap_or_else(|| panic!("no count from the counted copy: {tally}"));
+            assert_eq!(n, 5, "the host path served {n} of 11 decodes, not the 5 with no problem");
+        }
+    }
+}
+
 /// Each read of the engine's parse ends its parse however it leaves
 /// (compiler/lsc/js.lsc, `jsJsonHostWrap`; `$jsonHostDone` in
 /// compiler/lsc/carried/jsgen-runtime-strings.js), from a library whose
@@ -815,7 +1006,7 @@ fn main[log]():
 #[test]
 fn a_throw_inside_a_host_read_leaves_no_parse_behind_on_node() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     const LIBRARY: &str = r#"import lsc/json

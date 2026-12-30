@@ -258,9 +258,19 @@ else was weighed.
    2. Rejected: a hard link from the cache to the output. It saves the
       copy, but a later `strip` or `chmod` of the output would change the
       kept program too. The self-hosted lsc makes that link where no clone
-      can be made (`LSC_OUTPUT_LINK`, on by default): it makes the entry
-      read-only (0555) and serves it only while its size, inode and mtime
-      hold.
+      can be made only with `LSC_OUTPUT_LINK=on` (off by default): it makes
+      the entry read-only (0555) and serves it only while its size, inode,
+      mtime, status change time and mode hold, recording them again after
+      the link. It is off because the output shares the entry's inode: a
+      write, `chmod` or removal of the output sets the entry's status
+      change time, so the next build is a miss; and a confined child with
+      `fs.write` where the output is, alive while it is linked, may
+      `chmod` it, write it in place and set its mtime back in the moment
+      before lsc records the linked entry's identity, which the cache
+      would then serve.
+      A confined start's walk for second names no longer removes the
+      linked entry: it leaves `build/` out, as the status change time
+      holds what the walk held there (since Dec 9 2026).
 8. `lsc build` and `lsc run` share a cache entry only when `lsc run`
    warns of no node gaps (`// targets: native`, or `LSC_NODE_GAPS=off`).
    `lsc run` warns of them and `lsc build` does not, and an entry replays

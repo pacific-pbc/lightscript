@@ -4,6 +4,10 @@
 //! print exactly its share of the lines the whole program must print, then
 //! its tally. tests/ot_lsc.rs runs the error vectors, and checks that the
 //! parts are the program's and print every line.
+
+#[path = "support/ci.rs"]
+mod ci;
+
 #[allow(dead_code)]
 mod ot;
 mod ot_lsc_common;

@@ -49,12 +49,14 @@ with imports is a later design question; nothing here constrains it.
 7. `lsc build` with more than one file needs `-o`.
 8. `lsc fmt --check` and `lsc fmt --write` take sources too, each file on
    its own (docs/m6-formatter.md). `--check` lists each unformatted file on
-   standard error. `--write` rewrites each file whose formatted text has
+   standard error. When the formatted text would have another syntax tree,
+   `--check` prints the refusal `--write` gives, with no command to fix it.
+   `--write` rewrites each file whose formatted text has
    the same syntax tree, so a library file with no `main` is written alone:
    `lsc fmt --write steady/lib`. With neither flag, one file named alone
    prints its formatted text; several paths, or a folder, are checked as `--check`
-   checks them, and when one is not formatted a last line names the
-   `--write` command.
+   checks them, and when one is not formatted and at least one can safely
+   be rewritten, a last line names the `--write` command for the same paths.
 
 ## Diagnostics
 

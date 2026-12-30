@@ -29,8 +29,8 @@ fn command(dir: &Path, args: &[&str]) -> Command {
         .env("LSC_RUN_CACHE_LOG", "1")
         .env("LSC_DIAGNOSTICS_LOG", "off")
         // The tests below of `-o` from the entry by a hard link set it on,
-        // or unset it to take its default (on); the rest hold an `-o` of
-        // its own (mode 0755), as before it.
+        // and one unsets it to take its default (off); the rest hold an
+        // `-o` of its own (mode 0755), as the default does.
         .env("LSC_OUTPUT_LINK", "off")
         .env_remove("LSC_RUN_CACHE")
         .env_remove("LSC_RUN_CACHE_MAX_BYTES");
@@ -239,6 +239,36 @@ fn a_build_after_a_run_of_the_same_sources_is_a_cache_hit() {
     assert!(text(&ran.stderr).starts_with("lsc run: cache miss\n"), "{}", text(&ran.stderr));
     let built = lsc(&dir, &["build", "node.lsc", "-o", "node"]);
     assert_eq!(text(&built.stderr), "lsc build: cache miss\n");
+}
+
+/// `lsc build` reads the program `lsc run` kept (run.lsc, `ranEntry`)
+/// through `cacheHitBytes` (build_cache.lsc), checked against the identity
+/// its hit took from the sealed meta file. run.lsc's test hook
+/// (`LSC_TEST_RUN_TAMPER=kept`, `keptTamper`) writes another program over
+/// the kept one between that hit and the read, as a writer holding a
+/// descriptor on it would: in place, at the same size, mode and modified
+/// time, past the clock's tick. The build never copies those bytes: it
+/// misses, builds the program itself, and `-o` runs the original. Without
+/// the hook, the suite's `LSC_TEST_COMPILER` unset, the same build is the
+/// hit of `a_build_after_a_run_of_the_same_sources_is_a_cache_hit`.
+#[test]
+fn a_build_never_copies_a_run_kept_program_written_after_its_hit() {
+    let dir = workspace("run-then-build-written");
+    std::fs::write(dir.join("main.lsc"), HELLO).unwrap();
+    std::fs::write(dir.join("other.lsc"), "fn main[log]():\n  log(\"swapped\")\n").unwrap();
+    let other = lsc(&dir, &["build", "other.lsc", "-o", "other"]);
+    assert!(other.status.success(), "{}", text(&other.stderr));
+    let ran = lsc(&dir, &["run", "main.lsc"]);
+    assert_eq!(text(&ran.stdout), "hello\n", "{}", text(&ran.stderr));
+    let built = command(&dir, &["build", "main.lsc", "-o", "one"])
+        .env("LSC_TEST_COMPILER", lsc_test_compiler::path())
+        .env("LSC_TEST_RUN_TAMPER", "kept")
+        .env("LSC_TEST_RUN_TAMPER_WITH", dir.join("other"))
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{}", text(&built.stderr));
+    assert_eq!(text(&built.stderr), "lsc build: cache miss\n", "the written-over program was copied");
+    assert_eq!(run(&dir.join("one")), "hello\n");
 }
 
 /// A build that fails to link writes no output, and a cache hit replaces
@@ -506,9 +536,10 @@ fn entry_facts(path: &Path) -> (u32, u64, u64) {
     (m.mode() & 0o777, m.ino(), m.nlink())
 }
 
-/// `-o` from the cache entry by a hard link (`LSC_OUTPUT_LINK`, on by
-/// default, which the first build here takes with the switch unset; the
-/// maintainers' ruling, Nov 29 2026): where no clone can be made, as
+/// `-o` from the cache entry by a hard link (`LSC_OUTPUT_LINK=on`; the
+/// maintainers' ruling, Nov 29 2026; off by default since Dec 9 2026, as the OS
+/// sandbox's walk for second names removes linked entries and a confined
+/// child could rewrite one): where no clone can be made, as
 /// on ext4, `-o` is a second name of the entry, read-only (0555), so the
 /// program is written once. A clone (btrfs, xfs, APFS) is a file of its
 /// own, which the test reads as such. Then (the ruling's 4d) a build
@@ -524,7 +555,7 @@ fn a_builds_output_is_a_read_only_link_of_the_entry_where_no_clone_can_be_made()
     }
     let dir = workspace("output-link");
     std::fs::write(dir.join("main.lsc"), HELLO).unwrap();
-    let miss = build_out_link_default(&dir);
+    let miss = build_out(&dir, &[("LSC_OUTPUT_LINK", "on")]);
     let said = text(&miss.stderr);
     assert!(miss.status.success(), "{said}");
     let program = std::fs::read(dir.join("out")).unwrap();
@@ -611,29 +642,37 @@ fn an_output_changed_in_place_through_the_link_is_never_served_from_the_cache() 
     }
 }
 
-/// `LSC_OUTPUT_LINK=off`, the kill switch: `out` is a file of its own,
-/// mode 0755, and the entry keeps 0700 and one name.
+/// `LSC_OUTPUT_LINK` unset (its default, off) and `off`: `out` is a file
+/// of its own, mode 0755, and the entry keeps 0700 and one name, so a
+/// confined start's walk for second names (runtime/sandbox.lsc,
+/// `removeSecondNames`) finds nothing of it to remove.
 #[test]
-fn the_output_link_switch_off_keeps_out_a_file_of_its_own() {
+fn the_output_link_switch_off_or_unset_keeps_out_a_file_of_its_own() {
     use std::os::unix::fs::MetadataExt;
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         // An arm64 macOS program is signed under `-o`'s name after the
         // cache, so `-o` is never made from the entry (driver.lsc).
         return;
     }
-    let dir = workspace("output-link-off");
-    std::fs::write(dir.join("main.lsc"), HELLO).unwrap();
-    let built = build_out(&dir, &[("LSC_OUTPUT_LINK", "off")]);
-    let said = text(&built.stderr);
-    assert!(built.status.success(), "{said}");
-    assert!(!said.contains("output linked"), "{said}");
-    let program = std::fs::read(dir.join("out")).unwrap();
-    let entry = files_holding(&dir.join("cache"), &program)[0].clone();
-    let (mode, inode, links) = entry_facts(&entry);
-    assert_eq!((mode, links), (0o700, 1));
-    let out = std::fs::metadata(dir.join("out")).unwrap();
-    assert_ne!(out.ino(), inode);
-    assert_eq!(out.mode() & 0o777, 0o755);
+    for switch in ["unset", "off"] {
+        let dir = workspace(&format!("output-link-{switch}"));
+        std::fs::write(dir.join("main.lsc"), HELLO).unwrap();
+        let built = if switch == "unset" {
+            build_out_link_default(&dir)
+        } else {
+            build_out(&dir, &[("LSC_OUTPUT_LINK", "off")])
+        };
+        let said = text(&built.stderr);
+        assert!(built.status.success(), "{switch}: {said}");
+        assert!(!said.contains("output linked"), "{switch}: {said}");
+        let program = std::fs::read(dir.join("out")).unwrap();
+        let entry = files_holding(&dir.join("cache"), &program)[0].clone();
+        let (mode, inode, links) = entry_facts(&entry);
+        assert_eq!((mode, links), (0o700, 1), "{switch}");
+        let out = std::fs::metadata(dir.join("out")).unwrap();
+        assert_ne!(out.ino(), inode, "{switch}");
+        assert_eq!(out.mode() & 0o777, 0o755, "{switch}");
+    }
 }
 
 /// `-o` naming a symlink writes the program to the file the link leads to,

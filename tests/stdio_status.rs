@@ -13,6 +13,8 @@
 //! `process.stdout`, whose EPIPE on a closed pipe, an error event with no
 //! listener, ends the program before it starts (tests/stdio_log.rs).
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
@@ -23,19 +25,12 @@ mod kind_of;
 #[path = "support/socket_link.rs"]
 mod socket_link;
 
+use ci::node_available;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 /// node's full path: each run clears the environment, `PATH` included.
 fn node() -> PathBuf {
@@ -331,28 +326,26 @@ fn main[log]() -> null | Oops:
     }
 }
 
-/// Each `log` call gives
-/// the write's error, as a Stream's write names it, where it lost the line:
-/// a closed pipe's broken pipe, or /dev/full's ENOSPC. No bytes write
-/// nothing and give `null`. The record keeps the failure too, so the
-/// status is as before. With the secrets design's switch on, standard
-/// error is buffered by line: `log.errBytes` writes, and gets the write's
+/// Since step B a log line gives no value (the infallible-log-writes design):
+/// one that a closed pipe or /dev/full loses only sets the status, as the
+/// record keeps the failure. The bytes a program writes with a Stream's
+/// write still give the write's error, as the Stream names it: a closed
+/// pipe's broken pipe, or /dev/full's ENOSPC. No bytes write nothing and
+/// give `null`. With the secrets design's switch on, standard error is
+/// buffered by line: `stdio.error.write` writes, and gets the write's
 /// error, when its bytes end a line, so its bytes here end in a line feed
 /// (a partial line's failure comes when it goes out).
 #[test]
-fn log_calls_give_the_writes_error() {
+fn a_lost_log_line_sets_the_status_and_a_stream_write_gives_the_error() {
     if !node_available() {
         return;
     }
     let source = concat!(
         r#"
-fn main[log]():
-  r <= log.out("lost")
-  if r is IoError: log.error("log.out: " + kindOf(r) + ": " + r.message)
-  b <= log.outBytes("lost".bytes())
-  if b is IoError: log.error("log.outBytes: " + kindOf(b) + ": " + b.message)
-  e <= log.outBytes("".bytes())
-  if e is null: log.error("no bytes: null")
+fn main[log, stdio]():
+  log("lost")
+  b <= stdio.output.write("lost".bytes())
+  if b is IoError: log.error("stdio.output.write: " + kindOf(b) + ": " + b.message)
 "#,
         kind_of!()
     );
@@ -362,18 +355,16 @@ fn main[log]():
         Sink::Closed,
         Sink::Read,
         "",
-        "log.out: closed: I/O failed: broken pipe (EPIPE)\nlog.outBytes: closed: I/O failed: broken pipe (EPIPE)\nno bytes: null\n",
+        "stdio.output.write: closed: I/O failed: broken pipe (EPIPE)\n",
         141,
     );
     let source = concat!(
         r#"
-fn main[log]():
-  r <= log.err("lost")
-  if r is IoError: log("log.err: " + kindOf(r) + ": " + r.message)
-  d <= log.debug([1, 2])
-  if d is IoError: log("log.debug: " + d.message)
-  b <= log.errBytes("lost\n".bytes())
-  if b is IoError: log("log.errBytes: " + b.message)
+fn main[log, stdio]():
+  log.error("lost")
+  log.debug([1, 2])
+  b <= stdio.error.write("lost\n".bytes())
+  if b is IoError: log("stdio.error.write: " + b.message)
 "#,
         kind_of!()
     );
@@ -382,7 +373,7 @@ fn main[log]():
         source,
         Sink::Read,
         Sink::Closed,
-        "log.err: closed: I/O failed: broken pipe (EPIPE)\nlog.debug: I/O failed: broken pipe (EPIPE)\nlog.errBytes: I/O failed: broken pipe (EPIPE)\n",
+        "stdio.error.write: I/O failed: broken pipe (EPIPE)\n",
         "",
         141,
     );
@@ -390,8 +381,7 @@ fn main[log]():
         let source = concat!(
             r#"
 fn main[log]():
-  r <= log.out("lost")
-  if r is IoError: log.error("log.out: " + kindOf(r) + ": " + r.message)
+  log("lost")
 "#,
             kind_of!()
         );
@@ -401,8 +391,7 @@ fn main[log]():
             Sink::Full,
             Sink::Read,
             "",
-            "log.out: other: I/O failed: no space left on device (ENOSPC)\n\
-a write to standard output failed: IoError: I/O failed: no space left on device (ENOSPC)\n",
+            "a write to standard output failed: IoError: I/O failed: no space left on device (ENOSPC)\n",
             1,
         );
     }

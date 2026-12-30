@@ -1,8 +1,13 @@
 # The B-tree seam between the VM and the file layer
 
-Status: v5.6, Oct 12 2026.
+Status: v5.7, Dec 18 2026.
 
 Versions v1 to v4 were agreed first; v4 is from Oct 11. Only the current text is kept. Citations are to the pinned release, 3.54.0 (tag `version-3.54.0`, commit 6932c59ee5c280599dfae9e7b431698a7cab9687, fossil be8d059e9a): `btree.c` 4501–4523 and 4656, `vdbe.c` 4085, `main.c` 1538, `pager.c` 7101.
+
+## What changed from v5.6
+
+1. **`localPayload(c)`** (`sqlite3BtreePayloadFetch`) returns `LocalPayload { total, data }`: the entry's total payload size and the payload bytes resident on the cursor's own page, reading no overflow page.
+2. Rules 12 and 14.1 are updated for `localPayload`, and the conformance suite's `caseV57` checks it in memory and on a file (short and overflowing table and index entries, misuse on unpositioned/deleted/closed cursors, and corrupt payload bounds).
 
 ## What changed from v5.5
 
@@ -143,6 +148,10 @@ pub interface KeyOrder:
 pub struct Cursor:
   id: int                                    // a handle; see "What changed", item 1
 
+pub struct LocalPayload:
+  total: int                                 // total payload bytes of the entry
+  data: Bytes                                // payload bytes resident on the cursor's own page
+
 pub struct InsertFlags:
   append: bool                               // BTREE_APPEND: the key goes after every other
   save_position: bool                        // BTREE_SAVEPOSITION
@@ -222,6 +231,7 @@ pub struct Btree:
   fn rowid(mut self, c: Cursor) -> int | Rc               // table trees
   fn payloadSize(mut self, c: Cursor) -> int | Rc
   fn payload(mut self, c: Cursor, offset: int, n: int) -> Bytes | Rc   // a copy; follows overflow pages
+  fn localPayload(mut self, c: Cursor) -> LocalPayload | Rc            // sqlite3BtreePayloadFetch: local bytes and total size, no overflow reads
   fn record(mut self, c: Cursor) -> Bytes | Rc            // the whole payload: payloadSize, then payload(c, 0, n)
 
   // Writing
@@ -278,10 +288,10 @@ The reading methods take `mut self` because a cursor whose entry moved finds its
 
     This was checked against `pager.c` at 3.54.0: `sqlite3PagerOpenSavepoint`, and `sqlite3PagerSavepoint`, whose `nNew = iSavepoint + (op==RELEASE ? 0 : 1)` is at line 7101. The conformance suite has one case for each operation.
 11. **Table calls and index calls.** `tableInsert`, `tableMoveto` and `rowid` are for table trees, which `createTable(true)` makes. `indexInsert` and `indexMoveto` are for index trees, which `createTable(false)` makes; index trees also serve WITHOUT ROWID tables. A table call on an index cursor, or the other way round, returns `Rc(21)` (`SQLITE_MISUSE`). So does `tableCursor` on an index root or `indexCursor` on a table root.
-12. **Payload.** `payload` returns a copy. A borrowed view (SQLite's `sqlite3BtreePayloadFetch`) can be added beside it later without changing callers.
+12. **Payload.** `payload` returns a copy. `localPayload` (SQLite's `sqlite3BtreePayloadFetch`) gives the bytes on the cursor's own page and the whole payload size, reading no overflow page.
 13. **Ephemeral trees are cheap.** The VM uses `memory(flags)` for OpenEphemeral: DISTINCT, IN lists, subqueries and early ORDER BY can open several in one statement. Opening and closing an in-memory Btree costs no I/O and little allocation. With `omit_journal`, as OpenEphemeral sets it, writes keep no undo, so `rollback` and `RollbackTo` can't undo them; SQLite's ephemeral tables are the same.
 14. **Misuse is an error, never a crash.** Where SQLite's B-tree only asserts, ours returns `Rc(21)` (`SQLITE_MISUSE`):
-    1. reading `rowid`, `payloadSize`, `payload` or `record`, or calling `delete`, at a cursor that is not on an entry;
+    1. reading `rowid`, `payloadSize`, `payload`, `localPayload` or `record`, or calling `delete`, at a cursor that is not on an entry;
     2. writing through a read cursor, or opening a write cursor, outside a write transaction (`beginTrans(true)`);
     3. using a closed `Cursor`. `eof` and `closeCursor` have no `Rc` to return: `eof` is true for a closed or tripped cursor, and `closeCursor` on a closed one does nothing;
     4. `updateMeta(0, ...)`: meta 0 is the free page count, which only the B-tree writes;

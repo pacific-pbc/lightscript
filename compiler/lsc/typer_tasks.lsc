@@ -22,29 +22,95 @@ fn waitExpr(mut self: Typer, mut env: Env, id: int, expected: int) -> Typing | D
   if self.closure_depth > 0: return self.at(id, "a closure passed to `parallelMap` cannot wait")
   call = self.waitedCall(value)
   // The value is probed without a wait first: a task or a list of tasks
-  // is waited for as such.
-  probed = now self.probeExpr(mut env, value, -1)
+  // is waited for as such. Capture the resolved callee from `probe` before
+  // `probeGiveBack` drops `probe.all_calls` / `probe.resolved_methods`.
+  (probed, probed_callee) = now self.probeExprWithCallee(mut env, value, -1, call)
   if probed is Diagnostic and call < 0: return probed
+  let callee_decl_waits = false
   if probed is Typing:
     waited = taskWaitResult(mut env, probed.ty)
     if result := waited:
-      checked_ok = now self.expr(mut env, value, -1)
-      checked_ok!
-      handled = now self.waitHandle(env, value)
-      handled!
-      now self.markWaitHandle(id, true)
-      return Typing(ty: result.ty, range: result.range)
+      // Lead Option A (PO a25bb4116838314775f701cb24095136): explicit `waits`
+      // governs `waitExpr` consistently in ALL modes (`off`, `verify`, `on`).
+      // When a `Task`/`List<Task>`-returning callee explicitly declares `waits`,
+      // `<=` is a call-wait returning the handle (not a join). `sig.waits` is
+      // in the check cache's signature digest under all modes (`csPutSig`), so
+      // toggling `waits` on a callee invalidates its callers even under default
+      // `off`; `canonicalTypeArgDigest` and `signatureText` carry it too. Zero
+      // cost on non-`Task` `<=` calls.
+      if probed_callee != "":
+        decl_w = now self.calleeDeclaredWaits(probed_callee)
+        if decl_w: now callee_decl_waits = true
+      if not callee_decl_waits:
+        checked_ok = now self.expr(mut env, value, -1)
+        checked_ok!
+        handled = now self.waitHandle(env, value)
+        handled!
+        now self.markWaitHandle(id, true)
+        return Typing(ty: result.ty, range: result.range)
     if call < 0: return self.at(id, "nothing to wait for: `<=` needs a call")
+  // A call can consume arguments, join task arguments or invalidate a
+  // narrowed receiver. ON probes before those changes, so verify must too.
+  verify_flow: Flow | null = if env.waits_mode == "verify": self.flow else: null
   previous = self.waiting
   now self.waiting = call
   result = now self.expr(mut env, value, expected)
   now self.waiting = previous
   t = result!
-  if not self.passesCapabilities(call) and not self.waiting_methods.has(call):
+  // Legacy inference can reject the plain probe even when the call only
+  // starts a task: it walks the started task's callee too. In declared-only
+  // mode that same probe can succeed, and the branch above would JOIN the
+  // returned handle instead. Compare at the wait itself, before its changed
+  // type can hide the flip (or cause a misleading downstream error).
+  // OFF and ON do no extra probing or whole-program inference here.
+  if verify_flow is Flow and call >= 0:
+    legacy_task = taskWaitResult(mut env, t.ty)
+    if legacy_task is Declared:
+      _ = now self.calleeDeclaredWaits("")
+      legacy_waits = self.body_waits
+      after_flow = self.flow
+      now self.body_waits = self.declared_waits_map
+      now self.flow = verify_flow
+      (declared_probe, callee) = now self.probeExprWithCallee(mut env, value, -1, call)
+      now self.flow = after_flow
+      now self.body_waits = legacy_waits
+      if declared_probe is Typing and callee != "":
+        declared_task = taskWaitResult(mut env, declared_probe.ty)
+        if declared_task is Declared:
+          declares_waits = now self.calleeDeclaredWaits(callee)
+          if not declares_waits: return self.taskWaitFlip(id, callee)
+  if (
+    not callee_decl_waits
+    and not self.passesCapabilities(call)
+    and not self.waiting_methods.has(call)
+  ):
     c = self.nodeAt(call)
     name = if c.kind == "invoke": "closure" else: c.text
     return self.nothingToWaitFor(call, name)
   t
+
+// Both safe resolutions name their mode: removing the wait is not a
+// dual-mode fix, while an explicit `waits` preserves the call-wait in all
+// three modes (including when its body only starts a task).
+fn taskWaitFlip(self: Typer, id: int, callee: str) -> Diagnostic:
+  keep_handle = if self.nodeAt(id).kind == "await":
+    "drop `.await` to keep the task handle instead of joining it"
+  else:
+    "replace `<=` with `=` to keep the task handle instead of joining it"
+  helped(
+    self.nodeAt(id).line
+    self.nodeAt(id).col
+    f'LSC_WAITS_DECLARED_ONLY=verify: waiting on `${callee}` changes from a call-wait returning a task handle under `off` to an immediate task join at this expression under `on`'
+    f'for `off` + `on` compatibility, add `waits` to `${callee}` (or run `lsc fix --waits`); for `on`-only code whose callee itself needs no `waits`, ${keep_handle}'
+  )
+
+// Lazily cached explicit `waits` lookup on `Typer` so `waitExpr` pays zero
+// cost on non-`Task` `<=` calls and O(1) after the first `Task`-returning call.
+fn calleeDeclaredWaits(mut self: Typer, name: str) -> bool:
+  if not self.declared_waits_built:
+    now self.declared_waits_map = declaredCheckerWaits(self.program)
+    now self.declared_waits_built = true
+  self.declared_waits_map.get(name) ?: false
 
 // "nothing to wait for" at a call of `name`; at `P(...f(), x: 1)`, a
 // call of a spread's helper
@@ -58,14 +124,6 @@ fn nothingToWaitFor(self: Typer, call: int, name: str) -> Diagnostic:
         f'nothing to wait for: `${shown}(...)` is a struct literal, and `<=` waits for a call'
       )
       f'to spread a value that waits, bind it first: `v <= f(...)`, then `${shown}(...v, ...)`'
-    )
-  // A log level is a statement that writes but never waits: it does
-  // I/O, so the general line would be
-  // untrue, and it gives no value, so `x = ...` is no fix either.
-  if plainOnlyLog(name):
-    return withHelp(
-      self.at(call, f'nothing to wait for: `${name}` writes its line without waiting')
-      f'write `${name}(...)` alone, with no `_ <=` or `await`: a log write gives no value, and a failed one makes the exit status nonzero'
     )
   needless = self.at(call, f'nothing to wait for: `${name}` does not do I/O')
   helped = withHelp(needless, self.noWaitHelp(call, name))

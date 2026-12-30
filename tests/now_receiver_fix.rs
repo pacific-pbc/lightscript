@@ -106,6 +106,20 @@ fn lsc_fix_writes_now_before_a_changing_receiver() {
             "1\n",
             "`push` changes `xs`; write `now xs.push(...)`",
         ),
+        (
+            "indexed-element",
+            "fn main():\n  mut xs = [[1]]\n  i = 0\n  if i < xs.length(): xs[i].push(2)\n  print(xs.get(0)?.length() ?: 0)\n",
+            "fn main():\n  mut xs = [[1]]\n  i = 0\n  if i < xs.length(): now xs[i].push(2)\n  print(xs.get(0)?.length() ?: 0)\n",
+            "2\n",
+            "`push` changes `xs[i]`; write `now xs[i].push(...)`",
+        ),
+        (
+            "field-indexed-element",
+            "struct Grid:\n  mut rows: List<List<int>>\n\nfn main():\n  mut g = Grid(rows: [[1]])\n  i = 0\n  if i < g.rows.length(): g.rows[i].push(2)\n  print(g.rows.get(0)?.length() ?: 0)\n",
+            "struct Grid:\n  mut rows: List<List<int>>\n\nfn main():\n  mut g = Grid(rows: [[1]])\n  i = 0\n  if i < g.rows.length(): now g.rows[i].push(2)\n  print(g.rows.get(0)?.length() ?: 0)\n",
+            "2\n",
+            "`push` changes `g.rows[i]`; write `now g.rows[i].push(...)`",
+        ),
     ];
     let mut failures = Vec::new();
     for (name, before, after, printed, error) in cases {

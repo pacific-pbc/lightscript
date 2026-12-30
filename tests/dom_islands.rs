@@ -31,9 +31,10 @@
 //!    islands start, and each says once that it keeps its own;
 //! 8. a page script that spoils the shared record while alpha's modal
 //!    holds the lock (a saved overflow of the wrong shape, tops that are
-//!    no object): the dialog closes, one console line says the overflow
-//!    is dropped (the page stays as it was, locked), and the next Escape
-//!    with both modals open still goes to beta's, opened last;
+//!    no object): the dialog closes, one console line says the record
+//!    holds an overflow that is not lsc's (the page's overflow is left as
+//!    it is, locked), and the next Escape with both modals open still
+//!    goes to beta's, opened last;
 //! 9. alpha fails with its sheet open: it stops (header item 6), so its
 //!    sheet closes and beta's page shortcut fires again with focus on the
 //!    body; alone on a page, a failed alpha keeps its last view and leaves
@@ -85,26 +86,43 @@
 //!     storage goes on, and nothing goes on the console (`/storagelate`);
 //! 14. last, a sign-out beside a running beta and an unmounted alpha:
 //!     beta hears it and stops, the sign-out key is set, and alpha stays
-//!     unmounted.
+//!     unmounted;
+//! 15. a page sheet beside a contained sheet (tests/dom_islands/pa.dom.lsc
+//!     and pb.dom.lsc), pb's root slotted into a host element with a
+//!     shadow root: pa's page sheet lends `inert` to that host and the
+//!     host's paragraph, never to its own path, while pb's own lend stays;
+//!     closed in either order (pa's first by its button, pb's first by its
+//!     own timer while pa's is open), each island's lend is given back
+//!     alone, and nothing is left inert (`/pagesheet`);
+//! 16. a contained sheet that locks the page's scroll
+//!     (`ui.sheet(lock_scroll: true)`): pb's beside
+//!     pa's page sheet, closed in either order (`/pagesheet`); alpha's
+//!     beside beta's modal in either order, and its flag changed in place
+//!     while open (`/lockmodal`); and its lock given back when alpha fails,
+//!     with beta's modal's lock kept (`/lockfail`), or the page unmounts it
+//!     (`/lockunmount`). Each reads the
+//!     inline overflow and the islands' shared lock count.
 //!
 //! A missing Chrome is fetched, or fails the test (tests/support/chrome.rs).
 
 #[path = "support/cdp.rs"]
 mod cdp;
+#[path = "support/ci.rs"]
+mod ci;
 
 #[path = "support/chrome.rs"]
 mod chrome;
+#[path = "support/dom_server.rs"]
+mod dom_server;
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
 use cdp::Cdp;
+use dom_server::Answer;
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The host app's Content Security Policy, as tests/dom_app.rs serves it.
@@ -276,61 +294,6 @@ fn build(dir: &Path, name: &str, source: &str) -> Vec<u8> {
     std::fs::read(dir.join(out)).unwrap()
 }
 
-struct Answer {
-    content_type: &'static str,
-    body: Vec<u8>,
-}
-
-/// Serves `routes` on a loopback port, one thread per connection. Every
-/// page path under /two answers with /two's page, as a server answers a
-/// reload after a push.
-fn serve(routes: HashMap<String, Answer>) -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let routes = Arc::new(routes);
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { continue };
-            let routes = Arc::clone(&routes);
-            std::thread::spawn(move || respond(stream, &routes));
-        }
-    });
-    port
-}
-
-fn respond(mut stream: TcpStream, routes: &HashMap<String, Answer>) {
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    let mut head = Vec::new();
-    let mut chunk = [0u8; 4096];
-    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return,
-            Ok(n) => head.extend_from_slice(&chunk[..n]),
-        }
-        if head.len() > 1 << 16 {
-            return;
-        }
-    }
-    let head = String::from_utf8_lossy(&head);
-    let target = head.split(' ').nth(1).unwrap_or("");
-    let path = target.split('?').next().unwrap_or("");
-    let missing = Answer { content_type: "text/plain", body: b"no".to_vec() };
-    let found = routes.get(path).unwrap_or(&missing);
-    let status = if routes.contains_key(path) { "200 OK" } else { "404 Not Found" };
-    let mut out = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",
-        found.content_type,
-        found.body.len()
-    );
-    if found.content_type.starts_with("text/html") {
-        out.push_str(&format!("Content-Security-Policy: {CSP}\r\n"));
-    }
-    out.push_str("\r\n");
-    let mut bytes = out.into_bytes();
-    bytes.extend_from_slice(&found.body);
-    stream.write_all(&bytes).ok();
-}
-
 /// One trusted key, down and up, with focus where the page left it.
 fn key(cdp: &mut Cdp, session: &str, key: &str) -> Result<(), String> {
     let (code, vk, text) = match key {
@@ -417,6 +380,17 @@ fn drive(cdp: &mut Cdp, base: &str) -> Result<HashMap<String, String>, String> {
     }
     let session = cdp.open(&format!("{base}/endthrows"))?;
     lines.insert("endthrows.unmount".into(), step(cdp, &session, "endthrows")?);
+    let session = cdp.open(&format!("{base}/pagesheet"))?;
+    lines.insert("pagesheet.both".into(), step(cdp, &session, "psboth")?);
+    lines.insert("pagesheet.order".into(), step(cdp, &session, "psorder")?);
+    lines.insert("pagesheet.lock".into(), step(cdp, &session, "pslock")?);
+    lines.insert("pagesheet.lockorder".into(), step(cdp, &session, "pslockorder")?);
+    let session = cdp.open(&format!("{base}/lockmodal"))?;
+    lines.insert("lockmodal.modal".into(), step(cdp, &session, "lsmodal")?);
+    let session = cdp.open(&format!("{base}/lockfail"))?;
+    lines.insert("lockfail.fail".into(), step(cdp, &session, "lsfail")?);
+    let session = cdp.open(&format!("{base}/lockunmount"))?;
+    lines.insert("lockunmount.unmount".into(), step(cdp, &session, "lsunmount")?);
     let session = cdp.open(&format!("{base}/storagelate"))?;
     lines.insert("storagelate.late".into(), step(cdp, &session, "storagelate")?);
     // Last: a sign-out clears the origin's storage.
@@ -430,20 +404,7 @@ fn drive(cdp: &mut Cdp, base: &str) -> Result<HashMap<String, String>, String> {
 /// refuses Chrome's, as tests/dom_rows.rs does.
 fn run(chrome: &Path, directory: &Path, base: &str) -> Result<HashMap<String, String>, String> {
     let deadline = Instant::now() + Duration::from_secs(240);
-    let mut last = String::new();
-    for sandbox in [true, false] {
-        let mut cdp = Cdp::start(chrome, directory, sandbox, deadline);
-        let lines = drive(&mut cdp, base);
-        let stderr = cdp.stop();
-        match lines {
-            Ok(lines) => return Ok(lines),
-            Err(e) if sandbox && stderr.contains("No usable sandbox") => {
-                last = format!("{e}\nstderr:\n{stderr}")
-            }
-            Err(e) => return Err(format!("{e}\nstderr:\n{stderr}")),
-        }
-    }
-    Err(last)
+    Cdp::run(chrome, directory, deadline, |cdp| drive(cdp, base))
 }
 
 #[test]
@@ -457,14 +418,31 @@ fn several_islands_share_one_server_page_in_chrome() {
     let beta = build(&dir, "beta", include_str!("dom_islands/beta.dom.lsc"));
     let sa = build(&dir, "sa", include_str!("dom_islands/sa.dom.lsc"));
     let sb = build(&dir, "sb", include_str!("dom_islands/sb.dom.lsc"));
+    let pa = build(&dir, "pa", include_str!("dom_islands/pa.dom.lsc"));
+    let pb = build(&dir, "pb", include_str!("dom_islands/pb.dom.lsc"));
     let html = |body: Vec<u8>| Answer { content_type: "text/html; charset=utf-8", body };
     let apart = r#"<div id="alpha"></div><div id="beta"></div>"#;
     let two = page(apart, &[script("alpha", "alpha", "data-lsc-history"), script("beta", "beta", "")]);
     let mut routes = HashMap::new();
-    for path in ["/two", "/two/alpha", "/two/beta", "/corrupt", "/fail", "/unmounttwo", "/signout"] {
+    for path in [
+        "/two",
+        "/two/alpha",
+        "/two/beta",
+        "/corrupt",
+        "/fail",
+        "/unmounttwo",
+        "/signout",
+        "/lockmodal",
+        "/lockfail",
+    ] {
         routes.insert(path.to_string(), html(two.clone()));
     }
     routes.insert("/one".into(), html(page(r#"<div id="beta"></div>"#, &[script("beta", "beta", "")])));
+    // Alpha alone, unmounted by the page with its lock sheet open.
+    routes.insert(
+        "/lockunmount".into(),
+        html(page(r#"<div id="alpha"></div>"#, &[script("alpha", "alpha", "")])),
+    );
     routes.insert(
         "/nested".into(),
         html(page(
@@ -591,13 +569,21 @@ fn several_islands_share_one_server_page_in_chrome() {
             ],
         )),
     );
+    // A page sheet in island pa beside island pb, whose root is slotted
+    // into a host element (`shell`) with a shadow root of its own, made
+    // through the DOM before the modules load, beside the host's own
+    // paragraph.
+    let sheets = r#"<div id="pa"></div><div id="shell"><div id="pb"></div></div><p id="hostp">host</p><script nonce="isl4nds0">{ const r = document.getElementById("shell").attachShadow({ mode: "open" }); const p = document.createElement("p"); p.id = "shadowp"; p.textContent = "shadow"; r.append(p, document.createElement("slot")); }</script>"#;
+    routes.insert("/pagesheet".into(), html(page(sheets, &[script("pa", "pa", ""), script("pb", "pb", "")])));
     let js = "text/javascript; charset=utf-8";
     routes.insert("/alpha.mjs".into(), Answer { content_type: js, body: alpha });
     routes.insert("/gamma.mjs".into(), Answer { content_type: js, body: beta.clone() });
     routes.insert("/beta.mjs".into(), Answer { content_type: js, body: beta });
     routes.insert("/sa.mjs".into(), Answer { content_type: js, body: sa });
     routes.insert("/sb.mjs".into(), Answer { content_type: js, body: sb });
-    let port = serve(routes);
+    routes.insert("/pa.mjs".into(), Answer { content_type: js, body: pa });
+    routes.insert("/pb.mjs".into(), Answer { content_type: js, body: pb });
+    let port = dom_server::serve(routes, CSP, None);
     let lines = run(&chrome, &dir, &format!("http://127.0.0.1:{port}"))
         .unwrap_or_else(|e| panic!("the islands' pages gave no result: {e}"));
     let line = |k: &str| lines.get(k).unwrap_or_else(|| panic!("no line {k}")).as_str();
@@ -656,6 +642,33 @@ fn several_islands_share_one_server_page_in_chrome() {
     assert_eq!(line("earlyovergrant.marks"), "alpha=running beta=unmounted gamma=running errors=0");
     // The end hook sa's open registered after the stop ran at once: sa's
     // connection closed, sb's alone stays open, and sb's storage goes on.
+    assert_eq!(
+        line("pagesheet.both"),
+        "pb_lent=true pa_open=true pb_open=true shell=true hostp=true pb_other=true pa_path=true | shell=false hostp=false pb_other=true pb_open=true | pb_other=false inert=0 errors=0"
+    );
+    assert_eq!(
+        line("pagesheet.order"),
+        "both=true | pa_open=true shell=true pb_other=false | shell=false inert=0 errors=0"
+    );
+    // A contained sheet that locks the page's scroll (`ui.sheet(lock_scroll:
+    // true)`): the inline overflow and the islands' shared lock count, with a
+    // modal on another island in both close orders and the flag changed in
+    // place; with another island's page sheet, which closes first, then
+    // last; and given back as its island unmounts or fails.
+    assert_eq!(
+        line("lockmodal.modal"),
+        "none | hidden/1 | hidden/2 | hidden/1 | none/0 | hidden/2 | hidden/1 | none/0 | none/0 open=true focus_kept=true | hidden/1 open=true focus_kept=true | none/0 errors=0"
+    );
+    assert_eq!(
+        line("pagesheet.lock"),
+        "hidden/1 pb_other=true pb_modal=false pb_top=false | hidden/2 | hidden/1 pb_open=true | none/0"
+    );
+    assert_eq!(line("pagesheet.lockorder"), "hidden/2 | hidden/1 pa_open=true | none/0 inert=0 errors=0");
+    assert_eq!(
+        line("lockfail.fail"),
+        "o1=hidden/1 o2=hidden/2 host=failed o3=hidden/1 beta_open=true beta=running o4=none/0"
+    );
+    assert_eq!(line("lockunmount.unmount"), "o1=hidden/1 host=unmounted o2=none/0 errors=0");
     assert_eq!(line("storagelate.late"), "sa=unmounted opened=2 open=1 sb_goes=true sb=running errors=0");
     let nest = line("earlynest.marks");
     assert!(

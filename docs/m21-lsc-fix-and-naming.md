@@ -24,7 +24,7 @@ the concurrency review.
    its camelCase form: `fs.read_text` becomes `fs.readText`,
    `bytes.u64_be` becomes `bytes.u64Be`, `xs.parallel_map` becomes
    `xs.parallelMap`, `clock.now_ms` becomes `clock.nowMs`, and so on for
-   every name in src/check/.
+   every name in compiler/lsc/.
 2. The old spelling is a compile error that names the new one, with the
    help line ``lsc fix` rewrites it``:
    ```fs.read_text` is now `fs.readText` ``. `lsc fix` rewrites it.
@@ -33,14 +33,14 @@ the concurrency review.
    Nov 4 2026: every break is loud, and `lsc fix` migrates it). The last
    rename that had a warning phase, `proc.pid()` to `proc.selfPid()`
    (S1-11, so that `pid` names a child's, `p.pid`), is an error since
-   the release after 2026-11, and src/check/builtin_renames.rs has no
+   the release after 2026-11, and compiler/lsc/typer_names.lsc (`renames`) has no
    `PENDING` list any more. The renames since S2-08, `xs.sortBy(f)` to
    `xs.sortedBy(f)` and `xs.sortWith(f)` to `xs.sortedWith(f)` (C2: a
    method that returns a copy takes a past-tense name), are errors the
    same way.
 4. A call of an old list method's spelling that the built-in does not
    take, as `xs.sortWith(3)` or `xs.sortBy(f, 2)`, is the same error
-   (src/check/tasks.rs, `old_spelling_call`; lsc's `oldSpellingCall`),
+   (compiler/lsc/typer_values.lsc, `oldSpellingCall`),
    where the built-in's own error said `` `map` needs a closure `` or
    counted its arguments. So is a closure of another shape, as
    `xs.sortWith(x => x)`, or one whose value the sort cannot use, as
@@ -57,10 +57,10 @@ the concurrency review.
 5. A function of the program's that the new name would call, as a
    `fn sortedBy` of the module's or `import util.{sortedBy}` beside
    `xs.sortBy(f)`, makes `lsc fix` leave the call: the help says to
-   rename that function first (src/check.rs, `RENAME_TAKEN`). Only the
+   rename that function first (compiler/lsc/typer_receivers.lsc, `warnRename`). Only the
    linker can tell what a name the source does not write would bind, so
-   it records that function for each such call (src/ast.rs,
-   `Program::renamed_takers`; lsc's `Program.takers`).
+   it records that function for each such call (compiler/lsc/parser.lsc,
+   `Program.takers`).
 
 ## `lsc fix`
 
@@ -84,7 +84,8 @@ the concurrency review.
    3. `--fmt` also formats each file as `lsc fmt` does, which was the
       only behaviour before RC3. It compiles the program before and after
       formatting and refuses to write if the LLVM IR differs (item 7).
-   4. `--prod` also rewrites each `print` to `log.out`.
+   4. `--prod` also rewrites each `print` to `log(x)` (or `log.info(x)`
+      where the program has a `log` of its own).
    5. A package with no `main` is fixed as a library, and checked as a
       program that imports it checks it: a method call of one of its own
       functions whose name a type of the program also has as a method
@@ -94,7 +95,7 @@ the concurrency review.
       2026-11-05 that rewrite is `lsc migrate --wait-on-error`'s, and
       `lsc fix --wait-on-error` is an error that says to run it.
    7. It logs each edit to `.lightscript/fix.log` at the project's
-      root (L1.3, src/fix_files/report.rs): for each file it changes,
+      root (L1.3, compiler/lsc/fix_report.lsc): for each file it changes,
       `<file>: fixed`, then each changed line as ``<file>:<line>:
       `before` -> `after` ``, and lines added or removed as a block of
       `-` and `+` lines under `<file>:<line>:`. On standard error it
@@ -127,11 +128,11 @@ the concurrency review.
          is declared `let mut`, which allows what `mut` allowed before that change;
       2. a method call of the program's own function that a built-in
          method of the same name, added since the oldest supported pin,
-         now makes an error ("`join` is both a method of `List<String>`
+         now makes an error ("`join` is both a method of `List<str>`
          and a function in scope") becomes a plain call,
          `words.join(",")` to `join(words, ",")`, which calls what the
          method call called on the pin. Only the methods added since
-         (src/fix.rs, `NEW_METHODS`) are rewritten: a method every pin
+         (compiler/lsc/fix_plain_calls.lsc, `addedSinceRc3`) are rewritten: a method every pin
          has, as `List.get`, never called the program's function, so a
          plain call would give the call a meaning rather than keep one.
          When the next check refuses the plain call, as `xs.first()`
@@ -166,15 +167,17 @@ the concurrency review.
    holds a `package.lsc`, writes them.
    Unimported directories stay unchanged, but for `lsc fix <package>`,
    which links each module of the package that its root does not import
-   on its own and makes every fix there (src/fix_files.rs,
-   `unreached_modules`). Legacy syntax is repaired in memory before
+   on its own and makes every fix there (compiler/lsc/fix_unreached.lsc,
+   `fxUnreachedModules`). Legacy syntax is repaired in memory before
    import discovery, including imports in nested modules, and so are the
    old literal spellings `c'x'`, `r'...'` and an interpolating `"..."`,
-   which `lsc fix` writes as `lsc fmt` does (src/fix.rs,
-   `respell_literals`): `lsc fmt --write` checked the program first, so
-   it could not rewrite a file that also had a renamed built-in's old
-   spelling. Since it checks each file's own syntax tree, it rewrites the literals and leaves the renames to
-   `lsc fix`.
+   which `lsc fix` writes as `char'x'`, `raw'...'` and `f'...'`
+   (compiler/lsc/fix_syntax.lsc, `fxRespellLiterals`; a plain `"..."` without Python's `f`
+   prefix is rewritten only when every `${...}` expression is
+   comment-free, parses cleanly, and references names written in the
+   file). `lsc fmt --write` checks each file's own syntax tree: it
+   rewrites `c'x'` and `r'...'`, refuses a plain `"..."` that holds
+   `${`, and leaves the renames to `lsc fix`.
 6. In programs with imports, fix reports user-function and method renames
    for manual edits. It preserves their declarations, calls and imports.
    These reports are warnings; `--check` exits 3 only when an automatic
@@ -183,7 +186,8 @@ the concurrency review.
    keep their resolution, and with `--fmt` compares LLVM IR before and
    after formatting. Every file is checked before any file is replaced. An unresolved call
    in an unused closure stops the fix rather than guessing its target.
-8. `lsc migrate --wait-on-error` (S1-13, src/fix_bangs.rs; it was
+8. `lsc migrate --wait-on-error` (S1-13, compiler/lsc/migrate.lsc and
+   compiler/lsc/migrate_table.lsc; it was
    `lsc fix --wait-on-error` until 2026-11-05) keeps RC2's meaning
    of `!` inside an `await:`, `await for` or `await while` block: RC2's
    `!` waited for the block's tasks, S1-13's asks them to stop
@@ -230,7 +234,7 @@ the concurrency review.
    `--prod`, the fixed file equals the input with only the rewritten
    tokens changed; a second fix and `--check` change nothing; the fixed
    program prints the same natively and on node; `--fmt` formats.
-6. tests/m21_fix_repairs.rs and src/fix.rs's unit tests: the two repairs
+6. tests/m21_fix_repairs.rs and compiler/lsc/fix_*.test.lsc: the two repairs
    in the root module, an imported module and a library; a repair after
    a proof error; a function set aside with its error, its text and its
    repairs, and the summary line that counts them; a method every pin

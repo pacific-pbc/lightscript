@@ -23,15 +23,15 @@ and `T | null` where M4 first had `Option[T]`.
 
 ## Strings
 
-1. `String` is an immutable sequence of UTF-8 bytes. Literals: `"text"`,
+1. `str` is an immutable sequence of UTF-8 bytes. Literals: `"text"`,
    with `\n`, `\t`, `\r`, `\"`, `\\` and `\u{...}` escapes (M23, "String operations" item 11).
 2. `s.length()` is the byte count, `int in 0..2147483647`.
 3. `a + b` concatenates two strings and allocates from the budget. If
-   the budget runs out, the process stops with `SIGKILL` (the answer on memory). `a.tryConcat(b)` returns `String | null`.
+   the budget runs out, the process stops with `SIGKILL` (the answer on memory). `a.tryConcat(b)` returns `str | null`.
 4. `print(s)` prints a string. From M5 it needed `log` in the function's
    capability list; since `print` became a dev-build call it needs none, and prod code writes
    with `log(s)` ([M5](m5-capabilities.md)).
-5. `n.text()` converts an integer to a `String`.
+5. `n.text()` converts an integer to a `str`.
 6. `a == b` compares bytes.
 
 ## Lists
@@ -82,10 +82,12 @@ and `T | null` where M4 first had `Option[T]`.
    now self.items = items
    ```
 
-10. Direct field indexing, `b.items[i]`, is also rejected. First copy to
-    a local with `items = b.items`, then prove `i < items.length()` (and
-    `0 <= i`) before using `items[i]`. The copy shares the buffer until a
-    write requires a separate buffer.
+10. Since Dec 18 2026, direct field indexing, `b.items[i]` and
+    `now b.items[i] = v`, works when `0 <= i < b.items.length()` is proven
+    (and for indexed lists `grid[r][c]`). For any other expression (such as
+    `itemsOf(b)[i]`), first copy to a local with `items = itemsOf(b)`, then
+    prove `i < items.length()` (and `0 <= i`) before using `items[i]`. The
+    copy shares the buffer until a write requires a separate buffer.
 11. `xs.contains(x)` returns `bool`: `x == e` for some element `e`, with
     M26 structural `==`. A float `NaN` never matches. If the element type
     does not support `==`, the error is `` `contains` needs elements that
@@ -111,23 +113,25 @@ and `T | null` where M4 first had `Option[T]`.
        2,147,483,647 elements the process stops with `SIGKILL`, as `push`
        does.
 14. `xs.slice(from, to)` returns a new `List<T> | null` with the elements
-    from `from` up to, not including, `to`, as `String.slice` does.
+    from `from` up to, not including, `to`, as `str.slice` does.
     Negative, reversed, or out-of-bounds offsets return `null`; equal valid
     offsets return `[]`. `xs.slice(from)` runs to the end, as
-    `xs.slice(from, xs.length())` does and as a String's and Bytes'
+    `xs.slice(from, xs.length())` does and as a `str`'s and Bytes'
     `slice(from)` do. It needs no proof, because the compiler cannot
     yet prove a relation between two indexes.
 15. `xs.concat(ys)` returns a new list with the elements of `xs`, then of
     `ys`. Both lists keep their values. Above 2,147,483,647 elements the
-    process stops with `SIGKILL`, as `push` does. `now xs = xs.concat(ys)`,
-    and a chain such as `now xs = xs.concat(a).concat(b)`, evaluates every
-    operand first, then appends in place when no other value shares `xs`'s
-    buffer, as `now s = s + t` does for a string. Repeated
-    appends to an unaliased list take amortized linear time.
+    process stops with `SIGKILL`, as `push` does. Today's self-hosted
+    compiler does not append `now xs = xs.concat(ys)` in place (the old
+    Rust `lsc` did, and that optimization was not ported when
+    `compiler/lsc` replaced it): every `concat` copies both inputs into a
+    new list, so repeated appends take quadratic time. To build a list in a
+    loop in amortized linear time, use an unshared `mut xs` with
+    `now xs.push(x)`.
 16. `xs.sorted()` returns a new list with the elements of `xs` in
     ascending order. `xs` keeps its value.
     1. The order is the element type's `Order.compare` (M22 item 6): every
-       integer type, `String` and `Bytes` (byte order; for `String` that
+       integer type, `str` and `Bytes` (byte order; for `str` that
        is code-point order, so U+FFFF sorts before U+10000), `bool`
        (`false` first), floats (`-0.0` before `0.0`, NaNs equal and last,
        M24, on every target), tuples, and structs that
@@ -163,7 +167,7 @@ and `T | null` where M4 first had `Option[T]`.
     2. `indexOf(x)` returns the first index whose element `==` `x`, or
        `null`. It needs elements that support `==`, as `contains` does;
        otherwise the error names `findIndex` with a closure.
-    3. `join(sep)` takes a `List<String>` and returns one String: the
+    3. `join(sep)` takes a `List<str>` and returns one `str`: the
        elements in order, with `sep` between each pair, so `[]` gives `""`
        and `["", "a"]` gives `",a"` for `","`. Native sums the lengths,
        then allocates the result once; above 2,147,483,647 bytes the
@@ -299,7 +303,7 @@ and `T | null` where M4 first had `Option[T]`.
        hold room only for what they keep, and 20,000 rounds of every
        method under a 64 KiB heap, which a leak would exhaust.
     4. lsc checks each method as the Rust lsc does (tests/compiler_lsc_compare.rs)
-       and its node target writes the Rust lsc's module (compiler_lsc_n13.rs). Its
+       and its node target wrote the Rust lsc's module while compiler_lsc_n13.rs compared them (that test is gone). Its
        native target lowers `sortedBy` and `sortedWith` with `sorted`'s
        merge sort (compiler/lsc/lower_order.lsc, `lowerSort`), and the
        others as src/codegen/list_methods.rs and maps.rs do
@@ -341,7 +345,7 @@ and `T | null` where M4 first had `Option[T]`.
        or `out = xs.map(x => v)` where `e` is a list of one value, `[v]`.
        A best-so-far loop becomes `best = xs.maxBy(x => key)`, or
        `minBy`, only where the first element always replaces, the test
-       is strict, the key is an integer or a String that ends and does
+       is strict, the key is an integer or a `str` that ends and does
        nothing else, and no key binding of the loop is read after it, so
        the rewrite keeps the first element on a tie as item 28.3 says.
        The rules are rows of one table (`flRules` in
@@ -479,7 +483,7 @@ and `T | null` where M4 first had `Option[T]`.
 
 ## Code generation
 
-1. A `String` or a `List<T>` value is `{ ptr buffer, i64 length }`; the
+1. A `str` or a `List<T>` value is `{ ptr buffer, i64 length }`; the
    buffer holds the count, the capacity, and the bytes or elements. A
    string literal's buffer is a global with a static count, 2^62 +
    2^61, which retain and release leave alone, so evaluating a literal

@@ -59,7 +59,7 @@ A confined `lsc run --os-sandbox` that can't use the account's own lsc
 folder builds once, keeping nothing, in a fresh folder in the fixed
 `/var/tmp/lsc-<uid>` (made 0700, checked to be this uid's, mode 0700 and
 no link at each use), not in `TMPDIR` (but where `/var/tmp/lsc-<uid>`
-can't be made at all: a-run-cache-that-takes-no-new-folder-builds-once-unkept.md), and refuses, naming the folder
+can't be made at all: docs/upgrading/next/a-run-cache-that-takes-no-new-folder-builds-once-unkept.md), and refuses, naming the folder
 and its owner, where another account holds it (next release).
 Every confined start with `fs.write` makes `/var/tmp/lsc-<uid>` where it
 is missing and leaves it out of the child's writes where it is this

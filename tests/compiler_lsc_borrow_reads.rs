@@ -38,6 +38,19 @@
 //!    field local, chosen by `borrow-writes` though its field is replaced in
 //!    scope, stops with "a field changed under its borrowed local"; its plain
 //!    build prints `name 0` and `1`.
+//! 5. An element local whose `?:` fallback is an inlined block call that
+//!    lowers inner aggregate `decl`s (inlined-fallback.lsc), including a
+//!    nested element local, builds and prints its expected lines under
+//!    `--checked-heap` with `LSC_BORROW_ELEMENTS` on, off and check.
+//! 6. With `LSC_BORROW_FIELDS_INTRA_FILE` unset (default `on`), a multi-file
+//!    program (`intra-file-explicit-context/`) that passes `mut s: State`
+//!    across a file boundary alongside an explicit non-`mut` read-only
+//!    context parameter `ctx: Facts` reports the explicit context field read
+//!    as borrowed and the cross-file `mut` struct field read as
+//!    `written in scope` (`1 borrowed`, `1 written in scope`); under the
+//!    `LSC_BORROW_FIELDS_INTRA_FILE=off` kill switch, both are borrowed
+//!    (`2 borrowed`, `0 written in scope`); both builds print the expected
+//!    lines under `--checked-heap`.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
@@ -271,4 +284,123 @@ fn the_report_counts_the_element_local_as_borrowed() {
         .find(|line| line.starts_with("lsc borrow-fields elements:"))
         .unwrap_or_else(|| panic!("{source}: no `lsc borrow-fields elements:` line\n{stderr}"));
     assert!(line.contains(" 1 borrowed,"), "{source}: its element local is no longer borrowed: `{line}`");
+}
+
+/// An element local whose `?:` fallback contains an inlined block-parameter
+/// call that lowers an inner aggregate `decl` (including a nested borrowed
+/// element local): the inner `decl` must not clobber the outer `decl`'s
+/// `borrow_given` / `borrow_get` / `borrow_check` scratch fields.
+const INLINED_FALLBACK: (&str, &str) = (
+    "tests/compiler_lsc_borrow_reads/inlined-fallback.lsc",
+    "extra:one:t:1,t:2\nempty:b\nextra:one:t:1,t:2\nalt:zero\n",
+);
+
+#[test]
+fn an_element_local_with_an_inlined_fallback_keeps_its_borrow() {
+    let directory = scratch("inlined-fallback");
+    let cache = directory.join("cache");
+    let (source, expected) = INLINED_FALLBACK;
+    for mode in ["on", "off", "check"] {
+        let out = directory.join(format!("inlined-fallback-{mode}"));
+        built(&cache, &[("LSC_BORROW_ELEMENTS", mode)], &["--checked-heap"], source, &out);
+        let ran = run(&out);
+        assert!(
+            ran.status.success() && String::from_utf8_lossy(&ran.stdout) == expected,
+            "{source}, LSC_BORROW_ELEMENTS={mode} --checked-heap: {:?}\nstdout:\n{}\nstderr:\n{}",
+            ran.status,
+            String::from_utf8_lossy(&ran.stdout),
+            String::from_utf8_lossy(&ran.stderr)
+        );
+    }
+}
+
+/// Multi-file fixture passing `mut s: State` across a sibling `.lsc` file
+/// alongside an explicit non-`mut` read-only context parameter `ctx: Facts`.
+const INTRA_FILE_EXPLICIT_CONTEXT: (&str, &str) =
+    ("tests/compiler_lsc_borrow_reads/intra-file-explicit-context", "t0,t1\nn0,n1\n2\n");
+
+#[test]
+fn explicit_readonly_context_borrows_under_default_on_intra_file_mode() {
+    let directory = scratch("intra-file-explicit-context");
+    let (source, expected) = INTRA_FILE_EXPLICIT_CONTEXT;
+
+    // Default (unset `LSC_BORROW_FIELDS_INTRA_FILE` -> `on`): `ctx.tags` is
+    // borrowed while `s.names` across the sibling `mut` call is conservatively
+    // `written in scope`.
+    let default_bin = directory.join("default-on");
+    let mut default_cmd = Command::new(lsc());
+    default_cmd
+        .current_dir(root())
+        .stdin(Stdio::null())
+        .env("LSC_DIAGNOSTICS_LOG", "off")
+        .env("XDG_CACHE_HOME", directory.join("cache-on"))
+        .env("LSC_BORROW_FIELDS_REPORT", "1")
+        .env("LSC_BUILD_CACHE", "off")
+        .env_remove("LSC_BORROW_FIELDS_INTRA_FILE")
+        .args(["build", "--dev", "--checked-heap"])
+        .arg(source)
+        .arg("-o")
+        .arg(&default_bin);
+    let default_out = cpu_limit::run(&mut default_cmd, RUN_LIMIT)
+        .unwrap_or_else(|error| panic!("lsc build {source} (default on) {error}"));
+    let default_stderr = String::from_utf8_lossy(&default_out.stderr);
+    assert!(
+        default_out.status.success(),
+        "lsc build {source} (default on): {:?}\n{default_stderr}",
+        default_out.status
+    );
+    let default_line = default_stderr
+        .lines()
+        .find(|line| line.starts_with("lsc borrow-fields: "))
+        .unwrap_or_else(|| panic!("{source}: no `lsc borrow-fields:` line\n{default_stderr}"));
+    assert!(
+        default_line.contains(" 2 counted, 1 borrowed,") && default_line.ends_with(", 1 written in scope"),
+        "{source} (default intra-file on): expected explicit ctx borrowed and cross-file mut written in scope, got `{default_line}`"
+    );
+    let ran_default = run(&default_bin);
+    assert!(
+        ran_default.status.success() && String::from_utf8_lossy(&ran_default.stdout) == expected,
+        "{source} (default on, --checked-heap): {:?}\nstdout:\n{}\nstderr:\n{}",
+        ran_default.status,
+        String::from_utf8_lossy(&ran_default.stdout),
+        String::from_utf8_lossy(&ran_default.stderr)
+    );
+
+    // Kill switch (`LSC_BORROW_FIELDS_INTRA_FILE=off`): cross-file write
+    // summaries prove `siblingBump` writes only `s.count`, so both field reads
+    // borrow (`2 borrowed`, `0 written in scope`).
+    let off_bin = directory.join("kill-switch-off");
+    let mut off_cmd = Command::new(lsc());
+    off_cmd
+        .current_dir(root())
+        .stdin(Stdio::null())
+        .env("LSC_DIAGNOSTICS_LOG", "off")
+        .env("XDG_CACHE_HOME", directory.join("cache-off"))
+        .env("LSC_BORROW_FIELDS_REPORT", "1")
+        .env("LSC_BUILD_CACHE", "off")
+        .env("LSC_BORROW_FIELDS_INTRA_FILE", "off")
+        .args(["build", "--dev", "--checked-heap"])
+        .arg(source)
+        .arg("-o")
+        .arg(&off_bin);
+    let off_out = cpu_limit::run(&mut off_cmd, RUN_LIMIT)
+        .unwrap_or_else(|error| panic!("lsc build {source} (off) {error}"));
+    let off_stderr = String::from_utf8_lossy(&off_out.stderr);
+    assert!(off_out.status.success(), "lsc build {source} (off): {:?}\n{off_stderr}", off_out.status);
+    let off_line = off_stderr
+        .lines()
+        .find(|line| line.starts_with("lsc borrow-fields: "))
+        .unwrap_or_else(|| panic!("{source}: no `lsc borrow-fields:` line (off)\n{off_stderr}"));
+    assert!(
+        off_line.contains(" 2 counted, 2 borrowed,") && off_line.ends_with(", 0 written in scope"),
+        "{source} (LSC_BORROW_FIELDS_INTRA_FILE=off): expected both field reads borrowed, got `{off_line}`"
+    );
+    let ran_off = run(&off_bin);
+    assert!(
+        ran_off.status.success() && String::from_utf8_lossy(&ran_off.stdout) == expected,
+        "{source} (off, --checked-heap): {:?}\nstdout:\n{}\nstderr:\n{}",
+        ran_off.status,
+        String::from_utf8_lossy(&ran_off.stdout),
+        String::from_utf8_lossy(&ran_off.stderr)
+    );
 }

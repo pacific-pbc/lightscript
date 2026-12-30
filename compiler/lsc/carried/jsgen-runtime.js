@@ -372,11 +372,52 @@ function $watchEventMake(kind, path, from) {
 }
 
 const $structProto = $Struct.prototype;
+// shake: with $Struct
 delete $structProto.constructor;
+// shake: with $Struct
 $ObjectSetPrototypeOf($structProto, null);
+// shake: with $Struct
 $ObjectFreeze($structProto);
 
 const $stampKindOf = $Struct.kindOf;
+
+// An internal union member whose JS representation class collides with
+// another member of the same union (for example `List<str> | List<Node>`).
+// Private `#tag` makes forgery from host JS impossible, and its null-prototype
+// frozen prototype prevents prototype-chain reads/writes. Shaken out completely
+// when no colliding internal union is used.
+class $Union {
+  #tag;
+  constructor(tag, value) {
+    this.#tag = tag;
+    this.v = value;
+  }
+  static tagOf(v) {
+    return v !== null && typeof v === "object" && #tag in v ? v.#tag : undefined;
+  }
+}
+
+const $unionProto = $Union.prototype;
+// shake: with $Union
+delete $unionProto.constructor;
+// shake: with $Union
+$ObjectSetPrototypeOf($unionProto, null);
+// shake: with $Union
+$ObjectFreeze($unionProto);
+
+const $unionTagOf = $Union.tagOf;
+
+function $tag(tag, v) {
+  return $ObjectFreeze(new $Union(tag, v));
+}
+
+function $isTag(v, tag) {
+  return $unionTagOf(v) === tag;
+}
+
+function $untag(v) {
+  return $unionTagOf(v) !== undefined ? v.v : v;
+}
 
 // The base of the stamp classes (`$TupleStamp`, `$IfaceStamp`,
 // `$BytesStamp`, the handle stamps): its constructor returns the object it
@@ -407,151 +448,9 @@ function $weakMapHas(m, k) {
   return $apply($weakMapHasFn, m, [k]);
 }
 
-// S1-01: the I/O failures' kinds, by the code native's runtime gives
-// (compiler/lsc/io_kinds.lsc, `ioKinds`).
-const $ioKinds = $ObjectFreeze([
-  "other",
-  "notFound",
-  "exists",
-  "permission",
-  "sandbox",
-  "isDir",
-  "notDir",
-  "notEmpty",
-  "isLink",
-  "crossDevice",
-  "unsupported",
-  "invalid",
-  "tooLarge",
-  "timedOut",
-  "refused",
-  "closed",
-  "unreachable",
-  "addressInUse",
-  "hostNotFound",
-  "invalidData",
-  "uncertain",
-  "secretInOutput",
-]);
-
-// The `IoError` family's member for each kind, in `$ioKinds`'s order
-// (compiler/lsc/io_kinds.lsc, `ioMembers`), and each
-// kind's member by its word.
-const $ioMembers = $ObjectFreeze([
-  "OtherIoError",
-  "NotFoundError",
-  "ExistsError",
-  "PermissionError",
-  "SandboxError",
-  "IsDirError",
-  "NotDirError",
-  "NotEmptyError",
-  "IsLinkError",
-  "CrossDeviceError",
-  "UnsupportedError",
-  "InvalidError",
-  "TooLargeError",
-  "TimedOutError",
-  "RefusedError",
-  "ClosedError",
-  "UnreachableError",
-  "AddressInUseError",
-  "HostNotFoundError",
-  "InvalidDataError",
-  "UncertainError",
-  "SecretInOutputError",
-]);
-const $ioMemberOfKind = (() => {
-  const o = { __proto__: null };
-  for (let i = 0; i < $ioKinds.length; i++) o[$ioKinds[i]] = $ioMembers[i];
-  return $ObjectFreeze(o);
-})();
-const $ioMemberNames = (() => {
-  const o = { __proto__: null };
-  for (let i = 0; i < $ioMembers.length; i++) o[$ioMembers[i]] = true;
-  return $ObjectFreeze(o);
-})();
-
-// The kind of each message a runtime gives, as native reads a message with
-// code 0 (compiler/lsc/io_kinds.lsc, `ioMessageKinds`;
-// tests/node_native_tables.rs holds the two together). Any other message is
-// "other".
-const $ioKindTexts = $ObjectFreeze([
-  ["permission denied", "permission"],
-  ["I/O failed", "other"],
-  ["file I/O failed", "other"],
-  ["out of memory budget", "tooLarge"],
-  ["too many open files", "other"],
-  ["not found", "notFound"],
-  ["the path is empty", "notFound"],
-  ["already exists", "exists"],
-  ["is a directory", "isDir"],
-  ["mode must be in 0..0o777", "invalid"],
-  ["not empty", "notEmpty"],
-  ["not a directory", "notDir"],
-  ["not a link", "invalid"],
-  ["is a symbolic link", "isLink"],
-  ["on another file system", "crossDevice"],
-  ["not supported by the file system", "unsupported"],
-  ["a temporary name prefix cannot contain / or NUL", "invalid"],
-  ["timed out", "timedOut"],
-  ["the socket path is a symbolic link", "isLink"],
-  ["the TCP listener port must be between 1 and 65535", "invalid"],
-  ["not a regular file", "invalid"],
-  ["the source and the destination are the same file", "invalid"],
-  ["the time must be in 0..8589934591999 milliseconds", "invalid"],
-  ["the file handle is closed", "closed"],
-  ["the file handle is read-only", "invalid"],
-  ["a negative offset or length", "invalid"],
-  ["a lock's length must be positive", "invalid"],
-  ["a lock's range ends past the largest offset", "invalid"],
-  ["sync is disabled under node --permission", "unsupported"],
-  ["uncertain: input/output error (EIO)", "uncertain"],
-  ["uncertain: interrupted system call (EINTR)", "uncertain"],
-  ["the directory handle is closed", "closed"],
-  ["the directory handle is read-only", "invalid"],
-  ["not a single name", "invalid"],
-  ["the file was made, but its owner or group could not be set", "permission"],
-  ["I/O failed: operation not permitted (EPERM)", "permission"],
-  ["I/O failed: no such file or directory (ENOENT)", "notFound"],
-  ["I/O failed: input/output error (EIO)", "other"],
-  ["I/O failed: cannot allocate memory (ENOMEM)", "other"],
-  ["I/O failed: permission denied (EACCES)", "permission"],
-  ["I/O failed: not a directory (ENOTDIR)", "notDir"],
-  ["I/O failed: invalid argument (EINVAL)", "invalid"],
-  ["I/O failed: too many open files in system (ENFILE)", "other"],
-  ["I/O failed: too many open files (EMFILE)", "other"],
-  ["I/O failed: read-only file system (EROFS)", "other"],
-  ["I/O failed: broken pipe (EPIPE)", "closed"],
-  ["I/O failed: too many levels of symbolic links (ELOOP)", "isLink"],
-  ["I/O failed: protocol not supported (EPROTONOSUPPORT)", "unsupported"],
-  ["I/O failed: address family not supported (EAFNOSUPPORT)", "unsupported"],
-  ["I/O failed: address already in use (EADDRINUSE)", "addressInUse"],
-  ["I/O failed: cannot assign requested address (EADDRNOTAVAIL)", "other"],
-  ["I/O failed: network is down (ENETDOWN)", "unreachable"],
-  ["I/O failed: network is unreachable (ENETUNREACH)", "unreachable"],
-  ["I/O failed: software caused connection abort (ECONNABORTED)", "closed"],
-  ["I/O failed: connection reset by peer (ECONNRESET)", "closed"],
-  ["I/O failed: transport endpoint is not connected (ENOTCONN)", "closed"],
-  ["I/O failed: connection timed out (ETIMEDOUT)", "timedOut"],
-  ["I/O failed: no buffer space available (ENOBUFS)", "other"],
-  ["I/O failed: connection refused (ECONNREFUSED)", "refused"],
-  ["I/O failed: no route to host (EHOSTUNREACH)", "unreachable"],
-  ["no home directory: HOME is not set and the account has none", "notFound"],
-  ["no config directory: no XDG_CONFIG_HOME and no home directory", "notFound"],
-  ["a name is not UTF-8", "invalidData"],
-  ["mode must be in 0..0o7777", "invalid"],
-  ["an owner or group id must be in 0..4294967294", "invalid"],
-  ["invalid user: /etc/passwd has no such name", "invalid"],
-  ["invalid group: /etc/group has no such name", "invalid"],
-  ["a secret reached standard output: refused", "secretInOutput"],
-]);
-
-const $ioKindByText = (() => {
-  const o = { __proto__: null };
-  for (let i = 0; i < $ioKindTexts.length; i++) o[$ioKindTexts[i][0]] = $ioKindTexts[i][1];
-  return $ObjectFreeze(o);
-})();
+// S1-01: `$ioMemberOfKind`, `$ioKindTexts` and `$ioKindByText` are emitted
+// right after this file from compiler/lsc/io_kinds.lsc (`js.lsc`,
+// `jsIoErrorTables`) so native and JS share one authoritative source.
 
 // S1-17: `env.platform` and `env.machine`, which need no capability: the
 // OS and CPU node runs on, read once at load, with native's names. A
@@ -587,7 +486,11 @@ function $ioErrorMake(message, kind, path) {
 // `true` when `v` is one of the built-in `IoError` members.
 function $isIoError(v) {
   const name = $stampKindOf(v);
-  return typeof name === "string" && $ioMemberNames[name] === true;
+  if (typeof name !== "string") return false;
+  for (const k in $ioMemberOfKind) {
+    if ($ioMemberOfKind[k] === name) return true;
+  }
+  return false;
 }
 
 // A runtime failure's `IoError`: of `kind` when given, else of its
@@ -2433,6 +2336,17 @@ function $copyContainer(v) {
   if ($weakMapHas($kmapStore, v)) return $kmapCopy(v);
   if ($weakMapHas($setStore, v)) return $setCopy(v);
   return v;
+}
+
+// A copy of `v` for a colliding union that may hold a mutable container
+// inside a `$Union` wrapper (or untagged beside it).
+function $copyTagged(v) {
+  const tag = $unionTagOf(v);
+  if (tag !== undefined) {
+    const inner = $copyContainer(v.v);
+    return inner === v.v ? v : $tag(tag, inner);
+  }
+  return $copyContainer(v);
 }
 
 // ---------------------------------------------------------------------

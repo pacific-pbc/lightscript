@@ -1,0 +1,124 @@
+// Darwin message-path integration tests through the public Process API.
+// No production test hooks: a Python fixture uses its own inherited dormant
+// exception send right, never task_for_pid or another process's port names.
+// The forged-notification test overlaps the other containment layers; it
+// exercises the receive path, not a unit-level oracle for the settled flag.
+// Run this suite outside enclosing tracked containment (the mac-ci route).
+// The fixture fails safely if both dormant slots are live rather than
+// guessing which port belongs to this test or messaging a foreign handler.
+// targets: native
+import lsc/testing.{expect, TestFailure}
+
+fn pmPython[fs]() waits -> str | null:
+  for path in ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"]:
+    present <= fs.exists(path)
+    if (present catch false): return path
+  null
+
+fn pmAppears[fs, clock](path: str) waits -> bool:
+  let i = 0
+  while i < 500:
+    present <= fs.exists(path)
+    if (present catch false): return true
+    await clock.sleepMs(10)
+    now i = i.add(1, saturate)
+  false
+
+fn pmFixture() -> str:
+  (
+    "import ctypes,os,signal,struct,sys,time\n"
+    + "mode,ready=sys.argv[1:]\n"
+    + "if mode=='forged':\n"
+    + "  if os.fork()!=0: os._exit(0)\n"
+    + "  os.setsid()\n"
+    + "lib=ctypes.CDLL(None,use_errno=True)\n"
+    + "u=ctypes.c_uint32\n"
+    + "task=ctypes.c_uint.in_dll(lib,'mach_task_self_').value\n"
+    + "lib.mach_msg.argtypes=[ctypes.c_void_p]+[u]*6\n"
+    + "lib.mach_msg.restype=ctypes.c_int\n"
+    + "def checked(code):\n"
+    + "  assert code==0, 'Mach return '+hex(code & 0xffffffff)\n"
+    + "def allocate():\n"
+    + "  name=u()\n"
+    + "  checked(lib.mach_port_allocate(task,1,ctypes.byref(name)))\n"
+    + "  return name.value\n"
+    + "def send(data):\n"
+    + "  buf=ctypes.create_string_buffer(data)\n"
+    + "  checked(lib.mach_msg(buf,17,len(data),0,0,1000,0))\n"
+    + "def receive(port):\n"
+    + "  buf=ctypes.create_string_buffer(4096)\n"
+    + "  checked(lib.mach_msg(buf,258,0,4096,port,2000,0))\n"
+    + "  return buf.raw\n"
+    + "masks=(u*32)(); ports=(u*32)(); behaviors=(u*32)(); flavors=(u*32)(); count=u(32)\n"
+    + "checked(lib.task_get_exception_ports(task,528,masks,ctypes.byref(count),ports,behaviors,flavors))\n"
+    + "live=[ports[i] for i in range(count.value) if ports[i] not in (0,0xffffffff)]\n"
+    + "assert len(live)==1, 'fixture needs exactly one active dormant exception slot'\n"
+    + "port=live[0]\n"
+    + "reply=allocate()\n"
+    + "if mode=='forged':\n"
+    + "  # Keep the inherited send right alive while forging NO_SENDERS.\n"
+    + "  send(struct.pack('=6I',19|(21<<8),24,port,reply,0,70))\n"
+    + "  got=receive(reply)\n"
+    + "  # The ID70 path disposes its reply right, causing SEND_ONCE=71.\n"
+    + "  assert struct.unpack_from('=I',got,20)[0]==71, 'forged notification was not drained'\n"
+    + "  open(ready,'w').close()\n"
+    + "  # A controller handshake, not elapsed sleep, owns normal exit.\n"
+    + "  # Alarm is the outer cleanup deadline if the controller crashes.\n"
+    + "  signal.alarm(30)\n"
+    + "  while not os.path.exists(ready+'.release'): time.sleep(0.01)\n"
+    + "else:\n"
+    + "  scratch=allocate()\n"
+    + "  checked(lib.mach_port_insert_right(task,scratch,scratch,20))\n"
+    + "  # MOVE_SEND transfers our only scratch send right in a complex body.\n"
+    + "  data=struct.pack('=6I',0x80000000|19|(21<<8),40,port,reply,0,48000)\n"
+    + "  data+=struct.pack('=I',1)+struct.pack('=IIHBB',scratch,0,0,17,0)\n"
+    + "  send(data)\n"
+    + "  got=receive(reply)\n"
+    + "  assert struct.unpack_from('=I',got,20)[0]==48100, 'missing MIG failure reply'\n"
+    + "  assert struct.unpack_from('=I',got,32)[0]==5, 'reply must be KERN_FAILURE'\n"
+    + "  status=(u*10)(); words=u(10)\n"
+    + "  checked(lib.mach_port_get_attributes(task,scratch,2,status,ctypes.byref(words)))\n"
+    + "  assert words.value==10 and status[6]==0, 'received descriptor leaked a send right'\n"
+    + "  checked(lib.mach_port_destroy(task,scratch))\n"
+    + "  open(ready,'w').close()\n"
+    + "checked(lib.mach_port_destroy(task,reply))\n"
+    + "checked(lib.mach_port_deallocate(task,port))\n"
+  )
+
+fn pmRun[proc, fs, clock](mode: str) waits -> null | IoError | TestFailure:
+  uname <= proc.output("/usr/bin/uname", args: ["-s"], timeout_ms: 5000)
+  if uname!.stdout.textLossy().trim() != "Darwin": return null
+  python <= pmPython()
+  expect(python is str, "python3 is required for Darwin Mach-message fixtures")!
+  if python is null: return null
+  made <= fs.makeTempDir("lsc-tracked-mach-")
+  dir = made!
+  ready = dir + "/ready"
+  started <= proc.start(python, args: ["-c", pmFixture(), mode, ready], contain: .tracked)
+  p = started!
+  observed <= pmAppears(ready)
+  direct <= p.wait(timeout_ms: 5000)
+  let early: null | IoError = null
+  if mode == "forged":
+    waited <= p.waitTree(timeout_ms: 30)
+    now early = waited
+    _ <= fs.writeText(ready + ".release", "release")
+  killed = now p.killTree(force: true)
+  settled <= p.waitTree(timeout_ms: 5000)
+  _ <= p.wait(timeout_ms: 5000)
+  _ <= fs.removeTree(dir)
+  expect(observed, "the fixture verified the message receive/reply path")!
+  expect(direct == 0, "the fixture's direct process exited successfully")!
+  if mode == "forged":
+    expect(early is TimedOutError, "a forged ID70 did not settle a live detached member")!
+  expect(killed is null and settled is null, "the tree cleaned up after the message fixture")!
+
+it "Darwin ignores forged NO_SENDERS while a real inherited send right is alive" [proc, fs, clock]:
+  await pmRun("forged")!
+
+it "Darwin replies to stray messages and drops transferred descriptor send rights" [
+  proc
+  fs
+  clock
+]:
+  await pmRun("complex")!

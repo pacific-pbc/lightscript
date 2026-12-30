@@ -111,7 +111,7 @@ both, in the package `lsc/websocket` (see "The WebSocket client" below).
       // interim heads: a `TimedOutError` past the deadline,
       // as a read's own timeout gives. Each read of the body then waits at
       // most `ms`.
-      fn responseWithin[clock](s: Stream, method: String, ms: int) -> http.Response | http.HttpError | IoError:
+      fn responseWithin[clock](s: Stream, method: str, ms: int) -> http.Response | http.HttpError | IoError:
         deadline = clock.monoNs().add(ms.mul(1000000, saturate), saturate)
         mut parser = http.responseParser()
         while true:
@@ -219,8 +219,9 @@ WebSocket handshake.
    lines before the request line. The parser checks the head limit as bytes
    arrive, so a client that never ends a line is refused once it has sent
    one byte too many. A Content-Length is checked against the body limit
-   before a byte of the body is read; a chunked body is checked as its data
-   arrives.
+   before a byte of the body is read; a chunked body is checked at each
+   chunk-size line, the bytes read so far and the chunk announced, so a
+   chunk past the limit is refused with 413 before any of its data is read.
    1. `read_timeout_ms` bounds each read of the connection, the wait for a
       kept-alive connection's next request included; null sets no bound.
       Past it, `readRequest` gives `IoError("timed out")`,
@@ -259,16 +260,16 @@ WebSocket handshake.
    3. `body_too_large`, an `http.BodyTooLarge` or null (the default),
       words the refusal of a body past `body_bytes`. Its `reply(limit,
       length)` gets the limit and the Content-Length, or for a chunked body
-      the bytes read so far, and gives an `http.Refusal` (`status`, 413
-      unless set; `headers`; `body`). The `RequestError` then carries the
-      encoded answer in `reply`, and `http.encodeRefusal` sends it, with
-      `Connection: close`, and the Content-Length lsc/http writes when the
-      answer gives none; a status
+      the bytes read so far and the chunk announced, and gives an
+      `http.Refusal` (`status`, 413 unless set; `headers`; `body`). The
+      `RequestError` then carries the encoded answer in `reply`, and
+      `http.encodeRefusal` sends it, with `Connection: close`, and the
+      Content-Length lsc/http writes when the answer gives none; a status
       outside 400 to 599, or an answer `encodeResponse` refuses, falls
       back to the plain 413. The caller closes the connection after it,
       as after any refusal. With null the 413 is the plain text of
       before. The other refusals (400, 414, 417, 431, 501, 505) are
-      answered as plain text unless `refused` is set (item 4).
+      answered as plain text unless `refused` is set (item 2.4).
    4. `refused`, an `http.Refused` or null (the default), words every
       other refusal `readRequest` makes: a malformed head (400), a request
       line past `head_bytes` (414), a head past `head_bytes` or
@@ -279,7 +280,7 @@ WebSocket handshake.
       message)` gets the status and lsc/http's message, which can name a
       header the sender chose, so an app whose answers must echo nothing
       of the request ignores it, and gives an `http.Refusal`. The answer
-      goes as item 3's does: with `Connection: close` (first, or where the
+      goes as item 2.3's does: with `Connection: close` (first, or where the
       app put its one `Connection: close`), and an answer lsc/http can't
       write falls back to its own. It covers `readRequest` (and so
       lsc/web's connection) only, not an app that drives
@@ -287,6 +288,22 @@ WebSocket handshake.
       `IoError` and gets no answer. lsc/web's connection sets one by
       default when the app's limits set none (an RFC 9457 problem,
       `web.requestRefused()`; docs/l10-web.md, "The connection loop").
+   5. `body_progress`, an `http.BodyProgress` or null (the default),
+      observes positive cumulative decoded request-body bytes while
+      `readRequest` reads the body. Its `onProgress(received_bytes)` runs
+      after each `body.feed` that yields more than zero decoded bytes
+      (including body bytes piggybacked in `start` or `parser.rest`),
+      before checking `body.done()` or waiting on the next read. The
+      interface method declares `waits`; the reader awaits each callback
+      in place, without spawning a task or dropping its completion. It is not
+      called for request head bytes, `100 Continue`, a zero-length body,
+      reads that yield zero decoded bytes (such as chunk framing or the
+      final `0\r\n\r\n` terminator), or a failing feed (a malformed chunk
+      or a body past `body_bytes`, though earlier valid feeds remain
+      reported). It holds no capability and sees only the cumulative byte
+      count, never headers, payloads or secrets. It covers `readRequest`
+      only, not an app that drives `requestParserWith` and
+      `head.body.feed` itself.
 3. `RequestHead` has `method`, `target` (as sent: `/notes?x=1`, `*` or
    `example.com:443`), `version` (`"HTTP/1.1"` or `"HTTP/1.0"`; a later 1.x
    minor reads as `"HTTP/1.1"`), `headers` (the same `Headers` the client
@@ -550,7 +567,7 @@ reply = http.problemResponse(p, [])!
 2. `.withMember(name, json)` adds an extension member, its value JSON
    text written as given; `.withString` and `.withInt` quote or write the
    value for you. Members come after the standard ones, in order.
-3. `http.problemJson(p)` gives `String | HttpError`. It refuses a status
+3. `http.problemJson(p)` gives `str | HttpError`. It refuses a status
    outside 400 to 599, a member named `type`, `title`, `status`, `detail`
    or `instance`, and a member name that repeats.
 4. `http.problemResponse(p, headers)` is the whole response: the status,
@@ -584,7 +601,7 @@ the package `lsc/websocket`, which runs them on a connection.
       bytes, and a subprotocol that is not a token or comes twice.
       `http.encodeRequest` then writes it, with the checks of "Scope",
       item 2.3.
-   2. `http.webSocketAccepted(head, key, protocols) -> String | null |
+   2. `http.webSocketAccepted(head, key, protocols) -> str | null |
       HttpError` checks the answer's head, as `http.responseParser()`
       gives it: a 101 over HTTP/1.1 ("the server answered the handshake
       with 404, not 101"); `Upgrade: websocket` and `Connection: Upgrade`,
@@ -816,7 +833,9 @@ one address.
    past the length that writes nothing, a write that times out or is
    refused and what follows it, the head's deadline),
    three over a loopback socket read back by this package's client, and
-   a stalled client the writer gives up on; and one small load round on
+   a stalled client the writer gives up on; ten `RequestLimits.body_progress`
+   cases through `readRequest` over loopback ("The server side", item 2.5);
+   and one small load round on
    loopback (tests/load.lsc: 24 clones of 4 MiB, 4 slow, 4 cut and 2
    stalled, each kind's server end checked). These open sockets and add
    about 10 s.

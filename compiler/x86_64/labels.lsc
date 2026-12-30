@@ -41,7 +41,7 @@ pub struct Labels:
   mut count: int
   from: int
   mut placed: List<int>
-  mut below: Map<int, int>
+  mut below: Map<int, int> | null
   mut fixups: List<Fixup>
 
   // A new label, not yet placed.
@@ -71,7 +71,9 @@ pub struct Labels:
   // Where `label` is, or null before it is placed.
   fn offset(self, label: Label) -> int | null:
     id = label.id
-    if id < self.from: return self.below.get(id)
+    if id < self.from:
+      if b := self.below: return b.get(id)
+      return null
     at = self.placed.get(id.sub(self.from, saturate)) ?: return null
     if at == unplaced(): return null
     at
@@ -89,19 +91,19 @@ pub struct Labels:
     null
 
 pub fn labels() -> Labels:
-  Labels(count: 0, from: 0, placed: [], below: Map<int, int>(), fixups: [])
+  Labels(count: 0, from: 0, placed: [], below: null, fixups: [])
 
 // The offset in `Labels.placed` of a label not placed: below any offset a
 // label can have, which a rel32 reaches.
-fn unplaced() -> int:
+pub fn unplaced() -> int:
   -4611686018427387904
 
 // Label `id` of `labels` placed at `offset`, which it is not yet: in
 // `below` under `from`, else in `placed`, with room made for it.
 fn putPlaced(mut labels: Labels, id: int, offset: int):
   if id < labels.from:
-    mut below = labels.below
-    now labels.below = Map<int, int>()
+    mut below = labels.below ?: Map<int, int>()
+    now labels.below = null
     now below[id] = offset
     now labels.below = below
     return
@@ -113,16 +115,38 @@ fn putPlaced(mut labels: Labels, id: int, offset: int):
   if at >= 0 and at < placed.length(): now placed[at] = offset
   now labels.placed = placed
 
-// `putPlaced` for `joinLabels`, which refuses a label placed twice, and
-// one placed at `unplaced()` as `place` does: a part's offset moved by
-// its base onto that mark would read as not placed. One past the end of
-// `placed` is not placed yet, so most need no look.
-fn joinPlaced(mut labels: Labels, id: int, offset: int) -> null | LabelError:
+// Mutable staging buffer for `joinLabels` and `spliceLabels`, holding
+// `Labels.placed` and `Labels.below` taken out once per batch.
+struct PlaceBuf:
+  mut placed: List<int>
+  mut below: Map<int, int> | null
+
+// Places `id` at `offset` directly into `buf` (taken out of `Labels` once per
+// join/splice batch), refusing `unplaced()` or a label placed twice.
+fn placeInto(mut buf: PlaceBuf, from: int, id: int, offset: int) -> null | LabelError:
   if offset == unplaced(): return LabelError(message: f'label ${id} cannot be placed at ${offset}')
-  past = id >= labels.from and id.sub(labels.from, saturate) >= labels.placed.length()
-  if not past and labels.offset(Label(id: id)) is int:
-    return LabelError(message: f'label ${id} is placed twice')
-  putPlaced(mut labels, id, offset)
+  if id < from:
+    mut b = buf.below ?: Map<int, int>()
+    now buf.below = null
+    if b.has(id):
+      now buf.below = b
+      return LabelError(message: f'label ${id} is placed twice')
+    now b[id] = offset
+    now buf.below = b
+    return null
+  slot = id.sub(from, saturate)
+  mut placed = buf.placed
+  now buf.placed = []
+  if slot >= 0 and slot < placed.length():
+    if (placed.get(slot) ?: unplaced()) != unplaced():
+      now buf.placed = placed
+      return LabelError(message: f'label ${id} is placed twice')
+    now placed[slot] = offset
+  elif slot >= 0:
+    while placed.length() < slot:
+      now placed.push(unplaced())
+    now placed.push(offset)
+  now buf.placed = placed
   null
 
 // How many labels `labels` has made.
@@ -135,7 +159,27 @@ pub fn labelCount(labels: Labels) -> int:
 // them. Nothing is placed and nothing waits yet: a label `shared` placed
 // sits at an offset in another buffer.
 pub fn partLabels(shared: Labels) -> Labels:
-  Labels(count: shared.count, from: shared.count, placed: [], below: Map<int, int>(), fixups: [])
+  Labels(count: shared.count, from: shared.count, placed: [], below: null, fixups: [])
+
+// Room in `labels` for `more` fixups, so that `joinLabels` of parts with that
+// many fixups between them pushes them without the list growing by copies:
+// each copy held the list twice, which for about 6 million fixups of a large
+// program's parts was over 140 MB more at the join's peak.
+pub fn reserveFixups(mut labels: Labels, more: int):
+  mut fixups = labels.fixups
+  now labels.fixups = []
+  now fixups.reserve(more)
+  now labels.fixups = fixups
+
+// Room in `labels.placed` for up to `total` labels from `labels.from` on,
+// so `joinLabels` across parts does not repeatedly grow and copy `placed`.
+pub fn reservePlaced(mut labels: Labels, total: int):
+  need = total.sub(labels.from, saturate)
+  if need <= labels.placed.length(): return
+  mut placed = labels.placed
+  now labels.placed = []
+  now placed.reserve(need.sub(placed.length(), saturate))
+  now labels.placed = placed
 
 // Joins `part`, the labels of code that now sits at `base` in `labels`'
 // buffer, into `labels`. `part` came from `partLabels` of labels whose
@@ -146,26 +190,49 @@ pub fn partLabels(shared: Labels) -> Labels:
 // have had.
 pub fn joinLabels(mut labels: Labels, part: Labels, base: int, shared: int) -> null | LabelError:
   shift = labels.count.sub(shared, saturate)
-  now labels.count = labels.count.add(part.count.sub(shared, saturate), saturate)
-  for id, offset in part.below:
-    joinPlaced(
-      mut labels
-      if id < shared: id else: id.add(shift, saturate)
-      base.add(offset, saturate)
-    )!
+  new_count = labels.count.add(part.count.sub(shared, saturate), saturate)
+  now labels.count = new_count
+  from = labels.from
+  let mut placed = labels.placed
+  now labels.placed = []
+  if new_count > from:
+    need = new_count.sub(from, saturate)
+    if need > placed.length(): now placed.reserve(need.sub(placed.length(), saturate))
+  mut buf = PlaceBuf(placed: placed, below: labels.below)
+  now placed = []
+  now labels.below = null
+  if part_below := part.below:
+    for id, offset in part_below:
+      res = placeInto(
+        mut buf
+        from
+        if id < shared: id else: id.add(shift, saturate)
+        base.add(offset, saturate)
+      )
+      if res is LabelError:
+        now labels.placed = buf.placed
+        now labels.below = buf.below
+        return res
   // The part's list holds `unplaced()` for each of its labels it did not
   // place, which stays not placed here: the join skips it. A placed one
-  // moved onto that mark is refused (`joinPlaced`).
+  // moved onto that mark is refused (`placeInto`).
   let next = part.from
   for offset in part.placed:
     id = next
     now next = next.add(1, saturate)
     if offset == unplaced(): continue
-    joinPlaced(
-      mut labels
+    res = placeInto(
+      mut buf
+      from
       if id < shared: id else: id.add(shift, saturate)
       base.add(offset, saturate)
-    )!
+    )
+    if res is LabelError:
+      now labels.placed = buf.placed
+      now labels.below = buf.below
+      return res
+  now labels.placed = buf.placed
+  now labels.below = buf.below
   mut fixups = labels.fixups
   now labels.fixups = []
   for fixup in part.fixups:
@@ -190,7 +257,8 @@ pub struct LabelsMark:
   below: int
 
 pub fn labelsMark(labels: Labels) -> LabelsMark:
-  LabelsMark(count: labels.count, fixups: labels.fixups.length(), below: labels.below.length())
+  below_len = if b := labels.below: b.length() else: 0
+  LabelsMark(count: labels.count, fixups: labels.fixups.length(), below: below_len)
 
 // What a stretch of code did to its labels, with each label it names as a
 // ref of its own: `2 * n` for the stretch's own label `n`, the `n`th it
@@ -231,17 +299,22 @@ pub fn labelsSince(
   // (a label is placed once, and the stretch's code begins there), and
   // no other, which the count of `below` checks.
   let shared_placed = 0
-  let s = 0
-  for id in order:
-    if id < labels.from:
-      if at := labels.below.get(id):
-        if at >= start:
-          now places.push(s.mul(2, saturate).add(1, saturate))
-          now places.push(at.sub(start, saturate))
-          now shared_placed = shared_placed.add(1, saturate)
-    now s = s.add(1, saturate)
-  if labels.below.length().sub(mark.below, saturate) != shared_placed: return null
+  let below_len = 0
+  if b := labels.below:
+    now below_len = b.length()
+    let s = 0
+    for id in order:
+      if id < labels.from:
+        if at := b.get(id):
+          if at >= start:
+            now places.push(s.mul(2, saturate).add(1, saturate))
+            now places.push(at.sub(start, saturate))
+            now shared_placed = shared_placed.add(1, saturate)
+      now s = s.add(1, saturate)
+  if below_len.sub(mark.below, saturate) != shared_placed: return null
   mut fixups: List<int> = []
+  fixup_count = labels.fixups.length().sub(mark.fixups, saturate)
+  if fixup_count > 0: now fixups.reserve(fixup_count.mul(3, saturate))
   let i = mark.fixups
   while i < labels.fixups.length():
     fixup = labels.fixups.get(i) ?: return null
@@ -282,20 +355,43 @@ pub fn spliceLabels(
   order: List<int>
 ) -> null | LabelError:
   first = labels.count
-  now labels.count = first.add(kept.fresh, saturate)
+  new_count = first.add(kept.fresh, saturate)
+  now labels.count = new_count
+  from = labels.from
+  let mut placed = labels.placed
+  now labels.placed = []
+  if kept.fresh > 0 and new_count > from:
+    need = new_count.sub(from, saturate)
+    if need > placed.length(): now placed.reserve(need.sub(placed.length(), saturate))
+  mut buf = PlaceBuf(placed: placed, below: labels.below)
+  now placed = []
+  now labels.below = null
   let i = 0
-  while i.add(1, saturate) < kept.places.length():
+  places_len = kept.places.length()
+  while i.add(1, saturate) < places_len:
     ref = kept.places.get(i) ?: 0
     offset = kept.places.get(i.add(1, saturate)) ?: 0
-    id = keptLabel(ref, first, order)!
-    // `joinPlaced` refuses a label placed twice, as a fresh encoding's
+    id = keptLabel(ref, first, order)
+    if id is LabelError:
+      now labels.placed = buf.placed
+      now labels.below = buf.below
+      return id
+    // `placeInto` refuses a label placed twice, as a fresh encoding's
     // `place` would.
-    joinPlaced(mut labels, id, start.add(offset, saturate))!
+    res = placeInto(mut buf, from, id, start.add(offset, saturate))
+    if res is LabelError:
+      now labels.placed = buf.placed
+      now labels.below = buf.below
+      return res
     now i = i.add(2, saturate)
+  now labels.placed = buf.placed
+  now labels.below = buf.below
   mut fixups = labels.fixups
   now labels.fixups = []
+  fixups_len = kept.fixups.length()
+  if fixups_len >= 3: now fixups.reserve(fixups_len / 3)
   now i = 0
-  while i.add(2, saturate) < kept.fixups.length():
+  while i.add(2, saturate) < fixups_len:
     field = kept.fixups.get(i) ?: 0
     end = kept.fixups.get(i.add(1, saturate)) ?: 0
     ref = kept.fixups.get(i.add(2, saturate)) ?: 0
@@ -315,7 +411,9 @@ pub fn spliceLabels(
 // each ref names one of the stretch's own labels or one of `order`'s, no
 // label is placed twice, no shared label it places is placed already,
 // each place is in the stretch or at its end, and each fixup's rel32
-// lies in the stretch and ends by its end. A kept stretch that does not
+// lies in the stretch, past the one before's (as they are made, which
+// lsc's objects rely on: lsco_x86_64.lsc, `lscoPushRelocs`), and ends by
+// its end. A kept stretch that does not
 // fit is encoded again rather than refused, so a damaged entry costs a
 // miss, not the build.
 pub fn keptFits(labels: Labels, kept: KeptLabels, order: List<int>, length: int) -> bool:
@@ -323,26 +421,48 @@ pub fn keptFits(labels: Labels, kept: KeptLabels, order: List<int>, length: int)
   // larger count is a damaged entry, kept out of `labels.count`: a miss, not a huge label table.
   if kept.fresh < 0 or kept.fresh > length.add(kept.places.length(), saturate):
     return false
-  mut seen = Map<int, bool>()
-  let i = 0
-  while i < kept.places.length():
-    ref = kept.places.get(i) ?: return false
-    offset = kept.places.get(i.add(1, saturate)) ?: return false
-    if offset < 0 or offset > length: return false
-    if not keptRefFits(ref, kept.fresh, order.length()) or seen.has(ref): return false
-    now seen[ref] = true
-    if ref.bitAnd(1) == 1:
-      id = order.get(ref.shiftRight(1)) ?: return false
-      if labels.offset(Label(id: id)) is int: return false
-    now i = i.add(2, saturate)
-  now i = 0
-  while i.add(2, saturate) < kept.fixups.length():
-    field = kept.fixups.get(i) ?: return false
-    end = kept.fixups.get(i.add(1, saturate)) ?: return false
-    ref = kept.fixups.get(i.add(2, saturate)) ?: return false
-    if field < 0 or field.add(4, saturate) > end or end > length: return false
-    if not keptRefFits(ref, kept.fresh, order.length()): return false
-    now i = i.add(3, saturate)
+  places_len = kept.places.length()
+  order_len = order.length()
+  if places_len <= 32:
+    let i = 0
+    while i < places_len:
+      ref = kept.places.get(i) ?: return false
+      offset = kept.places.get(i.add(1, saturate)) ?: return false
+      if offset < 0 or offset > length: return false
+      if not keptRefFits(ref, kept.fresh, order_len): return false
+      let j = 0
+      while j < i:
+        if (kept.places.get(j) ?: -1) == ref: return false
+        now j = j.add(2, saturate)
+      if ref.bitAnd(1) == 1:
+        id = order.get(ref.shiftRight(1)) ?: return false
+        if labels.offset(Label(id: id)) is int: return false
+      now i = i.add(2, saturate)
+  else:
+    mut seen = Map<int, bool>()
+    now seen.reserve(places_len / 2)
+    let i = 0
+    while i < places_len:
+      ref = kept.places.get(i) ?: return false
+      offset = kept.places.get(i.add(1, saturate)) ?: return false
+      if offset < 0 or offset > length: return false
+      if not keptRefFits(ref, kept.fresh, order_len) or seen.has(ref): return false
+      now seen[ref] = true
+      if ref.bitAnd(1) == 1:
+        id = order.get(ref.shiftRight(1)) ?: return false
+        if labels.offset(Label(id: id)) is int: return false
+      now i = i.add(2, saturate)
+  fixups_len = kept.fixups.length()
+  let fi = 0
+  let last_end = 0
+  while fi.add(2, saturate) < fixups_len:
+    field = kept.fixups.get(fi) ?: return false
+    end = kept.fixups.get(fi.add(1, saturate)) ?: return false
+    ref = kept.fixups.get(fi.add(2, saturate)) ?: return false
+    if field < last_end or field.add(4, saturate) > end or end > length: return false
+    if not keptRefFits(ref, kept.fresh, order_len): return false
+    now last_end = field.add(4, saturate)
+    now fi = fi.add(3, saturate)
   true
 
 // Whether `ref` names one of `fresh` own labels or one of `shared`.

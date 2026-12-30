@@ -14,11 +14,14 @@
 //! 6. macOS's route, Mach `task_info` (MACH_TASK_BASIC_INFO), builds for
 //!    macOS arm64; it is cross-built only here.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const MIB: u64 = 1 << 20;
@@ -55,12 +58,11 @@ fn lsc(dir: &Path, args: &[&str]) -> Output {
 /// 64 MiB and reads again, then reads under a `mem.split` of 1 MiB. Each
 /// reading is a line `<label> <bytes> <peakBytes>`, or `<label> error
 /// <message>`; the status file's text follows the first.
-const READ: &str = r#"fn show[log](label: str, r: ResidentMemory | IoError) -> null | IoError:
+const READ: &str = r#"fn show[log](label: str, r: ResidentMemory | IoError):
   if r is IoError:
-    shown <= log.out(f'${label} error ${r.message}')
-    return shown
-  shown <= log.out(f'${label} ${r.bytes} ${r.peakBytes}')
-  shown
+    log(f'${label} error ${r.message}')
+  else:
+    log(f'${label} ${r.bytes} ${r.peakBytes}')
 
 fn whole[mem]() -> ResidentMemory | IoError:
   r <= mem.resident()
@@ -69,13 +71,13 @@ fn whole[mem]() -> ResidentMemory | IoError:
 fn main[mem, fs, log]():
   first <= mem.resident()
   status <= fs.readTextStrict("/proc/self/status")
-  _ <= show[log]("first", first)
+  show[log]("first", first)
   if status is str: log(status)
   big = "x".repeat(67108864)
   grown <= mem.resident()
-  _ <= show[log]("grown", grown)
+  show[log]("grown", grown)
   split <= whole[mem.split(1048576)]()
-  _ <= show[log]("split", split)
+  show[log]("split", split)
   log(f'length ${big.length()}')
 "#;
 
@@ -189,14 +191,6 @@ fn it_waits() {
     let stderr = text(&out.stderr);
     assert!(stderr.contains("mem.resident"), "{stderr}");
     assert!(stderr.contains("<="), "{stderr}");
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 #[test]

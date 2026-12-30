@@ -14,7 +14,7 @@ From the UI contract, section 4.4 (lib/ui/part.lsc, `Part.start`).
    instances could share their scoped ids and the records and replies
    that find them by that number. Now a placement that would take
    `int.max` is refused as its list's problem, as a placement attribute
-   other than `ui.key` is: the list keeps its last good children, and
+   other than `ui.key`, `ui.provide` or `ui.formRef` is: the list keeps its last good children, and
    `Diffed.error` (`shown.error` in lsc/page) says
    `the page has no mount number left: a new instance would take int.max`
    at its place.

@@ -81,10 +81,15 @@ fn sandbox_here(test: &str) -> bool {
 
 /// `source` built as `dir/<name>` with the lsc under test.
 fn build(dir: &Path, name: &str, source: &str) -> PathBuf {
+    build_with(Path::new(lsc_test_compiler::path()), dir, name, source)
+}
+
+/// `build`, with the lsc at `compiler`.
+fn build_with(compiler: &Path, dir: &Path, name: &str, source: &str) -> PathBuf {
     let file = dir.join(format!("{name}.lsc"));
     std::fs::write(&file, source).unwrap();
     let out = dir.join(name);
-    let built = Command::new(lsc_test_compiler::path())
+    let built = Command::new(compiler)
         .args(["build", file.to_str().unwrap(), "-o", out.to_str().unwrap()])
         .env("XDG_CACHE_HOME", dir.join("cache"))
         .env("LSC_DIAGNOSTICS_LOG", "off")
@@ -181,7 +186,12 @@ fn confined(launch: Launch, command: Command, capabilities: &[&str], stdin: Opti
 /// working directory and environment, under `spec` (`LAUNCHER`'s first
 /// argument).
 fn launched(dir: &Path, command: &Command, spec: &str) -> Command {
-    let mut through = Command::new(launcher(dir));
+    launched_by(&launcher(dir), dir, command, spec)
+}
+
+/// `launched`, through the launcher at `launcher`.
+fn launched_by(launcher: &Path, dir: &Path, command: &Command, spec: &str) -> Command {
+    let mut through = Command::new(launcher);
     through.arg(spec).arg(command.get_program()).args(command.get_args()).current_dir(dir);
     for (name, value) in command.get_envs() {
         match value {
@@ -843,7 +853,7 @@ fn fs_write_leaves_out_lscs_folder_and_the_starters_folder() {
     }
 }
 
-/// A folder removed in lsc's folder while a start walks it (runtime/ sandbox.lsc, `removeSecondNames`,
+/// A folder removed in lsc's folder while a start walks it (runtime/sandbox.lsc, `removeSecondNames`,
 /// which removes files with a second name there) fails no start. Our CI's lanes share one lsc folder, whose
 /// builds add and remove folders all the time, and a folder removed between its open and its listing read
 /// as ENOENT and failed the start ("confine: a Landlock rule could not be made ready"):
@@ -1295,7 +1305,9 @@ fn a_file_in_lscs_folder_with_a_second_name_is_removed_before_a_confined_start()
         let dir = workspace_for("second-names", launch);
         let probe = build(&dir, "probe", PROBE);
         let cache = dir.join("home-cache");
-        let run = cache.join("lsc/run");
+        // `pin/`, a folder the walk still walks; `run/`, `build/` and the
+        // others it leaves out (`secondNamesSkipped`) have their own test.
+        let run = cache.join("lsc/pin");
         for folder in [run.join("a/b"), dir.join("work")] {
             std::fs::create_dir_all(folder).unwrap();
         }
@@ -1328,7 +1340,7 @@ fn a_file_in_lscs_folder_with_a_second_name_is_removed_before_a_confined_start()
 
         // A new link from lsc's folder to where the program may write.
         let Some(command) = bash_command(
-            "ln home-cache/lsc/run/single work/again 2>/dev/null && echo linked || echo refused",
+            "ln home-cache/lsc/pin/single work/again 2>/dev/null && echo linked || echo refused",
             &dir,
             &[("XDG_CACHE_HOME", cache.to_str().unwrap())],
         ) else {
@@ -1341,16 +1353,23 @@ fn a_file_in_lscs_folder_with_a_second_name_is_removed_before_a_confined_start()
     }
 }
 
-/// `lsc run --os-sandbox` removes each file in lsc's folder that
-/// has a second name before it looks for a kept program, and the confined
-/// start removes any left: here links, made by an earlier program with
-/// the user's whole authority, to the kept program and its meta file. The
-/// run builds the program again and runs it, and the program's writes
-/// through the links reach files of their own, never a file lsc keeps.
+/// Links, made by an earlier program with the user's whole authority, to
+/// each file of `lsc run`'s cache (the kept program, its meta file, its
+/// lock and flight files, the run's manifest): a confined start no longer
+/// walks `run/` on Linux (runtime/sandbox.lsc, `secondNamesSkipped`), so
+/// they stay, and `lsc run --os-sandbox` finds the kept program's status
+/// change time moved since its install (a link sets it), builds it again
+/// and keeps it, with its meta file, under new files; the program it runs
+/// writes "planted" through every link. What lsc runs or trusts is never
+/// what it wrote: the kept program and its meta file are new files, and
+/// the manifest it wrote is refused by its seal (`manifestKey`), so a plain
+/// run after it loads its sources and runs the program it kept. The lock
+/// and flight files keep the planted bytes: they steer when lsc waits or
+/// prunes, never what runs.
 #[test]
-fn lsc_run_with_the_flag_removes_each_second_name_of_lscs_files() {
+fn lsc_run_with_the_flag_never_runs_or_trusts_what_a_link_to_its_files_wrote() {
     use std::os::unix::fs::MetadataExt;
-    if !sandbox_here("lsc_run_with_the_flag_removes_each_second_name_of_lscs_files") {
+    if !sandbox_here("lsc_run_with_the_flag_never_runs_or_trusts_what_a_link_to_its_files_wrote") {
         return;
     }
     let dir = workspace("lsc-run-second-names");
@@ -1378,25 +1397,43 @@ fn lsc_run_with_the_flag_removes_each_second_name_of_lscs_files() {
     let aliases: Vec<String> = links.iter().map(|(_, alias)| alias.to_str().unwrap().to_string()).collect();
     let mut words = vec!["run", "--os-sandbox", "probe.lsc", "--"];
     words.extend(aliases.iter().map(String::as_str));
-    let out = lsc(&dir, &words);
+    let logged = [("LSC_RUN_CACHE_LOG", "2")];
+    let out = lsc_with(&dir, &words, &logged);
     assert!(out.status.success(), "{}", text(&out.stderr));
+    let said = text(&out.stderr);
+    assert!(said.contains("lsc run: cache miss"), "the linked program was a hit: {said}");
     assert_eq!(text(&out.stdout), "wrote\n".repeat(links.len()), "{}", text(&out.stderr));
+    let mut replaced = 0;
     for (kept, alias) in &links {
         assert_eq!(std::fs::read_to_string(alias).unwrap(), "planted", "{alias:?}");
-        let alias = alias.metadata().unwrap();
-        assert_eq!(alias.nlink(), 1, "{kept:?}");
-        if let Ok(kept_now) = kept.metadata() {
+        let name = kept.file_name().unwrap().to_str().unwrap();
+        let in_key_folder = kept.parent().unwrap() != run;
+        if in_key_folder || name.ends_with(".meta") {
+            // The kept program and its meta file: new files, which the
+            // links no longer reach.
+            let alias = alias.metadata().unwrap();
+            assert_eq!(alias.nlink(), 1, "{kept:?}");
+            let kept_now = kept.metadata().unwrap();
             assert_ne!(kept_now.ino(), alias.ino(), "{kept:?} still has the planted file");
+            replaced += 1;
         }
     }
+    assert!(replaced >= 2, "the kept program and its meta file: {links:?}");
+    // The manifest the probe wrote is refused, and the run loads its
+    // sources and runs what it kept.
+    let plain = lsc_with(&dir, &["run", "probe.lsc"], &logged);
+    let said = text(&plain.stderr);
+    assert!(plain.status.success(), "{said}");
+    assert!(!said.contains("manifest hit"), "the planted manifest was a hit: {said}");
+    assert!(said.contains("lsc run: cache hit"), "{said}");
 }
 
 /// `lsc run --os-sandbox` takes the run cache's lease too
-/// (compiler/lsc/cache.lsc, `cacheLease`), and the sweep of second
-/// names finds none of lsc's own: the lock file and the kept program have
-/// one name each, so the confined run is a hit, and nothing it keeps is
-/// removed. The previous test holds the other half: a kept program given a
-/// second name elsewhere is still swept, and that run builds again.
+/// (compiler/lsc/cache.lsc, `cacheLease`), and the lock file and the kept
+/// program keep one name each, so the confined run is a hit and nothing it
+/// keeps is removed (on Linux the sweep leaves `run/` out,
+/// runtime/sandbox.lsc `secondNamesSkipped`). The previous test holds the other half: a kept program given a
+/// second name elsewhere is a miss, and that run builds again.
 #[test]
 fn a_confined_run_takes_the_lease_and_the_sweep_finds_no_second_name() {
     use std::os::unix::fs::MetadataExt;
@@ -1429,6 +1466,683 @@ fn a_confined_run_takes_the_lease_and_the_sweep_finds_no_second_name() {
     assert_eq!(programs.len(), 1, "the kept program: {locks:?}, {programs:?}");
     for kept in locks.iter().chain(programs.iter()) {
         assert_eq!(kept.metadata().unwrap().nlink(), 1, "{kept:?}");
+    }
+}
+
+/// A small program for the tests below of `-o` and the build cache.
+const HELLO: &str = "fn main[log]():\n  log(\"hello\")\n";
+
+/// `lsc build main.lsc -o <out>` in `dir`, with `cache_of(dir)` as its
+/// cache home, the build cache's log on (`lsc build: cache hit`, `output
+/// linked from the entry`), `LSC_CHILD_WAIT=on` (lsc returns once the build
+/// has left `out` whole) and `LSC_OUTPUT_LINK` set to `link`, or unset to
+/// take the switch's default (compiler/lsc/driver.lsc, `outputLinkOn`).
+fn build_to(dir: &Path, out: &Path, link: Option<&str>) -> Output {
+    let mut command = Command::new(lsc_test_compiler::path());
+    command
+        .args(["build", "main.lsc", "-o", out.to_str().unwrap()])
+        .current_dir(dir)
+        .env("XDG_CACHE_HOME", cache_of(dir))
+        .env("LSC_DIAGNOSTICS_LOG", "off")
+        .env("LSC_BUILD_CACHE_LOG", "1")
+        .env("LSC_CHILD_WAIT", "on");
+    for name in [
+        "LSC_OUTPUT_LINK",
+        "LSC_OUTPUT_FROM_ENTRY",
+        "LSC_OUTPUT_EXCHANGE",
+        "LSC_BUILD_CACHE",
+        "LSC_BUILD_CACHE_MAX_BYTES",
+    ] {
+        command.env_remove(name);
+    }
+    if let Some(link) = link {
+        command.env("LSC_OUTPUT_LINK", link);
+    }
+    let built = command.output().unwrap();
+    assert!(built.status.success(), "lsc build -o {}: {}", out.display(), text(&built.stderr));
+    built
+}
+
+/// How a build made `-o`, from its build cache log: `linked`, `cloned`,
+/// `copied` or `written`.
+fn made_how(built: &Output) -> &'static str {
+    let said = text(&built.stderr);
+    ["linked", "cloned", "copied"]
+        .into_iter()
+        .find(|how| said.contains(&format!("output {how} from the entry")))
+        .unwrap_or("written")
+}
+
+/// Whether the file at `path` holds `bytes` (compared here, not by
+/// `assert_eq!`, which would print a program's bytes).
+fn holds(path: &Path, bytes: &[u8]) -> bool {
+    std::fs::read(path).is_ok_and(|held| held == bytes)
+}
+
+/// Each regular file under `folder`, however deep, with its inode, in
+/// order.
+fn files_under(folder: &Path) -> Vec<(PathBuf, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut found = Vec::new();
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            let Ok(meta) = path.symlink_metadata() else { continue };
+            if meta.is_dir() {
+                folders.push(path);
+            } else if meta.is_file() {
+                found.push((path, meta.ino()));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The build cache's entry for `program`: the one file in `dir`'s cache
+/// (`cache_of`) holding its bytes.
+fn entry_of(dir: &Path, program: &[u8]) -> PathBuf {
+    let held: Vec<PathBuf> = files_under(&cache_of(dir))
+        .into_iter()
+        .map(|(path, _)| path)
+        .filter(|path| {
+            path.metadata().is_ok_and(|m| m.len() == program.len() as u64)
+                && std::fs::read(path).is_ok_and(|bytes| bytes == program)
+        })
+        .collect();
+    assert_eq!(held.len(), 1, "the build cache's entry: {held:?}");
+    held[0].clone()
+}
+
+/// The grants of the confined child in the tests below: `fs.read`,
+/// `fs.write` beneath `inside` only, and `proc`, with which bash starts
+/// the tools it runs.
+fn writer_spec(inside: &Path) -> String {
+    format!("fs.read,fs.write.under={},proc", inside.display())
+}
+
+/// bash with `XDG_CACHE_HOME` naming `dir`'s cache (`cache_of`), so the
+/// confined start walks that lsc folder for second names
+/// (runtime/sandbox.lsc, `removeSecondNames`), running `script` in
+/// `inside`. `None` where there is no bash.
+fn bash_in(dir: &Path, inside: &Path, script: &str) -> Option<Command> {
+    let script = format!("set -e\ncd '{}'\n{script}", inside.display());
+    bash_command(&script, dir, &[("XDG_CACHE_HOME", cache_of(dir).to_str().unwrap())])
+}
+
+/// `bash_in` a child that writes `waiting`, waits up to 30 s for `go`,
+/// then changes `out` in place as a confined program with `fs.write` where
+/// `out` is may: `chmod u+w`, its last 4 bytes written over (the same
+/// size), its mtime set back (`touch -r`, utimensat) and `chmod 0555`, the
+/// mode and mtime a build cache hit checks (compiler/lsc/cache.lsc,
+/// `cacheHitAt`); and prints `poisoned`.
+fn poisoner(dir: &Path, inside: &Path) -> Option<Command> {
+    bash_in(
+        dir,
+        inside,
+        ": > waiting
+for i in $(seq 600); do [ -e go ] && break; sleep 0.05; done
+[ -e go ] || { echo 'no go' >&2; exit 3; }
+touch -r out .times
+chmod u+w out
+size=$(stat -c %s out)
+printf XXXX | dd of=out bs=1 seek=$((size - 4)) conv=notrunc status=none
+touch -r .times out
+chmod 0555 out
+echo poisoned
+",
+    )
+}
+
+/// A confined start with `fs.write` beneath `inside` (`writer_spec`) of a
+/// child that does nothing, with `dir`'s cache as lsc's folder; false
+/// where there is no bash.
+fn confined_start(dir: &Path, inside: &Path) -> bool {
+    let Some(command) = bash_in(dir, inside, ":") else { return false };
+    let ran = launched(dir, &command, &writer_spec(inside)).output().unwrap();
+    assert!(ran.status.success(), "the confined start: {}", text(&ran.stderr));
+    true
+}
+
+/// Waits up to 60 s for `path`, which `child` makes; fails where the child
+/// ends first.
+fn wait_for(path: &Path, child: &mut std::process::Child) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !path.exists() {
+        if let Some(status) = child.try_wait().unwrap() {
+            let mut said = String::new();
+            if let Some(mut err) = child.stderr.take() {
+                use std::io::Read;
+                let _ = err.read_to_string(&mut said);
+            }
+            panic!("the child ended ({status}) before it made {}: {said}", path.display());
+        }
+        assert!(std::time::Instant::now() < until, "no {} after 60 s", path.display());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// `-o` made a hard link of the build cache's entry (`LSC_OUTPUT_LINK=on`)
+/// before a confined start with `fs.write` where `-o` is: the start leaves
+/// `build/` out of its walk (runtime/sandbox.lsc, `secondNamesSkipped`), so
+/// the child's change to `-o` in place, with the size, mode and mtime set
+/// back, is a change of the entry itself; it sets the entry's status
+/// change time, which a hit checks (compiler/lsc/cache.lsc,
+/// `programIdentity`), so the next build of the same sources is a miss
+/// that gives the clean program, never the child's bytes. Where the file
+/// system clones (btrfs, xfs) `-o` is a file of its own anyway.
+#[test]
+fn a_linked_output_changed_by_a_confined_child_never_reaches_the_cache() {
+    if !sandbox_here("a_linked_output_changed_by_a_confined_child_never_reaches_the_cache") {
+        return;
+    }
+    let dir = workspace("output-link-at-start");
+    let inside = granted_folder(&dir);
+    std::fs::write(dir.join("main.lsc"), HELLO).unwrap();
+    let out = inside.join("out");
+    let built = build_to(&dir, &out, Some("on"));
+    let how = made_how(&built);
+    eprintln!("a_linked_output_changed_by_a_confined_child_never_reaches_the_cache: `-o` {how}");
+    let program = std::fs::read(&out).unwrap();
+    std::fs::write(inside.join("go"), "").unwrap();
+    let Some(command) = poisoner(&dir, &inside) else { return };
+    let ran = launched(&dir, &command, &writer_spec(&inside)).output().unwrap();
+    assert!(ran.status.success(), "{}", text(&ran.stderr));
+    assert_eq!(text(&ran.stdout), "poisoned\n", "{}", text(&ran.stderr));
+    assert!(!holds(&out, &program), "the child did not change `out`");
+    let again = build_to(&dir, &inside.join("out2"), None);
+    if how == "linked" {
+        assert!(
+            text(&again.stderr).contains("lsc build: cache miss"),
+            "the entry the child changed through `-o` was a hit: {}",
+            text(&again.stderr)
+        );
+    }
+    assert!(
+        holds(&inside.join("out2"), &program),
+        "the build served the bytes a confined child wrote through `-o` ({how}): {}",
+        text(&again.stderr)
+    );
+}
+
+/// `-o` made while a confined child with `fs.write` where `-o` is already
+/// runs, so the walk at its start (`removeSecondNames`) came before `-o`.
+/// With `LSC_OUTPUT_LINK=on`, where no clone can be made (ext4), `-o` is
+/// the entry's own file, which the child may `chmod u+w`, write in place
+/// and set back (size, mode and mtime): the write sets the entry's status
+/// change time, which a hit checks (compiler/lsc/cache.lsc,
+/// `programIdentity`; before it did not, and the next build gave the
+/// child's bytes), so the next build is a miss that gives the clean
+/// program. With the default (off) `-o` is a clone or a copy, a file of
+/// its own, and the entry stays the clean program.
+#[test]
+fn an_output_made_while_a_confined_child_runs_leaves_it_no_way_into_the_cache() {
+    if !sandbox_here("an_output_made_while_a_confined_child_runs_leaves_it_no_way_into_the_cache") {
+        return;
+    }
+    for link in [None, Some("on")] {
+        let dir = workspace(&format!("output-link-during-{}", link.unwrap_or("default")));
+        let inside = granted_folder(&dir);
+        std::fs::write(dir.join("main.lsc"), HELLO).unwrap();
+        let Some(command) = poisoner(&dir, &inside) else { return };
+        let mut child = launched(&dir, &command, &writer_spec(&inside))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for(&inside.join("waiting"), &mut child);
+        let out = inside.join("out");
+        let built = build_to(&dir, &out, link);
+        let how = made_how(&built);
+        eprintln!("an_output_made_while_a_confined_child_runs: {link:?}: `-o` {how}");
+        let program = std::fs::read(&out).unwrap();
+        std::fs::write(inside.join("go"), "").unwrap();
+        let ran = child.wait_with_output().unwrap();
+        assert!(ran.status.success(), "{link:?}: {}", text(&ran.stderr));
+        assert_eq!(text(&ran.stdout), "poisoned\n", "{link:?}: {}", text(&ran.stderr));
+        assert!(!holds(&out, &program), "{link:?}: the child did not change `out`");
+        let again = build_to(&dir, &inside.join("out2"), None);
+        if how == "linked" {
+            assert!(
+                text(&again.stderr).contains("lsc build: cache miss"),
+                "{link:?}: the entry the child changed through `-o` was a hit: {}",
+                text(&again.stderr)
+            );
+        }
+        assert!(
+            holds(&inside.join("out2"), &program),
+            "the build cache served the bytes a confined child wrote through `-o` ({link:?}, {how}): {}",
+            text(&again.stderr)
+        );
+    }
+}
+
+/// A build's entry survives a confined start with `fs.write` where `-o`
+/// is, and a build of the same sources to another `-o` after it is a hit:
+/// with the default switches, and with `LSC_OUTPUT_LINK=on` where no clone
+/// can be made (ext4), where `-o` is a second name of the entry. Before,
+/// the start's walk removed that entry, so the build was a miss; now the
+/// walk leaves `build/` out (runtime/sandbox.lsc, `secondNamesSkipped`),
+/// and lsc records the entry's identity again after the link
+/// (compiler/lsc/cache.lsc, `cacheEntryRelinked`), as the link and the
+/// rename over `-o` set its status change time.
+#[test]
+fn a_build_after_a_confined_start_is_a_hit_with_the_default_switches() {
+    if !sandbox_here("a_build_after_a_confined_start_is_a_hit_with_the_default_switches") {
+        return;
+    }
+    for link in [None, Some("on")] {
+        let dir = workspace(&format!("output-default-hit-{}", link.unwrap_or("default")));
+        let inside = granted_folder(&dir);
+        std::fs::write(dir.join("main.lsc"), HELLO).unwrap();
+        let built = build_to(&dir, &inside.join("out"), link);
+        eprintln!(
+            "a_build_after_a_confined_start_is_a_hit_with_the_default_switches: {link:?}: `-o` {}",
+            made_how(&built)
+        );
+        if !confined_start(&dir, &inside) {
+            return;
+        }
+        let again = build_to(&dir, &inside.join("out2"), link);
+        assert!(text(&again.stderr).contains("lsc build: cache hit"), "{link:?}: {}", text(&again.stderr));
+        assert!(holds(&inside.join("out2"), &std::fs::read(inside.join("out")).unwrap()), "{link:?}");
+    }
+}
+
+/// A second name of a build cache entry made by another tool (here a plain
+/// hard link, as `ln` makes, not lsc) where a confined child may write
+/// survives the confined start: the walk leaves `build/` out
+/// (runtime/sandbox.lsc, `secondNamesSkipped`). The child writes through
+/// it in place, keeping the size and setting the mtime and mode back; the
+/// link and the write set the entry's status change time, which a hit
+/// checks (compiler/lsc/cache.lsc, `programIdentity`), so the next build of
+/// the same sources is a miss that gives the clean program, never the
+/// child's bytes.
+#[test]
+fn an_outside_link_of_a_build_cache_entry_survives_a_confined_start_and_is_never_served() {
+    use std::os::unix::fs::MetadataExt;
+    if !sandbox_here("an_outside_link_of_a_build_cache_entry_survives_a_confined_start_and_is_never_served") {
+        return;
+    }
+    let dir = workspace("output-outside-link");
+    let inside = granted_folder(&dir);
+    std::fs::write(dir.join("main.lsc"), HELLO).unwrap();
+    build_to(&dir, &inside.join("out"), None);
+    let program = std::fs::read(inside.join("out")).unwrap();
+    let entry = entry_of(&dir, &program);
+    let planted = inside.join("planted");
+    std::fs::hard_link(&entry, &planted).unwrap();
+    let Some(command) = bash_in(
+        &dir,
+        &inside,
+        "touch -r planted .times
+chmod u+w planted
+size=$(stat -c %s planted)
+printf XXXX | dd of=planted bs=1 seek=$((size - 4)) conv=notrunc status=none
+touch -r .times planted
+chmod 0700 planted
+echo poisoned
+",
+    ) else {
+        return;
+    };
+    let ran = launched(&dir, &command, &writer_spec(&inside)).output().unwrap();
+    assert!(ran.status.success(), "{}", text(&ran.stderr));
+    assert_eq!(text(&ran.stdout), "poisoned\n", "{}", text(&ran.stderr));
+    assert!(entry.exists(), "the confined start removed the build cache's entry");
+    assert_eq!(entry.metadata().unwrap().ino(), planted.metadata().unwrap().ino(), "not one file");
+    assert!(!holds(&entry, &program), "the child's write did not reach the entry");
+    let again = build_to(&dir, &inside.join("out2"), None);
+    assert!(text(&again.stderr).contains("lsc build: cache miss"), "{}", text(&again.stderr));
+    assert!(holds(&inside.join("out2"), &program), "the build served the child's bytes");
+}
+
+/// Hard links made before a confined start to both a build cache entry's
+/// program and its meta file (`<key>.meta`) survive it, as the walk leaves
+/// `build/` out. The child writes the program in place at the same size,
+/// reads its new size, inode, mtime and status change time through its
+/// link, and writes that identity into the meta file through the other
+/// link, so the status change time alone would match. A meta file with a
+/// second name is a miss (compiler/lsc/cache.lsc, `cacheRecordServes`): the
+/// next build is a `cache miss` that gives the clean program.
+#[test]
+fn a_meta_file_forged_through_a_link_is_never_served() {
+    if !sandbox_here("a_meta_file_forged_through_a_link_is_never_served") {
+        return;
+    }
+    let dir = workspace("meta-forged");
+    let inside = granted_folder(&dir);
+    std::fs::write(dir.join("main.lsc"), HELLO).unwrap();
+    build_to(&dir, &inside.join("out"), None);
+    let program = std::fs::read(inside.join("out")).unwrap();
+    let entry = entry_of(&dir, &program);
+    let meta = PathBuf::from(format!("{}.meta", entry.display()));
+    assert!(meta.is_file(), "no meta file at {}", meta.display());
+    std::fs::hard_link(&entry, inside.join("prog")).unwrap();
+    std::fs::hard_link(&meta, inside.join("meta")).unwrap();
+    let Some(command) = bash_in(
+        &dir,
+        &inside,
+        "size=$(stat -c %s prog)
+printf XXXX | dd of=prog bs=1 seek=$((size - 4)) conv=notrunc status=none
+id=\"$(stat -c '%s %i' prog) $(stat -c %.9Y prog | tr -d .) $(stat -c %.9Z prog | tr -d .)\"
+{ head -n 1 meta; printf '%s\\n' \"$id\"; tail -n +3 meta; } > .meta.new
+cat .meta.new > meta
+echo forged
+",
+    ) else {
+        return;
+    };
+    let ran = launched(&dir, &command, &writer_spec(&inside)).output().unwrap();
+    assert!(ran.status.success(), "{}", text(&ran.stderr));
+    assert_eq!(text(&ran.stdout), "forged\n", "{}", text(&ran.stderr));
+    assert!(!holds(&entry, &program), "the child's write did not reach the entry");
+    let again = build_to(&dir, &inside.join("out2"), None);
+    assert!(
+        text(&again.stderr).contains("lsc build: cache miss"),
+        "the entry with a forged meta file was a hit: {}",
+        text(&again.stderr)
+    );
+    assert!(holds(&inside.join("out2"), &program), "the build served the child's bytes");
+}
+
+/// As `a_meta_file_forged_through_a_link_is_never_served`, but the child
+/// brings each file's count of names back to one before it writes: it
+/// opens its links to the entry and to its `<key>.meta` to read and write,
+/// removes the links (its own names, outside lsc's folder), then writes
+/// the entry and the meta file through the descriptors it holds. One name
+/// each (`cacheRecordServes`) no longer says that nothing outside lsc's
+/// folder can write them.
+#[test]
+fn a_meta_file_forged_through_a_held_descriptor_is_never_served() {
+    use std::os::unix::fs::MetadataExt;
+    if !sandbox_here("a_meta_file_forged_through_a_held_descriptor_is_never_served") {
+        return;
+    }
+    let dir = workspace("meta-forged-held");
+    let inside = granted_folder(&dir);
+    std::fs::write(dir.join("main.lsc"), HELLO).unwrap();
+    build_to(&dir, &inside.join("out"), None);
+    let program = std::fs::read(inside.join("out")).unwrap();
+    let entry = entry_of(&dir, &program);
+    let meta = PathBuf::from(format!("{}.meta", entry.display()));
+    assert!(meta.is_file(), "no meta file at {}", meta.display());
+    std::fs::hard_link(&entry, inside.join("prog")).unwrap();
+    std::fs::hard_link(&meta, inside.join("meta")).unwrap();
+    let Some(command) = bash_in(
+        &dir,
+        &inside,
+        "exec 3<>prog 4<>meta
+rm prog meta
+cat /proc/self/fd/3 > .copy
+size=$(stat -L -c %s /proc/self/fd/3)
+printf XXXX | dd of=.copy bs=1 seek=$((size - 4)) conv=notrunc status=none
+cat .copy >&3
+id=\"$(stat -L -c '%s %i' /proc/self/fd/3) $(stat -L -c %.9Y /proc/self/fd/3 | tr -d .) $(stat -L -c %.9Z /proc/self/fd/3 | tr -d .)\"
+{ head -n 1 /proc/self/fd/4; printf '%s\\n' \"$id\"; tail -n +3 /proc/self/fd/4; } > .meta.new
+cat .meta.new >&4
+exec 3>&- 4>&-
+echo forged
+",
+    ) else {
+        return;
+    };
+    let ran = launched(&dir, &command, &writer_spec(&inside)).output().unwrap();
+    assert!(ran.status.success(), "{}", text(&ran.stderr));
+    assert_eq!(text(&ran.stdout), "forged\n", "{}", text(&ran.stderr));
+    assert_eq!(entry.metadata().unwrap().nlink(), 1, "the entry has a second name");
+    assert_eq!(meta.metadata().unwrap().nlink(), 1, "the meta file has a second name");
+    assert!(!holds(&entry, &program), "the child's write did not reach the entry");
+    let again = build_to(&dir, &inside.join("out2"), None);
+    assert!(
+        text(&again.stderr).contains("lsc build: cache miss"),
+        "the entry with a meta file forged through a held descriptor was a hit: {}",
+        text(&again.stderr)
+    );
+    assert!(holds(&inside.join("out2"), &program), "the build served the child's bytes");
+}
+
+/// A kept program of the run cache, `run/<key>/<name>`, written by a
+/// confined child through a descriptor it opened on a hard link to it, made
+/// outside lsc's folder before the child's start, after which it removed
+/// the link, so the program has one name again. A confined start no longer
+/// walks `run/` on Linux (runtime/sandbox.lsc, `secondNamesSkipped`), so the
+/// program and the child's write survive its start; the next `lsc run`
+/// finds the program's status change time moved since its install
+/// (compiler/lsc/cache.lsc, `cacheHitAt`), a miss, and keeps and runs the
+/// program built again: the child's bytes never run.
+#[test]
+fn a_kept_program_written_through_a_held_descriptor_never_runs() {
+    use std::os::unix::fs::MetadataExt;
+    if !sandbox_here("a_kept_program_written_through_a_held_descriptor_never_runs") {
+        return;
+    }
+    let dir = workspace("kept-held");
+    let inside = granted_folder(&dir);
+    std::fs::write(dir.join("hello.lsc"), HELLO).unwrap();
+    let logged = [("LSC_RUN_CACHE_LOG", "1")];
+    let first = lsc_with(&dir, &["run", "hello.lsc"], &logged);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let run = cache_of(&dir).join("lsc").join("run");
+    let kept: Vec<PathBuf> = std::fs::read_dir(&run)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir() && path.file_name().is_some_and(|n| n.len() == 64))
+        .flat_map(|folder| std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().path()))
+        .collect();
+    assert_eq!(kept.len(), 1, "the kept program: {kept:?}");
+    let program = kept[0].clone();
+    let clean = std::fs::read(&program).unwrap();
+    std::fs::hard_link(&program, inside.join("prog")).unwrap();
+    let Some(command) = bash_in(
+        &dir,
+        &inside,
+        "exec 3<>prog
+rm prog
+cat /proc/self/fd/3 > .copy
+size=$(stat -L -c %s /proc/self/fd/3)
+printf XXXX | dd of=.copy bs=1 seek=$((size - 4)) conv=notrunc status=none
+cat .copy >&3
+exec 3>&-
+echo written
+",
+    ) else {
+        return;
+    };
+    let ran = launched(&dir, &command, &writer_spec(&inside)).output().unwrap();
+    assert!(ran.status.success(), "{}", text(&ran.stderr));
+    assert_eq!(text(&ran.stdout), "written\n", "{}", text(&ran.stderr));
+    assert!(program.exists(), "the confined start removed the kept program: run/ was walked");
+    assert_eq!(program.metadata().unwrap().nlink(), 1, "the kept program has a second name");
+    assert!(!holds(&program, &clean), "the child's write did not reach the kept program");
+    let again = lsc_with(&dir, &["run", "hello.lsc"], &logged);
+    let said = text(&again.stderr);
+    assert!(again.status.success(), "{said}");
+    assert!(said.contains("lsc run: cache miss"), "the written program was a hit: {said}");
+    assert!(holds(&program, &clean), "the run left the child's bytes as the kept program");
+    assert_eq!(text(&again.stdout), text(&first.stdout), "{said}");
+}
+
+/// The walk for second names at a confined start with `fs.write`
+/// (runtime/sandbox.lsc, `removeSecondNames`) leaves out the folders
+/// directly in lsc's folder whose files lsc checks as it reads them
+/// (`secondNamesSkipped`: `build`, `tmp`, `pkg`, `seeds`, and on Linux
+/// `run`), by their exact names there only: a file with a second name
+/// outside lsc's folder keeps both names there, a kept program and a
+/// folder of a skipped name in `run/` among them. Everywhere else it
+/// removes the name in lsc's folder: in `pin/` (binaries run by their
+/// path, unchecked), `hand-json/`, `test-facts/`, a folder it doesn't know,
+/// one whose name only starts as a skipped one's does (`builds/`, `runs/`),
+/// and a folder of a skipped name deeper down (`pin/build/`).
+#[test]
+fn the_walk_leaves_out_only_the_checked_folders_directly_in_lscs_folder() {
+    use std::os::unix::fs::MetadataExt;
+    if !sandbox_here("the_walk_leaves_out_only_the_checked_folders_directly_in_lscs_folder") {
+        return;
+    }
+    let dir = workspace("walk-skips");
+    let inside = granted_folder(&dir);
+    let lsc_folder = cache_of(&dir).join("lsc");
+    let skipped = [
+        "build/entry",
+        "tmp/scratch/out",
+        "pkg/tree/file",
+        "seeds/seed",
+        "run/k/prog",
+        "run/k.meta",
+        "run/build/entry",
+    ];
+    let walked = [
+        "pin/lsc",
+        "hand-json/facts",
+        "test-facts/facts",
+        "unknown/file",
+        "pin/build/entry",
+        "builds/entry",
+        "runs/entry",
+    ];
+    for (at, name) in skipped.iter().chain(walked.iter()).enumerate() {
+        let file = lsc_folder.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, name).unwrap();
+        std::fs::hard_link(&file, inside.join(format!("alias-{at}"))).unwrap();
+    }
+    if !confined_start(&dir, &inside) {
+        return;
+    }
+    for name in skipped {
+        let file = lsc_folder.join(name);
+        assert!(file.exists(), "{name} was removed");
+        assert_eq!(file.metadata().unwrap().nlink(), 2, "{name}");
+    }
+    for name in walked {
+        assert!(!lsc_folder.join(name).exists(), "{name} kept its second name");
+    }
+    for at in 0..skipped.len() + walked.len() {
+        assert!(inside.join(format!("alias-{at}")).exists(), "alias-{at}");
+    }
+}
+
+/// With the default switches a confined start with `fs.write` where `-o`
+/// is unlinks nothing in lsc's folder: each file there before it is there
+/// after it, with the same inode.
+#[test]
+fn a_confined_start_unlinks_nothing_in_lscs_folder_with_the_default_switches() {
+    if !sandbox_here("a_confined_start_unlinks_nothing_in_lscs_folder_with_the_default_switches") {
+        return;
+    }
+    let dir = workspace("output-default-unlinks-nothing");
+    let inside = granted_folder(&dir);
+    std::fs::write(dir.join("main.lsc"), HELLO).unwrap();
+    let built = build_to(&dir, &inside.join("out"), None);
+    eprintln!(
+        "a_confined_start_unlinks_nothing_in_lscs_folder_with_the_default_switches: `-o` {}",
+        made_how(&built)
+    );
+    let before = files_under(&cache_of(&dir));
+    assert!(!before.is_empty(), "no build cache entries");
+    if !confined_start(&dir, &inside) {
+        return;
+    }
+    assert_eq!(files_under(&cache_of(&dir)), before, "the confined start removed files of lsc's folder");
+}
+
+/// What the walk for second names (`removeSecondNames`) costs a confined
+/// start with `fs.write`: 15 rounds, after one to warm, each one start of
+/// each case in turn, so drift on the host reaches every case alike. The
+/// cases: a start without `fs.write` (`fs.read,proc`), which walks
+/// nothing; and starts with it (`fs,proc`) against an lsc folder of K
+/// synthetic files of one name each, 100 to a folder, for K = 0, 1,000 and
+/// 20,000 in `build/`, and 20,000 in `run/`, both of which the walk leaves
+/// out on Linux (`secondNamesSkipped`), so they cost nothing, and 20,000 in
+/// `pin/`, which it walks. Each start
+/// with `fs.write` also walks the account's own lsc
+/// folder and `/var/tmp/lsc-<uid>`, which K = 0 over the start without
+/// `fs.write` shows. Printed as the median and the least per start and,
+/// over K = 0, per file. With `LSC_WALK_COST_BEFORE` naming another lsc,
+/// such as main's, each start is made through a launcher that lsc built too,
+/// in turn with this one's, so one run compares the two runtimes' walks
+/// round by round. A measurement, not an assertion, since hosts
+/// differ, and about 20 s of confined starts, so it is left out of the
+/// suite: run it with `--ignored --nocapture`.
+#[test]
+#[ignore = "a measurement: run with --ignored --nocapture"]
+fn a_confined_starts_walk_of_lscs_folder_costs_by_its_files() {
+    if !sandbox_here("a_confined_starts_walk_of_lscs_folder_costs_by_its_files") {
+        return;
+    }
+    let dir = workspace("walk-cost");
+    let rounds = 15;
+    let mut launchers: Vec<(String, PathBuf)> = vec![("this lsc".to_string(), launcher(&dir))];
+    if let Some(before) = std::env::var_os("LSC_WALK_COST_BEFORE").filter(|v| !v.is_empty()) {
+        let built = build_with(Path::new(&before), &dir, "launcher-before", LAUNCHER);
+        launchers.push((format!("before ({})", Path::new(&before).display()), built));
+    }
+    let mut cases: Vec<(String, &str, usize, Command)> = Vec::new();
+    for (label, spec, files, folder) in [
+        ("no fs.write", "fs.read,proc", 0usize, "build"),
+        ("fs.write, 0 files", "fs,proc", 0, "build"),
+        ("fs.write, 1000 files in build/", "fs,proc", 1_000, "build"),
+        ("fs.write, 20000 files in build/", "fs,proc", 20_000, "build"),
+        ("fs.write, 20000 files in run/", "fs,proc", 20_000, "run"),
+        ("fs.write, 20000 files in pin/", "fs,proc", 20_000, "pin"),
+    ] {
+        let home = dir.join(format!("home-{}", cases.len()));
+        let build = home.join("lsc").join(folder);
+        std::fs::create_dir_all(&build).unwrap();
+        for i in 0..files {
+            let folder = build.join(format!("{:03}", i / 100));
+            if i % 100 == 0 {
+                std::fs::create_dir_all(&folder).unwrap();
+            }
+            std::fs::write(folder.join(i.to_string()), b"x").unwrap();
+        }
+        let Some(command) = bash_command(":", &dir, &[("XDG_CACHE_HOME", home.to_str().unwrap())]) else {
+            return;
+        };
+        cases.push((label.to_string(), spec, files, command));
+    }
+    // Each launcher's times of each case.
+    let mut times: Vec<Vec<Vec<std::time::Duration>>> = vec![vec![Vec::new(); cases.len()]; launchers.len()];
+    for round in 0..=rounds {
+        for (at, (label, spec, _, command)) in cases.iter().enumerate() {
+            for (by, (who, through)) in launchers.iter().enumerate() {
+                let started = std::time::Instant::now();
+                let ran = launched_by(through, &dir, command, spec).output().unwrap();
+                let took = started.elapsed();
+                assert!(ran.status.success(), "{who}, {label}: {}", text(&ran.stderr));
+                if round > 0 {
+                    times[by][at].push(took);
+                }
+            }
+        }
+    }
+    for (at, (_, _, files, _)) in cases.iter().enumerate() {
+        let home = dir.join(format!("home-{at}"));
+        assert_eq!(files_under(&home).len(), *files, "the walk removed a file of one name");
+    }
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+    for ((who, _), by_case) in launchers.iter().zip(times.iter_mut()) {
+        let stats: Vec<(f64, f64)> = by_case
+            .iter_mut()
+            .map(|t| {
+                t.sort();
+                (ms(t[t.len() / 2]), ms(t[0]))
+            })
+            .collect();
+        let (base_median, base_least) = stats[1];
+        for ((label, _, files, _), (median, least)) in cases.iter().zip(&stats) {
+            let per_file = |over: f64| if *files > 0 { over * 1e3 / *files as f64 } else { 0.0 };
+            println!(
+                "confined start walk cost, {who}: {label}: median {median:.2} ms, least {least:.2} ms a start ({rounds} rounds); over fs.write with 0 files: median {:.2} ms ({:.3} us a file), least {:.2} ms ({:.3} us a file)",
+                median - base_median,
+                per_file(median - base_median),
+                least - base_least,
+                per_file(least - base_least)
+            );
+        }
     }
 }
 
@@ -2262,8 +2976,9 @@ int main(int argc, char **argv) {
   printf("%s\n", tried(syscall(SYS_add_key, "", "x", NULL, 0, -3)));
   printf("%s\n", tried(syscall(SYS_request_key, "", "x", NULL, 0)));
   /* Limit 6: a new process (glibc's fork, clone without CLONE_THREAD;
-     clone3; on x86_64 the fork call) and a thread (pthread_create, which
-     tries clone3 and falls back to clone with CLONE_THREAD). */
+     clone3; on x86_64 the fork and vfork calls) and a thread
+     (pthread_create, which tries clone3 and falls back to clone with
+     CLONE_THREAD). */
   printf("%s\n", forked(fork()));
   struct clone_args ca;
   memset(&ca, 0, sizeof ca);
@@ -2979,9 +3694,10 @@ fn a_confine_failure_in_the_image_start_is_worded_as_a_path_starts() {
     assert!(!dir.join("out.txt").exists(), "the program ran");
 }
 
-/// run.lsc's `imageRefusalMark` and `imageConfinedWords` match the runtime's
-/// refusal text (compiler/lsc/lower_io.lsc, `proc_image_confined`), so a
-/// rewording there can't leave `startChosen` without its one case.
+/// run.lsc's `imageRefusalMark`, `imageConfinedWords` and `imageNoExecWords`
+/// match the runtime's refusal text (compiler/lsc/lower_io.lsc,
+/// `proc_image_confined` and `proc_image_noexec`), so a rewording there
+/// can't leave `startChosen` without one of its two cases that start by path.
 #[test]
 fn run_lsc_holds_the_runtimes_image_refusal_words() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -2990,5 +3706,11 @@ fn run_lsc_holds_the_runtimes_image_refusal_words() {
     let words = "a start from bytes is refused in a process that is already confined";
     assert!(lower.contains(&format!("\"\\\": image: {words}")), "lower_io.lsc's proc_image_confined changed");
     assert!(run.contains(&format!("\"{words}\"")), "run.lsc's imageConfinedWords changed");
+    let noexec = "this system refuses to execute a memory file";
+    assert!(
+        lower.contains(&format!("\"\\\": image: {noexec} (")),
+        "lower_io.lsc's proc_image_noexec changed"
+    );
+    assert!(run.contains(&format!("\"{noexec}\"")), "run.lsc's imageNoExecWords changed");
     assert!(run.contains("\"\\\": image: \""), "run.lsc's imageRefusalMark changed");
 }

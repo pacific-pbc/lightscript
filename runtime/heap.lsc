@@ -78,6 +78,16 @@ fn systemClock(clock: int32, time: Addr) -> int
 @extern("lsc.write_fd")
 fn writeAll(fd: int32, data: Addr, length: int)
 
+// Stderr's ordinary route (runtime/print.lsc), for `spawnSayOnce`.
+@extern("lsc.print_lock")
+fn printLock(fd: int32)
+
+@extern("lsc.print_unlock")
+fn printUnlock(fd: int32)
+
+@extern("lsc.write_fd_held")
+fn writeHeld(fd: int32, data: Addr, length: int)
+
 // The machine's memory in bytes, or 0 when the query fails: each target's
 // system unit exports it (runtime/linux.lsc, darwin.lsc and
 // freestanding.lsc).
@@ -327,6 +337,251 @@ fn execHoldSteps():
 @export("lsc.exec_let_go")
 fn execLetGo():
   execHold().store(int32, 0, release)
+
+// `proc.exec`'s calls of execve(2) (runtime/processes.lsc, `execNow`),
+// counted twice: once just before the call and once when it returns,
+// failed. Odd while one runs. Linux refuses a new thread
+// (clone(2) with CLONE_FS) with EAGAIN while another thread of the
+// process is in execve(2), from its check of the process's sharing
+// (fs/exec.c, `check_unsafe_exec`, which sets `fs->in_exec`) until it
+// ends (kernel/fork.c, `copy_fs`). The exec either replaces the process
+// or fails and clears that mark, so a thread start that meets it
+// (runtime/linux.lsc, `threadCreate`) waits for the exec and tries again,
+// rather than end the program (runtime/tasks.lsc, `threadStartFailed`),
+// which would stop the exec too. Only the exec that holds the steps
+// (`execHoldSteps`) changes it.
+@export("lsc.exec_calls")
+fn execCalls() -> Addr:
+  rt.global(int, 1, "lsc.heap.exec_calls")
+
+// Starts against a write of a program (Linux's ETXTBSY). Every descriptor
+// the runtime opens is close-on-exec, but a start's clone copies the
+// descriptor table first: a child cloned while another thread had a file
+// open for writing holds a copy until its exec closes it. Until then
+// nothing can execute that file, the runtime's own start (it tries again,
+// runtime/processes.lsc, `busyTries`) nor a child's: a shell's
+// `exec "$bin"` of a program a test had just written failed "Text file
+// busy" in a CI that runs many tests at once. Go's syscall.ForkLock does
+// not answer this: it keeps a start from copying a descriptor before it is
+// marked close-on-exec, and a close-on-exec copy still holds the file
+// until the exec (Go's issue 22315, still open).
+// Two parts close it on Linux. The child closes every descriptor it does
+// not keep before its execve (runtime/processes.lsc,
+// `closeInheritedInChild`), so when its clone returns here (CLONE_VFORK:
+// the kernel wakes this side at the exec, before the exec's own
+// close-on-exec pass) it holds no copy; a child that fails is reaped
+// before it stops counting, since an exit wakes this side before it
+// closes its files, and one killed before its close (it never reported
+// it) is waited for, left a zombie for the reaper, before it stops
+// counting. And a write that leaves a program behind drains the
+// starts (`spawnDrain`) after its descriptor is closed and before it
+// returns: fs.writeText, fs.writeBytes and fs.appendText of an
+// executable `mode:` or over an executable file, fs.writeAtomic with
+// one, fs.copyFile or fs.clone of one, fs.chmod to one, and the close of a write
+// handle on one (runtime/files.lsc, `closeWork`). Each start whose clone
+// began before then has then executed or ended, and each later one cannot
+// copy the descriptor. A start never waits on a write: it only counts
+// itself (`spawnCount`).
+//
+// The words: the bucket new starts count in (0 or 1), the two buckets'
+// counts, and the lock that makes drains take turns. A drain moves new
+// starts to the other bucket, then waits for the old one to empty, so
+// starts that keep coming never hold it up. Two buckets are enough: the
+// next drain moves them back only after this one has seen its bucket
+// empty, under the lock.
+fn spawnDrainArea() -> Addr:
+  rt.global(int, 4, "lsc.heap.spawn_drain")
+
+// A start counts itself in the current bucket and gives the bucket for
+// `spawnUncount`. A drain that moved the starts on between its read and
+// its count may not see it, so it counts again in the new bucket. The
+// count and the read after it are read-modify-writes and acquire loads,
+// and the drain's move is an exchange: neither side's read can pass its
+// own write (x86-64's locked operations, arm64's release-then-acquire).
+@export("lsc.spawn_count")
+fn spawnCount() -> int:
+  area = spawnDrainArea()
+  let bucket = area.load(int, acquire)
+  spawnBucket(area, bucket).add(int, 1, acquireRelease)
+  while area.load(int, acquire) != bucket:
+    spawnBucket(area, bucket).sub(int, 1, acquireRelease)
+    now bucket = area.load(int, acquire)
+    spawnBucket(area, bucket).add(int, 1, acquireRelease)
+  bucket
+
+@export("lsc.spawn_uncount")
+fn spawnUncount(bucket: int):
+  spawnBucket(spawnDrainArea(), bucket).sub(int, 1, acquireRelease)
+
+// Bucket 0's or 1's count of starts.
+fn spawnBucket(area: Addr, bucket: int) -> Addr:
+  area.offset(bucket.mul(8, wrap).add(8, wrap))
+
+// Waits until every start whose clone began before this call has
+// executed or ended. The wait is a clone's and an exec's (tens of
+// microseconds): reads, then naps that double from 8 to 256
+// microseconds, as `allocatorWait`'s.
+// The naps stop after about one second in all (`drainBound`). A start
+// whose child never reaches its exec or its end (stopped or traced before
+// the exec, or blocked in a step on a hung FUSE or NFS mount) holds its
+// own starting thread anyway, and without the bound it would also hold
+// every write of a program in this process, and the drains queued behind
+// this one, for as long. At the bound the drain returns and the write
+// succeeds as before this drain existed: only that stuck child can still
+// hold a copy, and an exec of the program meets ETXTBSY only while it
+// does. Its count stays in its bucket, so while it stays stuck every
+// other drain (the ones that wait on that bucket) pays the bound again.
+// A drain on an I/O thread holds that thread for as long, so a lock or
+// close queued to it waits too, though no guard is held. That is kept:
+// only a drain behind such a stuck child reaches the bound, and the first
+// one says so (below).
+// A drain that returns at the bound with its bucket not empty counts
+// itself, and the first such drain in the process says so on stderr
+// (`spawnDrainTimedOut`).
+@export("lsc.spawn_drain")
+fn spawnDrain():
+  area = spawnDrainArea()
+  lock = area.offset(24)
+  spinLock(lock)
+  old = area.load(int, acquire)
+  area.exchange(int, 1.sub(old, wrap), acquireRelease)
+  count = spawnBucket(area, old)
+  let nap = allocatorFirstNap()
+  let napped = uint64(0)
+  let spins = 0
+  let left = count.load(int, acquire)
+  while left != 0 and napped < drainBound():
+    if spins != allocatorSpins():
+      now spins = spins.add(1, wrap)
+    else:
+      // The lock's word reads 1 (this drain holds it), so the nap lasts
+      // its whole time.
+      drainNap(lock, nap)
+      now napped = napped.add(nap, wrap)
+      if nap < allocatorLastNap(): now nap = nap.mul(2, wrap)
+    now left = count.load(int, acquire)
+  spinUnlock(lock)
+  // The loop's own last read, not one after it: a start that read the
+  // bucket before the move adds to it and takes it back (`spawnCount`),
+  // so a read after a drain that saw the bucket empty can find it not
+  // empty for a moment. A drain counts only when it stopped at its bound.
+  if left != 0:
+    spawnDrainTimedOut()
+
+// `spawnDrain`'s naps in all, in nanoseconds: one second, about ten
+// thousand times a clone and an exec under load.
+fn drainBound() -> uint64:
+  1000000000
+
+// Two counts of the times the drain's guarantee did not hold, for the
+// life of the process:
+// - the drains that returned at `drainBound` with starts still counted
+//   (`spawnDrain`): a write of a program that a child may still hold;
+// - the starts whose child could not close what it does not keep before
+//   its execve (runtime/processes.lsc, `closeInheritedInChild`):
+//   close_range missing (ENOSYS, Linux before 5.9) or refused (EPERM, an
+//   outer seccomp policy), so the child held every copy until its exec's
+//   close-on-exec pass, after the starting thread went on.
+// Each says so once on stderr, at its first count (`spawnSayOnce`), so a
+// run, a CI log or a user sees the window left open without a debugger;
+// both are failure paths, so a run where the drain holds prints nothing.
+// The counts themselves are for tests and a reader of the process's
+// memory.
+fn drainTimeouts() -> Addr:
+  rt.global(int, 1, "lsc.heap.spawn_drain_timeouts")
+
+fn closeFailures() -> Addr:
+  rt.global(int, 1, "lsc.heap.spawn_close_failures")
+
+// Set once each line went out: the drain's at 0, the close's at 4.
+fn spawnSaid() -> Addr:
+  rt.global(int32, 2, "lsc.heap.spawn_said")
+
+// `line`'s `length` bytes on stderr, the first time only for the word at
+// `said`: the runtime's ordinary route for a line that is not a stop's,
+// under stderr's print mutex and through the scrub (runtime/print.lsc,
+// `lsc.write_fd_held`), so it never lands inside a line the program is
+// writing. No caller holds that mutex: the drain's line goes out after the
+// drain lets go of its lock, the close's from the starting thread after
+// its child executed (runtime/processes.lsc, `spawn`), never in the child.
+fn spawnSayOnce(said: Addr, line: Addr, length: int):
+  if said.compareSwap(int32, 0, 1, relaxed):
+    printLock(2)
+    writeHeld(2, line, length)
+    printUnlock(2)
+
+fn spawnDrainTimedOut():
+  drainTimeouts().add(int, 1, acquireRelease)
+  spawnSayOnce(spawnSaid(), drainTimedOutLine(), 103)
+
+// "lsc: a write of a program stopped waiting after 1 s for a start
+// whose child may hold it open (ETXTBSY)" and a newline, as
+// little-endian words.
+fn drainTimedOutLine() -> Addr:
+  rt.table(
+    uint64,
+    [
+      8583967680814609260
+      2334675641769945458
+      7021788497383006305
+      7309465819219697773
+      7956018212682276964
+      2338042707166961767
+      2338053640980471857
+      2338619869403226209
+      7521891422739327095
+      2340008602718465129
+      2338609694356828008
+      6072303792335188079
+      2860213392790616
+    ]
+  )
+
+@export("lsc.spawn_drain_timeouts")
+fn spawnDrainTimeouts() -> int:
+  drainTimeouts().load(int, acquire)
+
+@export("lsc.spawn_close_failed")
+fn spawnCloseFailed():
+  closeFailures().add(int, 1, acquireRelease)
+  spawnSayOnce(spawnSaid().offset(4), closeFailedLine(), 112)
+
+// "lsc: a start's child could not close_range what it does not keep;
+// it holds those files until its exec (ETXTBSY)" and a newline, as
+// little-endian words.
+fn closeFailedLine() -> Addr:
+  rt.table(
+    uint64,
+    [
+      8295737304662897516
+      7142835622304178548
+      8462091215627381096
+      7142837030947415148
+      7953764170962530156
+      2338601207815234919
+      2338324160631043177
+      8098991015676112750
+      7813578367112388667
+      7310309114568012644
+      8439872581140047392
+      8319389999638869102
+      4983268598961693984
+      732214628554397780
+    ]
+  )
+
+@export("lsc.spawn_close_failures")
+fn spawnCloseFailures() -> int:
+  closeFailures().load(int, acquire)
+
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn drainNap(lock: Addr, nanoseconds: uint64):
+  allocatorNap(lock, nanoseconds)
+
+// No clock or wait to nap by there (`allocatorWait`), and no starts.
+@target("macos-x86_64", "none-arm64")
+fn drainNap(lock: Addr, nanoseconds: uint64):
+  pass
 
 // `stdio.readSecret`'s take-over of a signal (runtime/capabilities.lsc,
 // `takeOverSignal`), a function of the signal's number. It stays
@@ -659,6 +914,24 @@ fn allocatorNap(lock: Addr, nanoseconds: uint64):
 @target("macos-x86_64", "none-arm64")
 fn allocatorWait(lock: Addr):
   lockSpin(lock)
+
+// One bounded wait on `lock` while it reads 1, built on `allocatorNap`,
+// honouring `LSC_LOCK_SPIN=pure` (`lockPure`). When `nanoseconds` is 0,
+// sleeps for `allocatorFirstNap`; returns the next backed-off nap
+// (doubled up to `allocatorLastNap`), so callers such as
+// `lockServingSleeps` and `holdTestPause` in runtime/streams.lsc share
+// one source of truth for the nap bounds and the kill switch.
+@export("lsc.lock_nap")
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn lockNap(lock: Addr, nanoseconds: uint64) -> uint64:
+  step = if nanoseconds == 0: allocatorFirstNap() else: nanoseconds
+  if lockPure().load(int32, relaxed) == 0: allocatorNap(lock, step)
+  if step < allocatorLastNap(): step.mul(2, wrap) else: allocatorLastNap()
+
+@export("lsc.lock_nap")
+@target("macos-x86_64", "none-arm64")
+fn lockNap(lock: Addr, nanoseconds: uint64) -> uint64:
+  0
 
 @export("lsc_unlock")
 fn spinUnlock(lock: Addr):
@@ -1353,7 +1626,7 @@ fn addSegment(segment: Addr, bytes: uint64):
 // `mem.request(n)`, room for n more bytes now. 0 when the heap has it or
 // has made it; 1 when the heap is short and cannot take its reserve back
 // (`lsc.heap_ready`); 2 when the operating system refuses the mapping.
-// Each is an `OutOfMemory` message in the Rust lsc's checker
+// Each was an `OutOfMemory` message in the Rust lsc's checker
 // (`MEM_REQUEST_REFUSALS`). A refusal changes nothing. The checker proved
 // `bytes` 0 or more.
 @export("lsc.mem_request")
@@ -1841,14 +2114,87 @@ fn retain(buffer: Addr):
 // with lsc.release_into, and collects the parent into a freed list F. P and
 // F live in the releasing frame, so a callback that parks the task is
 // harmless, and a nested lsc.release has lists of its own.
+//
+// A release of a block that is already freed, or waiting to be (0KPX3G,
+// Q2 Option 1 item 5), stops the program (`releasedTwice`) rather than
+// wrapping its count. The test reads the count this release's own
+// subtract returns, never a load before it.
 @export("lsc.release")
 fn release(buffer: Addr):
   if buffer.isNull() or isStatic(buffer): return
   // E2: the provenance bit rides in the count word, so it is masked off
   // before the test for the last reference.
   old = buffer.sub(uint64, 1, acquireRelease)
-  if old.bitAnd(countMask()) != 1: return
+  count = old.bitAnd(countMask())
+  if count != 1:
+    if releasedBefore(count): releasedTwice()
+    return
   released(buffer)
+
+// Whether `count`, a count word as a release found it with its
+// provenance bit masked off, is a block's that no reference holds: 0, as
+// a block has from its last release on (while it waits on a drain's
+// pending list, linked at 16; while its drop callback runs; in a cache
+// cell; and inside a neighbour it merged into), or the free marker with
+// any height below it, as a node of the free tree has (`update`). A
+// static block has the marker's bit too, but both releases skip static
+// blocks before they count, so none comes here. A live count never
+// reaches 2^62.
+fn releasedBefore(count: uint64) -> bool:
+  count == 0 or count.bitAnd(freeMarker()) != 0
+
+// The stop for a release of a freed block: one line on standard error,
+// then lsc.stop_line's SIGKILL. Out of line, so a release that is not
+// the last saves no register for it.
+@noinline
+fn releasedTwice():
+  stopLine(releasedTwiceLine(), 38)
+
+// "lsc: heap: a block was released twice", with its line feed: 38 bytes.
+fn releasedTwiceLine() -> Addr:
+  rt.table(
+    uint8,
+    [
+      108
+      115
+      99
+      58
+      32
+      104
+      101
+      97
+      112
+      58
+      32
+      97
+      32
+      98
+      108
+      111
+      99
+      107
+      32
+      119
+      97
+      115
+      32
+      114
+      101
+      108
+      101
+      97
+      115
+      101
+      100
+      32
+      116
+      119
+      105
+      99
+      101
+      10
+    ]
+  )
 
 // The last reference's work, out of line, so that a release that is not the
 // last saves no register.
@@ -1885,11 +2231,15 @@ fn freeAlone(buffer: Addr):
 
 // Called only by drop callbacks: a buffer whose count reaches zero joins the
 // caller's pending list, and its callback runs later in the caller's drain.
+// A release of a freed or pending block stops, as lsc.release's does.
 @export("lsc.release_into")
 fn releaseInto(buffer: Addr, pending: Addr):
   if buffer.isNull() or isStatic(buffer): return
   old = buffer.sub(uint64, 1, acquireRelease)
-  if old.bitAnd(countMask()) != 1: return
+  count = old.bitAnd(countMask())
+  if count != 1:
+    if releasedBefore(count): releasedTwice()
+    return
   buffer.offset(16).storeAligned(Addr, pending.loadAligned(Addr))
   pending.storeAligned(Addr, buffer)
 
@@ -1951,7 +2301,7 @@ fn traceAdd(trace: Addr, id: uint32) -> Addr:
 fn dropNow(drop: Addr, data: Addr, length: int):
   pending = rt.frame(Addr, 1)
   if drop.isNull(): return
-  drop.call(unit, data, length, pending)
+  rt.callDrop(drop, data, length.to(uint64, wrap), pending)
   drain(pending)
 
 // Every 4,096 buffers, F goes to lsc.free_batch, so one lock hold covers at
@@ -1978,7 +2328,7 @@ fn drain(pending: Addr):
     drop = buffer.offset(24).loadAligned(Addr)
     if not drop.isNull():
       length = buffer.offset(32).loadAligned(int)
-      drop.call(unit, rt.data(buffer), length, pending)
+      rt.callDrop(drop, rt.data(buffer), length.to(uint64, wrap), pending)
     onFree(buffer)
     class = buffer.offset(8).loadAligned(uint64) / 8
     if small(buffer, class) and cacheable(buffer, class, workerSlot()): continue

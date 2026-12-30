@@ -40,8 +40,9 @@ pr: 10453
    Without `proc`, Landlock ABI 6 or later keeps the signal scope even
    when `proc.signal` is granted. A /proc file of the program's own that
    is missing is an `OtherIoError` that says so, never `NotFoundError`.
-   On macOS, `proc.attach(pid, identity: i)`, `proc.attach(p)`, and
-   `proc.sendSignal(h, "term")` return `UnsupportedError` for now.
+   On macOS, `proc.sendSignal(h, "term")` returns `UnsupportedError` for
+   now; `proc.attach(pid, identity: i)` and `proc.attach(p)` hold a
+   kqueue exit watch there (docs/upgrading/next/macos-process-identity.md).
    On `--target node` each is a compile error: node has no pidfd.
 2. What they see. Nothing that compiled changes: `proc.attach`,
    `proc.Handle` and `proc.signal` were unknown names, and

@@ -5,9 +5,13 @@
 //! reading generated files of more than one 64 KiB read through stdin, and
 //! a script that imports the embedded `lsc/csv` with no manifest. The help
 //! for CSV names from other languages is in tests/help/csv-*.lsc.
+
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -30,14 +34,6 @@ fn succeeded(output: Output) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -108,7 +104,7 @@ fn built(directory: &Path, program: &str) -> Built {
         ));
         node = vec![poisoned(&script), script];
     } else {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
     }
     Built { directory: directory.to_path_buf(), native, node }
 }

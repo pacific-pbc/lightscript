@@ -1,0 +1,573 @@
+// Unit tests for `lsc fix --tighten-exports`
+// (compiler/lsc/fix_tighten_exports.lsc): unused `pub(package)` and `pub`
+// demotion across all top-level declaration forms, `lightscript.package-uses`
+// `foreign` / `sibling` / `keep` protections, `exports.lsc` directory skipping
+// and `--include-kept`, enclosing-package identifier token scanning (including
+// interpolated strings and fallback scanning), transitive signature
+// reachability (return types, struct fields, generic bounds, `impl`
+// interfaces, typed constants), entry-point/target preservation,
+// `allow_package_only = false` (`LSC_PACKAGE_ONLY=off`), unplaced declaration
+// handling and exit codes, per-directory summary formatting, formatting, and
+// idempotence. `lsc test compiler/lsc` runs them (tests/compiler_lsc_unit.rs).
+
+error struct TightenFixCheck:
+  message: str
+
+fn fteExpect(what: str, ok: bool) -> null | TightenFixCheck:
+  if ok: return null
+  TightenFixCheck(message: what)
+
+fn fteSame(what: str, actual: str, expected: str) -> null | TightenFixCheck:
+  if actual == expected: return null
+  TightenFixCheck(message: f'${what}:\nexpected:\n${expected}\ngot:\n${actual}')
+
+fn fteDefaultUses() -> FxUsesList:
+  fxUsesOf("/repo", "")
+
+// Parses, links (handling `const` and computed constants), and checks `source`.
+fn fteCheck[args, clock, env, fs.read, fs.write, log, task](
+  source: str
+) waits -> (Program, Typed) | TightenFixCheck:
+  parsed = syntax(source)
+  if parsed is Diagnostic:
+    return TightenFixCheck(
+      message: f'parse failed: ${parsed.line}:${parsed.col}: ${parsed.message}'
+    )
+  mut cache = noCheckCache()
+  checked <= checkSource("test.lsc", source, parsed, true, [], mut cache)
+  if checked is CheckedSource: return (checked.program, checked.typed)
+  if checked is CompileError: return TightenFixCheck(message: f'check failed: ${checked.message}')
+  if checked is IoError: return TightenFixCheck(message: f'io failed: ${checked.message}')
+  TightenFixCheck(message: "check stood aside")
+
+// Runs one pass of `ftePlan` + `ftePlaceAndSort` + `fteRewriteText` on a
+// single-file source.
+fn fteRunSingle[args, clock, env, fs.read, fs.write, log, task](
+  source: str
+  uses_list: FxUsesList = fteDefaultUses()
+  ext_tokens: Map<str, List<str>> = Map<str, List<str>>()
+  has_exports: bool = false
+  include_kept: bool = false
+  real_dir: str = "/repo/pkg"
+  shown_dir: str = "pkg"
+  target: str = "native"
+  allow_package_only: bool = true
+) waits -> (str, FtePlan, FteScanResult) | TightenFixCheck:
+  (program, typed) <= fteCheck(source)!
+  files = [flFile(f'${shown_dir}/test.lsc', source, true)]
+  plan = ftePlan(
+    program
+    typed
+    null,
+    [],
+    [real_dir],
+    [shown_dir],
+    [true],
+    [has_exports]
+    uses_list
+    ext_tokens
+    include_kept
+    target
+    allow_package_only
+  )
+  scan = ftePlaceAndSort(program, plan.candidates, files, null)
+  if first := scan.unplaced.get(0):
+    return TightenFixCheck(
+      message: f'unexpected unplaced sites: ${scan.unplaced.length()} (${first.name}: ${first.why})'
+    )
+  rewritten = fteRewriteText(source, scan.sites)
+  if rewritten is Diagnostic:
+    return TightenFixCheck(message: f'rewrite failed: ${rewritten.message}')
+  (rewritten, plan, scan)
+
+// Verifies one single-file rewrite: stays formatted (`format`), rechecks
+// cleanly, and is idempotent on a second pass.
+fn fteVerifySingle[args, clock, env, fs.read, fs.write, log, task](
+  what: str
+  source: str
+  uses_list: FxUsesList = fteDefaultUses()
+  ext_tokens: Map<str, List<str>> = Map<str, List<str>>()
+  has_exports: bool = false
+  include_kept: bool = false
+  real_dir: str = "/repo/pkg"
+  shown_dir: str = "pkg"
+  target: str = "native"
+  allow_package_only: bool = true
+) waits -> (str, FtePlan, FteScanResult) | TightenFixCheck:
+  (
+    fixed,
+    plan,
+    scan,
+  ) <= fteRunSingle(
+    source
+    uses_list: uses_list
+    ext_tokens: ext_tokens
+    has_exports: has_exports
+    include_kept: include_kept
+    real_dir: real_dir
+    shown_dir: shown_dir
+    target: target
+    allow_package_only: allow_package_only
+  )!
+  formatted = format(fixed)
+  if formatted is Diagnostic:
+    return TightenFixCheck(message: f'${what}: format failed: ${formatted.message}')
+  if formatted != fixed:
+    return TightenFixCheck(
+      message: f'${what}: output is not formatted:\n${fixed}\n--- formatted ---\n${formatted}'
+    )
+  _ <= fteCheck(fixed)!
+  (
+    second,
+    _,
+    scan2,
+  ) <= fteRunSingle(
+    fixed
+    uses_list: uses_list
+    ext_tokens: ext_tokens
+    has_exports: has_exports
+    include_kept: include_kept
+    real_dir: real_dir
+    shown_dir: shown_dir
+    target: target
+    allow_package_only: allow_package_only
+  )!
+  if scan2.sites.length() != 0:
+    return TightenFixCheck(
+      message: f'${what}: not idempotent; second pass found ${scan2.sites.length()} edit(s)'
+    )
+  if second != fixed: return TightenFixCheck(message: f'${what}: second pass changed text')
+  (fixed, plan, scan)
+
+describe "lsc fix --tighten-exports single-module and safety rules" [
+  args
+  clock
+  env
+  fs.read
+  fs.write
+  log
+  task
+]:
+  it "demotes unused pub and pub(package) declarations of every kind when covered by uses list":
+    source = (
+      joinTexts(
+        [
+          "/// Exported API."
+          "pub fn apiFn() -> int:"
+          "  1"
+          ""
+          "/// Package-only helper."
+          "@inline"
+          "pub(package) fn pkgFn() -> int:"
+          "  2"
+          ""
+          "pub(package) struct PkgBox:"
+          "  n: int"
+          ""
+          "pub(package) error struct PkgErr:"
+          "  message: str"
+          ""
+          "pub(package) interface PkgFace:"
+          "  fn id(self) -> int"
+          ""
+          "pub(package) type PkgTag = .a | .b"
+          ""
+          "pub(package) const PKG_LIMIT = 42"
+          ""
+          "pub(package) gpu fn pkgKernel(i: uint32, mut out: GpuBuffer<int32>):"
+          "  now out.set(i, 1)"
+          ""
+          "fn main():"
+          "  _ = apiFn()"
+          "  _ = pkgFn()"
+          "  _ = PkgBox(n: PKG_LIMIT)"
+          ""
+        ]
+        "\n"
+      )
+    )
+    uses = fxUsesOf("/repo", "pkg\tapiFn\tother:app\n")
+    (fixed, plan, scan) <= fteVerifySingle("pkg-only-all-kinds", source, uses_list: uses)!
+    fteExpect("7 pub(package) items demoted", scan.sites.length() == 7)!
+    fteExpect("0 skipped kept dirs", plan.skipped_kept_dirs.length() == 0)!
+    fteExpect("apiFn stays pub (foreign)", fixed.contains("pub fn apiFn() -> int:"))!
+    fteExpect(
+      "pkgFn is private with @inline preserved"
+      fixed.contains("@inline\nfn pkgFn() -> int:")
+    )!
+    fteExpect("PkgBox is private", fixed.contains("\nstruct PkgBox:\n"))!
+    fteExpect("PkgErr is private", fixed.contains("\nerror struct PkgErr:\n"))!
+    fteExpect("PkgFace is private", fixed.contains("\ninterface PkgFace:\n"))!
+    fteExpect("PkgTag is private", fixed.contains("\ntype PkgTag = .a | .b\n"))!
+    fteExpect("PKG_LIMIT is private", fixed.contains("\nconst PKG_LIMIT = 42\n"))!
+    fteExpect("pkgKernel is private", fixed.contains("\ngpu fn pkgKernel("))!
+    fteExpect("one dir stat", plan.dir_stats.length() == 1)!
+    stat = (
+      plan.dir_stats.get(0)
+      ?: FteDirStat(dir: "", before: 0, after: 0, removed: 0, narrowed: 0)
+    )
+    fteSame("dir summary", fteDirSummaryLine(stat), "pkg: 8 -> 1 exported (-7)")!
+
+  it "honors foreign, signature reachability, keep folders, exports.lsc, and --include-kept":
+    source = (
+      joinTexts(
+        [
+          "pub interface BoundFace:"
+          "  fn score(self) -> int"
+          ""
+          "pub struct Leaf:"
+          "  n: int"
+          ""
+          "pub struct Wrapper impl BoundFace:"
+          "  leaf: Leaf"
+          ""
+          "  fn score(self) -> int:"
+          "    self.leaf.n"
+          ""
+          "pub struct CfgType:"
+          "  v: int"
+          ""
+          "pub const KEPT_CFG: CfgType = CfgType(v: 7)"
+          ""
+          "pub fn foreignApi<T: BoundFace>(w: Wrapper, x: T) -> int:"
+          "  w.score().add(x.score(), saturate)"
+          ""
+          "pub fn unusedPub() -> int:"
+          "  9"
+          ""
+          "pub(package) struct UnusedPkgStruct:"
+          "  k: int"
+          ""
+          "pub const UNUSED_CONST = 3"
+          ""
+        ]
+        "\n"
+      )
+    )
+    uses = fxUsesOf(
+      "/repo"
+      joinTexts(["pkg\tforeignApi\tother:app", "pkg\tKEPT_CFG\tother:app", "keep\tlib"], "\n")
+    )
+    (
+      fixed,
+      plan,
+      scan,
+    ) <= fteVerifySingle(
+      "uses-list-reachability"
+      source
+      uses_list: uses
+      real_dir: "/repo/pkg"
+      shown_dir: "pkg"
+    )!
+    fteExpect("0 skipped kept dirs", plan.skipped_kept_dirs.length() == 0)!
+    fteExpect("3 unused items demoted", scan.sites.length() == 3)!
+    fteExpect("foreignApi stays pub", fixed.contains("pub fn foreignApi<T: BoundFace>"))!
+    fteExpect(
+      "Wrapper stays pub (direct sig)"
+      fixed.contains("pub struct Wrapper impl BoundFace:")
+    )!
+    fteExpect("Leaf stays pub (transitive field)", fixed.contains("pub struct Leaf:"))!
+    fteExpect("BoundFace stays pub (bound + impl)", fixed.contains("pub interface BoundFace:"))!
+    fteExpect("KEPT_CFG stays pub (foreign)", fixed.contains("pub const KEPT_CFG: CfgType"))!
+    fteExpect("CfgType stays pub (const type)", fixed.contains("pub struct CfgType:"))!
+    fteExpect("unusedPub demoted", fixed.contains("\nfn unusedPub() -> int:\n"))!
+    fteExpect("UnusedPkgStruct demoted", fixed.contains("\nstruct UnusedPkgStruct:\n"))!
+    fteExpect("UNUSED_CONST demoted", fixed.contains("\nconst UNUSED_CONST = 3\n"))!
+    // Inside a `keep` folder (`lib/sub`), default skips both `pub` and `pub(package)`.
+    (
+      _,
+      kept_plan,
+      kept_scan,
+    ) <= fteVerifySingle(
+      "keep-folder-default"
+      source
+      uses_list: uses
+      include_kept: false
+      real_dir: "/repo/lib/sub"
+      shown_dir: "lib/sub"
+    )!
+    fteExpect("keep folder skips all edits by default", kept_scan.sites.length() == 0)!
+    fteExpect(
+      "keep folder recorded in skipped_kept_dirs"
+      kept_plan.skipped_kept_dirs == ["lib/sub"]
+    )!
+    // With `--include-kept`, `lib/sub` tightens normally (all 9 unused items demote).
+    (
+      kept_all_fixed,
+      kept_all_plan,
+      kept_all_scan,
+    ) <= fteVerifySingle(
+      "keep-folder-include-kept"
+      source
+      uses_list: uses
+      include_kept: true
+      real_dir: "/repo/lib/sub"
+      shown_dir: "lib/sub"
+    )!
+    fteExpect("include-kept tightens all 9 items in keep dir", kept_all_scan.sites.length() == 9)!
+    fteExpect("include-kept has 0 skipped dirs", kept_all_plan.skipped_kept_dirs.length() == 0)!
+    fteExpect("no pub remains in tightened keep dir", not kept_all_fixed.contains("pub"))!
+    // A directory holding `exports.lsc` is also skipped by default and tightened
+    // with `--include-kept`.
+    (
+      _,
+      exp_plan,
+      exp_scan,
+    ) <= fteVerifySingle(
+      "exports-lsc-default"
+      source
+      uses_list: uses
+      has_exports: true
+      include_kept: false
+      real_dir: "/repo/pkg"
+      shown_dir: "pkg"
+    )!
+    fteExpect("exports.lsc dir skipped by default", exp_scan.sites.length() == 0)!
+    fteExpect(
+      "exports.lsc dir recorded in skipped_kept_dirs"
+      exp_plan.skipped_kept_dirs == ["pkg"]
+    )!
+    (
+      _,
+      _,
+      exp_inc_scan,
+    ) <= fteVerifySingle(
+      "exports-lsc-include-kept"
+      source
+      uses_list: uses
+      has_exports: true
+      include_kept: true
+      real_dir: "/repo/pkg"
+      shown_dir: "pkg"
+    )!
+    fteExpect(
+      "include-kept tightens exports.lsc dir while keeping foreign"
+      exp_inc_scan.sites.length() == 3
+    )!
+
+  it "respects sibling entries, enclosing-package external tokens, and allow_package_only = false":
+    source = (
+      joinTexts(
+        [
+          "pub fn listedSibling() -> int:"
+          "  1"
+          ""
+          "pub fn externalSibling() -> int:"
+          "  2"
+          ""
+          "pub fn sameDirMentioned() -> int:"
+          "  3"
+          ""
+          "pub(package) fn deadPkg() -> int:"
+          "  4"
+          ""
+        ]
+        "\n"
+      )
+    )
+    uses = fxUsesOf("/repo", "sibling\tpkg\tlistedSibling\tsibling:app\n")
+    // Simulate `externalSibling` referenced from another directory `/repo/other`
+    // (including via `f'...'` interpolation!) and `sameDirMentioned` referenced
+    // only from the same directory `/repo/pkg`.
+    mut ext_tokens = Map<str, List<str>>()
+    fteRecordFileIdents(
+      "fn run() -> str:\n  f'v=\${e2e.externalSibling()}'\n"
+      "/repo/other"
+      mut ext_tokens
+    )
+    fteRecordFileIdents("fn localTest():\n  _ = sameDirMentioned()\n", "/repo/pkg", mut ext_tokens)
+    // Also check raw fallback scanner on unlexable text!
+    fteRecordFileIdents("broken 'unterminated\n  rawFallbackIdent()", "/repo/other", mut ext_tokens)
+    fteExpect(
+      "externalSibling seen outside /repo/pkg"
+      fteHasExternalIdent(ext_tokens, "/repo/pkg", "externalSibling")
+    )!
+    fteExpect(
+      "sameDirMentioned not external to /repo/pkg"
+      not fteHasExternalIdent(ext_tokens, "/repo/pkg", "sameDirMentioned")
+    )!
+    fteExpect(
+      "raw fallback ident captured"
+      fteHasExternalIdent(ext_tokens, "/repo/pkg", "rawFallbackIdent")
+    )!
+    // With `allow_package_only = true`: sibling items narrow to `pub(package)`,
+    // same-dir / dead items demote to private.
+    (
+      narrow_fixed,
+      _,
+      narrow_scan,
+    ) <= fteVerifySingle(
+      "sibling-narrow"
+      source
+      uses_list: uses
+      ext_tokens: ext_tokens
+      allow_package_only: true
+    )!
+    fteExpect("4 edits (2 narrowed, 2 private)", narrow_scan.sites.length() == 4)!
+    fteExpect("listedSibling narrowed", narrow_fixed.contains("pub(package) fn listedSibling()"))!
+    fteExpect(
+      "externalSibling narrowed"
+      narrow_fixed.contains("pub(package) fn externalSibling()")
+    )!
+    fteExpect("sameDirMentioned demoted", narrow_fixed.contains("\nfn sameDirMentioned()"))!
+    fteExpect("deadPkg demoted", narrow_fixed.contains("\nfn deadPkg()"))!
+    // With `allow_package_only = false` (`LSC_PACKAGE_ONLY=off`): sibling `pub`
+    // items stay `pub`, while unused `pub` and `pub(package)` still demote!
+    (
+      off_fixed,
+      _,
+      off_scan,
+    ) <= fteVerifySingle(
+      "package-only-off"
+      source
+      uses_list: uses
+      ext_tokens: ext_tokens
+      allow_package_only: false
+    )!
+    fteExpect("2 edits (unused demoted, sibling pub kept)", off_scan.sites.length() == 2)!
+    fteExpect("listedSibling stays pub", off_fixed.contains("pub fn listedSibling()"))!
+    fteExpect("externalSibling stays pub", off_fixed.contains("pub fn externalSibling()"))!
+    fteExpect("sameDirMentioned still demoted", off_fixed.contains("\nfn sameDirMentioned()"))!
+    fteExpect("deadPkg still demoted", off_fixed.contains("\nfn deadPkg()"))!
+
+  it "preserves main, bare-metal entry hooks, @export, and JS/Node root exports":
+    source = (
+      joinTexts(
+        [
+          "pub fn main():"
+          "  pass"
+          ""
+          "pub fn osMain():"
+          "  pass"
+          ""
+          "pub fn onIrq():"
+          "  pass"
+          ""
+          "pub fn helper() -> int:"
+          "  1"
+          ""
+        ]
+        "\n"
+      )
+    )
+    (native_fixed, _, native_scan) <= fteVerifySingle("native-entries", source, target: "native")!
+    fteExpect("native demotes only helper", native_scan.sites.length() == 1)!
+    fteExpect("main stays pub", native_fixed.contains("pub fn main():"))!
+    fteExpect("osMain stays pub", native_fixed.contains("pub fn osMain():"))!
+    fteExpect("onIrq stays pub", native_fixed.contains("pub fn onIrq():"))!
+    fteExpect("helper demoted", native_fixed.contains("\nfn helper() -> int:\n"))!
+    (_, _, node_scan) <= fteVerifySingle("node-root-exports", source, target: "node")!
+    fteExpect("node preserves all root pub exports", node_scan.sites.length() == 0)!
+    exported_src = (
+      joinTexts(
+        [
+          "@export(\"c_hook\")"
+          "pub fn cHook() -> int:"
+          "  1"
+          ""
+          "pub fn deadHelper() -> int:"
+          "  2"
+          ""
+        ]
+        "\n"
+      )
+    )
+    exported_tree = syntax(exported_src)
+    if exported_tree is Diagnostic:
+      fteExpect(exported_tree.message, false)!
+      return null
+    (_, dummy_typed) <= fteCheck("pub fn main():\n  pass\n")!
+    exported_plan = ftePlan(
+      exported_tree
+      dummy_typed
+      null,
+      [],
+      ["/repo/rt"],
+      ["rt"],
+      [true],
+      [false]
+      fteDefaultUses()
+      Map<str, List<str>>()
+      false
+      "native"
+      true
+    )
+    fteExpect(
+      "only deadHelper scheduled, @export cHook preserved"
+      exported_plan.candidates.length() == 1
+    )!
+    fteSame(
+      "scheduled candidate is deadHelper"
+      exported_plan.candidates.get(0)?.name ?: ""
+      "deadHelper"
+    )!
+
+  it "records unplaced declarations cleanly and returns exit 1 on unplaced in both --check and write":
+    src = "fn plainFn() -> int:\n  1\n"
+    tokens = fcaTokens(src)
+    if tokens is Diagnostic:
+      fteExpect(tokens.message, false)!
+      return null
+    f = flFile("pkg/test.lsc", src, true)
+    bytes = f.bytes
+    starts = f.starts
+    // Header token not found at bogus position.
+    r_missing = ftePlaceAt(tokens, bytes, starts, 99, 1, 2, 0)
+    fteExpect("bogus pos returns error", r_missing is str and r_missing.contains("not found"))!
+    // Missing `pub(package)` before `fn plainFn`.
+    r_pkg = ftePlaceAt(tokens, bytes, starts, 1, 4, 1, 0)
+    fteExpect(
+      "missing pub(package) returns error"
+      r_pkg is str and r_pkg.contains("pub(package)")
+    )!
+    // Missing `pub` before `fn plainFn`.
+    r_pub = ftePlaceAt(tokens, bytes, starts, 1, 4, 2, 0)
+    fteExpect("missing pub returns error", r_pub is str and r_pub.contains("pub"))!
+    // Unsupported transition (`from_vis = 0`).
+    r_bad = ftePlaceAt(tokens, bytes, starts, 1, 4, 0, 0)
+    fteExpect("unsupported vis returns error", r_bad is str and r_bad.contains("unsupported"))!
+    // `ftePlaceAndSort` places mismatched candidate into `unplaced` (not `sites`),
+    // and also records unlexable files in `unplaced`.
+    (program, _) <= fteCheck(src)!
+    fn_id = program.functions.get(0) ?: -1
+    cand = FteCandidate(node: fn_id, name: "plainFn", module: 0, from_vis: 2, to_vis: 0)
+    scan_bad = ftePlaceAndSort(program, [cand], [flFile("pkg/test.lsc", src, true)], null)
+    fteExpect("0 sites on mismatched modifier", scan_bad.sites.length() == 0)!
+    fteExpect("1 unplaced on mismatched modifier", scan_bad.unplaced.length() == 1)!
+    bad_lex_file = flFile("pkg/test.lsc", "fn plainFn():\n  'unterminated\n", true)
+    scan_lex = ftePlaceAndSort(program, [cand], [bad_lex_file], null)
+    fteExpect("0 sites on lex failure", scan_lex.sites.length() == 0)!
+    fteExpect("1 unplaced on lex failure", scan_lex.unplaced.length() == 1)!
+    fteExpect(
+      "lex failure reason mentions lex",
+      (scan_lex.unplaced.get(0)?.why ?: "").contains("failed to lex")
+    )!
+    // Pure exit-code matrix (`fteExitCode`).
+    fteExpect("--check unplaced -> 1", fteExitCode(true, false, false, false, 1, 0) == 1)!
+    fteExpect("--check unplaced + sites -> 1", fteExitCode(true, false, false, false, 1, 2) == 1)!
+    fteExpect("--check sites -> 3", fteExitCode(true, false, false, false, 0, 2) == 3)!
+    fteExpect("--check clean -> 0", fteExitCode(true, false, false, false, 0, 0) == 0)!
+    fteExpect("write unplaced -> 1", fteExitCode(false, false, false, true, 1, 2) == 1)!
+    fteExpect("write failed -> 1", fteExitCode(false, false, true, true, 0, 2) == 1)!
+    fteExpect(
+      "write changed + exit_changed -> 3"
+      fteExitCode(false, true, false, true, 0, 2) == 3
+    )!
+    fteExpect(
+      "write changed no exit_changed -> 0"
+      fteExitCode(false, false, false, true, 0, 2) == 0
+    )!
+    fteExpect(
+      "write unchanged + exit_changed -> 0"
+      fteExitCode(false, true, false, false, 0, 0) == 0
+    )!
+
+  it "formats per-directory summaries with and without narrowed counts":
+    plain = FteDirStat(dir: "compiler/lsc", before: 12, after: 4, removed: 8, narrowed: 0)
+    fteSame("plain summary", fteDirSummaryLine(plain), "compiler/lsc: 12 -> 4 exported (-8)")!
+    mixed = FteDirStat(dir: "tools/cli", before: 10, after: 6, removed: 4, narrowed: 3)
+    fteSame(
+      "mixed summary"
+      fteDirSummaryLine(mixed)
+      "tools/cli: 10 -> 6 exported (-4, 3 narrowed to pub(package))"
+    )!

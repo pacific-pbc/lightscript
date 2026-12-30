@@ -12,9 +12,11 @@ each call at compile time (see "Native", item 2).
 
 ## Opening
 
-1. `fs.open(path, write: false, create: false, noFollow: true) ->
-   FileHandle | IoError`. Each option may be left out, and those given
-   come in that order; the defaults are the values shown.
+1. `fs.open(path, write: false, create: false, noFollow: true, setTimes:
+   false) -> FileHandle | IoError`. Each option may be left out, and those
+   given come in that order; the defaults are the values shown.
+   `setTimes: true` opens read-only with leave to set the file's modified
+   time ("Times").
 2. Capabilities:
    1. `write: false` needs `fs.read`.
    2. `write: true` needs both `fs.read` and `fs.write`, because a handle
@@ -23,6 +25,10 @@ each call at compile time (see "Native", item 2).
       call shows the capabilities it needs, as `proc.start`'s options do.
       `noFollow:` may be any `bool`.
    4. `create: true` needs `write: true`.
+   4.5. `setTimes: true` needs `write: false` (a handle that writes may set
+      the time already) and both `fs.read` and `fs.write`, since it changes
+      the file's metadata. It must be `true` or `false`, written out, as
+      `write:` is.
    5. The path must lie under every `fs.under` narrowing of each capability
       the call needs, `fs.read`'s and `fs.write`'s alike. This is checked
       once, at the open.
@@ -114,7 +120,10 @@ each call at compile time (see "Native", item 2).
    (ELOOP); a missing directory on it, or, with `noFollow: false`, a
    missing file, inside the narrowing is `not found`, as with no narrowing
    and as for `fs.readText` (docs/m11-files.md, "Narrowing", item 3;
-   S1-01).
+   S1-01). A dangling link at the name, with `noFollow: false`, is
+   `permission denied` even when it points inside the narrowing, since
+   where it leads cannot be checked (runtime/io.lsc's `failsInside`;
+   tests/file_handle.rs, `open_checks_the_path_under_each_narrowing`).
    1. A file where the path needs a directory, such as `a/b` with `a` a
       file, is `not found` (ENOTDIR), with a narrowing or without. For
       `fs.syncDir` it is `not a directory`. Node and native agree.
@@ -155,6 +164,10 @@ each call at compile time (see "Native", item 2).
    caller. See "Durability" for why `full:` is not the default.
 6. `f.truncate(size) -> null | IoError` is `ftruncate`. It needs a handle
    that writes.
+6.5. `f.setModifiedNs(ns) -> null | IoError` sets the held file's modified
+   time, signed nanoseconds since the epoch as `FileInfo.modifiedNs` gives
+   it, on a handle opened with `write: true` or `setTimes: true`
+   ("Times").
 7. `f.size() -> int | IoError` is `fstat`'s size, an `int in
    0..9223372036854775807`.
 8. `f.linked() -> bool | IoError` is true while the file still has a name:
@@ -212,9 +225,13 @@ each call at compile time (see "Native", item 2).
 2. `FileInfo` has, beside `kind`, `mode` (0 to 0o7777, the set-user-ID,
    set-group-ID and sticky bits too), `size`, `modifiedNs`, `device` and
    `inode`: `uid` and `gid` (st_uid and st_gid), `links` (st_nlink, 0
-   once the last name is gone) and `changedNs` (st_ctim in nanoseconds,
-   saturated as `modifiedNs` is). `fs.info`, `fs.listInfo` and `fs.walk`
-   give the same fields for a path.
+   once the last name is gone), `changedNs` (st_ctim in nanoseconds,
+   saturated as `modifiedNs` is) and `allocatedBytes` (`int | null`: st_blocks
+   times 512, the bytes allocated in 512-byte blocks; `0` for an empty
+   or wholly sparse file, `null` where st_blocks is missing, negative or
+   would overflow; docs/m11-files.md, "File information", item 11).
+   `fs.info`, `fs.listInfo` and `fs.walk` give the same fields for a
+   path.
 3. Two `FileInfo`s of one held file compare field by field: equal
    `device`, `inode`, `mode`, `uid`, `gid`, `links`, `size`,
    `modifiedNs` and `changedNs` before and after a sequence say the
@@ -227,6 +244,108 @@ each call at compile time (see "Native", item 2).
    removal of both names and a new file at the path, `f.info()` still
    reads the file held (its mode, 0 links, its inode), on node and
    natively.
+
+## Times
+
+1. `f.setModifiedNs(ns) -> null | IoError` sets the modified time of the
+   file the handle holds to `ns` nanoseconds since the Unix epoch, signed,
+   the unit `FileInfo.modifiedNs` gives, and leaves its access time as it
+   is. It waits, as every method but `close` does. A restore that has
+   opened a file and checked its bytes sets the time it recorded on that
+   very file, with no path looked up again and no link followed.
+   1. It is set on the descriptor, never through a path: on Linux
+      `utimensat(fd, NULL, times, 0)`, the kernel's futimens, with the
+      access time `UTIME_OMIT`; on Apple Silicon macOS `fsetattrlist`
+      with `ATTR_CMN_MODTIME` alone. A rename of the file, an unlink, or
+      another file or a symbolic link put at its old path changes nothing:
+      the held file gets the time (`tests/file_handle.rs`,
+      `set_modified_ns_sets_the_held_inode_after_a_rename_or_replace`).
+   2. Any `int` is taken, with no cap, unlike `fs.setModifiedMs`'s
+      0..8589934591999 ms: the seconds and nanoseconds are `ns` divided by
+      10^9 rounded toward negative infinity, so -1 is second -1 and
+      nanosecond 999999999, and the least `int` is second -9223372037 and
+      nanosecond 145224192, with no overflow. A signed 64-bit count of
+      nanoseconds runs from 1677-09-21 to 2262-04-11.
+   3. The time is read back with fstat after it is set. Where the file
+      system keeps another time, it is `the file system keeps another
+      modified time` (`other`), never silently another time: Linux clamps
+      a time to the file system's range (ext4 with 256-byte inodes and xfs
+      with bigtime hold 1901 to 2446 and 2486, older ones 1901 to 2038;
+      tmpfs every `int`), and a file system with a coarser step rounds it.
+      The file then holds what the system kept. A write by another process
+      between the set and the read back can give the error too, though the
+      time was set. An error the system gives, as `EPERM` for a file this
+      process does not own, is that errno's `IoError`.
+   4. A closed handle is `the file handle is closed` (`closed`).
+   5. File systems may clamp or truncate a time silently, with no error
+      from the kernel, and no system call reports a mount's range or step,
+      so exact nanoseconds are only known from a read back on the held
+      descriptor. `setModifiedNs` does that read back itself: `null` means
+      `f.info().modifiedNs == ns` on the same descriptor at that moment.
+      A time set any other way (`fs.setModifiedMs`, another program)
+      needs its own held `f.info().modifiedNs` read back. A caller that
+      must know before it starts whether a destination keeps a set of
+      times can set each on a disposable file it opened there with
+      `exclusive: true` and remove it after; there is no probe method.
+   6. What was seen, Dec 6, 2026, as a user that owns the file (not root),
+      by `set_modified_ns_sets_the_held_file_s_time_exactly`, which prints
+      each root's values:
+
+      | `ns` | Linux 6.8 ext4 | Linux 6.8 tmpfs | macOS 27.2 arm64 APFS |
+      |---|---|---|---|
+      | 1700000000123456789 (sub-ms) | kept | kept | kept |
+      | 1, 0 | kept | kept | kept |
+      | -1, -1000000001 | kept | kept | kept |
+      | -315619199999999999 (1960) | kept | kept | kept |
+      | 8589934592000000001 (2242, past `setModifiedMs`) | kept | kept | kept |
+      | 8836128000123456789 (2250) | kept | kept | kept |
+      | 9223372036854775807 (the largest `int`) | kept | kept | kept |
+      | -9223372036854775808 (the least `int`) | `the file system keeps another modified time` | kept | kept |
+
+      "Kept" is an exact round trip through `f.info().modifiedNs` on the
+      held descriptor; the test reads the last time set back through
+      `fs.info()` too. Another file system, mount option or kernel may keep
+      less; the read back says so.
+2. Who may set it: a handle opened with `write: true`, or one opened with
+   `setTimes: true` (`fs.open(path, setTimes: true)`, `d.open(name, write:
+   false, setTimes: true)`). A plain read-only handle is `the file handle is
+   read-only`, so a holder of `fs.read` alone never changes a file's
+   metadata.
+   1. `setTimes: true` opens the file read-only (`O_RDONLY`, with
+      `O_NONBLOCK` and `O_CLOEXEC`, and `O_NOFOLLOW` as any open with
+      `noFollow: true` and every `d.open`), so it opens a file of mode
+      0o400 or 0o444 that this process owns, where `write: true` is
+      `permission denied`: futimens with an explicit time asks for the
+      file's ownership, not a descriptor that writes (utimensat(2),
+      setattrlist(2)). `writeAt`, `truncate` and an exclusive `lock` or
+      `flock` stay `the file handle is read-only`.
+   2. It needs `fs.read` and `fs.write`, both checked at the open under
+      every `fs.under` narrowing ("Opening", item 2), and `write: false`:
+      a handle opened with `write: true` may set the time already, so
+      `write: true, setTimes: true` is a compile error. Both are written
+      out, `true` or `false`. On `d.open` it needs a `DirHandle` opened
+      with `write: true` (`the directory handle is read-only` otherwise),
+      and takes no `create:`, `exclusive:`, `mode:`, `owner:` or
+      `group:`: it opens a file that is there.
+   3. The name says what the handle may do beyond reading, as `search:`
+      says it for `fs.openDir`; an access-time setter can come later
+      under the same leave.
+   4. `tests/file_handle.rs`,
+      `set_times_opens_an_owned_read_only_file_to_set_its_time`: an owned
+      0o400 file through `fs.open` and through a writable `DirHandle`.
+3. Native only, on Linux and Apple Silicon macOS: node's `futimes` takes
+   seconds as a double, which holds no exact nanosecond past a few months
+   from 1970, and sets the access time too, so `f.setModifiedNs` and
+   `fs.open(..., setTimes: true)` are compile errors on the node target
+   ("Node", item 2), never a time other than the one asked for.
+   Intel macOS refuses it at compile time as it refuses the other native
+   `FileHandle` methods. `tests/file_handle.rs`,
+   `set_modified_ns_sets_the_held_file_s_time_exactly`, runs the whole
+   range in the test's own folder and, on Linux, on tmpfs too, to the
+   nanosecond, through `f.info()` (the last value through `fs.info()`
+   too): a value is kept
+   exactly, or it is `the file system keeps another modified time`
+   (item 1.6).
 
 ## Closing
 
@@ -272,8 +391,9 @@ unknown. Test it with `e is UncertainError`; its message, as
 "uncertain: input/output error (EIO)", is for people. Today a waited
 close gives it for EIO and EINTR; a `DirHandle`'s exclusive `open` and
 its `makeDir` for EINTR, which they never retry: a retry could meet the
-name the first try made; and a `DirHandle`'s `rename` and `remove` for
-EIO and EINTR from renameat(2) or unlinkat(2) itself ("Names in a held
+name the first try made; and a `DirHandle`'s `chmod`, `rename`, `remove` and
+`removeDir` for EIO and EINTR from fchmodat2(2), fchmod(2), fchmodat(2),
+renameat2(2), renameatx_np(2) or unlinkat(2) itself ("Names in a held
 directory", item 4). Any other member from a call that changes the file
 system is a definite failure of that call's last step, but not a proof
 that nothing changed: the same call's earlier steps can have taken
@@ -314,7 +434,7 @@ so can the caller's earlier calls.
          path from the O_PATH descriptor, test
          `a_search_handle_opens_beneath`), and, with
          `write: true` and write permission, `open` with `create:`,
-         `makeDir`, `rename` and `remove`; and `info` (fstat).
+         `makeDir`, `chmod`, `rename`, `remove` and `removeDir`; and `info` (fstat).
       2. It cannot read the directory's names unless the mode allows it:
          `list` opens the directory again for reading, which is
          `permission denied` where the mode gives no read, and lists it
@@ -355,6 +475,13 @@ so can the caller's earlier calls.
       are written out; `create` needs `write`, and `exclusive` needs
       `create`. `write: true` through a handle opened without it is
       `the directory handle is read-only`.
+      `d.open(name, write: false, setTimes: true)`, `setTimes:` in
+      `create:`'s place and nothing after it, opens a file that is there
+      read-only, with leave to set its modified time, and needs a handle
+      opened with `write: true` too ("Times", item 2). `setTimes:`
+      anywhere else, with `write:` left out or after `create:`, is
+      `unexpected argument label `setTimes`` with a help that says to
+      write `d.open("f", write: false, setTimes: true)`.
       1. A link at the name is `is a symbolic link`, never followed; with
          `exclusive: true`, anything at the name, a dangling link too, is
          `already exists` (EEXIST), and nothing is opened or written.
@@ -425,7 +552,7 @@ so can the caller's earlier calls.
       AT_SYMLINK_NOFOLLOW, what the name holds now (a link's own info).
       With `d.info()` of a handle opened at that name, equal `device` and
       `inode` say the name still holds the directory held.
-   6. `d.readLink(name) -> String | IoError`: readlinkat(2) in the held
+   6. `d.readLink(name) -> str | IoError`: readlinkat(2) in the held
       directory, the link's text exactly as stored, never resolved and
       never followed, as `fs.readLink` gives it for a path. Nothing is
       looked up from the root, so a directory renamed or swapped on the
@@ -652,14 +779,50 @@ holds, each a single name ("Directory handles", item 2), through the held
 descriptor, so a directory renamed or swapped on the path after the open
 is never reached.
 
-1. `d.rename(from, to) -> null | IoError` is renameat(2) with the held
-   directory on both sides: renameat2(2) with no flags on Linux and
-   renameatx_np(2) with none on macOS, which are renameat(2). It replaces
-   an existing `to` in one step, as rename(2) does: a reader that opens
-   `to` meanwhile finds the old file or the new one, never no file. There
-   is no `noReplace:` or exchange, no copy and remove when the call
-   fails, and no rename into another directory. It needs a handle opened
-   with `write: true`.
+1. `d.rename(from, to[, toDir: dst][, noReplace: b]) -> null | IoError`
+   renames `from` in `d` to `to` in `d` (or in `dst`, when `toDir: dst` is
+   given): renameat2(2) on Linux and renameatx_np(2) on Apple Silicon macOS.
+   Both the source handle `d` and any destination handle `dst` must be open
+   and opened with `write: true` (passing the same handle as `toDir: d` is
+   allowed); both `from` and `to` must be single names, validated before the
+   rename syscall. Neither handle ever re-resolves its original path, so a
+   rename or replacement of either directory after open never redirects the
+   rename.
+   1. Without `noReplace:`, or with `noReplace: false`, it passes no
+      flags and replaces an existing `to` in one step, as rename(2)
+      does: a reader that opens `to` meanwhile finds the old file or the
+      new one, never no file.
+   2. With `noReplace: true`, it passes `RENAME_NOREPLACE` on Linux or
+      `RENAME_EXCL` on macOS. An existing destination, including a
+      directory, symbolic link, dangling link, or alias of the source,
+      gives `ExistsError` (`already exists`), leaving both names intact.
+      On macOS a no-follow source check in `d` precedes a no-follow
+      destination check in the target directory (`d` or `dst`), so a missing
+      source gives `NotFoundError` even if `to` exists. An absent destination
+      is published with one exclusive rename, including on case-insensitive
+      APFS. A replacement directory at either opened directory's old path
+      cannot redirect publication.
+   3. The exclusive syscall atomically refuses a concurrent distinct-file
+      destination. Darwin makes an exception for same-vnode aliases in
+      the same directory on an insensitive volume: a concurrent writer
+      that links the source at `to`, or substitutes the source between
+      the checks and rename, can reach that exception. The prechecks do
+      not provide an unconditional no-replace guarantee against such a
+      writer; callers needing that guarantee must cooperatively own both
+      names for the entire awaited call. Linux needs no alias prechecks.
+      If the kernel or file system refuses atomic no-replace rename
+      with `ENOTSUP`, `EOPNOTSUPP`, `ENOSYS` or `EINVAL`, the call gives
+      `UnsupportedError` (`not supported by the file system`). There is
+      no replacing or link/unlink fallback. The non-mutating prechecks retry
+      EINTR; other failures are definite, not `UncertainError`. Only an
+      EIO or EINTR from the
+      mutating rename itself is uncertain. This differs from path-based
+      `fs.rename`'s link fallback (docs/m11-files.md, item 6.1.1).
+   4. Renaming across file systems gives `CrossDeviceError` (`on another
+      file system`, `EXDEV`). There is no exchange or copy-and-remove
+      fallback. `toDir:` must precede `noReplace:` when both are given, and
+      `null` is refused at compile time. This method is native only, on Linux
+      and Apple Silicon macOS; `--target node` refuses it at compile time.
 2. `d.remove(name) -> null | IoError` removes a file, or a link itself,
    never what the link names: fstatat(2) with `AT_SYMLINK_NOFOLLOW`, then
    unlinkat(2) with no flags. A directory is `is a directory`
@@ -672,7 +835,73 @@ is never reached.
       directory, or another file, at the name between them. Callers that
       share the directory exclude each other with their own cooperative
       lock, such as a `flock` on a lock file ("Whole-file locks").
-3. `d.list() -> List<String> | IoError` gives the names in the directory,
+   2. `d.removeDir(name[, device: dev, inode: ino]) -> null | IoError`
+      removes one empty directory relative to the held descriptor, never
+      re-resolving parent or ancestor paths, never following symbolic links
+      and never recursing: fstatat(2) with `AT_SYMLINK_NOFOLLOW`, then
+      unlinkat(2) with `AT_REMOVEDIR` (`0x200` on Linux, `0x80` on macOS).
+      It needs a handle opened with `write: true`, and `name` must be a
+      single name; after either success or failure the parent handle stays
+      usable, so the caller can `d.sync()` on the same held handle.
+      1. A symbolic link at `name` is `is a symbolic link` (`IsLinkError`),
+         never followed and never removed; any other non-directory (regular
+         file, FIFO, socket, device) is `not a directory` (`NotDirError`).
+         A non-empty directory is `not empty` (`NotEmptyError`, mapping
+         both `ENOTEMPTY` and POSIX's `EEXIST`), leaving every child
+         intact.
+      2. Optional `device:` and `inode:` (both `int`, as `d.infoAt(name)`
+         gives them) must be given together (`null` or either alone is a
+         compile error). When given, the precheck verifies `st_dev == dev`
+         and `st_ino == ino` before unlinking; a mismatch fails with `not
+         the expected directory: its device or inode differs`
+         (`OtherIoError`) without modifying anything.
+      3. POSIX has no atomic expected-inode `unlinkat(AT_REMOVEDIR)`:
+         holding the parent `DirHandle` closes ancestor/path substitution,
+         and `device:`/`inode:` detects pre-unlink replacement at the leaf,
+         but a concurrent non-cooperating writer can still replace the
+         final leaf between `fstatat` and `unlinkat`. Callers that require
+         exclusion against final-leaf replacement must hold exclusive
+         ownership of the target or coordinate with a cooperative lock
+         ("Whole-file locks").
+      4. The `fstatat` precheck runs before anything changes, so its
+         failures are definite and it retries `EINTR`; `unlinkat` itself
+         runs once, never retried, and maps `EIO` and `EINTR` to
+         `UncertainError` (item 4).
+   3. `d.chmod(name, mode: m) -> null | IoError` changes the mode of one
+      single-component name relative to the held descriptor, never
+      re-resolving parent or ancestor paths and never following a symbolic
+      link at `name`. It needs a handle opened with `write: true`, and
+      `mode:` is required (`0..0o7777`, including set-user-ID, set-group-ID
+      and sticky bits, matching `fs.chmod`: a literal outside `0..0o7777` is
+      a compile error, and an out-of-range value at run time is
+      `InvalidError`, `mode must be in 0..0o7777`).
+      1. A precheck `fstatat(dirfd, name, ..., AT_SYMLINK_NOFOLLOW)` runs
+         first, retrying `EINTR`, with definite errors: a symbolic link at
+         `name` is `is a symbolic link` (`IsLinkError`) and its target is
+         never modified.
+      2. On Linux 6.6+, the mutating call is `fchmodat2(dirfd, name, mode,
+         AT_SYMLINK_NOFOLLOW)` (which handles mode-000 files and directories
+         directly without opening them). `EOPNOTSUPP` re-stats with
+         `AT_SYMLINK_NOFOLLOW` to report `IsLinkError` for a raced symlink or
+         `UnsupportedError` (`not supported by the file system`) otherwise,
+         never following a link. On Linux before 6.6 (`ENOSYS`), it falls
+         back to `openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK |
+         O_CLOEXEC)` + `fchmod` for a regular file or directory (closing
+         through the lock table), and for any other kind (FIFOs, sockets,
+         devices), or when that open fails (such as mode-000 files or
+         directories, or leased files), `openat(dirfd, name, O_PATH | O_NOFOLLOW | O_CLOEXEC)`
+         + `fstat` (rejecting symlinks) + `fchmodat(AT_FDCWD,
+         "/proc/self/fd/<fd>", mode)` (failing with `can't change the mode
+         without fchmodat2 or /proc` when `/proc` is unreachable). On Apple
+         Silicon macOS, the mutating call is `fchmodat(dirfd, name, mode,
+         AT_SYMLINK_NOFOLLOW)` directly (handling mode-000 entries and never
+         following a raced link).
+      3. On Linux, setting any execute bit (`0o111`) on a regular file drains
+         in-flight spawns (`lsc.program_drain`), matching `fs.chmod`.
+      4. The mutating chmod syscall runs once, never retried, and maps `EIO`
+         and `EINTR` to `UncertainError` (item 4). Native only; `--target
+         node` refuses it at compile time.
+3. `d.list() -> List<str> | IoError` gives the names in the directory,
    never `.` or `..`, with no recursion, sorted by their bytes. It opens a
    new open file description of the held directory
    (`openat(dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)`, never a
@@ -692,8 +921,9 @@ is never reached.
       Renaming the held directory does not change which directory is
       read; a replacement at its original path is not read (test
       `list_raw_gives_every_name_of_the_held_directory_as_bytes`).
-4. The uncertain contract ("Uncertain"). When renameat(2) or unlinkat(2)
-   itself fails with `EIO` or `EINTR`, the kernel may have renamed or
+4. The uncertain contract ("Uncertain"). When fchmodat2(2), fchmod(2),
+   fchmodat(2), renameat2(2), renameatx_np(2) or unlinkat(2) itself fails
+   with `EIO` or `EINTR`, the kernel may have changed the mode, renamed or
    removed the name before it failed, so the call gives an
    `UncertainError`: `uncertain: input/output error (EIO)` or
    `uncertain: interrupted system call (EINTR)`. The call is never
@@ -704,11 +934,12 @@ is never reached.
 
    | errno | message | member |
    | --- | --- | --- |
+   | `ENOTSUP`, `EOPNOTSUPP`, `ENOSYS`, `EINVAL`, for `rename` with `noReplace: true` (and `ENOTSUP`, `EOPNOTSUPP` on a non-link for `chmod`) | `not supported by the file system` | `UnsupportedError` |
    | `ENOENT` | `not found` | `NotFoundError` |
    | `ENOTDIR` | `not a directory` | `NotDirError` |
    | `EISDIR` | `is a directory` | `IsDirError` |
    | `EPERM`, `EACCES` | `permission denied` | `PermissionError` |
-   | `EEXIST` | `already exists` | `ExistsError` |
+   | `EEXIST` | `already exists` (`not empty` for `removeDir`) | `ExistsError` (`NotEmptyError` for `removeDir`) |
    | `ENOTEMPTY` | `not empty` | `NotEmptyError` |
    | `EXDEV` | `on another file system` | `CrossDeviceError` |
    | `ENOSPC` | `I/O failed: no space left on device (ENOSPC)` | `OtherIoError` |
@@ -716,12 +947,13 @@ is never reached.
    | `EROFS` | `I/O failed: read-only file system (EROFS)` | `OtherIoError` |
    | any other | `I/O failed: <words> (<NAME>)`, or `I/O failed: errno <n>` | `OtherIoError`, or the kind of its row in `ioMessageKinds` |
 
-   1. A definite error says this call did not rename or remove. It does
-      not prove that nothing changed earlier in the caller's own
-      operation, such as a write or a rename made before it.
-   2. `remove`'s fstatat runs before anything changes, so its failures
-      are definite, and it is retried on `EINTR`. The table above is
-      renameat's and unlinkat's; the fstatat's own failures are `not
+   1. A definite error says this call did not change the mode, rename or
+      remove. It does not prove that nothing changed earlier in the caller's
+      own operation, such as a write or a rename made before it.
+   2. `chmod`'s, `remove`'s and `removeDir`'s fstatat runs before anything
+      changes, so its failures are definite, and it is retried on `EINTR`.
+      The table above is fchmodat2's, fchmod's, fchmodat's, renameat2's,
+      renameatx_np's and unlinkat's; the fstatat's own failures are `not
       found` (`NotFoundError`) for both `ENOENT` and `ENOTDIR`, `is a
       directory` for `EISDIR`, `permission denied` for `EPERM` and
       `EACCES`, and any other named, as `I/O failed: input/output error
@@ -730,14 +962,41 @@ is never reached.
       it changes nothing, so it too is retried on `EINTR`.
 5. Native only, as the `DirHandle` is.
 6. `tests/file_handle.rs`: `a_dir_handle_renames_removes_and_lists`;
+   `a_dir_handle_chmods_entries_without_following_links`;
+   `a_dir_handle_chmod_tracks_a_moved_parent`;
+   `dir_chmod_is_uncertain_only_on_eio_and_eintr` (Linux: seccomp on
+   `fchmodat2` for EIO, EINTR, EPERM, EACCES, EROFS, EOPNOTSUPP, ENOMEM, and
+   the ENOSYS fallback for regular files and mode-000 entries; a symlink
+   there is refused by the fstatat precheck before any fallback);
+   `dir_chmod_no_proc_and_raced_symlink_paths` (Linux: `LSC_TEST_NO_FCHMODAT2`
+   + `LSC_TEST_NO_PROC` returning code 48 on mode-000 entries and FIFOs for
+   both `d.chmod` and `fs.chmod`, proving non-regular/non-directory entries go
+   straight to `O_PATH` without opening `O_RDONLY`, and `LSC_TEST_SLOW_CHMOD`
+   raced symlink swaps hitting `fchmodat2`'s `EOPNOTSUPP` -> `refusedMode` ->
+   `IsLinkError`, `O_PATH` `fstat` link refusal -> `IsLinkError`, and
+   held-inode `/proc/self/fd` chmod without touching the link target);
+   `the_checker_and_node_hold_dir_chmod_rules`;
+   `a_dir_handle_renames_across_held_directories`;
+   `a_dir_handle_cross_dir_rename_tracks_moved_parents`;
+   `cross_dir_rename_is_uncertain_only_on_eio_and_eintr` (Linux: seccomp on
+   `renameat2` for EIO, EINTR, EXDEV, EACCES, EPERM, EROFS, ENOSPC, and
+   `noReplace: true` ENOTSUP/ENOSYS/EINVAL);
+   `the_checker_and_node_hold_cross_dir_rename_rules`;
+   `a_dir_handle_removes_empty_directories`;
+   `a_dir_handle_remove_dir_tracks_a_moved_parent`;
+   `a_dir_handle_remove_dir_checks_expected_identity`;
+   `a_dir_handle_remove_dir_respects_search_handle_mode`;
    `a_rename_over_a_name_never_leaves_it_missing` (a reader opens the
    name again and again while the program renames a new file over it 500
    times, and always finds a whole file);
    `rename_and_remove_are_uncertain_only_on_eio_and_eintr` (Linux: a
    seccomp filter fails renameat2 or unlinkat with EIO, EINTR, ENOSPC,
    EACCES, EXDEV, EPERM or EROFS; EINTR every time, so a retry would
-   never end); and `list_names_follow_fs_list` (Linux, where a name that
-   is not UTF-8 fails both listings).
+   never end); `remove_dir_is_uncertain_only_on_eio_and_eintr` (Linux:
+   a seccomp filter fails unlinkat with EIO, EINTR, ENOTEMPTY, EEXIST,
+   ENOTDIR, EACCES, EPERM, EROFS or EBUSY, and the directory stays); `the_checker_and_node_hold_dir_remove_dir_rules`; and
+   `list_names_follow_fs_list` (Linux, where a name that is not UTF-8
+   fails both listings).
 
 ## Creates that race
 
@@ -873,8 +1132,13 @@ exclude each other on the same lock file.
    nothing, so a program that built for node excluded neither another
    node process nor a real `sqlite3` on the same file, with no sign of it. A native `lsc check` warns of each
    call, as of every node gap (`tests/file_handle.rs`,
-   `node_refuses_lock_and_unlock`). The rest of the handle still builds
-   for node.
+   `node_refuses_lock_and_unlock`). Node's `futimes` takes seconds as a
+   double and sets the access time too, so `f.setModifiedNs(ns)` is a
+   compile error there as well, with the help `node's futimes takes
+   seconds as a double`, and so is `fs.open(path, setTimes: true)`:
+   "`fs.open` with `setTimes: true` is native only" ("Times", item 3;
+   `tests/file_handle.rs`, `node_refuses_set_modified_ns_and_set_times`).
+   The rest of the handle still builds for node.
 3. Node's permission model (`--permission`) disables `fsync`, whatever the
    grant (node 22 and later). There `sync` and `syncDir` are
    `sync is disabled under node --permission`. A sync that did nothing
@@ -914,15 +1178,17 @@ exclude each other on the same lock file.
    (`readChunk`). A `writeAt` of 64 KiB or less is a plain `pwrite` on
    the worker (`writeChunk`; `LSC_IO_DIRECT_WRITE=off` keeps it on an I/O
    thread, and `LSC_IO_DIRECT_LOG=1` prints, at exit, how many took over
-   1 ms and the slowest); fstat (`size`, `linked`, `info`), F_SETLK
+   1 ms and the slowest); `d.remove` (one fstatat and one unlinkat of a single
+   name in a held directory, `dirRemove`), fstat (`size`, `linked`, `info`), F_SETLK
    (`lock`, `unlock`) and LOCK_NB `flock` run there too, a lock only
    where it can take the lock table's guards at once and change no count
    that would close a held-back descriptor (`setLock`).
    `LSC_IO_DIRECT=off` in the program's environment keeps every call on
    the I/O threads. They go through
    `lsc_sys_openat`, `pread`, `preadv2` (Linux), `pwrite`, `fstat`, `ftruncate`, `fsync`,
-   `fcntl`, `flock` and `close`, and on Linux `lsc_sys_openat2` for the
-   beneath calls: `runtime/linux.lsc`'s on Linux, and
+   `fcntl`, `flock`, `lsc_sys_futimens` (`setModifiedNs`: utimensat with
+   no path on Linux, fsetattrlist on macOS) and `close`, and on Linux
+   `lsc_sys_openat2` for the beneath calls: `runtime/linux.lsc`'s on Linux, and
    `runtime/darwin.lsc`'s on arm64 macOS, with `fstatat` too there. Each
    OS's open flags, error numbers, `struct stat` and `struct flock`
    layouts are its own `@target` functions. `tests/file_handle.rs` runs
@@ -971,9 +1237,13 @@ exclude each other on the same lock file.
       (`unixClose`), so it never meets this (the runtime team's read).
    4. The table is the io unit's (runtime/io.lsc) on Linux, and
       runtime/capabilities.lsc's on arm64 macOS (item 5.4.5):
-      1. `lsc.io.lock_count(device, inode, delta)` adds `delta` to the
-         count and gives the new count, or -1 when no memory is left for
-         a new entry. At 0 each held-back descriptor closes.
+      1. `lsc.io.lock_count(device, inode, delta, programs)` adds `delta`
+         to the count and gives the new count, or -1 when no memory is
+         left for a new entry. At 0 each held-back descriptor closes, and
+         where one was open for writing on a program it stores 1 at
+         `programs`, the caller's word. It does not drain: its one caller,
+         runtime/files.lsc's `lockRun`, drains the starts in flight
+         (`lsc.spawn_drain`) once it has let go of its range guard.
       2. `lsc.io.close(fd, device, inode)` closes the descriptor, or holds
          it back while the count is above zero.
          `lsc.io.close_unknown(fd)`, for a descriptor whose fstat failed,
@@ -1090,20 +1360,25 @@ the message. `path` is the path `fs.open` or `fs.syncDir` was given, and
 | `not a regular file` | `invalid` | `fs.open` of a FIFO, a socket or a device |
 | `is a symbolic link` | `isLink` | a link at the path, with `noFollow: true`; `fs.syncDir` of a link to a directory on a macOS that refuses it as `ELOOP` |
 | `not a directory` | `notDir` | `fs.open` of a path that ends in `/`; `fs.syncDir` of a file, of a path with a file where a directory should be, or of a link to a directory; `d.rename` of a directory over a file |
-| `permission denied` | `sandbox` when the narrowing refuses it, `permission` when the system does | outside a narrowing; under one, a path that cannot be resolved and leads out of it, or that fails other than as missing, such as past 40 links; or refused by the system |
+| `permission denied` | `sandbox` when the narrowing refuses it, `permission` when the system does | outside a narrowing; under one, a path that cannot be resolved and leads out of it, or that fails other than as missing, such as past 40 links, or a dangling link at the name followed (`noFollow: false`), even one pointing inside; or refused by the system |
 | `the file handle is closed` | `closed` | any method after `close` |
-| `the file handle is read-only` | `invalid` | `writeAt`, `truncate`, or an exclusive `lock` or `flock`, without `write: true` |
+| `the file handle is read-only` | `invalid` | `writeAt`, `truncate`, or an exclusive `lock` or `flock`, without `write: true`; `setModifiedNs` without `write: true` or `setTimes: true` |
+| `the file system keeps another modified time` | `other` | `setModifiedNs`, when fstat after the set reads another time: the file system clamped it to its range or rounded it ("Times", item 1.3) |
 | `a negative offset or length` | `invalid` | a negative offset, length or size |
 | `a lock's length must be positive` | `invalid` | `lock` or `unlock` with a length of 0 |
 | `a lock's range ends past the largest offset` | `invalid` | `lock` or `unlock` whose last byte is past offset 2^63 - 1 |
 | `out of memory budget` | `tooLarge` | a `readAt` result too large to allocate |
-| `uncertain: input/output error (EIO)`, `uncertain: interrupted system call (EINTR)` | `uncertain` | a waited close, or the renameat or unlinkat of `d.rename` or `d.remove`, that gave EIO or EINTR |
-| `I/O failed: no space left on device (ENOSPC)`, `I/O failed: disk quota exceeded (EDQUOT)` | `other` | a waited close, `d.rename` or `d.remove` that gave ENOSPC or EDQUOT |
-| `not empty` | `notEmpty` | `d.rename` of a directory over one that holds names |
-| `on another file system` | `crossDevice` | `d.rename` that gave EXDEV |
-| `I/O failed: read-only file system (EROFS)` | `other` | `d.rename` or `d.remove` on a read-only file system |
+| `uncertain: input/output error (EIO)`, `uncertain: interrupted system call (EINTR)` | `uncertain` | a waited close, or the mutating chmod, renameat2, renameatx_np or unlinkat of `d.chmod`, `d.rename`, `d.remove` or `d.removeDir`, that gave EIO or EINTR |
+| `I/O failed: no space left on device (ENOSPC)`, `I/O failed: disk quota exceeded (EDQUOT)` | `other` | a waited close, `d.chmod`, `d.rename`, `d.remove` or `d.removeDir` that gave ENOSPC or EDQUOT |
+| `not empty` | `notEmpty` | `d.rename` of a directory over one that holds names; `d.removeDir` of a non-empty directory |
+| `on another file system` | `crossDevice` | `d.rename` (including with `toDir:`) that gave EXDEV |
+| `I/O failed: read-only file system (EROFS)` | `other` | `d.chmod`, `d.rename`, `d.remove` or `d.removeDir` on a read-only file system |
+| `not the expected directory: its device or inode differs` | `other` | `d.removeDir(name, device: d, inode: i)` when the leaf directory's device or inode does not match |
+| `mode must be in 0..0o7777` | `invalid` | `d.chmod(name, mode: m)` when `m` is outside `0..0o7777` at run time |
+| `can't change the mode without fchmodat2 or /proc` | `other` | `d.chmod(name, mode: m)` on Linux before 6.6 when the entry is not a regular file or directory, or cannot be opened `O_RDONLY`, and `/proc/self/fd` is unreachable |
 | `the close waits for this process's locks on the file` | `other` | a waited close while this process holds a lock on the file |
-| `already exists` | `exists` | an exclusive `d.open`, or a `d.makeDir`, where something is at the name; `d.rename` that gave EEXIST |
+| `already exists` | `exists` | an exclusive `d.open`, or a `d.makeDir`, where something is at the name; `d.rename` that gave EEXIST, including any existing destination with `noReplace: true` |
+| `not supported by the file system` | `unsupported` | `d.rename(..., noReplace: true)` when the kernel or file system refuses atomic no-replace rename (no replacing or link/unlink fallback); `d.chmod` when the file system refuses with `ENOTSUP`/`EOPNOTSUPP` on a non-link |
 | `the directory handle is closed` | `closed` | a `DirHandle`'s method after `close` |
 | `the directory handle is read-only` | `invalid` | a `DirHandle` call that writes, through a handle opened without `write: true` |
 | `not a single name` | `invalid` | a `DirHandle` call's name that is empty, `.`, `..`, or holds `/` or a NUL byte |

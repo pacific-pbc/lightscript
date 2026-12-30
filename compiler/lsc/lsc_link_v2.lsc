@@ -1,0 +1,2551 @@
+// lsc_link_v2: canonical-symbol linker for `.lsco` v2 objects (lsco_v2.lsc)
+// into a static x86_64 Linux ELF64 executable via `lscWriteX86` /
+// `compiler/elf`.
+//
+// Features:
+// - Object-order independent (locates the single root object anywhere in the
+//   input list; resolves all cross-object references by canonical symbol name).
+// - Parallel object decoding and parallel relocation patching across tasks.
+// - Strong/weak/COMDAT/undef/local resolution:
+//   - strong + strong -> error naming symbol and both objects.
+//   - strong + comdat -> error naming symbol and both objects.
+//   - weak overridden by strong; first weak wins when no strong.
+//   - comdat + comdat -> checks section, size, payload hash, exact bytes, AND
+//     normalized relocations within the fragment; mismatch -> error naming
+//     symbol and both objects; match -> drops duplicate fragment bytes and
+//     its FDEs, rewriting all references to the winning canonical copy.
+//   - unresolved undef -> error naming symbol and referencing object.
+// - Supports both `PC32` and `ABS64` relocations across `text`, `rodata`, and
+//   `data`.
+// - Fast path when an object has no dropped fragments in a section.
+
+import codegen
+import elf
+import x86_64
+
+// Summary metrics returned alongside a `.lsco` v2 link.
+struct LscV2Stats:
+  objects: int
+  symbols: int
+  globals_resolved: int
+  comdat_dedup_count: int
+  comdat_bytes_saved: int
+  weak_overrides: int
+  fdes_kept: int
+  fdes_dropped: int
+
+// Flat open-addressed symbol-name table backed by raw `Bytes` slices. Keep
+// each symbol's metadata together to reduce random loads on repeated names.
+// Collision safety is enforced by exact byte-slice equality (`lscV2BytesSliceEq`).
+struct LscV2NameRef:
+  buf: Bytes
+  at: int
+  len: int
+  hash: uint64
+
+struct LscV2SymTable:
+  buckets: List<int>
+  names: List<LscV2NameRef>
+  count: int
+  grows: int = 0
+
+fn lscV2NextPow2(min_cap: int) -> int:
+  let cap = 8
+  while cap < min_cap and cap < 0x40000000:
+    now cap = cap.mul(2, saturate)
+  cap
+
+fn lscV2SymTableNew(est_entries: int) -> LscV2SymTable:
+  cap = lscV2NextPow2(est_entries.mul(2, saturate))
+  mut buckets: List<int> = []
+  now buckets.reserve(cap)
+  let i = 0
+  while i < cap:
+    now buckets.push(-1)
+    now i = i.add(1, saturate)
+  mut names: List<LscV2NameRef> = []
+  if est_entries > 0: now names.reserve(est_entries)
+  LscV2SymTable(buckets: buckets, names: names, count: 0)
+
+// Ordinary non-cryptographic splitmix64 avalanche finalizer (constants built
+// from 32-bit halves so literals fit signed `int`).
+fn lscV2Mix64(x: uint64) -> uint64:
+  m1 = uint64(0xbf58476d).shiftLeft(32, wrap).bitOr(uint64(0x1ce4e5b9))
+  m2 = uint64(0x94d049bb).shiftLeft(32, wrap).bitOr(uint64(0x133111eb))
+  let h = x
+  now h = h.bitXor(h.shiftRight(30)).mul(m1, wrap)
+  now h = h.bitXor(h.shiftRight(27)).mul(m2, wrap)
+  h.bitXor(h.shiftRight(31))
+
+// Ordinary non-cryptographic table-index hash for `LscV2SymTable` lookups.
+// Leaves wire/fence/content hash (`lscoV2Hash`) unchanged; exact byte equality
+// is always verified by `lscV2BytesSliceEq` on bucket match.
+fn lscV2NameHash(b: Bytes, at: int, len: int) -> uint64:
+  lscV2Mix64(lscoV2Hash(b, at, at.add(len, saturate)))
+
+// Materializes canonical symbol name for dense `gid` from its retained wire slice.
+fn lscV2SymTableName(tbl: LscV2SymTable, gid: int) -> str:
+  if gid < 0 or gid >= tbl.count: return ""
+  entry = tbl.names.get(gid) ?: return ""
+  (entry.buf.slice(entry.at, entry.at.add(entry.len, saturate)) ?: Bytes()).text() catch ""
+
+// Looks up raw slice `buf[at..at+len]` with caller-supplied ordinary 64-bit hash.
+// Returns the existing dense `gid`, or `-1` if absent.
+fn lscV2SymTableGet(tbl: LscV2SymTable, buf: Bytes, at: int, len: int, hash: uint64) -> int:
+  cap = tbl.buckets.length()
+  if cap == 0: return -1
+  mask = cap.sub(1, saturate)
+  let slot = int(hash.bitAnd(mask.to(uint64, saturate)))
+  while true:
+    existing = tbl.buckets.get(slot) ?: -1
+    if existing < 0: return -1
+    entry = tbl.names.get(existing) ?: return -1
+    if entry.hash == hash:
+      if lscV2BytesSliceEq(entry.buf, entry.at, entry.len, buf, at, len): return existing
+    now slot = slot.add(1, saturate).bitAnd(mask)
+  -1
+
+fn lscV2BytesSliceEq(a: Bytes, a_at: int, a_len: int, b: Bytes, b_at: int, b_len: int) -> bool:
+  if a_len != b_len: return false
+  if a_len == 0: return true
+  if a_at < 0 or b_at < 0: return false
+  if a_at.add(a_len, saturate) > a.length() or b_at.add(b_len, saturate) > b.length(): return false
+  let i = 0
+  while i.add(8, saturate) <= a_len:
+    wa = a.u64Le(a_at.add(i, saturate)) ?: return false
+    wb = b.u64Le(b_at.add(i, saturate)) ?: return false
+    if wa != wb: return false
+    now i = i.add(8, saturate)
+  while i < a_len:
+    ba = a.get(a_at.add(i, saturate)) ?: return false
+    bb = b.get(b_at.add(i, saturate)) ?: return false
+    if ba != bb: return false
+    now i = i.add(1, saturate)
+  true
+
+fn lscV2SymTableGrow(mut tbl: LscV2SymTable):
+  old_cap = tbl.buckets.length()
+  new_cap = if old_cap < 8: 8 else: old_cap.mul(2, saturate)
+  mask = new_cap.sub(1, saturate)
+  mut nb: List<int> = []
+  now nb.reserve(new_cap)
+  let i = 0
+  while i < new_cap:
+    now nb.push(-1)
+    now i = i.add(1, saturate)
+  let gid = 0
+  while gid < tbl.count:
+    h = (tbl.names.get(gid) ?: LscV2NameRef(buf: Bytes(), at: 0, len: 0, hash: uint64(0))).hash
+    let slot = int(h.bitAnd(mask.to(uint64, saturate)))
+    while (nb.get(slot) ?: -1) >= 0:
+      now slot = slot.add(1, saturate).bitAnd(mask)
+    if slot >= 0 and slot < nb.length(): now nb[slot] = gid
+    now gid = gid.add(1, saturate)
+  now tbl.buckets = nb
+  now tbl.grows = tbl.grows.add(1, saturate)
+
+// Interns raw slice `buf[at..at+len]` with caller-supplied ordinary 64-bit hash.
+// Returns the existing or newly assigned dense `gid` (`0..count-1`).
+fn lscV2SymTableIntern(mut tbl: LscV2SymTable, buf: Bytes, at: int, len: int, hash: uint64) -> int:
+  if tbl.count.add(1, saturate).mul(2, saturate) > tbl.buckets.length(): lscV2SymTableGrow(mut tbl)
+  mask = tbl.buckets.length().sub(1, saturate)
+  let slot = int(hash.bitAnd(mask.to(uint64, saturate)))
+  while true:
+    existing = tbl.buckets.get(slot) ?: -1
+    if existing < 0:
+      gid = tbl.count
+      if slot >= 0 and slot < tbl.buckets.length(): now tbl.buckets[slot] = gid
+      now tbl.names.push(LscV2NameRef(buf: buf, at: at, len: len, hash: hash))
+      now tbl.count = gid.add(1, saturate)
+      return gid
+    entry = tbl.names.get(existing) ?: return -1
+    if entry.hash == hash:
+      if lscV2BytesSliceEq(entry.buf, entry.at, entry.len, buf, at, len): return existing
+    now slot = slot.add(1, saturate).bitAnd(mask)
+  -1
+
+// Opt-in profiled variant of `lscV2SymTableIntern`: returns
+// `(gid, probes, eq_calls, eq_eligible_bytes)`. `probes` counts lookup/insert
+// probes only (excludes `lscV2SymTableGrow` rehash probes); `eq_eligible_bytes`
+// counts equal-length slice bytes eligible for `lscV2BytesSliceEq` (NOT actual
+// bytes touched). Ordinary callers keep zero per-probe / per-eq instrumentation.
+fn lscV2SymTableInternProfiled(
+  mut tbl: LscV2SymTable
+  buf: Bytes
+  at: int
+  len: int
+  hash: uint64
+) -> (int, int, int, int):
+  if tbl.count.add(1, saturate).mul(2, saturate) > tbl.buckets.length(): lscV2SymTableGrow(mut tbl)
+  mask = tbl.buckets.length().sub(1, saturate)
+  let slot = int(hash.bitAnd(mask.to(uint64, saturate)))
+  let probes = 0
+  let eq_calls = 0
+  let eq_eligible_bytes = 0
+  while true:
+    now probes = probes.add(1, saturate)
+    existing = tbl.buckets.get(slot) ?: -1
+    if existing < 0:
+      gid = tbl.count
+      if slot >= 0 and slot < tbl.buckets.length(): now tbl.buckets[slot] = gid
+      now tbl.names.push(LscV2NameRef(buf: buf, at: at, len: len, hash: hash))
+      now tbl.count = gid.add(1, saturate)
+      return (gid, probes, eq_calls, eq_eligible_bytes)
+    entry = tbl.names.get(existing) ?: return (-1, probes, eq_calls, eq_eligible_bytes)
+    if entry.hash == hash:
+      now eq_calls = eq_calls.add(1, saturate)
+      if entry.len == len: now eq_eligible_bytes = eq_eligible_bytes.add(len, saturate)
+      if lscV2BytesSliceEq(entry.buf, entry.at, entry.len, buf, at, len):
+        return (existing, probes, eq_calls, eq_eligible_bytes)
+    now slot = slot.add(1, saturate).bitAnd(mask)
+  (-1, probes, eq_calls, eq_eligible_bytes)
+
+struct LscV2Phases:
+  decode_ms: int
+  manifest_ms: int
+  pass1_ms: int
+  layout_ms: int
+  patch_ms: int
+  fde_ms: int
+  teardown_return_ms: int = -1
+  // Coarse Layout phase split (5 clock calls/link; zero per-object/per-symbol).
+  layout_plan_ms: int = -1
+  layout_data_emit_ms: int = -1
+  layout_elf_ms: int = -1
+  layout_gid_addrs_ms: int = -1
+  // Parallel aggregate task-ms (sum & max across decode batches; NOT wall time).
+  decode_body_sum_ms: int = -1
+  decode_hash_sum_ms: int = -1
+  decode_body_max_ms: int = -1
+  decode_hash_max_ms: int = -1
+  // Coarse stream-decode phase split (4 clock calls/object; zero per-record).
+  decode_sym_sum_ms: int = -1
+  decode_tail_sum_ms: int = -1
+  decode_reloc_sum_ms: int = -1
+  decode_sym_max_ms: int = -1
+  decode_tail_max_ms: int = -1
+  decode_reloc_max_ms: int = -1
+  // Coarse Pass 1 phase split (4 clock calls/link; zero per-symbol).
+  pass1_init_ms: int = -1
+  pass1_resolve_ms: int = -1
+  pass1_undef_ms: int = -1
+  // Pass 1 summary work counters (zero extra clock calls).
+  p1_sym_structs: int = -1
+  p1_local_offsets: int = -1
+  p1_local: int = -1
+  p1_nonlocal: int = -1
+  p1_undef: int = -1
+  p1_def: int = -1
+  p1_existing: int = -1
+  p1_new: int = -1
+  p1_bucket_cap: int = -1
+  p1_grows: int = -1
+  // Opt-in Pass 1 probe/eq counters (-1 unless profile_probes=true).
+  p1_probes_total: int = -1
+  p1_probes_max: int = -1
+  p1_eq_calls: int = -1
+  p1_eq_eligible_bytes: int = -1
+  // Largest-object / batch skew diagnostics (zero extra clock calls).
+  max_obj_bytes: int = -1
+  max_obj_syms: int = -1
+  max_obj_relocs: int = -1
+  max_batch_bytes: int = -1
+
+struct LscLinkedV2:
+  linked: LscLinked
+  stats: LscV2Stats
+  resolved_addrs: Map<str, int>
+  sym_table: LscV2SymTable
+  gid_addrs: List<int>
+  phases: LscV2Phases
+
+// Winner record in the global symbol table during pass 1.
+struct LscV2Def:
+  obj_idx: int
+  sym_idx: int
+  binding: int
+  section: int
+  offset: int
+  size: int
+  payload_hash: uint64
+  // Final address relative to `layout.text_addr` (computed after layout).
+  final_rel_addr: int
+
+// Kept/dropped fragment plan for one section of one object.
+struct LscV2Span:
+  old_start: int
+  old_end: int
+  new_start: int
+
+// Normalized relocation tuple for COMDAT equivalence verification.
+struct LscV2NormReloc:
+  rel_off: int
+  end_off: int
+  kind: int
+  target_name: str
+  addend_extra: int
+
+fn lscV2NormRelocs(
+  obj: LscoV2Object
+  sym: LscoV2Sym
+  object_idx: int = 0
+) -> List<LscV2NormReloc> | LscoError:
+  if sym.size <= 0: return []
+  rels = if obj.reloc_at >= 0: lscoV2DecodeRelocsAt(obj, object_idx)! else: obj.relocs
+  lscV2NormRelocsWithName(obj, sym, sym.name, rels)
+
+// Only duplicate COMDATs need decoded relocation structs. Reuse each object's
+// stream on subsequent comparisons, preserving the caller's index in errors.
+fn lscV2NormRelocsIdx(
+  obj: LscoV2Object
+  sym_idx: int
+  obj_idx: int
+  orig_idx: int
+  mut cache: List<List<LscoV2Reloc> | null>
+) -> List<LscV2NormReloc> | LscoError:
+  sym = obj.syms.get(sym_idx) ?: return []
+  if sym.size <= 0: return []
+  rels = if cached := cache.get(obj_idx):
+    cached
+  else:
+    decoded = if obj.reloc_at >= 0: lscoV2DecodeRelocsAt(obj, orig_idx)! else: obj.relocs
+    if obj_idx >= 0 and obj_idx < cache.length(): now cache[obj_idx] = decoded
+    decoded
+  lscV2NormRelocsWithName(obj, sym, lscoV2SymName(obj, sym_idx), rels)
+
+fn lscV2NormRelocsWithName(
+  obj: LscoV2Object
+  sym: LscoV2Sym
+  sym_name: str
+  rels: List<LscoV2Reloc>
+) -> List<LscV2NormReloc> | LscoError:
+  if sym.size <= 0: return []
+  start = sym.offset
+  end = sym.offset.add(sym.size, saturate)
+  mut out: List<LscV2NormReloc> = []
+  for rel in rels:
+    if rel.src_section == sym.section and rel.field >= start and rel.field < end:
+      tname = if rel.sym_idx >= obj.syms.length():
+        local_idx = rel.sym_idx.sub(obj.syms.length(), saturate)
+        local_off = obj.local_text_offsets.get(local_idx) ?: -1
+        if local_off < 0:
+          return LscoError(
+            message: f'COMDAT symbol `${sym_name}` references unplaced local_text_offsets[${local_idx}]'
+          )
+        if sym.section != lscoSecText() or local_off < start or local_off >= end:
+          return LscoError(
+            message: f'COMDAT symbol `${sym_name}` has local target in section ${lscoSecText()} at ${local_off} escaping fragment section ${sym.section} ${start}..${end}'
+          )
+        rel_t = local_off.sub(start, saturate)
+        f'__local_${lscoSecText()}_${rel_t}'
+      elif t := obj.syms.get(rel.sym_idx):
+        (
+          if t.binding == lscoBindLocal():
+            if t.section != sym.section or t.offset < start or t.offset >= end:
+              return LscoError(
+                message: f'COMDAT symbol `${sym_name}` has local target in section ${t.section} at ${t.offset} escaping fragment section ${sym.section} ${start}..${end}'
+              )
+            rel_t = t.offset.sub(start, saturate)
+            f'__local_${t.section}_${rel_t}'
+          else:
+            lscoV2SymName(obj, rel.sym_idx)
+        )
+      else:
+        ""
+      now out.push(
+        LscV2NormReloc(
+          rel_off: rel.field.sub(start, saturate)
+          end_off: rel.end.sub(start, saturate)
+          kind: rel.kind
+          target_name: tname
+          addend_extra: rel.addend_extra
+        )
+      )
+  out
+
+fn lscV2NormRelocsEqual(a: List<LscV2NormReloc>, b: List<LscV2NormReloc>) -> bool:
+  if a.length() != b.length(): return false
+  let i = 0
+  while i < a.length():
+    ra = a.get(i) ?: return false
+    rb = b.get(i) ?: return false
+    if (
+      ra.rel_off != rb.rel_off
+      or ra.end_off != rb.end_off
+      or ra.kind != rb.kind
+      or ra.target_name != rb.target_name
+      or ra.addend_extra != rb.addend_extra
+    ):
+      return false
+    now i = i.add(1, saturate)
+  true
+
+// Decode objects in parallel batches.
+// Contiguous decode batch ranges preserving exact `0..n` order and lowest-index
+// error ordering. Objects >= 1 MiB run in singleton batches so large stragglers
+// never wait behind or block smaller neighbors.
+fn lscV2DecodeBatchRanges(objects: List<Bytes>) -> List<(int, int)>:
+  n = objects.length()
+  mut out: List<(int, int)> = []
+  if n == 0: return out
+  share = (n / 64) + 1
+  big_bytes = 1048576
+  let start = -1
+  let i = 0
+  while i < n:
+    b = objects.get(i) ?: Bytes()
+    if b.length() >= big_bytes:
+      if start >= 0:
+        now out.push((start, i))
+        now start = -1
+      now out.push((i, i.add(1, saturate)))
+    else:
+      if start < 0: now start = i
+      if i.add(1, saturate).sub(start, saturate) >= share:
+        now out.push((start, i.add(1, saturate)))
+        now start = -1
+    now i = i.add(1, saturate)
+  if start >= 0: now out.push((start, n))
+  out
+
+fn lscDecodeV2Runs[task](
+  objects: List<Bytes>
+  stream_relocs: bool = false
+) waits -> (List<LscoV2Object>, List<uint64>) | LscoError:
+  n = objects.length()
+  if n == 0: return LscoError(message: "there are no .lsco v2 objects to link")
+  ranges = lscV2DecodeBatchRanges(objects)
+  mut handles: List<Task<(List<LscoV2Object>, List<uint64>) | LscoError>> = []
+  now handles.reserve(ranges.length())
+  for rng in ranges:
+    (from, to) = rng
+    now handles.push(task lscDecodeV2Batch(objects, from, to, stream_relocs))
+  batches <= handles
+  mut out: List<LscoV2Object> = []
+  mut hashes: List<uint64> = []
+  now out.reserve(n)
+  now hashes.reserve(n)
+  for batch in batches:
+    if batch is LscoError: return batch
+    (objs_b, hashes_b) = batch
+    for obj in objs_b:
+      now out.push(obj)
+    for h in hashes_b:
+      now hashes.push(h)
+  (out, hashes)
+
+fn lscDecodeV2Batch(
+  objects: List<Bytes>
+  from: int
+  to: int
+  stream_relocs: bool
+) -> (List<LscoV2Object>, List<uint64>) | LscoError:
+  mut out: List<LscoV2Object> = []
+  mut hashes: List<uint64> = []
+  count = to.sub(from, saturate)
+  now out.reserve(count)
+  now hashes.reserve(count)
+  let i = from
+  while i < to:
+    b = objects.get(i) ?: Bytes()
+    obj = if stream_relocs: decodeLscoV2Stream(b, i)! else: decodeLscoV2(b, i)!
+    h = if not obj.is_root and obj.whole_program_immediates_unrelocated:
+      lscoV2Hash(b, 0, b.length())
+    else:
+      uint64(0)
+    now out.push(obj)
+    now hashes.push(h)
+    now i = i.add(1, saturate)
+  (out, hashes)
+
+// Timed variant of `lscDecodeV2Runs` using 3 clock calls per batch (Pass A:
+// decode body; Pass B: whole-object fence hash) — zero per-record clocks.
+struct LscV2DecodeStats:
+  objs: List<LscoV2Object>
+  hashes: List<uint64>
+  body_sum_ms: int
+  hash_sum_ms: int
+  body_max_ms: int
+  hash_max_ms: int
+  sym_sum_ms: int
+  tail_sum_ms: int
+  reloc_sum_ms: int
+  sym_max_ms: int
+  tail_max_ms: int
+  reloc_max_ms: int
+  max_obj_bytes: int
+  max_obj_syms: int
+  max_obj_relocs: int
+  max_batch_bytes: int
+
+fn lscDecodeV2RunsTimed[clock, task](
+  objects: List<Bytes>
+  stream_relocs: bool = false
+) waits -> LscV2DecodeStats | LscoError:
+  n = objects.length()
+  if n == 0: return LscoError(message: "there are no .lsco v2 objects to link")
+  ranges = lscV2DecodeBatchRanges(objects)
+  mut handles: List<Task<LscV2DecodeStats | LscoError>> = []
+  now handles.reserve(ranges.length())
+  for rng in ranges:
+    (from, to) = rng
+    now handles.push(task lscDecodeV2BatchTimed(objects, from, to, stream_relocs))
+  batches <= handles
+  mut out: List<LscoV2Object> = []
+  mut hashes: List<uint64> = []
+  now out.reserve(n)
+  now hashes.reserve(n)
+  let body_sum = 0
+  let hash_sum = 0
+  let body_max = 0
+  let hash_max = 0
+  let sym_sum = 0
+  let tail_sum = 0
+  let reloc_sum = 0
+  let sym_max = 0
+  let tail_max = 0
+  let reloc_max = 0
+  let max_obj_bytes = 0
+  let max_obj_syms = 0
+  let max_obj_relocs = 0
+  let max_batch_bytes = 0
+  for batch in batches:
+    if batch is LscoError: return batch
+    now body_sum = body_sum.add(batch.body_sum_ms, saturate)
+    now hash_sum = hash_sum.add(batch.hash_sum_ms, saturate)
+    if batch.body_max_ms > body_max: now body_max = batch.body_max_ms
+    if batch.hash_max_ms > hash_max: now hash_max = batch.hash_max_ms
+    now sym_sum = sym_sum.add(batch.sym_sum_ms, saturate)
+    now tail_sum = tail_sum.add(batch.tail_sum_ms, saturate)
+    now reloc_sum = reloc_sum.add(batch.reloc_sum_ms, saturate)
+    if batch.sym_max_ms > sym_max: now sym_max = batch.sym_max_ms
+    if batch.tail_max_ms > tail_max: now tail_max = batch.tail_max_ms
+    if batch.reloc_max_ms > reloc_max: now reloc_max = batch.reloc_max_ms
+    if batch.max_obj_bytes > max_obj_bytes: now max_obj_bytes = batch.max_obj_bytes
+    if batch.max_obj_syms > max_obj_syms: now max_obj_syms = batch.max_obj_syms
+    if batch.max_obj_relocs > max_obj_relocs: now max_obj_relocs = batch.max_obj_relocs
+    if batch.max_batch_bytes > max_batch_bytes: now max_batch_bytes = batch.max_batch_bytes
+    for obj in batch.objs:
+      now out.push(obj)
+    for h in batch.hashes:
+      now hashes.push(h)
+  LscV2DecodeStats(
+    objs: out
+    hashes: hashes
+    body_sum_ms: body_sum
+    hash_sum_ms: hash_sum
+    body_max_ms: body_max
+    hash_max_ms: hash_max
+    sym_sum_ms: sym_sum
+    tail_sum_ms: tail_sum
+    reloc_sum_ms: reloc_sum
+    sym_max_ms: sym_max
+    tail_max_ms: tail_max
+    reloc_max_ms: reloc_max
+    max_obj_bytes: max_obj_bytes
+    max_obj_syms: max_obj_syms
+    max_obj_relocs: max_obj_relocs
+    max_batch_bytes: max_batch_bytes
+  )
+
+fn lscDecodeV2BatchTimed[clock](
+  objects: List<Bytes>
+  from: int
+  to: int
+  stream_relocs: bool
+) -> LscV2DecodeStats | LscoError:
+  mut out: List<LscoV2Object> = []
+  mut hashes: List<uint64> = []
+  count = to.sub(from, saturate)
+  now out.reserve(count)
+  now hashes.reserve(count)
+  let sym_sum = 0
+  let tail_sum = 0
+  let reloc_sum = 0
+  let sym_max = 0
+  let tail_max = 0
+  let reloc_max = 0
+  let max_obj_bytes = 0
+  let max_obj_syms = 0
+  let max_obj_relocs = 0
+  let batch_bytes = 0
+  t_a = clock.monoMs()
+  let i = from
+  while i < to:
+    b = objects.get(i) ?: Bytes()
+    blen = b.length()
+    now batch_bytes = batch_bytes.add(blen, saturate)
+    if blen > max_obj_bytes: now max_obj_bytes = blen
+    obj = if stream_relocs:
+      sp = decodeLscoV2StreamTimed(b, i)!
+      now sym_sum = sym_sum.add(sp.sym_ms, saturate)
+      now tail_sum = tail_sum.add(sp.tail_ms, saturate)
+      now reloc_sum = reloc_sum.add(sp.reloc_ms, saturate)
+      if sp.sym_ms > sym_max: now sym_max = sp.sym_ms
+      if sp.tail_ms > tail_max: now tail_max = sp.tail_ms
+      if sp.reloc_ms > reloc_max: now reloc_max = sp.reloc_ms
+      sp.obj
+    else:
+      decodeLscoV2(b, i)!
+    sc = obj.syms.length()
+    rc = if stream_relocs: obj.reloc_count else: obj.relocs.length()
+    if sc > max_obj_syms: now max_obj_syms = sc
+    if rc > max_obj_relocs: now max_obj_relocs = rc
+    now out.push(obj)
+    now i = i.add(1, saturate)
+  t_b = clock.monoMs()
+  now i = from
+  let idx = 0
+  while i < to:
+    b = objects.get(i) ?: Bytes()
+    obj = out.get(idx) ?: break
+    h = if not obj.is_root and obj.whole_program_immediates_unrelocated:
+      lscoV2Hash(b, 0, b.length())
+    else:
+      uint64(0)
+    now hashes.push(h)
+    now idx = idx.add(1, saturate)
+    now i = i.add(1, saturate)
+  t_c = clock.monoMs()
+  bm = t_b.sub(t_a, saturate)
+  hm = t_c.sub(t_b, saturate)
+  LscV2DecodeStats(
+    objs: out
+    hashes: hashes
+    body_sum_ms: bm
+    hash_sum_ms: hm
+    body_max_ms: bm
+    hash_max_ms: hm
+    sym_sum_ms: sym_sum
+    tail_sum_ms: tail_sum
+    reloc_sum_ms: reloc_sum
+    sym_max_ms: sym_max
+    tail_max_ms: tail_max
+    reloc_max_ms: reloc_max
+    max_obj_bytes: max_obj_bytes
+    max_obj_syms: max_obj_syms
+    max_obj_relocs: max_obj_relocs
+    max_batch_bytes: batch_bytes
+  )
+
+// Build kept spans for one section given sorted dropped `(start, end)` ranges.
+// Returns `(kept_spans, emitted_size)`.
+fn lscV2KeptSpans(sec_len: int, dropped: List<(int, int)>) -> (List<LscV2Span>, int):
+  if dropped.length() == 0:
+    return ([LscV2Span(old_start: 0, old_end: sec_len, new_start: 0)], sec_len)
+  sorted = dropped.sortedBy(((start, _)) => start)
+  mut spans: List<LscV2Span> = []
+  let old_cur = 0
+  let new_cur = 0
+  for r in sorted:
+    (d_start, d_end) = r
+    if d_start > old_cur:
+      now spans.push(LscV2Span(old_start: old_cur, old_end: d_start, new_start: new_cur))
+      now new_cur = new_cur.add(d_start.sub(old_cur, saturate), saturate)
+    if d_end > old_cur: now old_cur = d_end
+  if old_cur < sec_len:
+    now spans.push(LscV2Span(old_start: old_cur, old_end: sec_len, new_start: new_cur))
+    now new_cur = new_cur.add(sec_len.sub(old_cur, saturate), saturate)
+  (spans, new_cur)
+
+// Maps an old section offset into its new offset within `spans`, or -1 if the
+// offset lies inside a dropped range.
+fn lscV2MapOffset(spans: List<LscV2Span>, old_off: int) -> int:
+  if spans.length() == 1:
+    if s0 := spans.get(0):
+      if s0.old_start == 0 and s0.new_start == 0 and s0.old_end >= 0:
+        if old_off >= 0 and old_off <= s0.old_end: return old_off
+        return -1
+  for sp in spans:
+    if old_off >= sp.old_start and old_off < sp.old_end:
+      return sp.new_start.add(old_off.sub(sp.old_start, saturate), saturate)
+    if old_off == sp.old_end and sp.old_start == sp.old_end: return sp.new_start
+  // Allow end-of-section offset when the last span ends at old_off.
+  if last := spans.last():
+    if old_off == last.old_end:
+      return last.new_start.add(last.old_end.sub(last.old_start, saturate), saturate)
+  -1
+
+// Writes kept spans of `src` into `dst` starting at `dst_off`.
+fn lscV2EmitSpans(mut dst: Bytes, dst_off: int, src: Bytes, spans: List<LscV2Span>):
+  for sp in spans:
+    len = sp.old_end.sub(sp.old_start, saturate)
+    if len > 0:
+      _ = now dst.setBytes(dst_off.add(sp.new_start, saturate), src, sp.old_start, sp.old_end)
+
+// Writes a little-endian signed 32-bit int at `at` of `buf`.
+fn lscV2WriteI32Le(mut buf: Bytes, at: int, val: int):
+  u = val.to(uint32, wrap)
+  _ = now buf.set(at, uint8(u.bitAnd(uint32(0xff))))
+  _ = now buf.set(at.add(1, saturate), uint8(u.shiftRight(8).bitAnd(uint32(0xff))))
+  _ = now buf.set(at.add(2, saturate), uint8(u.shiftRight(16).bitAnd(uint32(0xff))))
+  _ = now buf.set(at.add(3, saturate), uint8(u.shiftRight(24).bitAnd(uint32(0xff))))
+
+// Writes a little-endian 64-bit int at `at` of `buf`.
+fn lscV2WriteI64Le(mut buf: Bytes, at: int, val: int):
+  u = val.to(uint64, wrap)
+  let k = 0
+  while k < 8:
+    _ = now buf.set(
+      at.add(k, saturate)
+      uint8(u.shiftRight(k.mul(8, saturate)).bitAnd(uint64(0xff)))
+    )
+    now k = k.add(1, saturate)
+
+// Placement + patching plan for one object.
+struct LscV2ObjPlan:
+  obj_idx: int
+  orig_idx: int
+  text_base: int
+  text_spans: List<LscV2Span>
+  text_size: int
+  rodata_base: int
+  rodata_spans: List<LscV2Span>
+  rodata_size: int
+  data_base: int
+  data_spans: List<LscV2Span>
+  data_size: int
+  sym_addrs: List<int>
+
+// Intermediate link state, so `lscLinkX86V2Timed` can time each phase
+// without duplicating logic or adding `[clock]` to `lscLinkX86V2`.
+struct LscV2ManifestState:
+  objs: List<LscoV2Object>
+  orig_idx: List<int>
+  root_orig: int
+  root: LscoV2Root
+  text_vaddr_off: int
+
+struct LscV2Pass1State:
+  sym_table: LscV2SymTable
+  defs: List<LscV2Def>
+  func_gids: List<int>
+  obj_sym_gids: List<List<int>>
+  dropped_sym: List<List<int>>
+  drop_text: List<List<(int, int)>>
+  drop_rodata: List<List<(int, int)>>
+  drop_data: List<List<(int, int)>>
+  total_symbols: int
+  comdat_dedup_count: int
+  comdat_bytes_saved: int
+  weak_overrides: int
+  sym_structs: int = 0
+  local_offsets: int = 0
+  sym_local: int = 0
+  sym_nonlocal: int = 0
+  sym_undef: int = 0
+  sym_def: int = 0
+  sym_existing: int = 0
+  sym_new: int = 0
+  probes_total: int = -1
+  probes_max: int = -1
+  eq_calls: int = -1
+  eq_eligible_bytes: int = -1
+
+struct LscV2LayoutState:
+  plans: List<LscV2ObjPlan>
+  data_buf: Bytes
+  tls_info: elf.Tls | null
+  layout: elf.Layout
+  sym_table: LscV2SymTable
+  gid_addrs: List<int>
+  globals_resolved: int
+
+fn lscV2StageManifest(
+  all_objs: List<LscoV2Object>
+  all_hashes: List<uint64>
+) -> LscV2ManifestState | LscoError:
+  n = all_objs.length()
+  // Locate the single root object (order-independent!).
+  let root_orig = -1
+  let i = 0
+  while i < n:
+    obj = all_objs.get(i) ?: break
+    if obj.is_root:
+      if root_orig >= 0:
+        return LscoError(
+          message: f'multiple root objects found (object ${root_orig} and object ${i})'
+        )
+      now root_orig = i
+    now i = i.add(1, saturate)
+  if root_orig < 0: return LscoError(message: "no root object found in .lsco v2 link")
+  // Reorder logically so root is always slot 0; preserve original caller indices for diagnostics.
+  mut objs: List<LscoV2Object> = []
+  mut orig_idx: List<int> = []
+  now objs.reserve(n)
+  now orig_idx.reserve(n)
+  now objs.push(all_objs.get(root_orig) ?: return LscoError(message: "missing root object"))
+  now orig_idx.push(root_orig)
+  now i = 0
+  while i < n:
+    if i != root_orig:
+      now objs.push(all_objs.get(i) ?: break)
+      now orig_idx.push(i)
+    now i = i.add(1, saturate)
+  root_obj = objs.get(0) ?: return LscoError(message: "missing root object")
+  root = root_obj.root ?: return LscoError(message: f'object ${root_orig}: root record missing')
+  // Fence: refuse mixing unrelocated-immediate objects with relocated ones,
+  // or mixing unrelocated objects from different whole-program numberings.
+  root_unrelocated = root_obj.whole_program_immediates_unrelocated
+  root_wp_digest = root_obj.whole_program_digest
+  now i = 1
+  while i < n:
+    cur = objs.get(i) ?: break
+    cur_orig = orig_idx.get(i) ?: i
+    if cur.whole_program_immediates_unrelocated != root_unrelocated:
+      return LscoError(
+        message: f'object ${cur_orig}: cannot mix unrelocated-immediate and relocated .lsco v2 objects'
+      )
+    if root_unrelocated and cur.whole_program_digest != root_wp_digest:
+      return LscoError(
+        message: f'object ${cur_orig}: whole_program_digest mismatch (object ${cur_orig} came from a different whole-program numbering)'
+      )
+    now i = i.add(1, saturate)
+  // Exact part-content manifest check for unrelocated-immediate builds:
+  // requires every non-root object's byte hash to match the root manifest
+  // (order-independent sorted multiset, no missing/extra/substituted parts).
+  if root_unrelocated:
+    want_digests = root_obj.whole_program_part_digests.sorted()
+    mut got_digests: List<uint64> = []
+    now got_digests.reserve(n.sub(1, saturate))
+    now i = 0
+    while i < n:
+      if i != root_orig: now got_digests.push(all_hashes.get(i) ?: uint64(0))
+      now i = i.add(1, saturate)
+    sorted_got = got_digests.sorted()
+    if sorted_got.length() != want_digests.length():
+      return LscoError(
+        message: f'whole_program_part_digests count mismatch: manifest expects ${want_digests.length()} parts, got ${sorted_got.length()}'
+      )
+    let dk = 0
+    while dk < want_digests.length():
+      if sorted_got.get(dk) != want_digests.get(dk):
+        return LscoError(
+          message: f'whole_program_part_digests mismatch at index ${dk}: substituted or reordered-program part rejected'
+        )
+      now dk = dk.add(1, saturate)
+  // `elf.textOffset` depends only on whether TLS is present; actual TLS block
+  // layout runs on the assembled pre-TLS `data_buf` below (matching v1).
+  text_vaddr_off = elf.textOffset(
+    if root.tls_image != null: elf.Tls(offset: 0, size: 0, align: 1) else: null
+  )
+  LscV2ManifestState(
+    objs: objs
+    orig_idx: orig_idx
+    root_orig: root_orig
+    root: root
+    text_vaddr_off: text_vaddr_off
+  )
+
+fn lscV2Pass1Init(ms: LscV2ManifestState) -> LscV2Pass1State:
+  objs = ms.objs
+  n = objs.length()
+  mut obj_sym_gids: List<List<int>> = []
+  now obj_sym_gids.reserve(n)
+  mut dropped_sym: List<List<int>> = []
+  mut drop_text: List<List<(int, int)>> = []
+  mut drop_rodata: List<List<(int, int)>> = []
+  mut drop_data: List<List<(int, int)>> = []
+  let total_symbols = 0
+  let total_sym_structs = 0
+  let total_local_offsets = 0
+  let total_local_syms = 0
+  let total_nonlocal_syms = 0
+  let i = 0
+  while i < n:
+    obj = objs.get(i) ?: break
+    slen = obj.syms.length()
+    lolen = obj.local_text_offsets.length()
+    mut dsym: List<int> = []
+    mut sgids: List<int> = []
+    now dsym.reserve(slen)
+    now sgids.reserve(slen)
+    let si = 0
+    while si < slen:
+      sym = obj.syms.get(si) ?: break
+      if sym.binding != lscoBindLocal():
+        now total_nonlocal_syms = total_nonlocal_syms.add(1, saturate)
+      else:
+        now total_local_syms = total_local_syms.add(1, saturate)
+      now dsym.push(0)
+      now sgids.push(-1)
+      now si = si.add(1, saturate)
+    now dropped_sym.push(dsym)
+    now obj_sym_gids.push(sgids)
+    now drop_text.push([])
+    now drop_rodata.push([])
+    now drop_data.push([])
+    now total_sym_structs = total_sym_structs.add(slen, saturate)
+    now total_local_offsets = total_local_offsets.add(lolen, saturate)
+    now total_symbols = total_symbols.add(slen, saturate).add(lolen, saturate)
+    now i = i.add(1, saturate)
+  // Size table conservatively from actual non-local symbols (never locals);
+  // `lscV2SymTableGrow` handles any growth while preserving dense `gid` IDs.
+  mut sym_table = lscV2SymTableNew(total_nonlocal_syms)
+  mut defs: List<LscV2Def> = []
+  if total_nonlocal_syms > 0: now defs.reserve(total_nonlocal_syms)
+  LscV2Pass1State(
+    sym_table: sym_table
+    defs: defs
+    func_gids: []
+    obj_sym_gids: obj_sym_gids
+    dropped_sym: dropped_sym
+    drop_text: drop_text
+    drop_rodata: drop_rodata
+    drop_data: drop_data
+    total_symbols: total_symbols
+    comdat_dedup_count: 0
+    comdat_bytes_saved: 0
+    weak_overrides: 0
+    sym_structs: total_sym_structs
+    local_offsets: total_local_offsets
+    sym_local: total_local_syms
+    sym_nonlocal: total_nonlocal_syms
+  )
+
+fn lscV2Pass1Resolve(
+  ms: LscV2ManifestState
+  mut st: LscV2Pass1State
+  profile_probes: bool = false
+) -> null | LscoError:
+  objs = ms.objs
+  orig_idx = ms.orig_idx
+  n = objs.length()
+  mut sym_table = st.sym_table
+  mut dropped_sym = st.dropped_sym
+  mut drop_text = st.drop_text
+  mut drop_rodata = st.drop_rodata
+  mut drop_data = st.drop_data
+  mut comdat_relocs: List<List<LscoV2Reloc> | null> = []
+  now comdat_relocs.reserve(n)
+  let ci = 0
+  while ci < n:
+    now comdat_relocs.push(null)
+    now ci = ci.add(1, saturate)
+  let c_undef = 0
+  let c_def = 0
+  let c_new = 0
+  let c_existing = 0
+  let p_total = 0
+  let p_max = 0
+  let p_eq = 0
+  let p_eq_bytes = 0
+  let i = 0
+  while i < n:
+    obj = objs.get(i) ?: break
+    mut sgids = st.obj_sym_gids.get(i) ?: []
+    wire_opt = obj.raw_relocs
+    wire_bytes = wire_opt ?: Bytes()
+    nat_arr = obj.sym_name_at
+    nlen_arr = obj.sym_name_len
+    nh_arr = obj.sym_name_hash
+    wire_limit = if wire_opt != null:
+      min_a = if nat_arr.length() < nlen_arr.length(): nat_arr.length() else: nlen_arr.length()
+      if min_a < nh_arr.length(): min_a else: nh_arr.length()
+    else:
+      0
+    let si = 0
+    slen = obj.syms.length()
+    while si < slen:
+      sym = obj.syms.get(si) ?: break
+      if sym.binding == lscoBindLocal():
+        now si = si.add(1, saturate)
+        continue
+      use_wire = si < wire_limit
+      nb = if use_wire: wire_bytes else: sym.name.bytes()
+      nat = if use_wire: nat_arr.get(si) ?: 0 else: 0
+      nlen = if use_wire: nlen_arr.get(si) ?: 0 else: nb.length()
+      nh = if use_wire: nh_arr.get(si) ?: uint64(0) else: lscV2NameHash(nb, 0, nb.length())
+      // Reject unsupported defined TLS BEFORE interning so no orphan slot is created without
+      // `defs`.
+      if sym.binding != lscoBindUndef() and sym.section == lscoSecTls():
+        sname = if use_wire: lscoV2SymName(obj, si) else: sym.name
+        return LscoError(
+          message: f'object ${orig_idx.get(i) ?: i}: defined TLS symbol `${sname}` is unsupported in `.lsco` v2 slice 1 (`LSC_OBJECT_V2=off` uses v1)'
+        )
+      // Single-probe intern: avoids redundant Get+Intern probe on every new global.
+      prev_cnt = sym_table.count
+      gid = if profile_probes:
+        (g, pr, eqc, eqb) = lscV2SymTableInternProfiled(mut sym_table, nb, nat, nlen, nh)
+        now p_total = p_total.add(pr, saturate)
+        if pr > p_max: now p_max = pr
+        now p_eq = p_eq.add(eqc, saturate)
+        now p_eq_bytes = p_eq_bytes.add(eqb, saturate)
+        g
+      else:
+        lscV2SymTableIntern(mut sym_table, nb, nat, nlen, nh)
+      if gid == prev_cnt:
+        now c_new = c_new.add(1, saturate)
+      else:
+        now c_existing = c_existing.add(1, saturate)
+      if sym.binding == lscoBindUndef():
+        now c_undef = c_undef.add(1, saturate)
+        if gid == prev_cnt:
+          now st.defs.push(
+            LscV2Def(
+              obj_idx: -1
+              sym_idx: -1
+              binding: lscoBindUndef()
+              section: lscoSecNone()
+              offset: 0
+              size: 0
+              payload_hash: uint64(0)
+              final_rel_addr: -1
+            )
+          )
+        if si < sgids.length(): now sgids[si] = gid
+        now si = si.add(1, saturate)
+        continue
+      now c_def = c_def.add(1, saturate)
+      if gid < prev_cnt:
+        if si < sgids.length(): now sgids[si] = gid
+        prev = st.defs.get(gid) ?: return LscoError(message: "internal: missing def slot")
+        if prev.obj_idx < 0:
+          (
+            // First real definition for a previously seen `undef` import.
+            if gid >= 0 and gid < st.defs.length():
+              now st.defs[gid] = LscV2Def(
+                obj_idx: i
+                sym_idx: si
+                binding: sym.binding
+                section: sym.section
+                offset: sym.offset
+                size: sym.size
+                payload_hash: sym.payload_hash
+                final_rel_addr: -1
+              )
+              if sym.is_func and sym.section == lscoSecText(): now st.func_gids.push(gid)
+          )
+        else:
+          (
+            if sym.binding == lscoBindStrong():
+              if prev.binding == lscoBindStrong():
+                return LscoError(
+                  message: f'symbol `${lscoV2SymName(obj, si)}` is defined twice (object ${orig_idx.get(prev.obj_idx) ?: prev.obj_idx} and object ${orig_idx.get(i) ?: i})'
+                )
+              elif prev.binding == lscoBindComdat():
+                return LscoError(
+                  message: f'symbol `${lscoV2SymName(obj, si)}` conflicts between comdat (object ${orig_idx.get(prev.obj_idx) ?: prev.obj_idx}) and strong (object ${orig_idx.get(i) ?: i})'
+                )
+              else:
+                // Strong overrides previous weak.
+                prev_obj_for_fn = objs.get(prev.obj_idx)
+                prev_was_fn = if po := prev_obj_for_fn:
+                  (
+                    if ps := po.syms.get(prev.sym_idx):
+                      ps.is_func and ps.section == lscoSecText()
+                    else:
+                      false
+                  )
+                else:
+                  false
+                now st.weak_overrides = st.weak_overrides.add(1, saturate)
+                lscV2MarkDropped(
+                  mut dropped_sym
+                  mut drop_text
+                  mut drop_rodata
+                  mut drop_data
+                  prev.obj_idx
+                  prev.sym_idx
+                  prev.section
+                  prev.offset
+                  prev.size
+                )
+                if gid >= 0 and gid < st.defs.length():
+                  now st.defs[gid] = LscV2Def(
+                    obj_idx: i
+                    sym_idx: si
+                    binding: sym.binding
+                    section: sym.section
+                    offset: sym.offset
+                    size: sym.size
+                    payload_hash: sym.payload_hash
+                    final_rel_addr: -1
+                  )
+                  if sym.is_func and sym.section == lscoSecText() and not prev_was_fn:
+                    now st.func_gids.push(gid)
+            elif sym.binding == lscoBindWeak():
+              if prev.binding == lscoBindComdat():
+                return LscoError(
+                  message: f'symbol `${lscoV2SymName(obj, si)}` conflicts between comdat (object ${orig_idx.get(prev.obj_idx) ?: prev.obj_idx}) and weak (object ${orig_idx.get(i) ?: i})'
+                )
+              // Existing strong/weak wins over later weak.
+              now st.weak_overrides = st.weak_overrides.add(1, saturate)
+              lscV2MarkDropped(
+                mut dropped_sym
+                mut drop_text
+                mut drop_rodata
+                mut drop_data
+                i
+                si
+                sym.section
+                sym.offset
+                sym.size
+              )
+            elif sym.binding == lscoBindComdat():
+              if prev.binding != lscoBindComdat():
+                return LscoError(
+                  message: f'symbol `${lscoV2SymName(obj, si)}` conflicts between ${lscoBindName(prev.binding)} (object ${orig_idx.get(prev.obj_idx) ?: prev.obj_idx}) and comdat (object ${orig_idx.get(i) ?: i})'
+                )
+              // Full COMDAT equivalence check: section, size, payload_hash, raw
+              // bytes, and normalized relocations.
+              prev_obj = objs.get(prev.obj_idx) ?: return LscoError(message: "missing prev object")
+              prev_sym = (
+                prev_obj.syms.get(prev.sym_idx)
+                ?: return LscoError(message: "missing prev sym")
+              )
+              if (
+                prev.section != sym.section
+                or prev.size != sym.size
+                or prev.payload_hash != sym.payload_hash
+              ):
+                return LscoError(
+                  message: f'COMDAT symbol `${lscoV2SymName(obj, si)}` payload mismatch between object ${orig_idx.get(prev.obj_idx) ?: prev.obj_idx} and object ${orig_idx.get(i) ?: i}'
+                )
+              prev_bytes = (
+                lscoV2SectionBytes(
+                  prev_obj
+                  prev.section
+                ).slice(prev.offset, prev.offset.add(prev.size, saturate))
+                ?: Bytes()
+              )
+              cur_bytes = (
+                lscoV2SectionBytes(
+                  obj
+                  sym.section
+                ).slice(sym.offset, sym.offset.add(sym.size, saturate))
+                ?: Bytes()
+              )
+              if prev_bytes != cur_bytes:
+                return LscoError(
+                  message: f'COMDAT symbol `${lscoV2SymName(obj, si)}` byte mismatch between object ${orig_idx.get(prev.obj_idx) ?: prev.obj_idx} and object ${orig_idx.get(i) ?: i}'
+                )
+              prev_rels = lscV2NormRelocsIdx(
+                prev_obj
+                prev.sym_idx
+                prev.obj_idx
+                orig_idx.get(prev.obj_idx) ?: prev.obj_idx
+                mut comdat_relocs
+              )!
+              cur_rels = lscV2NormRelocsIdx(obj, si, i, orig_idx.get(i) ?: i, mut comdat_relocs)!
+              if not lscV2NormRelocsEqual(prev_rels, cur_rels):
+                return LscoError(
+                  message: f'COMDAT symbol `${lscoV2SymName(obj, si)}` relocation mismatch between object ${orig_idx.get(prev.obj_idx) ?: prev.obj_idx} and object ${orig_idx.get(i) ?: i}'
+                )
+              now st.comdat_dedup_count = st.comdat_dedup_count.add(1, saturate)
+              now st.comdat_bytes_saved = st.comdat_bytes_saved.add(sym.size, saturate)
+              lscV2MarkDropped(
+                mut dropped_sym
+                mut drop_text
+                mut drop_rodata
+                mut drop_data
+                i
+                si
+                sym.section
+                sym.offset
+                sym.size
+              )
+          )
+      else:
+        now st.defs.push(
+          LscV2Def(
+            obj_idx: i
+            sym_idx: si
+            binding: sym.binding
+            section: sym.section
+            offset: sym.offset
+            size: sym.size
+            payload_hash: sym.payload_hash
+            final_rel_addr: -1
+          )
+        )
+        if sym.is_func and sym.section == lscoSecText(): now st.func_gids.push(gid)
+        if si < sgids.length(): now sgids[si] = gid
+      now si = si.add(1, saturate)
+    if i < st.obj_sym_gids.length(): now st.obj_sym_gids[i] = sgids
+    now i = i.add(1, saturate)
+  now st.sym_table = sym_table
+  now st.dropped_sym = dropped_sym
+  now st.drop_text = drop_text
+  now st.drop_rodata = drop_rodata
+  now st.drop_data = drop_data
+  now st.sym_undef = c_undef
+  now st.sym_def = c_def
+  now st.sym_new = c_new
+  now st.sym_existing = c_existing
+  if profile_probes:
+    now st.probes_total = p_total
+    now st.probes_max = p_max
+    now st.eq_calls = p_eq
+    now st.eq_eligible_bytes = p_eq_bytes
+  null
+
+fn lscV2Pass1CheckUndefs(ms: LscV2ManifestState, st: LscV2Pass1State) -> null | LscoError:
+  orig_idx = ms.orig_idx
+  root = ms.root
+  n = ms.objs.length()
+  // Verify all `undef` imports resolve (except `root.tcb_sym`, which linker defines).
+  let check_gid = 0
+  while check_gid < st.defs.length():
+    d = st.defs.get(check_gid) ?: break
+    if d.obj_idx < 0:
+      sname = lscV2SymTableName(st.sym_table, check_gid)
+      if root.tcb_sym == "" or sname != root.tcb_sym:
+        // Find the first referencing object in original order for deterministic diagnostics.
+        let ref_orig = -1
+        let oi = 0
+        while oi < n and ref_orig < 0:
+          sg = st.obj_sym_gids.get(oi) ?: []
+          for g in sg:
+            if g == check_gid:
+              now ref_orig = orig_idx.get(oi) ?: oi
+              break
+          now oi = oi.add(1, saturate)
+        return LscoError(
+          message: f'object ${if ref_orig >= 0: ref_orig else: 0}: unresolved symbol `${sname}`'
+        )
+    now check_gid = check_gid.add(1, saturate)
+  null
+
+fn lscV2StagePass1(ms: LscV2ManifestState) -> LscV2Pass1State | LscoError:
+  mut st = lscV2Pass1Init(ms)
+  lscV2Pass1Resolve(ms, mut st)!
+  lscV2Pass1CheckUndefs(ms, st)!
+  st
+
+fn lscV2StagePass1Timed[clock](
+  ms: LscV2ManifestState
+  profile_probes: bool = false
+) -> (LscV2Pass1State, int, int, int) | LscoError:
+  t0 = clock.monoMs()
+  mut st = lscV2Pass1Init(ms)
+  t1 = clock.monoMs()
+  lscV2Pass1Resolve(ms, mut st, profile_probes)!
+  t2 = clock.monoMs()
+  lscV2Pass1CheckUndefs(ms, st)!
+  t3 = clock.monoMs()
+  (st, t1.sub(t0, saturate), t2.sub(t1, saturate), t3.sub(t2, saturate))
+
+struct LscV2LayoutPlan:
+  plans_text_base: List<int>
+  plans_text_spans: List<List<LscV2Span>>
+  plans_text_size: List<int>
+  plans_ro_base: List<int>
+  plans_ro_spans: List<List<LscV2Span>>
+  plans_ro_size: List<int>
+  plans_data_base: List<int>
+  plans_data_spans: List<List<LscV2Span>>
+  plans_data_size: List<int>
+  text_end: int
+  root_data_size: int
+  rodata_seg_off: int
+  rest_data_seg_off: int
+  total_data_before_tls: int
+
+struct LscV2DataEmit:
+  data_buf: Bytes
+  tls_info: elf.Tls | null
+  tcb_off_in_tls: int
+
+fn lscV2LayoutPlan(ms: LscV2ManifestState, p1: LscV2Pass1State) -> LscV2LayoutPlan | LscoError:
+  objs = ms.objs
+  orig_idx = ms.orig_idx
+  root_orig = ms.root_orig
+  root = ms.root
+  text_vaddr_off = ms.text_vaddr_off
+  n = objs.length()
+  drop_text = p1.drop_text
+  drop_rodata = p1.drop_rodata
+  drop_data = p1.drop_data
+  // Assign section placements (.text, then .rodata, then .data, then TLS block).
+  mut plans_text_base: List<int> = []
+  mut plans_text_spans: List<List<LscV2Span>> = []
+  mut plans_text_size: List<int> = []
+  mut plans_ro_base: List<int> = []
+  mut plans_ro_spans: List<List<LscV2Span>> = []
+  mut plans_ro_size: List<int> = []
+  mut plans_data_base: List<int> = []
+  mut plans_data_spans: List<List<LscV2Span>> = []
+  mut plans_data_size: List<int> = []
+  let text_end = 0
+  let ro_end = 0
+  let data_sec_end = 0
+  let i = 0
+  while i < n:
+    obj = objs.get(i) ?: break
+    dropped_t = drop_text.get(i) ?: []
+    if i == 0 and dropped_t.length() > 0 and root.spans.length() > 0:
+      return LscoError(
+        message: f'object ${root_orig}: dropping root .text fragments is unsupported while root.spans are unmapped'
+      )
+    (t_spans, t_size) = lscV2KeptSpans(obj.text.length(), dropped_t)
+    // Fail closed: dropping ANY prefix or middle `.text` fragment that shifts
+    // a subsequent kept span out of `obj.align` without per-fragment align/phase
+    // metadata could break aligned loops or function entries.
+    if obj.align > 1:
+      for sp in t_spans:
+        shift = sp.old_start.sub(sp.new_start, saturate)
+        if shift % obj.align != 0:
+          return LscoError(
+            message: f'object ${orig_idx.get(i) ?: i}: dropping a prefix/middle .text fragment shifts kept code by ${shift} (not aligned to ${obj.align})'
+          )
+    align_val = obj.align
+    phase_val = obj.phase
+    if align_val < 1 or align_val > 64:
+      return LscoError(
+        message: f'object ${orig_idx.get(i) ?: i}: align ${align_val} out of range 1..64'
+      )
+    if phase_val < 0 or phase_val > 63:
+      return LscoError(
+        message: f'object ${orig_idx.get(i) ?: i}: phase ${phase_val} out of range 0..63'
+      )
+    t_base = text_end.add(
+      codegen.alignPad(text_vaddr_off.add(text_end, saturate), align_val, phase_val)
+      saturate
+    )
+    if i == 0 and t_base != 0:
+      return LscoError(
+        message: f'object 0: root text pinned ${obj.phase} past ${obj.align} cannot start at ${text_vaddr_off}'
+      )
+    now text_end = t_base.add(t_size, saturate)
+    now plans_text_base.push(t_base)
+    now plans_text_spans.push(t_spans)
+    now plans_text_size.push(t_size)
+    (r_spans, r_size) = lscV2KeptSpans(obj.rodata.length(), drop_rodata.get(i) ?: [])
+    now plans_ro_base.push(ro_end)
+    now plans_ro_spans.push(r_spans)
+    now plans_ro_size.push(r_size)
+    now ro_end = ro_end.add(r_size, saturate)
+    (d_spans, d_size) = lscV2KeptSpans(obj.data.length(), drop_data.get(i) ?: [])
+    now plans_data_base.push(data_sec_end)
+    now plans_data_spans.push(d_spans)
+    now plans_data_size.push(d_size)
+    now data_sec_end = data_sec_end.add(d_size, saturate)
+    now i = i.add(1, saturate)
+  // Layout inside the ELF data segment: root's `.data` stays at offset 0 (so
+  // existing alignment assumptions in `codegen.X86Start` hold identically),
+  // followed by all `.rodata`, then non-root `.data`, then TLS main block.
+  root_data_size = plans_data_size.get(0) ?: 0
+  rodata_seg_off = root_data_size
+  rest_data_seg_off = rodata_seg_off.add(ro_end, saturate)
+  total_data_before_tls = rest_data_seg_off.add(
+    data_sec_end.sub(root_data_size, saturate)
+    saturate
+  )
+  LscV2LayoutPlan(
+    plans_text_base: plans_text_base
+    plans_text_spans: plans_text_spans
+    plans_text_size: plans_text_size
+    plans_ro_base: plans_ro_base
+    plans_ro_spans: plans_ro_spans
+    plans_ro_size: plans_ro_size
+    plans_data_base: plans_data_base
+    plans_data_spans: plans_data_spans
+    plans_data_size: plans_data_size
+    text_end: text_end
+    root_data_size: root_data_size
+    rodata_seg_off: rodata_seg_off
+    rest_data_seg_off: rest_data_seg_off
+    total_data_before_tls: total_data_before_tls
+  )
+
+fn lscV2LayoutEmitData(ms: LscV2ManifestState, lp: LscV2LayoutPlan) -> LscV2DataEmit | LscoError:
+  objs = ms.objs
+  root = ms.root
+  n = objs.length()
+  // Assemble pre-TLS data buffer first so `tlsMainBlockInto` aligns the TLS
+  // block on the actual pre-TLS offset (matching v1 `lsc_link.lsc:178`).
+  if lp.total_data_before_tls < 0 or lp.total_data_before_tls > 0x7fffffff:
+    return LscoError(message: "the pre-TLS .data segment reaches 2 GiB")
+  mut data_buf = Bytes(size: lp.total_data_before_tls)
+  let pi = 0
+  while pi < n:
+    obj = objs.get(pi) ?: break
+    r_spans = lp.plans_ro_spans.get(pi) ?: []
+    r_base = lp.rodata_seg_off.add(lp.plans_ro_base.get(pi) ?: 0, saturate)
+    lscV2EmitSpans(mut data_buf, r_base, obj.rodata, r_spans)
+    d_spans = lp.plans_data_spans.get(pi) ?: []
+    d_base = if pi == 0:
+      0
+    else:
+      lp.rest_data_seg_off.add(
+        (lp.plans_data_base.get(pi) ?: 0).sub(lp.root_data_size, saturate)
+        saturate
+      )
+    lscV2EmitSpans(mut data_buf, d_base, obj.data, d_spans)
+    now pi = pi.add(1, saturate)
+  let tls_info: elf.Tls | null = null
+  let tcb_off_in_tls = -1
+  if tls_img := root.tls_image:
+    block = codegen.tlsMainBlockInto(mut data_buf, tls_img)
+    now tls_info = block.tls
+    now tcb_off_in_tls = block.pointer
+  LscV2DataEmit(data_buf: data_buf, tls_info: tls_info, tcb_off_in_tls: tcb_off_in_tls)
+
+fn lscV2LayoutElf(lp: LscV2LayoutPlan, de: LscV2DataEmit) -> elf.Layout | LscoError:
+  total_data_size = de.data_buf.length()
+  if lp.text_end < 0 or lp.text_end > 0x7fffffff:
+    return LscoError(message: "the .text segment reaches 2 GiB")
+  if total_data_size < 0 or total_data_size > 0x7fffffff:
+    return LscoError(message: "the .data segment reaches 2 GiB")
+  elf.layoutWith(elf.x86Linux(), lp.text_end, total_data_size, de.tls_info)
+
+// Computes final relative addresses for every winning global symbol plus
+// optional TLS/TCB fixup serially into dense `gid_addrs`.
+fn lscV2BuildGidAddrs(
+  ms: LscV2ManifestState
+  p1: LscV2Pass1State
+  lp: LscV2LayoutPlan
+  de: LscV2DataEmit
+  data_vaddr_rel: int
+) -> (LscV2SymTable, List<int>, int) | LscoError:
+  root = ms.root
+  mut sym_table = p1.sym_table
+  defs = p1.defs
+  plans_text_base = lp.plans_text_base
+  plans_text_spans = lp.plans_text_spans
+  plans_ro_base = lp.plans_ro_base
+  plans_ro_spans = lp.plans_ro_spans
+  plans_data_base = lp.plans_data_base
+  plans_data_spans = lp.plans_data_spans
+  root_data_size = lp.root_data_size
+  rodata_seg_off = lp.rodata_seg_off
+  rest_data_seg_off = lp.rest_data_seg_off
+  tcb_off_in_tls = de.tcb_off_in_tls
+  mut gid_addrs: List<int> = []
+  now gid_addrs.reserve(defs.length())
+  let globals_resolved = 0
+  let di = 0
+  while di < defs.length():
+    def = defs.get(di) ?: break
+    rel_addr = if def.obj_idx < 0:
+      -1
+    else:
+      oi = def.obj_idx
+      now globals_resolved = globals_resolved.add(1, saturate)
+      if def.section == lscoSecText():
+        spans = plans_text_spans.get(oi) ?: []
+        mapped = lscV2MapOffset(spans, def.offset)
+        if mapped < 0:
+          return LscoError(
+            message: f'internal: winning text symbol `${lscV2SymTableName(sym_table, di)}` mapped to dropped span'
+          )
+        (plans_text_base.get(oi) ?: 0).add(mapped, saturate)
+      elif def.section == lscoSecRodata():
+        spans = plans_ro_spans.get(oi) ?: []
+        mapped = lscV2MapOffset(spans, def.offset)
+        if mapped < 0:
+          return LscoError(
+            message: f'internal: winning rodata symbol `${lscV2SymTableName(sym_table, di)}` mapped to dropped span'
+          )
+        data_vaddr_rel.add(
+          rodata_seg_off
+          saturate
+        ).add(plans_ro_base.get(oi) ?: 0, saturate).add(mapped, saturate)
+      elif def.section == lscoSecData():
+        spans = plans_data_spans.get(oi) ?: []
+        mapped = lscV2MapOffset(spans, def.offset)
+        if mapped < 0:
+          return LscoError(
+            message: f'internal: winning data symbol `${lscV2SymTableName(sym_table, di)}` mapped to dropped span'
+          )
+        seg_off = if oi == 0:
+          0
+        else:
+          rest_data_seg_off.add(
+            (plans_data_base.get(oi) ?: 0).sub(root_data_size, saturate)
+            saturate
+          )
+        data_vaddr_rel.add(seg_off, saturate).add(mapped, saturate)
+      else:
+        -1
+    now gid_addrs.push(rel_addr)
+    now di = di.add(1, saturate)
+  if root.tcb_sym != "" and tcb_off_in_tls >= 0:
+    tcb_addr = data_vaddr_rel.add(tcb_off_in_tls, saturate)
+    tcb_bytes = root.tcb_sym.bytes()
+    tcb_hash = lscV2NameHash(tcb_bytes, 0, tcb_bytes.length())
+    existing_tcb = lscV2SymTableGet(sym_table, tcb_bytes, 0, tcb_bytes.length(), tcb_hash)
+    if existing_tcb >= 0:
+      (
+        if existing_tcb < gid_addrs.length():
+          if (gid_addrs.get(existing_tcb) ?: -1) < 0:
+            now globals_resolved = globals_resolved.add(1, saturate)
+          now gid_addrs[existing_tcb] = tcb_addr
+      )
+    else:
+      tcb_gid = lscV2SymTableIntern(mut sym_table, tcb_bytes, 0, tcb_bytes.length(), tcb_hash)
+      now gid_addrs.push(tcb_addr)
+      now globals_resolved = globals_resolved.add(1, saturate)
+  (sym_table, gid_addrs, globals_resolved)
+
+// Pure per-object plan + `sym_addrs` builder over `objs[from..to)`.
+// Reads only frozen shared inputs; performs zero shared writes.
+fn lscV2BuildObjPlansRange(
+  objs: List<LscoV2Object>
+  orig_idx: List<int>
+  obj_sym_gids: List<List<int>>
+  lp: LscV2LayoutPlan
+  gid_addrs: List<int>
+  data_vaddr_rel: int
+  from: int
+  to: int
+) -> List<LscV2ObjPlan>:
+  plans_text_base = lp.plans_text_base
+  plans_text_spans = lp.plans_text_spans
+  plans_text_size = lp.plans_text_size
+  plans_ro_base = lp.plans_ro_base
+  plans_ro_spans = lp.plans_ro_spans
+  plans_ro_size = lp.plans_ro_size
+  plans_data_base = lp.plans_data_base
+  plans_data_spans = lp.plans_data_spans
+  plans_data_size = lp.plans_data_size
+  root_data_size = lp.root_data_size
+  rodata_seg_off = lp.rodata_seg_off
+  rest_data_seg_off = lp.rest_data_seg_off
+  mut plans: List<LscV2ObjPlan> = []
+  count = to.sub(from, saturate)
+  if count > 0: now plans.reserve(count)
+  let i = from
+  while i < to:
+    obj = objs.get(i) ?: break
+    sgids = obj_sym_gids.get(i) ?: []
+    t_base = plans_text_base.get(i) ?: 0
+    t_spans = plans_text_spans.get(i) ?: []
+    r_base = rodata_seg_off.add(plans_ro_base.get(i) ?: 0, saturate)
+    r_spans = plans_ro_spans.get(i) ?: []
+    d_base = if i == 0:
+      0
+    else:
+      rest_data_seg_off.add((plans_data_base.get(i) ?: 0).sub(root_data_size, saturate), saturate)
+    d_spans = plans_data_spans.get(i) ?: []
+    mut sym_addrs: List<int> = []
+    now sym_addrs.reserve(obj.syms.length().add(obj.local_text_offsets.length(), saturate))
+    let si = 0
+    for sym in obj.syms:
+      addr = if sym.binding == lscoBindLocal():
+        (
+          if sym.section == lscoSecText():
+            mapped = lscV2MapOffset(t_spans, sym.offset)
+            if mapped >= 0: t_base.add(mapped, saturate) else: -1
+          elif sym.section == lscoSecRodata():
+            mapped = lscV2MapOffset(r_spans, sym.offset)
+            if mapped >= 0: data_vaddr_rel.add(r_base, saturate).add(mapped, saturate) else: -1
+          elif sym.section == lscoSecData():
+            mapped = lscV2MapOffset(d_spans, sym.offset)
+            if mapped >= 0: data_vaddr_rel.add(d_base, saturate).add(mapped, saturate) else: -1
+          else:
+            -1
+        )
+      else:
+        gid = sgids.get(si) ?: -1
+        if gid >= 0: gid_addrs.get(gid) ?: -1 else: -1
+      now sym_addrs.push(addr)
+      now si = si.add(1, saturate)
+    for local_off in obj.local_text_offsets:
+      addr = if local_off >= 0:
+        mapped = lscV2MapOffset(t_spans, local_off)
+        if mapped >= 0: t_base.add(mapped, saturate) else: -1
+      else:
+        -1
+      now sym_addrs.push(addr)
+    now plans.push(
+      LscV2ObjPlan(
+        obj_idx: i
+        orig_idx: orig_idx.get(i) ?: i
+        text_base: t_base
+        text_spans: t_spans
+        text_size: plans_text_size.get(i) ?: 0
+        rodata_base: r_base
+        rodata_spans: r_spans
+        rodata_size: plans_ro_size.get(i) ?: 0
+        data_base: d_base
+        data_spans: d_spans
+        data_size: plans_data_size.get(i) ?: 0
+        sym_addrs: sym_addrs
+      )
+    )
+    now i = i.add(1, saturate)
+  plans
+
+// Parallel variant of `lscV2BuildObjPlansRange`: splits `objs` into at most 16
+// contiguous read-only range tasks, awaits in batch order, and concatenates.
+fn lscV2BuildObjPlansInTasks[task](
+  objs: List<LscoV2Object>
+  orig_idx: List<int>
+  obj_sym_gids: List<List<int>>
+  lp: LscV2LayoutPlan
+  gid_addrs: List<int>
+  data_vaddr_rel: int
+) waits -> List<LscV2ObjPlan>:
+  n = objs.length()
+  if n == 0: return []
+  if n < 16:
+    return lscV2BuildObjPlansRange(
+      objs
+      orig_idx
+      obj_sym_gids
+      lp
+      gid_addrs
+      data_vaddr_rel
+      0
+      n
+    )
+  share = (n.sub(1, saturate) / 16).add(1, saturate)
+  mut handles: List<Task<List<LscV2ObjPlan>>> = []
+  let from = 0
+  while from < n:
+    to = if from.add(share, saturate) < n: from.add(share, saturate) else: n
+    now handles.push(
+      task lscV2BuildObjPlansRange(
+        objs
+        orig_idx
+        obj_sym_gids
+        lp
+        gid_addrs
+        data_vaddr_rel
+        from
+        to
+      )
+    )
+    now from = to
+  batches <= handles
+  mut plans: List<LscV2ObjPlan> = []
+  now plans.reserve(n)
+  for batch in batches:
+    for plan in batch:
+      now plans.push(plan)
+  plans
+
+// Serial relocation patching for rodata/data sections into `data_buf`.
+fn lscV2PatchDataRelocs(
+  objs: List<LscoV2Object>
+  plans: List<LscV2ObjPlan>
+  mut data_buf: Bytes
+  data_vaddr_rel: int
+  text_addr: int
+) -> Bytes | LscoError:
+  n = objs.length()
+  let i = 0
+  while i < n:
+    obj = objs.get(i) ?: break
+    plan = plans.get(i) ?: break
+    if obj.rodata.length() == 0 and obj.data.length() == 0:
+      now i = i.add(1, saturate)
+      continue
+    rels = if obj.reloc_at >= 0: lscoV2DecodeRelocsAt(obj, plan.orig_idx)! else: obj.relocs
+    for rel in rels:
+      if rel.src_section == lscoSecText(): continue
+      if rel.kind != lscoRelocAbs64() and rel.kind != lscoRelocPc32():
+        return LscoError(
+          message: f'object ${plan.orig_idx}: unsupported relocation kind ${lscoRelocName(rel.kind)} in ${lscoSecName(rel.src_section)}'
+        )
+      spans = if rel.src_section == lscoSecRodata(): plan.rodata_spans else: plan.data_spans
+      base = if rel.src_section == lscoSecRodata(): plan.rodata_base else: plan.data_base
+      mapped = lscV2MapOffset(spans, rel.field)
+      if mapped < 0: continue  // Inside a dropped COMDAT/weak fragment.
+      target_rel = plan.sym_addrs.get(rel.sym_idx) ?: -1
+      if target_rel < 0:
+        sname = if rel.sym_idx >= 0 and rel.sym_idx < obj.syms.length():
+          lscoV2SymName(obj, rel.sym_idx)
+        elif rel.sym_idx >= obj.syms.length():
+          f'local[${rel.sym_idx.sub(obj.syms.length(), saturate)}]'
+        else:
+          f'sym[${rel.sym_idx}]'
+        return LscoError(
+          message: f'object ${plan.orig_idx}: relocation target `${sname}` has no address'
+        )
+      dst_off = base.add(mapped, saturate)
+      if rel.kind == lscoRelocAbs64():
+        lscV2WriteI64Le(
+          mut data_buf
+          dst_off
+          text_addr.add(target_rel, saturate).add(rel.addend_extra, saturate)
+        )
+      else:
+        p = data_vaddr_rel.add(dst_off, saturate)
+        a = rel.field.sub(rel.end, saturate).add(rel.addend_extra, saturate)
+        disp = target_rel.add(a, saturate).sub(p, saturate)
+        if disp < -2147483648 or disp > 2147483647:
+          return LscoError(
+            message: f'object ${plan.orig_idx}: PC32 relocation in ${lscoSecName(rel.src_section)} overflows 32 bits'
+          )
+        lscV2WriteI32Le(mut data_buf, dst_off, disp)
+    now i = i.add(1, saturate)
+  data_buf
+
+fn lscV2LayoutGidAndPlans(
+  ms: LscV2ManifestState
+  p1: LscV2Pass1State
+  lp: LscV2LayoutPlan
+  de: LscV2DataEmit
+  layout: elf.Layout
+) -> LscV2LayoutState | LscoError:
+  data_vaddr_rel = layout.data_addr.sub(layout.text_addr, saturate)
+  (sym_table, gid_addrs, globals_resolved) = lscV2BuildGidAddrs(ms, p1, lp, de, data_vaddr_rel)!
+  plans = lscV2BuildObjPlansRange(
+    ms.objs
+    ms.orig_idx
+    p1.obj_sym_gids
+    lp
+    gid_addrs
+    data_vaddr_rel
+    0
+    ms.objs.length()
+  )
+  mut raw_data_buf = de.data_buf
+  data_buf = lscV2PatchDataRelocs(
+    ms.objs
+    plans
+    mut raw_data_buf
+    data_vaddr_rel
+    layout.text_addr
+  )!
+  LscV2LayoutState(
+    plans: plans
+    data_buf: data_buf
+    tls_info: de.tls_info
+    layout: layout
+    sym_table: sym_table
+    gid_addrs: gid_addrs
+    globals_resolved: globals_resolved
+  )
+
+// Task-parallel variant of `lscV2LayoutGidAndPlans`: keeps `gid_addrs`/TCB
+// fixup and final `data_buf` relocation patching serial, and builds per-object
+// `plans`/`sym_addrs` in parallel read-only batches.
+fn lscV2LayoutGidAndPlansInTasks[task](
+  ms: LscV2ManifestState
+  p1: LscV2Pass1State
+  lp: LscV2LayoutPlan
+  de: LscV2DataEmit
+  layout: elf.Layout
+) waits -> LscV2LayoutState | LscoError:
+  data_vaddr_rel = layout.data_addr.sub(layout.text_addr, saturate)
+  (sym_table, gid_addrs, globals_resolved) = lscV2BuildGidAddrs(ms, p1, lp, de, data_vaddr_rel)!
+  plans <= lscV2BuildObjPlansInTasks(
+    ms.objs
+    ms.orig_idx
+    p1.obj_sym_gids
+    lp
+    gid_addrs
+    data_vaddr_rel
+  )
+  mut raw_data_buf = de.data_buf
+  data_buf = lscV2PatchDataRelocs(
+    ms.objs
+    plans
+    mut raw_data_buf
+    data_vaddr_rel
+    layout.text_addr
+  )!
+  LscV2LayoutState(
+    plans: plans
+    data_buf: data_buf
+    tls_info: de.tls_info
+    layout: layout
+    sym_table: sym_table
+    gid_addrs: gid_addrs
+    globals_resolved: globals_resolved
+  )
+
+// Pure, clock-free layout stage.
+fn lscV2StageLayout(ms: LscV2ManifestState, p1: LscV2Pass1State) -> LscV2LayoutState | LscoError:
+  lp = lscV2LayoutPlan(ms, p1)!
+  de = lscV2LayoutEmitData(ms, lp)!
+  layout = lscV2LayoutElf(lp, de)!
+  lscV2LayoutGidAndPlans(ms, p1, lp, de, layout)
+
+// Timed layout stage: 5 coarse `clock.monoMs()` reads/link (zero per-object/per-symbol).
+fn lscV2StageLayoutTimed[clock, task](
+  ms: LscV2ManifestState
+  p1: LscV2Pass1State
+) waits -> (LscV2LayoutState, int, int, int, int) | LscoError:
+  t0 = clock.monoMs()
+  lp = lscV2LayoutPlan(ms, p1)!
+  t1 = clock.monoMs()
+  de = lscV2LayoutEmitData(ms, lp)!
+  t2 = clock.monoMs()
+  layout = lscV2LayoutElf(lp, de)!
+  t3 = clock.monoMs()
+  ls_or <= lscV2LayoutGidAndPlansInTasks(ms, p1, lp, de, layout)
+  ls = ls_or!
+  t4 = clock.monoMs()
+  (ls, t1.sub(t0, saturate), t2.sub(t1, saturate), t3.sub(t2, saturate), t4.sub(t3, saturate))
+
+fn lscV2StageFdes(
+  ms: LscV2ManifestState
+  p1: LscV2Pass1State
+  ls: LscV2LayoutState
+  runs: List<Bytes>
+  build_addr_map: bool
+) -> (LscLinked, LscV2Stats, Map<str, int>) | LscoError:
+  objs = ms.objs
+  orig_idx = ms.orig_idx
+  root_orig = ms.root_orig
+  root = ms.root
+  n = objs.length()
+  let i = 0
+  dropped_sym = p1.dropped_sym
+  total_symbols = p1.total_symbols
+  comdat_dedup_count = p1.comdat_dedup_count
+  comdat_bytes_saved = p1.comdat_bytes_saved
+  weak_overrides = p1.weak_overrides
+  defs = p1.defs
+  plans = ls.plans
+  data_buf = ls.data_buf
+  tls_info = ls.tls_info
+  layout = ls.layout
+  sym_table = ls.sym_table
+  gid_addrs = ls.gid_addrs
+  globals_resolved = ls.globals_resolved
+  // Gather frame marks and kept-only pre-encoded FDEs, sorted by final entry address.
+  mut marks: List<int> = []
+  mut kept_fdes: List<(int, Bytes)> = []
+  let fdes_kept = 0
+  let fdes_dropped = 0
+  now i = 0
+  while i < n:
+    obj = objs.get(i) ?: break
+    plan = plans.get(i) ?: break
+    dsym = dropped_sym.get(i) ?: []
+    for mk in obj.frame_marks:
+      mapped = lscV2MapOffset(plan.text_spans, mk)
+      if mapped >= 0: now marks.push(plan.text_base.add(mapped, saturate))
+    for fde in obj.fdes:
+      if fde.sym_idx >= 0 and (dsym.get(fde.sym_idx) ?: 0) == 1:
+        now fdes_dropped = fdes_dropped.add(1, saturate)
+        continue
+      mapped = lscV2MapOffset(plan.text_spans, fde.entry)
+      if mapped < 0:
+        now fdes_dropped = fdes_dropped.add(1, saturate)
+        continue
+      now kept_fdes.push((plan.text_base.add(mapped, saturate), fde.bytes))
+      now fdes_kept = fdes_kept.add(1, saturate)
+    now i = i.add(1, saturate)
+  sorted_fdes = kept_fdes.sortedBy(((entry_at, _)) => entry_at)
+  mut fde_entries: List<int> = []
+  mut fde_ends: List<int> = []
+  now fde_entries.reserve(sorted_fdes.length())
+  now fde_ends.reserve(sorted_fdes.length())
+  let total_fde_bytes = 0
+  for f in sorted_fdes:
+    (_, fbytes) = f
+    now total_fde_bytes = total_fde_bytes.add(fbytes.length(), saturate)
+  if total_fde_bytes < 0 or total_fde_bytes > 0x7fffffff:
+    return LscoError(message: "the .eh_frame FDE bytes reach 2 GiB")
+  mut fde_data = Bytes(size: total_fde_bytes)
+  let fde_at = 0
+  for f in sorted_fdes:
+    (entry_at, fbytes) = f
+    now fde_entries.push(entry_at)
+    _ = now fde_data.setBytes(fde_at, fbytes, 0, fbytes.length())
+    now fde_at = fde_at.add(fbytes.length(), saturate)
+    now fde_ends.push(fde_at)
+  entry_bytes = root.entry_sym.bytes()
+  entry_gid = lscV2SymTableGet(
+    sym_table
+    entry_bytes
+    0
+    entry_bytes.length()
+    lscV2NameHash(entry_bytes, 0, entry_bytes.length())
+  )
+  if entry_gid < 0:
+    return LscoError(
+      message: f'object ${root_orig}: root entry symbol `${root.entry_sym}` is not defined'
+    )
+  entry_def = (
+    defs.get(entry_gid)
+    ?: return LscoError(
+      message: f'object ${root_orig}: root entry symbol `${root.entry_sym}` is not defined'
+    )
+  )
+  if entry_def.obj_idx < 0:
+    return LscoError(
+      message: f'object ${root_orig}: root entry symbol `${root.entry_sym}` is not defined'
+    )
+  if entry_def.section != lscoSecText():
+    return LscoError(
+      message: f'object ${root_orig}: root entry symbol `${root.entry_sym}` must be in .text (got ${lscoSecName(entry_def.section)})'
+    )
+  entry_addr = (
+    gid_addrs.get(entry_gid)
+    ?: return LscoError(
+      message: f'object ${root_orig}: root entry symbol `${root.entry_sym}` has no resolved address'
+    )
+  )
+  if entry_addr < 0:
+    return LscoError(
+      message: f'object ${root_orig}: root entry symbol `${root.entry_sym}` resolved to negative address ${entry_addr}'
+    )
+  // Collect all winning non-dropped `is_func` text symbols for standalone
+  // unwind table construction (`entries` sorted ascending by final text offset).
+  // Uses `p1.func_gids` collected during Pass 1 and keeps `(addr, gid)` so
+  // ordinary functions never materialize heap `str` names here.
+  mut fn_entries: List<(int, int)> = []
+  for fi_gid in p1.func_gids:
+    def = defs.get(fi_gid) ?: continue
+    if def.obj_idx >= 0:
+      def_obj = objs.get(def.obj_idx) ?: continue
+      def_sym = def_obj.syms.get(def.sym_idx) ?: continue
+      if def_sym.is_func and def_sym.section == lscoSecText():
+        addr = gid_addrs.get(fi_gid) ?: -1
+        if addr >= 0: now fn_entries.push((addr, fi_gid))
+  // If no explicit `is_func` symbols were set, fall back to root.entry_sym.
+  mut entries: List<int> = []
+  mut no_fde: List<int> = []
+  if fn_entries.length() > 0:
+    sorted_fns = fn_entries.sortedBy(((addr, _)) => addr)
+    mut no_fde_gids = Map<int, bool>()
+    for nf_sym in root.no_fde_syms:
+      nf_bytes = nf_sym.bytes()
+      nf_gid = lscV2SymTableGet(
+        sym_table
+        nf_bytes
+        0
+        nf_bytes.length()
+        lscV2NameHash(nf_bytes, 0, nf_bytes.length())
+      )
+      if nf_gid >= 0: now no_fde_gids[nf_gid] = true
+    let fi = 0
+    for (addr, fgid) in sorted_fns:
+      now entries.push(addr)
+      if no_fde_gids.has(fgid): now no_fde.push(fi)
+      now fi = fi.add(1, saturate)
+  else:
+    now entries.push(entry_addr)
+    for nf_sym in root.no_fde_syms:
+      if nf_sym == root.entry_sym: now no_fde.push(0)
+  mut resolved_addrs = Map<str, int>()
+  if build_addr_map:
+    let ai = 0
+    while ai < sym_table.count:
+      a = gid_addrs.get(ai) ?: -1
+      if a >= 0:
+        nm = lscV2SymTableName(sym_table, ai)
+        now resolved_addrs[nm] = a
+      now ai = ai.add(1, saturate)
+  stats = LscV2Stats(
+    objects: n
+    symbols: total_symbols
+    globals_resolved: globals_resolved
+    comdat_dedup_count: comdat_dedup_count
+    comdat_bytes_saved: comdat_bytes_saved
+    weak_overrides: weak_overrides
+    fdes_kept: fdes_kept
+    fdes_dropped: fdes_dropped
+  )
+  linked = LscLinked(
+    runs: runs
+    data: data_buf
+    tls: tls_info
+    layout: layout
+    entries: entries
+    spans: root.spans
+    frame_marks: marks
+    no_fde: no_fde
+    pre_fdes: codegen.X86PreFdes(entries: fde_entries, ends: fde_ends, data: fde_data)
+  )
+  (linked, stats, resolved_addrs)
+
+// Links an arbitrary list of `.lsco` v2 objects into a static x86_64 Linux
+// executable (`LscLinkedV2`), populating `resolved_addrs` for standalone callers/tests.
+fn lscLinkX86V2[task](objects: List<Bytes>) waits -> LscLinkedV2 | LscoError:
+  res <= lscLinkX86V2Core(objects, true, false)
+  res
+
+// Streaming-reloc variant of `lscLinkX86V2` (zero `LscoV2Reloc` structs
+// allocated in decode, non-COMDAT Pass 1, or text Pass 2; COMDAT
+// normalization and rodata/data patching still call `lscoV2DecodeRelocsAt`).
+fn lscLinkX86V2Stream[task](objects: List<Bytes>) waits -> LscLinkedV2 | LscoError:
+  res <= lscLinkX86V2Core(objects, true, true)
+  res
+
+// Helper owning heavy link state (`all_objs`, `all_hashes`, `ms`, `p1`, `ls`)
+// so returning to `lscLinkX86V2Timed` drops it before `t7` is sampled.
+fn lscLinkX86V2TimedInner[clock, task](
+  objects: List<Bytes>
+  stream_relocs: bool = false
+  profile_probes: bool = false
+) waits -> (LscLinkedV2, int) | LscoError:
+  t0 = clock.monoMs()
+  decoded_or <= lscDecodeV2RunsTimed(objects, stream_relocs)
+  ds = decoded_or!
+  all_objs = ds.objs
+  all_hashes = ds.hashes
+  d_body_sum = ds.body_sum_ms
+  d_hash_sum = ds.hash_sum_ms
+  d_body_max = ds.body_max_ms
+  d_hash_max = ds.hash_max_ms
+  d_sym_sum = ds.sym_sum_ms
+  d_tail_sum = ds.tail_sum_ms
+  d_reloc_sum = ds.reloc_sum_ms
+  d_sym_max = ds.sym_max_ms
+  d_tail_max = ds.tail_max_ms
+  d_reloc_max = ds.reloc_max_ms
+  max_ob = ds.max_obj_bytes
+  max_os = ds.max_obj_syms
+  max_or = ds.max_obj_relocs
+  max_bb = ds.max_batch_bytes
+  t1 = clock.monoMs()
+  ms = lscV2StageManifest(all_objs, all_hashes)!
+  t2 = clock.monoMs()
+  (p1, p1_init_ms, p1_resolve_ms, p1_undef_ms) = lscV2StagePass1Timed(ms, profile_probes)!
+  t3 = clock.monoMs()
+  layout_or <= lscV2StageLayoutTimed(ms, p1)
+  (ls, l_plan_ms, l_emit_ms, l_elf_ms, l_gid_ms) = layout_or!
+  t4 = clock.monoMs()
+  text_runs <= lscV2PatchTextRuns(ms.objs, ls.plans, ls.layout.text_addr)
+  runs = text_runs!
+  t5 = clock.monoMs()
+  (linked, stats, resolved_addrs) = lscV2StageFdes(ms, p1, ls, runs, false)!
+  t6 = clock.monoMs()
+  res = LscLinkedV2(
+    linked: linked
+    stats: stats
+    resolved_addrs: resolved_addrs
+    sym_table: ls.sym_table
+    gid_addrs: ls.gid_addrs
+    phases: LscV2Phases(
+      decode_ms: t1.sub(t0, saturate)
+      manifest_ms: t2.sub(t1, saturate)
+      pass1_ms: t3.sub(t2, saturate)
+      layout_ms: t4.sub(t3, saturate)
+      patch_ms: t5.sub(t4, saturate)
+      fde_ms: t6.sub(t5, saturate)
+      teardown_return_ms: -1
+      layout_plan_ms: l_plan_ms
+      layout_data_emit_ms: l_emit_ms
+      layout_elf_ms: l_elf_ms
+      layout_gid_addrs_ms: l_gid_ms
+      decode_body_sum_ms: d_body_sum
+      decode_hash_sum_ms: d_hash_sum
+      decode_body_max_ms: d_body_max
+      decode_hash_max_ms: d_hash_max
+      decode_sym_sum_ms: d_sym_sum
+      decode_tail_sum_ms: d_tail_sum
+      decode_reloc_sum_ms: d_reloc_sum
+      decode_sym_max_ms: d_sym_max
+      decode_tail_max_ms: d_tail_max
+      decode_reloc_max_ms: d_reloc_max
+      pass1_init_ms: p1_init_ms
+      pass1_resolve_ms: p1_resolve_ms
+      pass1_undef_ms: p1_undef_ms
+      p1_sym_structs: p1.sym_structs
+      p1_local_offsets: p1.local_offsets
+      p1_local: p1.sym_local
+      p1_nonlocal: p1.sym_nonlocal
+      p1_undef: p1.sym_undef
+      p1_def: p1.sym_def
+      p1_existing: p1.sym_existing
+      p1_new: p1.sym_new
+      p1_bucket_cap: p1.sym_table.buckets.length()
+      p1_grows: p1.sym_table.grows
+      p1_probes_total: p1.probes_total
+      p1_probes_max: p1.probes_max
+      p1_eq_calls: p1.eq_calls
+      p1_eq_eligible_bytes: p1.eq_eligible_bytes
+      max_obj_bytes: max_ob
+      max_obj_syms: max_os
+      max_obj_relocs: max_or
+      max_batch_bytes: max_bb
+    )
+  )
+  (res, t6)
+
+// Copies `res` with `phases.teardown_return_ms` set (single place for the
+// 42-field `LscV2Phases` rebuild shared by the timed entry points).
+fn lscV2WithTeardown(res: LscLinkedV2, teardown_ms: int) -> LscLinkedV2:
+  p = res.phases
+  LscLinkedV2(
+    linked: res.linked
+    stats: res.stats
+    resolved_addrs: res.resolved_addrs
+    sym_table: res.sym_table
+    gid_addrs: res.gid_addrs
+    phases: LscV2Phases(
+      decode_ms: p.decode_ms
+      manifest_ms: p.manifest_ms
+      pass1_ms: p.pass1_ms
+      layout_ms: p.layout_ms
+      patch_ms: p.patch_ms
+      fde_ms: p.fde_ms
+      teardown_return_ms: teardown_ms
+      layout_plan_ms: p.layout_plan_ms
+      layout_data_emit_ms: p.layout_data_emit_ms
+      layout_elf_ms: p.layout_elf_ms
+      layout_gid_addrs_ms: p.layout_gid_addrs_ms
+      decode_body_sum_ms: p.decode_body_sum_ms
+      decode_hash_sum_ms: p.decode_hash_sum_ms
+      decode_body_max_ms: p.decode_body_max_ms
+      decode_hash_max_ms: p.decode_hash_max_ms
+      decode_sym_sum_ms: p.decode_sym_sum_ms
+      decode_tail_sum_ms: p.decode_tail_sum_ms
+      decode_reloc_sum_ms: p.decode_reloc_sum_ms
+      decode_sym_max_ms: p.decode_sym_max_ms
+      decode_tail_max_ms: p.decode_tail_max_ms
+      decode_reloc_max_ms: p.decode_reloc_max_ms
+      pass1_init_ms: p.pass1_init_ms
+      pass1_resolve_ms: p.pass1_resolve_ms
+      pass1_undef_ms: p.pass1_undef_ms
+      p1_sym_structs: p.p1_sym_structs
+      p1_local_offsets: p.p1_local_offsets
+      p1_local: p.p1_local
+      p1_nonlocal: p.p1_nonlocal
+      p1_undef: p.p1_undef
+      p1_def: p.p1_def
+      p1_existing: p.p1_existing
+      p1_new: p.p1_new
+      p1_bucket_cap: p.p1_bucket_cap
+      p1_grows: p.p1_grows
+      p1_probes_total: p.p1_probes_total
+      p1_probes_max: p.p1_probes_max
+      p1_eq_calls: p.p1_eq_calls
+      p1_eq_eligible_bytes: p.p1_eq_eligible_bytes
+      max_obj_bytes: p.max_obj_bytes
+      max_obj_syms: p.max_obj_syms
+      max_obj_relocs: p.max_obj_relocs
+      max_batch_bytes: p.max_batch_bytes
+    )
+  )
+
+// Links an arbitrary list of `.lsco` v2 objects for the compiler pipeline,
+// skipping the redundant `resolved_addrs: Map<str, int>` table and recording
+// actual per-phase timings in `LscV2Phases` (including scoped heavy-state
+// `teardown_return_ms` measured immediately after `lscLinkX86V2TimedInner` returns).
+fn lscLinkX86V2Timed[clock, task](objects: List<Bytes>) waits -> LscLinkedV2 | LscoError:
+  inner_or <= lscLinkX86V2TimedInner(objects, false)
+  t7 = clock.monoMs()
+  (res, t6) = inner_or!
+  lscV2WithTeardown(res, t7.sub(t6, saturate))
+
+// Streaming-reloc variant of `lscLinkX86V2Timed`.
+fn lscLinkX86V2StreamTimed[clock, task](objects: List<Bytes>) waits -> LscLinkedV2 | LscoError:
+  inner_or <= lscLinkX86V2TimedInner(objects, true)
+  t7 = clock.monoMs()
+  (res, t6) = inner_or!
+  lscV2WithTeardown(res, t7.sub(t6, saturate))
+
+// Opt-in profiled variant of `lscLinkX86V2StreamTimed` that records Pass 1
+// probe and eligible equality-byte counts.
+fn lscLinkX86V2StreamProfiled[clock, task](objects: List<Bytes>) waits -> LscLinkedV2 | LscoError:
+  inner_or <= lscLinkX86V2TimedInner(objects, true, true)
+  t7 = clock.monoMs()
+  (res, t6) = inner_or!
+  lscV2WithTeardown(res, t7.sub(t6, saturate))
+
+fn lscLinkX86V2Core[task](
+  objects: List<Bytes>
+  build_addr_map: bool
+  stream_relocs: bool = false
+) waits -> LscLinkedV2 | LscoError:
+  decoded_or <= lscDecodeV2Runs(objects, stream_relocs)
+  (all_objs, all_hashes) = decoded_or!
+  ms = lscV2StageManifest(all_objs, all_hashes)!
+  p1 = lscV2StagePass1(ms)!
+  ls = lscV2StageLayout(ms, p1)!
+  text_runs <= lscV2PatchTextRuns(ms.objs, ls.plans, ls.layout.text_addr)
+  runs = text_runs!
+  (linked, stats, resolved_addrs) = lscV2StageFdes(ms, p1, ls, runs, build_addr_map)!
+  LscLinkedV2(
+    linked: linked
+    stats: stats
+    resolved_addrs: resolved_addrs
+    sym_table: ls.sym_table
+    gid_addrs: ls.gid_addrs
+    phases: LscV2Phases(
+      decode_ms: -1
+      manifest_ms: -1
+      pass1_ms: -1
+      layout_ms: -1
+      patch_ms: -1
+      fde_ms: -1
+    )
+  )
+
+fn lscV2MarkDropped(
+  mut dropped_sym: List<List<int>>
+  mut drop_text: List<List<(int, int)>>
+  mut drop_rodata: List<List<(int, int)>>
+  mut drop_data: List<List<(int, int)>>
+  obj_idx: int
+  sym_idx: int
+  section: int
+  offset: int
+  size: int
+):
+  if prev_ds := dropped_sym.get(obj_idx):
+    if sym_idx >= 0 and sym_idx < prev_ds.length():
+      mut ds = prev_ds
+      now ds[sym_idx] = 1
+      if obj_idx >= 0 and obj_idx < dropped_sym.length(): now dropped_sym[obj_idx] = ds
+  if size > 0:
+    end = offset.add(size, saturate)
+    if section == lscoSecText():
+      if prev_list := drop_text.get(obj_idx):
+        mut list = prev_list
+        now list.push((offset, end))
+        if obj_idx >= 0 and obj_idx < drop_text.length(): now drop_text[obj_idx] = list
+    elif section == lscoSecRodata():
+      if prev_list := drop_rodata.get(obj_idx):
+        mut list = prev_list
+        now list.push((offset, end))
+        if obj_idx >= 0 and obj_idx < drop_rodata.length(): now drop_rodata[obj_idx] = list
+    elif section == lscoSecData():
+      if prev_list := drop_data.get(obj_idx):
+        mut list = prev_list
+        now list.push((offset, end))
+        if obj_idx >= 0 and obj_idx < drop_data.length(): now drop_data[obj_idx] = list
+
+fn lscV2PatchTextRuns[task](
+  objs: List<LscoV2Object>
+  plans: List<LscV2ObjPlan>
+  text_vaddr: int
+) waits -> List<Bytes> | LscoError:
+  n = objs.length()
+  pads = lscNopPads()
+  share = (n / 64) + 1
+  mut handles: List<Task<Bytes | LscoError>> = []
+  let from = 0
+  let run_start = 0
+  while from < n:
+    to = if from.add(share, saturate) < n: from.add(share, saturate) else: n
+    now handles.push(task lscV2PatchTextBatch(objs, plans, from, to, run_start, text_vaddr, pads))
+    last = plans.get(to.sub(1, saturate)) ?: break
+    now run_start = last.text_base.add(last.text_size, saturate)
+    now from = to
+  made <= handles
+  mut out: List<Bytes> = []
+  now out.reserve(made.length())
+  for chunk in made:
+    if chunk is LscoError: return chunk
+    now out.push(chunk)
+  out
+
+fn lscV2PatchTextBatch(
+  objs: List<LscoV2Object>
+  plans: List<LscV2ObjPlan>
+  from: int
+  to: int
+  run_start: int
+  text_vaddr: int
+  pads: List<Bytes>
+) -> Bytes | LscoError:
+  last = plans.get(to.sub(1, saturate)) ?: return Bytes()
+  size = last.text_base.add(last.text_size, saturate).sub(run_start, saturate)
+  if size < 0 or size > 2147483647: return LscoError(message: "the .text run reaches 2 GiB")
+  mut chunk = Bytes(size: size)
+  let cursor = run_start
+  let i = from
+  while i < to:
+    obj = objs.get(i) ?: break
+    plan = plans.get(i) ?: break
+    pad = plan.text_base.sub(cursor, saturate)
+    if pad > 0:
+      nop = pads.get(pad) ?: lscNops(pad)
+      _ = now chunk.setBytes(cursor.sub(run_start, saturate), nop, 0, nop.length())
+    off = plan.text_base.sub(run_start, saturate)
+    lscV2EmitSpans(mut chunk, off, obj.text, plan.text_spans)
+    if obj.reloc_at >= 0:
+      raw_r = obj.raw_relocs ?: Bytes()
+      mut rr = LscoReader(bytes: raw_r, at: obj.reloc_at, object: plan.orig_idx)
+      mut decode_state = LscoV2RelocState()
+      let ri = 0
+      while ri < obj.reloc_count:
+        (
+          src_sec,
+          field,
+          end,
+          kind,
+          sym_idx,
+          addend_extra,
+        ) = lscoV2NextReloc(mut rr, mut decode_state)!
+        now ri = ri.add(1, saturate)
+        if src_sec != lscoSecText(): continue
+        if (
+          kind == lscoRelocSite32()
+          or kind == lscoRelocDropIndex32()
+          or kind == lscoRelocTpoff32()
+        ):
+          return LscoError(
+            message: f'object ${plan.orig_idx}: ${lscoRelocName(kind)} relocation at text+${field} is unwired in `.lsco` v2 slice 1 (`LSC_OBJECT_V2=off` uses v1)'
+          )
+        mapped = lscV2MapOffset(plan.text_spans, field)
+        if mapped < 0: continue
+        target_rel = plan.sym_addrs.get(sym_idx) ?: -1
+        if target_rel < 0:
+          sname = if sym_idx >= 0 and sym_idx < obj.syms.length():
+            lscoV2SymName(obj, sym_idx)
+          elif sym_idx >= obj.syms.length():
+            f'local[${sym_idx.sub(obj.syms.length(), saturate)}]'
+          else:
+            f'sym[${sym_idx}]'
+          return LscoError(
+            message: f'object ${plan.orig_idx}: relocation target `${sname}` has no address'
+          )
+        dst_off = off.add(mapped, saturate)
+        if kind == lscoRelocAbs64():
+          lscV2WriteI64Le(
+            mut chunk
+            dst_off
+            text_vaddr.add(target_rel, saturate).add(addend_extra, saturate)
+          )
+        else:
+          p = plan.text_base.add(mapped, saturate)
+          a = field.sub(end, saturate).add(addend_extra, saturate)
+          disp = target_rel.add(a, saturate).sub(p, saturate)
+          if disp < -2147483648 or disp > 2147483647:
+            return LscoError(
+              message: f'object ${plan.orig_idx}: PC32 relocation at text+${field} overflows 32 bits (${disp})'
+            )
+          lscV2WriteI32Le(mut chunk, dst_off, disp)
+    else:
+      for rel in obj.relocs:
+        if rel.src_section != lscoSecText(): continue
+        if (
+          rel.kind == lscoRelocSite32()
+          or rel.kind == lscoRelocDropIndex32()
+          or rel.kind == lscoRelocTpoff32()
+        ):
+          return LscoError(
+            message: f'object ${plan.orig_idx}: ${lscoRelocName(rel.kind)} relocation at text+${rel.field} is unwired in `.lsco` v2 slice 1 (`LSC_OBJECT_V2=off` uses v1)'
+          )
+        mapped = lscV2MapOffset(plan.text_spans, rel.field)
+        if mapped < 0: continue  // Inside a dropped COMDAT/weak fragment.
+        target_rel = plan.sym_addrs.get(rel.sym_idx) ?: -1
+        if target_rel < 0:
+          sname = if rel.sym_idx >= 0 and rel.sym_idx < obj.syms.length():
+            lscoV2SymName(obj, rel.sym_idx)
+          elif rel.sym_idx >= obj.syms.length():
+            f'local[${rel.sym_idx.sub(obj.syms.length(), saturate)}]'
+          else:
+            f'sym[${rel.sym_idx}]'
+          return LscoError(
+            message: f'object ${plan.orig_idx}: relocation target `${sname}` has no address'
+          )
+        dst_off = off.add(mapped, saturate)
+        if rel.kind == lscoRelocAbs64():
+          lscV2WriteI64Le(
+            mut chunk
+            dst_off
+            text_vaddr.add(target_rel, saturate).add(rel.addend_extra, saturate)
+          )
+        else:
+          p = plan.text_base.add(mapped, saturate)
+          a = rel.field.sub(rel.end, saturate).add(rel.addend_extra, saturate)
+          disp = target_rel.add(a, saturate).sub(p, saturate)
+          if disp < -2147483648 or disp > 2147483647:
+            return LscoError(
+              message: f'object ${plan.orig_idx}: PC32 relocation at text+${rel.field} overflows 32 bits (${disp})'
+            )
+          lscV2WriteI32Le(mut chunk, dst_off, disp)
+    now cursor = plan.text_base.add(plan.text_size, saturate)
+    now i = i.add(1, saturate)
+  chunk
+
+fn lscoV2OfPartHashed(
+  part: codegen.X86Part
+  names: List<str>
+  globals: int
+  wp_digest: uint64
+  func_ids: Set<int>
+  exported: List<int>
+) -> (Bytes, uint64) | LscoError:
+  one = lscoV2OfPart(part, names, globals, wp_digest, func_ids, exported)!
+  (one, lscoV2Hash(one, 0, one.length()))
+
+struct LscV2Emitted:
+  objects: List<Bytes>
+  entry_names: List<str>
+
+fn lscoV2EntryNamesFrom(names: List<str>, entries: List<x86_64.Label>) -> List<str> | LscoError:
+  mut out: List<str> = []
+  now out.reserve(entries.length())
+  let fi = 0
+  for label in entries:
+    nm = (
+      names.get(label.id)
+      ?: return LscoError(message: f'missing canonical name for function ${fi}')
+    )
+    now out.push(nm)
+    now fi = fi.add(1, saturate)
+  out
+
+// Emits `.lsco` v2 objects for `start` and `parts` in parallel tasks, also
+// returning the precomputed canonical names for `start.g.entries` so
+// `lscV2ForStartWithNames` never recomputes `lscoV2GlobalNames(start)`.
+fn lscoV2ObjectsAndEntryNames[task](
+  start: codegen.X86Start
+  parts: List<codegen.X86Part>
+  no_fde: List<int>
+) waits -> LscV2Emitted | codegen.CodegenError:
+  names = lscoV2GlobalNames(start)
+  entry_names = lscoV2EntryNamesFrom(names, start.g.entries)
+  if entry_names is LscoError:
+    return codegen.CodegenError(message: f'.lsco v2 entry names failed: ${entry_names.message}')
+  globals = x86_64.labelCount(start.labels)
+  wp_digest = lscoV2WholeProgramDigestWith(start, names)
+  mut func_ids = Set<int>()
+  for label in start.g.entries:
+    now func_ids.add(label.id)
+  // Group contiguous non-root parts into byte-preserving shards before emission
+  // so root records the exact sorted emitted-shard-content manifest.
+  sharded_or = lscoV2ShardParts(parts, globals, lscoV2ShardMaxParts(), lscoV2ShardMaxBytes())
+  if sharded_or is LscoError:
+    return codegen.CodegenError(message: f'.lsco v2 shard grouping failed: ${sharded_or.message}')
+  sharded = sharded_or
+  exported = lscoV2ExportedFlags(start, sharded, globals)
+  // Emit shards first so the root object can record the exact sorted
+  // shard-content manifest for the whole-program fence.
+  mut handles: List<Task<(Bytes, uint64) | LscoError>> = []
+  now handles.reserve(sharded.length())
+  let at = 0
+  while at < sharded.length():
+    part = sharded.get(at) ?: break
+    now handles.push(task lscoV2OfPartHashed(part, names, globals, wp_digest, func_ids, exported))
+    now at = at.add(1, saturate)
+  written_parts <= handles
+  mut part_objs: List<Bytes> = []
+  mut part_digests: List<uint64> = []
+  now part_objs.reserve(written_parts.length())
+  now part_digests.reserve(written_parts.length())
+  for item in written_parts:
+    if item is LscoError:
+      return codegen.CodegenError(message: f'.lsco v2 object write failed: ${item.message}')
+    (one, digest) = item
+    now part_digests.push(digest)
+    now part_objs.push(one)
+  root_bytes = lscoV2OfStartWith(start, no_fde, part_digests.sorted(), names, wp_digest)
+  if root_bytes is LscoError:
+    return codegen.CodegenError(message: f'.lsco v2 root write failed: ${root_bytes.message}')
+  mut objects: List<Bytes> = [root_bytes]
+  now objects.reserve(part_objs.length().add(1, saturate))
+  for po in part_objs:
+    now objects.push(po)
+  LscV2Emitted(objects: objects, entry_names: entry_names)
+
+// Emits `.lsco` v2 objects for `start` and `parts` in parallel tasks.
+fn lscoV2ObjectsInTasks[task](
+  start: codegen.X86Start
+  parts: List<codegen.X86Part>
+  no_fde: List<int>
+) waits -> List<Bytes> | codegen.CodegenError:
+  emitted <= lscoV2ObjectsAndEntryNames(start, parts, no_fde)
+  emitted!.objects
+
+// Wrapper returning `codegen.CodegenError` for compiler integration (skips
+// redundant `resolved_addrs` map and records `decode_ms` in `res.phases`).
+fn lscLinkedX86V2Compiler[clock, task](
+  objects: List<Bytes>
+  profile_probes: bool = false
+) waits -> LscLinkedV2 | codegen.CodegenError:
+  let res: LscLinkedV2 | LscoError = LscoError(message: "uninitialized")
+  if profile_probes:
+    p_res <= lscLinkX86V2StreamProfiled(objects)
+    now res = p_res
+  else:
+    t_res <= lscLinkX86V2StreamTimed(objects)
+    now res = t_res
+  if res is LscoError:
+    return codegen.CodegenError(
+      message: f'lsc\'s v2 linker could not link the executable: ${res.message}; `LSC_OBJECT_V2=off` uses v1'
+    )
+  res
+
+// Resolves `entry_names[from..to)` against read-only frozen `sym_table` and
+// `gid_addrs`. Returns the dense address slice in exact input order, or the
+// first unresolved/negative-address entry inside `[from, to)`.
+fn lscV2ResolveEntryRange(
+  sym_table: LscV2SymTable
+  gid_addrs: List<int>
+  entry_names: List<str>
+  from: int
+  to: int
+) -> List<int> | LscoError:
+  mut out: List<int> = []
+  count = to.sub(from, saturate)
+  if count > 0: now out.reserve(count)
+  let fi = from
+  while fi < to:
+    nm = entry_names.get(fi) ?: ""
+    nb = nm.bytes()
+    gid = lscV2SymTableGet(sym_table, nb, 0, nb.length(), lscV2NameHash(nb, 0, nb.length()))
+    if gid < 0: return LscoError(message: f'function ${fi} (`${nm}`) has no resolved address')
+    addr = gid_addrs.get(gid) ?: -1
+    if addr < 0: return LscoError(message: f'function ${fi} (`${nm}`) has no resolved address')
+    now out.push(addr)
+    now fi = fi.add(1, saturate)
+  out
+
+// Populates `linked.entries` and `linked.no_fde` from precomputed canonical
+// `entry_names` (O(entries), avoids recomputing `lscoV2GlobalNames(start)`).
+fn lscV2ForStartWithNames(
+  res: LscLinkedV2
+  entry_names: List<str>
+  no_fde: List<int>
+) -> LscLinked | LscoError:
+  entries = lscV2ResolveEntryRange(
+    res.sym_table
+    res.gid_addrs
+    entry_names
+    0
+    entry_names.length()
+  )!
+  LscLinked(...res.linked, entries: entries, no_fde: no_fde)
+
+// Parallel variant of `lscV2ForStartWithNames`: splits large `entry_names`
+// lists into at most 16 contiguous read-only range tasks, awaits all tasks in
+// batch order, and returns the lowest-index error or concatenated `entries`.
+fn lscV2ForStartWithNamesInTasks[task](
+  res: LscLinkedV2
+  entry_names: List<str>
+  no_fde: List<int>
+) waits -> LscLinked | LscoError:
+  n = entry_names.length()
+  if n == 0: return LscLinked(...res.linked, entries: [], no_fde: no_fde)
+  if n < 1024:
+    entries = lscV2ResolveEntryRange(res.sym_table, res.gid_addrs, entry_names, 0, n)!
+    return LscLinked(...res.linked, entries: entries, no_fde: no_fde)
+  share = (n.sub(1, saturate) / 16).add(1, saturate)
+  mut handles: List<Task<List<int> | LscoError>> = []
+  let from = 0
+  while from < n:
+    to = if from.add(share, saturate) < n: from.add(share, saturate) else: n
+    now handles.push(
+      task lscV2ResolveEntryRange(res.sym_table, res.gid_addrs, entry_names, from, to)
+    )
+    now from = to
+  batches <= handles
+  mut entries: List<int> = []
+  now entries.reserve(n)
+  for batch in batches:
+    if batch is LscoError: return batch
+    for addr in batch:
+      now entries.push(addr)
+  LscLinked(...res.linked, entries: entries, no_fde: no_fde)
+
+// Populates `linked.entries` and `linked.no_fde` in `start.g.entries` order
+// so `x86UnwindInTasks` emits exact unwind tables for compiler-built binaries.
+fn lscV2ForStart(
+  res: LscLinkedV2
+  start: codegen.X86Start
+  no_fde: List<int>
+) -> LscLinked | LscoError:
+  names = lscoV2GlobalNames(start)
+  entry_names = lscoV2EntryNamesFrom(names, start.g.entries)!
+  lscV2ForStartWithNames(res, entry_names, no_fde)
+
+// Reads `LSC_OBJECT_V2` through `lsc_switches.lsc`: `"off"` (default), `"verify"`, or `"on"`.
+fn lscObjectV2Mode[env]() -> str:
+  got = lscSwitchMode("LSC_OBJECT_V2")
+  if got == "": "off" else: got
+
+// Reads `LSC_OBJECT_V2_LOG` through `lsc_switches.lsc`: true for `"on"`.
+fn lscObjectV2LogEnabled[env]() -> bool:
+  onOffSwitchWanted("LSC_OBJECT_V2_LOG")
+
+// Reads `LSC_OBJECT_V2_PROFILE` through `lsc_switches.lsc`: true for `"on"`.
+// Opt-in Pass 1 probe/eq profiling (default false; leaves uninstrumented
+// `on`/`verify` timing samples untouched).
+fn lscObjectV2ProfileEnabled[env]() -> bool:
+  onOffSwitchWanted("LSC_OBJECT_V2_PROFILE")

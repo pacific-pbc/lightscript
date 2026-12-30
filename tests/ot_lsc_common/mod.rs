@@ -213,6 +213,7 @@ pub fn expected_lines() -> Vec<String> {
         "client-refusals",
         "client-message-cap",
         "client-body-cap",
+        "client-component-cap",
         "client-fork",
         "wire",
         "negative-base",
@@ -560,10 +561,7 @@ pub fn reference_tp1_digest() -> String {
 pub const NODE_SUFFIX: &str = ": not yet on the node target";
 
 pub fn node_available() -> bool {
-    let found = Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success());
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
+    crate::ci::node_available()
 }
 
 /// The package's modules joined into one source, with imports and module
@@ -681,7 +679,7 @@ pub fn pure_vectors_parts() -> (&'static str, String, String, String) {
 /// has no `args` or `fs` capability yet (docs/j1-js-backend.md).
 pub fn pure_vectors_source() -> String {
     let (program, scenarios, errors, all) = pure_vectors_parts();
-    format!("{program}fn main[log]() -> null | TestFailure:\n{scenarios}{errors}  runAll({all}).await\n")
+    format!("{program}fn main[log]() -> null | TestFailure:\n{scenarios}{errors}  runAll({all})\n")
 }
 
 /// Runs only the scenario vectors (`lib/ot/tests/vectors/`), each through
@@ -692,7 +690,7 @@ pub const RUN_SCENARIOS: &str = "fn runScenarios[log](mut tally: Tally, scenario
   for source in scenarios:
     world = runScenario(source.name, source.text)
     result = if world is TestFailure: world else: null
-    await now tally.report(source.name, result)
+    now tally.report(source.name, result)
   print(\"passed=\" + tally.passed.text() + \" failed=\" + tally.failed.text())
 
 ";
@@ -703,7 +701,7 @@ pub fn native_scenarios_source() -> String {
     let (program, scenarios, _, _) = pure_vectors_parts();
     format!(
         "{program}{RUN_SCENARIOS}fn main[log]():\n{scenarios}  mut tally = Tally(passed: 0, failed: 0)\n  \
-         await runScenarios(mut tally, scenarios)\n"
+         runScenarios(mut tally, scenarios)\n"
     )
 }
 
@@ -722,12 +720,11 @@ pub fn library_scenarios_source() -> String {
         ("struct Tally:\n  mut passed: int\n", "struct Tally:\n  mut printed: str\n  mut passed: int\n"),
         ("fn report[log](mut self,", "fn report(mut self,"),
         (
-            "_ <= log.out(\"FAIL \" + name + \": \" + result.message)",
+            "log(\"FAIL \" + name + \": \" + result.message)",
             "now self.printed = self.printed + \"FAIL \" + name + \": \" + result.message + \"\\n\"",
         ),
-        ("_ <= log.out(\"pass \" + name)", "now self.printed = self.printed + \"pass \" + name + \"\\n\""),
+        ("log(\"pass \" + name)", "now self.printed = self.printed + \"pass \" + name + \"\\n\""),
         ("fn authorForkVectors[log](", "fn authorForkVectors("),
-        ("vectors <= authorForkVectors(", "vectors = authorForkVectors("),
         ("fn scenarioPart[log](", "fn scenarioPart("),
         ("fn errorPart[log](", "fn errorPart("),
         ("fn limitCases[log](", "fn limitCases("),
@@ -750,7 +747,7 @@ pub fn library_scenarios_source() -> String {
             "fn runAll(mut tally: Tally, sources: Sources) -> null | TestFailure:\n",
         ),
         (
-            "_ <= log.out(\"tp1-digest \" + random)",
+            "log(\"tp1-digest \" + random)",
             "now tally.printed = tally.printed + \"tp1-digest \" + random + \"\\n\"",
         ),
         (
@@ -758,7 +755,7 @@ pub fn library_scenarios_source() -> String {
             "now tally.printed = tally.printed + \"passed=\" + tally.passed.text() + \" failed=\" + tally.failed.text() + \"\\n\"",
         ),
         (
-            "_ <= log.out(\"passed=\" + tally.passed.text() + \" failed=\" + tally.failed.text())",
+            "log(\"passed=\" + tally.passed.text() + \" failed=\" + tally.failed.text())",
             "now tally.printed = tally.printed + \"passed=\" + tally.passed.text() + \" failed=\" + tally.failed.text() + \"\\n\"",
         ),
     ];
@@ -766,9 +763,10 @@ pub fn library_scenarios_source() -> String {
         assert!(program.contains(from), "the vectors program no longer holds `{from}`");
         program = program.replace(from, to);
     }
-    // Without `log`, no function here waits, so no call takes a wait: each
-    // line's leading `await ` goes, and no string's (the one `<=`, on
-    // `authorForkVectors`, became `=` above).
+    // Without `log`, no function here waits, so no call takes a wait: a
+    // line's leading `await `, if one comes back, goes, and no string's.
+    // (The vectors program writes its lines with `log(...)` and waits on
+    // none of them, so today nothing matches.)
     program = program
         .split_inclusive('\n')
         .map(|line| {
@@ -934,6 +932,7 @@ pub fn part_lines(part: &str) -> Vec<String> {
             "client-refusals",
             "client-message-cap",
             "client-body-cap",
+            "client-component-cap",
             "client-fork",
             "wire",
             "negative-base",
@@ -1039,7 +1038,7 @@ pub fn one_part(part: &str) -> String {
     assert!(PARTS.contains(&part), "no part {part}");
     format!(
         "fn runOnePart[log](sources: Sources) -> null | TestFailure:\n  mut tally = Tally(passed: 0, failed: 0)\n  \
-         await {part}(mut tally, sources)!\n  \
+         {part}(mut tally, sources)!\n  \
          print(\"passed=\" + tally.passed.text() + \" failed=\" + tally.failed.text())\n  null\n\n"
     )
 }
@@ -1047,10 +1046,8 @@ pub fn one_part(part: &str) -> String {
 /// A function that runs the part named by `part`, one of `PARTS`, as
 /// `one_part` runs its part. Any other name is a `TestFailure`.
 pub fn any_part() -> String {
-    let arms: String = PARTS
-        .iter()
-        .map(|part| format!("    | == \"{part}\": {part}(mut tally, sources).await!\n"))
-        .collect();
+    let arms: String =
+        PARTS.iter().map(|part| format!("    | == \"{part}\": {part}(mut tally, sources)!\n")).collect();
     format!(
         "fn runOnePart[log](part: str, sources: Sources) -> null | TestFailure:\n  \
          mut tally = Tally(passed: 0, failed: 0)\n  if part:\n{arms}    \
@@ -1064,13 +1061,13 @@ pub fn any_part() -> String {
 pub fn native_parts_source() -> String {
     let source = include_str!("../../lib/ot/tests/main.lsc");
     let cut = source.find("fn main[args, fs, log]").expect("the vectors program's main");
-    let call = "  await runAll(\n    Sources(";
+    let call = "  runAll(\n    Sources(";
     assert!(source[cut..].contains(call), "the vectors program's main no longer calls runAll");
     format!(
         "{}{}{}",
         &source[..cut],
         any_part(),
-        source[cut..].replace(call, "  await runOnePart(\n    arguments.get(1) ?: \"\"\n    Sources(")
+        source[cut..].replace(call, "  runOnePart(\n    arguments.get(1) ?: \"\"\n    Sources(")
     )
 }
 
@@ -1148,7 +1145,7 @@ pub fn run_native_part(part: &str) {
 pub fn pure_part_source(part: &str) -> String {
     let (program, scenarios, errors, all) = pure_vectors_parts();
     format!(
-        "{program}{}fn main[log]() -> null | TestFailure:\n{scenarios}{errors}  runOnePart({all}).await\n",
+        "{program}{}fn main[log]() -> null | TestFailure:\n{scenarios}{errors}  runOnePart({all})\n",
         one_part(part)
     )
 }
@@ -1179,7 +1176,7 @@ pub fn run_node_part(part: &str) -> NodeRun {
     let built = started.elapsed();
     if build.status.success() {
         if !node_available() {
-            eprintln!("lib/ot builds for node, but node is not on PATH: skipped");
+            eprintln!("lib/ot builds for node, but node does not run here: skipped");
             return NodeRun::NoNode;
         }
         let output = succeeded(node_within_limit(&directory.join("vectors.mjs"), &directory));

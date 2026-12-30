@@ -1,0 +1,674 @@
+import json
+import sha256
+
+// Synthetic fixtures only. Run with lsc test compiler/lsc/source_units.test.lsc.
+error struct SourceUnitsCheck:
+  message: str
+
+fn unitsAssert(ok: bool, message: str) -> null | SourceUnitsCheck:
+  if not ok: return SourceUnitsCheck(message: message)
+  null
+
+fn unitsSlice(source: str, kind: str, name: str) -> str | UnitRangeError:
+  found = unitRanges(source, UnitSelector(kind: kind, name: name))!
+  r = found.get(0) ?: return UnitRangeError(code: "test-empty")
+  bytes = source.bytes().slice(r.start, r.end) ?: return UnitRangeError(code: "test-bounds")
+  text = bytes.text()
+  if text is str: return text
+  UnitRangeError(code: "test-encoding")
+
+fn unitsError(source: str, selector: UnitSelector, code: str) -> null | SourceUnitsCheck:
+  result = unitRanges(source, selector)
+  if result is UnitRangeError:
+    return unitsAssert(result.code == code, "expected " + code + ", got " + result.code)
+  SourceUnitsCheck(message: "unexpected range success")
+
+fn unitsAt(ranges: List<UnitRange>, index: int) -> UnitRange | SourceUnitsCheck:
+  ranges.get(index) ?: SourceUnitsCheck(message: "missing catalog entry")
+
+fn unitsDefaultParse(source: str) -> null | SourceUnitsCheck:
+  tokens = lexWith(source, 1, 1, true, false)
+  if tokens is Diagnostic: return SourceUnitsCheck(message: "default lexer changed")
+  parsed = parseLayout(tokens, false)
+  unitsAssert(parsed is not Diagnostic, "default parser changed")
+
+// A deliberately small active budget isolates the generated-main parser from
+// the separate original/generated AST-height checks. No original AST is parsed.
+// This exercises a returned source-unit-depth Diagnostic, not sticky q state.
+fn unitsGeneratedMainLimit() -> str | SourceUnitsCheck:
+  tokens = lexWith("", 1, 1, true, false)
+  if tokens is Diagnostic: return SourceUnitsCheck(message: "empty lex failed")
+  mut p = Parser(...parserOf(tokens, false, false), unit_limit: 1)
+  result = testMain(mut p, [])
+  if p.unit_failed: return "resource-limit"
+  if result is Diagnostic: return unitParseError(result).code
+  "success"
+
+fn unitsInterpolationLimit() -> str | SourceUnitsCheck:
+  mut parts = ["f'\${f()"]
+  for _ in 0.until(64):
+    now parts.push("!")
+  now parts.push(": x => x}'")
+  tokens = lexWith(parts.join(""), 1, 1, true, false)
+  if tokens is Diagnostic: return SourceUnitsCheck(message: "interpolation lex failed")
+  mut p = Parser(...parserOf(tokens, false, false), unit_limit: 128, unit_depth: 80)
+  _ = now p.expr()
+  bound = unitNodeBounds(p.nodes)
+  if bound is UnitRangeError: return SourceUnitsCheck(message: "interpolation AST too deep")
+  if p.unit_failed: return "resource-limit"
+  "no interpolation active-call failure retained"
+
+describe "source units":
+  it "returns all exact-name top-level kinds and identical duplicates in original byte order":
+    a = "// héader\r\nfn same():\r\n  pass\r\n\r\n"
+    b = "// next é\r\nconst same = 1\r\n"
+    c = "fn same():\r\n  pass\r\n// EOF é"
+    source = a + b + c
+    ranges = unitNamedRanges(source, "same")!
+    unitsAssert(ranges.length() == 3, "all duplicates")!
+    let offset = 0
+    let i = 0
+    for (kind, text) in [("fn", a), ("const", b), ("fn", c)]:
+      r = unitsAt(ranges, i)!
+      unitsAssert(
+        (
+          r.kind == kind
+          and r.name == "same"
+          and r.owner == []
+          and r.start == offset
+          and r.end == offset.add(text.bytes().length(), saturate)
+        )
+        "identity and original byte bounds"
+      )!
+      unitsAssert(source.bytes().slice(r.start, r.end) == text.bytes(), "exact envelope")!
+      now offset = r.end
+      now i = i.add(1, saturate)
+    unitsError(source, UnitSelector(kind: "fn", name: "same"), "ambiguous")!
+    unitsAssert(unitNamedRanges(source, "sam")!.length() == 0, "no prefix")!
+    unitsAssert(unitNamedRanges(source, "*")!.length() == 0, "no glob")!
+
+  it "queries all advertised kinds without changing their identities":
+    fixtures: List<(str, str, str)> = [
+      ("fn", "target", "fn target():\n  pass"),
+      ("const", "target", "const target = 42"),
+      ("type", "Target", "type Target = int"),
+      ("unit", "Target", "unit Target"),
+      ("struct", "Target", "struct Target:\n  value: int"),
+      ("error struct", "Target", "error struct Target:\n  message: str"),
+      ("interface", "Target", "interface Target:\n  value: int"),
+      ("error interface", "Target", "error interface Target:\n  message: str"),
+      ("service", "Target", "service Target:\n  let n: int = 0\n  fn get() -> int:\n    n"),
+      ("describe", "target", "describe \"target\":\n  it \"leaf\":\n    pass"),
+      ("it", "a:b \"é\"\nnext", "it \"a:b \\\"é\\\"\\nnext\":\n  pass")
+    ]
+    for (kind, name, source) in fixtures:
+      found = unitNamedRanges(source, name)!
+      unitsAssert(found.length() == 1, "one supported kind")!
+      r = unitsAt(found, 0)!
+      unitsAssert(r.kind == kind and r.name == name and r.owner == [], "actual identity")!
+      unitsAssert(r.start == 0 and r.end == source.bytes().length(), "whole source")!
+
+  it "excludes imports scopes members and nested tests without promotion or uniqueness claims":
+    source = "import sha256\nscopes:\n  Scope(\"13:6\", class: read)\nstruct Box:\n  value: int\n  fn target(self):\n    pass\ndescribe \"outer\":\n  it \"target\":\n    pass\n"
+    for name in ["sha256", "", "target", "missing"]:
+      unitsAssert(unitNamedRanges(source, name)!.length() == 0, "supported-domain miss")!
+    mixed = unitNamedRanges(source + "fn target():\n  pass\n", "target")!
+    unitsAssert(mixed.length() == 1 and unitsAt(mixed, 0)!.kind == "fn", "top-level only")!
+    empty = unitNamedRanges("it \"\":\n  pass\n", "")
+    unitsAssert(empty is UnitRangeError, "current grammar refuses empty test name")!
+    refused = unitNamedRanges(source, "target", ["Box"])
+    unitsAssert(refused is UnitRangeError, "owner unsupported")!
+
+  it "fully validates name-query misses duplicates and unsupported owners before returning":
+    owners: List<List<str>> = [[], ["Box"]]
+    for prefix in ["", "fn same():\n  pass\n", "fn same():\n  pass\nfn same():\n  pass\n"]:
+      for owner in owners:
+        found = unitNamedRanges(prefix + "fn broken(\n", "same", owner)
+        if found is UnitRangeError:
+          unitsAssert(found.code == "parse", "full parse before matching or owner")!
+        else:
+          unitsAssert(false, "no partial success")!
+
+  it "parses explicit query modes and rejects conflicting empty or repeated CLI options":
+    for words in [["x.lsc", "--name", "--debug", "--json"], ["--name", "", "--json", "x.lsc"]]:
+      parsed = unitsWords(words)!
+      unitsAssert(parsed.name_only, "explicit name mode")!
+    for words in [
+      ["x.lsc", "--kind", "fn", "--name", "same", "--json"],
+      ["x.lsc", "--select", "it:a:b", "--json"]
+    ]:
+      unitsAssert(not unitsWords(words)!.name_only, "identity mode")!
+    for extra in [
+      ["--name", "same"],
+      ["--json"],
+      ["--kind", "fn", "--json"],
+      ["--kind", "", "--name", "same", "--json"],
+      ["--select", ":same", "--json"],
+      ["--kind", "", "--kind", "fn", "--name", "same", "--json"],
+      ["--name", "same", "--name", "same", "--json"],
+      ["--name", "same", "--json", "--json"],
+      ["--select", "fn:same", "--name", "same", "--json"],
+      ["--name", "same", "--select", "fn:same", "--json"],
+      ["--select", "fn:same", "--kind", "fn", "--json"]
+    ]:
+      parsed = unitsWords(["x.lsc"].concat(extra))
+      unitsAssert(parsed is UnitRangeError, "invalid CLI state")!
+
+  it "does not wrap metadata-only source ranges in a stand-aside child":
+    unitsAssert(not asideCommand(["source-ranges", "file.lsc"]), "metadata needs no wrapper")!
+
+  it "preserves header, CRLF, Unicode, trailing comments and exact gap cuts":
+    a = "// héader\r\nfn one():\r\n  pass // same line\r\n\r\n"
+    b = "// leads two\r\nfn two():\r\n  pass\r\n// EOF\r\n"
+    source = a + b
+    unitsAssert(unitsSlice(source, "fn", "one")! == a, "first bytes")!
+    unitsAssert(unitsSlice(source, "fn", "two")! == b, "second bytes")!
+
+  it "keeps indented final body comments with the preceding container":
+    a = "fn one():\n  pass\n  // inside one\n\n"
+    b = "// leads two\nfn two():\n  pass\n"
+    unitsAssert(unitsSlice(a + b, "fn", "one")! == a, "body comment")!
+    unitsAssert(unitsSlice(a + b, "fn", "two")! == b, "outer comment")!
+
+  it "maps native tilde synthetic closes without inventing source bytes":
+    a = "fn answer():\n  value = f~\n    1\n    // belongs to answer\n\n"
+    b = "// next item\nfn after():\n  pass\n"
+    unitsAssert(unitsSlice(a + b, "fn", "answer")! == a, "tilde original bytes")!
+    unitsAssert(unitsSlice(a + b, "fn", "after")! == b, "tilde gap")!
+    unitsError("const answer = f~\n  1\n", UnitSelector(kind: "const", name: "answer"), "parse")!
+
+  it "does not move lifted body documentation outside its original owner":
+    a = "fn one():\n  '''One.\n  More.\n  '''\n  pass\n\n"
+    b = "fn two():\n  '''Two.'''\n  pass\n"
+    unitsAssert(unitsSlice(a + b, "fn", "one")! == a, "first lifted doc")!
+    unitsAssert(unitsSlice(a + b, "fn", "two")! == b, "second lifted doc")!
+
+  it "keeps shebang headers and refuses a BOM explicitly":
+    source = "#!/usr/bin/env lsc\nfn run():\n  pass\n// EOF"
+    unitsAssert(unitsSlice(source, "fn", "run")! == source, "shebang and EOF")!
+    unitsError("\u{feff}fn run():\n  pass\n", UnitSelector(kind: "fn", name: "run"), "parse")!
+
+  it "distinguishes nested-only identities and exact error kinds":
+    source = "struct Thing:\n  value: int\n  fn get(self) -> int:\n    self.value\n\ndescribe \"outer\":\n  it \"leaf\":\n    pass\n"
+    unitsError(source, UnitSelector(kind: "fn", name: "get"), "owner-required")!
+    unitsError(source, UnitSelector(kind: "it", name: "leaf"), "nested-unsupported")!
+    unitsError(
+      "error struct Oops:\n  message: str\n"
+      UnitSelector(kind: "struct", name: "Oops")
+      "absent"
+    )!
+
+  it "refuses interleaved ambiguous gap comment ownership":
+    unitsError(
+      "fn one():\n  pass\n// outer\n  // inner\nfn two():\n  pass\n"
+      UnitSelector(kind: "fn", name: "one")
+      "ownership"
+    )!
+
+  it "uses unselectable imports and scopes in the byte partition":
+    source = "// import header\nimport sha256\n\n// function\nfn one():\n  pass\n"
+    unitsAssert(
+      unitsSlice(source, "fn", "one")! == "// function\nfn one():\n  pass\n"
+      "import owns header"
+    )!
+    catalog = unitCatalog(source)!
+    first = unitsAt(catalog, 0)!
+    second = unitsAt(catalog, 1)!
+    unitsAssert(
+      (
+        first.kind == "import"
+        and first.start == 0
+        and first.end == second.start
+        and second.end == source.bytes().length()
+      )
+      "partition"
+    )!
+
+  it "captures docs and modifiers directly, not synthetic method item order":
+    source = "/// docs\npub struct Thing:\n  value: int\n  fn get(self) -> int:\n    self.value\n\nfn after():\n  pass\n"
+    text = unitsSlice(source, "struct", "Thing")!
+    unitsAssert(
+      text.startsWith("/// docs\npub struct Thing:") and text.contains("fn get(self)")
+      "whole struct"
+    )!
+    unitsError(
+      source
+      UnitSelector(kind: "fn", name: "get", owner: ["Thing"])
+      "unsupported-selector"
+    )!
+    unitsAssert(unitsSlice(source, "fn", "after")! == "fn after():\n  pass\n", "after method")!
+
+  it "returns whole groups including setup and nested tests":
+    source = "describe \"outer: quoted \\\"name\\\"\":\n  x = 1\n  describe \"inner\":\n    y = 2\n    it \"adds\":\n      z = x + y\n"
+    unitsAssert(unitsSlice(source, "describe", "outer: quoted \"name\"")! == source, "whole group")!
+    unitsError(
+      source
+      UnitSelector(kind: "it", name: "adds", owner: ["outer: quoted \"name\"", "inner"])
+      "unsupported-selector"
+    )!
+
+  it "never recognizes declarations inside literal text":
+    source = "fn holder():\n  s = \"fn target():\"\n"
+    unitsError(source, UnitSelector(kind: "fn", name: "target"), "absent")!
+
+  it "refuses malformed suffixes and historical grammar without any range":
+    unitsError("fn ok():\n  pass\nfn broken(\n", UnitSelector(kind: "fn", name: "ok"), "parse")!
+    unitsError("fn ok():\n  s = 'old'\n", UnitSelector(kind: "fn", name: "ok"), "parse")!
+
+  it "refuses duplicate identities, absent identities and unsupported kinds":
+    source = "fn same():\n  pass\nfn same():\n  pass\n"
+    unitsError(source, UnitSelector(kind: "fn", name: "same"), "ambiguous")!
+    unitsError(source, UnitSelector(kind: "fn", name: "missing"), "absent")!
+    unitsError(source, UnitSelector(kind: "method", name: "same"), "unsupported-selector")!
+
+  it "validates mapping positions instead of crossing a line or codepoint":
+    bytes = "é\r\nx\n".bytes()
+    starts = rfLineStarts(bytes)
+    at = unitByteAt(bytes, starts, 1, 2)!
+    unitsAssert(at == 2, "Unicode character mapping")!
+    bad = unitByteAt(bytes, starts, 1, 4)
+    unitsAssert(bad is UnitRangeError, "line crossing")!
+    missing = unitByteAt(bytes, starts, 9, 1)
+    unitsAssert(missing is UnitRangeError, "line bound")!
+
+  it "round trips arbitrary test selectors and returns metadata not slices":
+    parsed = unitsWords(["x.lsc", "--kind", "it", "--name", "a:b \"quoted\"\nnext", "--json"])!
+    unitsAssert(parsed.selector.name == "a:b \"quoted\"\nnext", "exact selector")!
+    source = "fn main():\n  pass\n"
+    ranges = unitRanges(source, UnitSelector(kind: "fn", name: "main"))!
+    output = unitsJson(source.bytes(), "lsc test-version", ranges)!
+    unitsAssert(
+      (
+        output.contains("\"schema_version\":1")
+        and output.contains("\"source_sha256\":")
+        and not output.contains("pass")
+      )
+      "metadata only"
+    )!
+
+  it "refuses excessive nesting before native recursive parse":
+    mut parts = ["fn main():\n", "  x = "]
+    for _ in 0.until(140):
+      now parts.push("(")
+    now parts.push("1")
+    for _ in 0.until(140):
+      now parts.push(")")
+    now parts.push("\n")
+    unitsError(parts.join(""), UnitSelector(kind: "fn", name: "main"), "resource-limit")!
+
+  it "supports multiline literals, interpolation and braced bodies without rewriting":
+    source = "fn text():\n  value = \"\n    héllo\n    fn fake():\n    \"\n  other = f'hi \${1 + 2}'\n\nfn braced() { pass }\n"
+    text = unitsSlice(source, "fn", "text")!
+    unitsAssert(
+      text.contains("héllo") and text.contains("fn fake():") and text.contains("f'hi")
+      "literal preservation"
+    )!
+    unitsAssert(
+      unitsSlice(source, "fn", "braced")! == "fn braced() { pass }\n"
+      "braced preservation"
+    )!
+
+  it "bounds recursive prefixes and shallow additive trees without truncation":
+    mut prefixes = ["fn deep():\n  x = "]
+    mut adds = ["fn deep():\n  x = 1"]
+    for _ in 0.until(160):
+      now prefixes.push("not ")
+      now adds.push(" + 1")
+    now prefixes.push("true\n")
+    now adds.push("\n")
+    unitsError(prefixes.join(""), UnitSelector(kind: "fn", name: "deep"), "resource-limit")!
+    unitsError(adds.join(""), UnitSelector(kind: "fn", name: "deep"), "resource-limit")!
+
+  it "bounds indentation-nested test groups before recursive descent":
+    mut lines: List<str> = []
+    let indent = ""
+    for _ in 0.until(140):
+      now lines.push(indent + "describe \"group\":\n")
+      now indent = indent + "  "
+    now lines.push(indent + "it \"leaf\":\n" + indent + "  pass\n")
+    unitsError(lines.join(""), UnitSelector(kind: "describe", name: "group"), "resource-limit")!
+
+  it "bounds nested literal interpolation before recursive lexing":
+    mut parts = ["fn deep():\n  value = "]
+    for _ in 0.until(140):
+      now parts.push("f'\${")
+    now parts.push("1")
+    for _ in 0.until(140):
+      now parts.push("}'")
+    now parts.push("\n")
+    unitsError(parts.join(""), UnitSelector(kind: "fn", name: "deep"), "resource-limit")!
+
+  it "does not impose a total file token cap":
+    mut parts: List<str> = []
+    for i in 0.until(600):
+      now parts.push(f'fn item${i}():\n  pass\n')
+    found = unitRanges(parts.join(""), UnitSelector(kind: "fn", name: "item599"))!
+    unitsAssert(found.length() == 1, "large shallow file")!
+
+  it "selects every advertised declaration kind and EOF without LF":
+    fixtures: List<(str, str, str)> = [
+      ("const", "answer", "const answer = 42"),
+      ("type", "Alias", "type Alias = int"),
+      ("unit", "Meter", "unit Meter"),
+      ("error struct", "Oops", "error struct Oops:\n  message: str"),
+      ("interface", "Named", "interface Named:\n  value: int"),
+      ("error interface", "Failure", "error interface Failure:\n  message: str"),
+      ("service", "Counter", "service Counter:\n  let n: int = 0\n\n  fn get() -> int:\n    n"),
+      ("it", "leaf", "it \"leaf\":\n  pass")
+    ]
+    for (kind, name, source) in fixtures:
+      unitsAssert(unitsSlice(source, kind, name)! == source, "complete kind " + kind)!
+
+  it "preserves annotations with interleaved docs before a modifier":
+    source = "/// Above.\n@wire(unknown: reject)\n/// Below.\npub struct Annotated:\n  value: int\n"
+    unitsAssert(unitsSlice(source, "struct", "Annotated")! == source, "all metadata")!
+
+  it "keeps pub, gpu and extern as modifiers of exact function identities":
+    for source in [
+      "pub fn target():\n  pass\n"
+      "gpu fn target(i: uint32):\n  pass\n"
+      "@extern\nfn target() -> int\n"
+    ]:
+      unitsAssert(unitsSlice(source, "fn", "target")! == source, "function modifiers")!
+
+  it "partitions a multi-item scopes block independently of generated items":
+    source = "scopes:\n  Scope(\"13:6\", class: read)\n\nfn after():\n  pass\n"
+    all = unitCatalog(source)!
+    scope = unitsAt(all, 0)!
+    after = unitsAt(all, 1)!
+    unitsAssert(
+      (
+        scope.kind == "scopes"
+        and scope.start == 0
+        and scope.end == after.start
+        and after.end == source.bytes().length()
+      )
+      "scopes partition"
+    )!
+
+  it "accepts modest recursive prefixes, types, test nesting and expression trees":
+    mut prefixes = ["fn small():\n  x = "]
+    mut adds = ["fn small():\n  x = 1"]
+    mut postfix = ["fn small():\n  x = value"]
+    mut types = ["type Small = "]
+    for _ in 0.until(8):
+      now prefixes.push("not ")
+      now adds.push(" + 1")
+      now postfix.push(".field")
+      now types.push("List<")
+    now prefixes.push("true\n")
+    now adds.push("\n")
+    now postfix.push("\n")
+    now types.push("int")
+    for _ in 0.until(8):
+      now types.push(">")
+    now types.push("\n")
+    for source in [prefixes.join(""), adds.join(""), postfix.join("")]:
+      unitsAssert(unitsSlice(source, "fn", "small")! == source, "modest recursive function")!
+    unitsAssert(
+      unitsSlice(types.join(""), "type", "Small")! == types.join("")
+      "modest recursive type"
+    )!
+    nested = "describe \"outer\":\n  describe \"inner\":\n    it \"leaf\":\n      pass\n"
+    unitsAssert(unitsSlice(nested, "describe", "outer")! == nested, "modest nested tests")!
+
+  it "bounds postfix trees, generic type parsing and same-indent if chains":
+    mut postfix = ["fn deep():\n  x = value"]
+    mut types = ["type Deep = "]
+    mut branches = ["fn deep():\n  if true: 1\n"]
+    for _ in 0.until(160):
+      now postfix.push(".field")
+      now types.push("List<")
+      now branches.push("  elif true: 1\n")
+    now postfix.push("\n")
+    now types.push("int")
+    for _ in 0.until(160):
+      now types.push(">")
+    now types.push("\n")
+    now branches.push("  else: 0\n")
+    unitsError(postfix.join(""), UnitSelector(kind: "fn", name: "deep"), "resource-limit")!
+    unitsError(types.join(""), UnitSelector(kind: "type", name: "Deep"), "resource-limit")!
+    unitsError(branches.join(""), UnitSelector(kind: "fn", name: "deep"), "resource-limit")!
+
+  it "accepts modest interpolation, type lookahead and same-indent branches":
+    cases = [
+      "fn small():\n  value = f'\${f'\${1}'}'\n"
+      "fn small():\n  value = json.decode<List<List<int>>>(text)\n"
+      "fn small():\n  if true: 1\n  elif false: 2\n  else: 3\n"
+    ]
+    for source in cases:
+      unitsAssert(unitsSlice(source, "fn", "small")! == source, "modest recursive seam")!
+
+  it "refuses deep setup trees before dropping or regenerating nodes":
+    mut parts = ["describe \"deep\":\n  value = 1"]
+    for _ in 0.until(160):
+      now parts.push(" + 1")
+    now parts.push("\n  it \"leaf\":\n    pass\n")
+    unitsError(parts.join(""), UnitSelector(kind: "describe", name: "deep"), "resource-limit")!
+
+  it "retains sticky rewrite exhaustion from an interpolation parser":
+    unitsAssert(unitsInterpolationLimit()! == "resource-limit", "interpolation failure lost")!
+
+  it "rejects interpolation rewrite exhaustion with an otherwise shallow AST":
+    mut parts = ["fn deep():\n  value = "]
+    for _ in 0.until(25):
+      now parts.push("(")
+    now parts.push("f'\${f()")
+    for _ in 0.until(100):
+      now parts.push("!")
+    now parts.push(": x => x}'")
+    for _ in 0.until(25):
+      now parts.push(")")
+    now parts.push("\n")
+    unitsError(parts.join(""), UnitSelector(kind: "fn", name: "deep"), "resource-limit")!
+
+  it "retains resource exhaustion inside an interpolation parser":
+    mut parts = ["fn deep():\n  value = f'\${"]
+    for _ in 0.until(140):
+      now parts.push("not ")
+    now parts.push("true}'\n")
+    // There is only one literal and no nested bracket or completed deep AST:
+    // the interpolation subparser must communicate its active-call failure.
+    unitsError(parts.join(""), UnitSelector(kind: "fn", name: "deep"), "resource-limit")!
+
+  it "maps generated-main source-unit-depth Diagnostic before an original AST exists":
+    unitsAssert(unitsGeneratedMainLimit()! == "resource-limit", "generated parser failure lost")!
+
+  it "bounds generated combined test functions as well as original setup":
+    mut parts = ["describe \"outer\":\n  value = source"]
+    for _ in 0.until(125):
+      now parts.push(".field")
+    now parts.push("\n  describe \"inner\":\n    it \"leaf\":\n      pass\n")
+    unitsError(parts.join(""), UnitSelector(kind: "describe", name: "outer"), "resource-limit")!
+
+  it "keeps the default public parser unbounded for ordinary callers":
+    mut parts = ["fn deep():\n  x = "]
+    for _ in 0.until(160):
+      now parts.push("not ")
+    now parts.push("true\n")
+    unitsDefaultParse(parts.join(""))!
+
+  it "refuses diagnostic reparse paths without entering unbounded help":
+    let mut nested = ["1"]
+    for _ in 0.until(140):
+      now nested = ["f'\${" + nested.join("") + "}'"]
+    deep = nested.join("")
+    for source in [
+      "fn bad():\n  x = \"\${" + deep + "}\"\n"
+      "fn bad():\n  x = r'old'\n  y = " + deep + "\n"
+    ]:
+      unitsError(source, UnitSelector(kind: "fn", name: "bad"), "parse")!
+
+  it "qualifies real CLI metadata and sanitized read, encoding and parse failures" [
+    env
+    fs.read
+    fs.write
+    proc
+  ]:
+    work <= fs.makeTempDir("source-units-cli-")!
+    binary = under(work, "candidate")
+    built <= proc.output(
+      "lsc"
+      args: ["build", "compiler/lsc", "-o", binary]
+      inherit: true
+      unset: ["LSC_PARENT_IDENTITY", "LSC_PARENT_IDENTITY_ACK"]
+      env: ["LSC_DIAGNOSTICS_LOG=off", "LSC_COMPILE_ROOT="]
+      timeout_ms: 300_000
+      max_bytes: 1048576
+    )
+    build = built!
+    unitsAssert(build.status == 0, "candidate build: " + build.stderr.textLossy())!
+    valid = under(work, "valid.lsc")
+    invalid = under(work, "invalid.lsc")
+    malformed = under(work, "malformed.lsc")
+    missing = under(work, "missing-private-marker.lsc")
+    await fs.writeText(valid, "fn target():\n  pass\n")!
+    await fs.writeBytes(invalid, Bytes([0xff, 0xfe]))!
+    await fs.writeText(malformed, "fn target():\n  source_private_marker = (\n")!
+    for (
+      path,
+      category
+    ) in [(valid, ""), (invalid, "encoding"), (malformed, "parse"), (missing, "read")]:
+      ran <= proc.output(
+        binary
+        args: ["source-ranges", path, "--select", "fn:target", "--json"]
+        inherit: true
+        unset: ["LSC_PARENT_IDENTITY", "LSC_PARENT_IDENTITY_ACK"]
+        env: ["LSC_FRONT_DOOR=on", "LSC_FIX=off", "LSC_DIAGNOSTICS_LOG=off", "LSC_COMPILE_ROOT="]
+        timeout_ms: 120_000
+        max_bytes: 1048576
+      )
+      got = ran!
+      output = got.stdout.textLossy() + got.stderr.textLossy()
+      if category == "":
+        unitsAssert(
+          got.status == 0 and output.contains("source_sha256") and not output.contains("pass")
+          "CLI success metadata"
+        )!
+      else:
+        unitsAssert(
+          (
+            got.status != 0
+            and output.contains("lsc source-ranges: " + category)
+            and not output.contains("source_sha256")
+          )
+          "CLI error category"
+        )!
+        unitsAssert(
+          (
+            not output.contains("source_private_marker")
+            and not output.contains("missing-private-marker")
+          )
+          "no source or path echo"
+        )!
+
+    plural = under(work, "plural.lsc")
+    a = "// héader\r\nfn target():\r\n  pass\r\n"
+    b = "const target = 1\r\n"
+    c = "fn target():\r\n  pass\r\n// EOF é"
+    source = a + b + c
+    await fs.writeText(plural, source)!
+    for (name, count) in [("target", 3), ("--debug", 0), ("missing", 0)]:
+      ran <= proc.output(
+        binary
+        args: ["source-ranges", plural, "--name", name, "--json"]
+        inherit: true
+        unset: ["LSC_PARENT_IDENTITY", "LSC_PARENT_IDENTITY_ACK"]
+        env: ["LSC_FRONT_DOOR=on", "LSC_FIX=off", "LSC_DIAGNOSTICS_LOG=off", "LSC_COMPILE_ROOT="]
+        timeout_ms: 120_000
+        max_bytes: 1048576
+      )
+      got = ran!
+      unitsAssert(got.status == 0, "name-only CLI status")!
+      metadata = json.decode<UnitsMetadata>(got.stdout.textLossy())!
+      unitsAssert(
+        (
+          metadata.schema_version == 1
+          and metadata.compiler_version != ""
+          and metadata.source_bytes == source.bytes().length()
+          and metadata.source_sha256 == sha256.sha256Hex(source.bytes())
+          and metadata.ranges.length() == count
+        )
+        "whole raw source identity and match count"
+      )!
+      if count == 3:
+        let offset = 0
+        let i = 0
+        for (kind, text) in [("fn", a), ("const", b), ("fn", c)]:
+          r = unitsAt(metadata.ranges, i)!
+          unitsAssert(
+            (
+              r.kind == kind
+              and r.name == name
+              and r.owner == []
+              and r.start == offset
+              and r.end == offset.add(text.bytes().length(), saturate)
+            )
+            "plural CLI original envelopes"
+          )!
+          now offset = r.end
+          now i = i.add(1, saturate)
+      unitsAssert(not got.stdout.textLossy().contains("pass"), "no source slices")!
+
+    await fs.writeText(malformed, source + "\nfn broken(\n")!
+    for (
+      path,
+      extra,
+      category
+    ) in [
+      (plural, ["--select", "fn:target"], "ambiguous"),
+      (malformed, ["--name", "target"], "parse"),
+      (invalid, ["--name", "target"], "encoding"),
+      (plural, ["--name", "target", "--owner", "Box"], "unsupported-selector")
+    ]:
+      ran <= proc.output(
+        binary
+        args: ["source-ranges", path, "--json"].concat(extra)
+        inherit: true
+        unset: ["LSC_PARENT_IDENTITY", "LSC_PARENT_IDENTITY_ACK"]
+        env: ["LSC_FRONT_DOOR=on", "LSC_FIX=off", "LSC_DIAGNOSTICS_LOG=off", "LSC_COMPILE_ROOT="]
+        timeout_ms: 120_000
+        max_bytes: 1048576
+      )
+      got = ran!
+      output = got.stdout.textLossy() + got.stderr.textLossy()
+      unitsAssert(
+        (
+          got.status != 0
+          and output.contains("lsc source-ranges: " + category)
+          and not output.contains("source_sha256")
+          and not output.contains("héader")
+        )
+        "plural CLI sanitized failure"
+      )!
+
+    for (
+      extra,
+      category
+    ) in [
+      (["--select", "fn:target", "--owner", "Container"], "unsupported-selector"),
+      (["--kind", "fn", "--name", "--debug"], "absent")
+    ]:
+      ran <= proc.output(
+        binary
+        args: ["source-ranges", valid, "--json"].concat(extra)
+        inherit: true
+        unset: ["LSC_PARENT_IDENTITY", "LSC_PARENT_IDENTITY_ACK"]
+        env: ["LSC_FRONT_DOOR=on", "LSC_FIX=off", "LSC_DIAGNOSTICS_LOG=off", "LSC_COMPILE_ROOT="]
+        timeout_ms: 120_000
+        max_bytes: 1048576
+      )
+      got = ran!
+      output = got.stdout.textLossy() + got.stderr.textLossy()
+      unitsAssert(
+        (
+          got.status != 0
+          and output.contains("lsc source-ranges: " + category)
+          and not output.contains("source_sha256")
+        )
+        "CLI unsupported or absent selector"
+      )!
+      unitsAssert(
+        not output.contains("unknown flag") and not output.contains("build flag")
+        "selector values bypass build flags"
+      )!

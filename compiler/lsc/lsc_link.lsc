@@ -1,0 +1,1981 @@
+// lsc_link: lsc's linker of x86_64 Linux objects (`.lsco`,
+// lsco_x86_64.lsc), and of arm64 Linux and arm64 macOS ones
+// (lsco_arm64.lsc, `lscLinkArm64` and `lscLinkArm64Macos`, after x86_64's
+// below), into one static executable, through compiler/elf, or for macOS
+// into an unsigned Mach-O through compiler/macho, which the build signs.
+// Every native x86_64 Linux build links here: the code generator writes
+// an object for the program's start and one for each part it encodes
+// (`lscoObjectsInTasks`), and `lscLinkX86` links them, in order, into the
+// text and data `lscWriteX86` writes the file from, with unwind tables
+// built for the layout the linker chose. `LSC_OBJECT_LINK=off`, the kill
+// switch, joins the parts and links them within the code generator as
+// before (`codegen.x86Joined`, `x86LinkCodeIn`). The file is the same
+// either way, byte for byte.
+//
+// The link reads each object twice, and decodes nothing into a copy of
+// it but its text, its pre-encoded FDEs' bytes, and the start's data and
+// thread-local image:
+//
+// 1. Place. The start object comes first. Its data is the data segment's
+//    start; where it has thread-local storage, the linker lays out the
+//    image and the main thread's block after it by the code generator's
+//    own rule (`codegen.tlsMainBlockInto`), and defines the global the
+//    start names as the thread pointer. That says whether the file has a
+//    PT_TLS, so where its text starts (`elf.textOffset`). Each object's
+//    text then goes on its pin, past the NOPs the code generator pads
+//    with (`codegen.alignPad`), and each global it defines takes its
+//    place; a global defined twice is an error. Its frame marks and
+//    pre-encoded FDEs move by its text's place.
+// 2. Patch. With the text's size known, compiler/elf lays out the file
+//    (`elf.layoutWith`), which places the data's globals. Each object's
+//    locals and relocations are read again, and each field of a copy of
+//    its text patched, in a task for each object; a symbol never placed,
+//    or a displacement beyond 32 bits, is an error. The texts are then
+//    put in their places.
+//
+// The table of globals is one int a global, and each object's locals one
+// int a local, held by its task: no name, no map, no copy of an object
+// but its text and its pre-encoded FDEs' bytes.
+
+import arm64
+import codegen
+import elf
+import macho
+import x86_64
+
+// The text and data `lscLinkX86` laid out, its layout, and what the unwind
+// tables need: the functions' entries, in the text (-1 for one not
+// placed), the preamble's spans, the frame marks and pre-encoded FDEs, all
+// at their places in the text, and the functions with no FDE.
+struct LscLinked:
+  // The text, as runs of the objects' texts in order (`lscPatchedText`),
+  // which `lscWriteX86` writes into the file as it makes it: no copy of the
+  // whole text but the file's.
+  runs: List<Bytes>
+  data: Bytes
+  tls: elf.Tls | null
+  layout: elf.Layout
+  entries: List<int>
+  spans: List<codegen.UnwindSpan>
+  frame_marks: List<int>
+  no_fde: List<int>
+  pre_fdes: codegen.X86PreFdes
+
+// A place in object `object`, whose bytes are `bytes`, being read.
+struct LscoReader:
+  bytes: Bytes
+  at: int
+  object: int
+
+fn lscoBad(r: LscoReader, what: str) -> LscoError:
+  LscoError(message: f'object ${r.object}: ${what} (byte ${r.at})')
+
+// A number an object holds: below 2^31, as compiler/elf keeps every size
+// and offset.
+type LscoNum = int in 0..2147483647
+
+// The next number of `r`: an unsigned LEB128 in its shortest form, below
+// 2^31.
+fn lscoTake(mut r: LscoReader, what: str) -> LscoNum | LscoError:
+  decoded = (
+    r.bytes.varint(r.at)
+    ?: return lscoBad(r, f'${what} is truncated or longer than it needs')
+  )
+  (value, next) = decoded
+  n = value.to(int, checked) ?: return lscoBad(r, f'${what} is 2^31 or more')
+  if n < 0 or n > 2147483647: return lscoBad(r, f'${what} is 2^31 or more')
+  now r.at = next
+  n
+
+// The number at byte `at` of `bytes`, an unsigned LEB128 in its shortest
+// form below 2^31, packed with its length: the value times 8, plus its 1
+// to 5 bytes. -1 for anything else (a truncation, a longer form, 2^31 or
+// more), whose error `lscoTake` gives from the same byte. The linker's
+// hot loops read with it, keeping their place in a local.
+fn lscoVarAt(bytes: Bytes, at: int) -> int:
+  first = int(bytes.get(at) ?: return -1)
+  if first < 128: return first.mul(8, saturate).add(1, saturate)
+  let value = first.sub(128, saturate)
+  let shift = 7
+  let k = 1
+  while k < 5:
+    b = int(bytes.get(at.add(k, saturate)) ?: return -1)
+    if b < 128:
+      // A last byte of 0 is a longer form than the number needs.
+      if b == 0:
+        return -1
+      now value = value.bitOr(b.shiftLeft(shift, wrap))
+      if value > 2147483647: return -1
+      return value.mul(8, saturate).add(k.add(1, saturate), saturate)
+    now value = value.bitOr(b.sub(128, saturate).shiftLeft(shift, wrap))
+    now shift = shift.add(7, saturate)
+    now k = k.add(1, saturate)
+  -1
+
+// The next number of `r`, which must be at most `most`.
+fn lscoTakeTo(mut r: LscoReader, what: str, most: int) -> LscoNum | LscoError:
+  n = lscoTake(mut r, what)!
+  if n > most: return lscoBad(r, f'${what}, ${n}, is past ${most}')
+  n
+
+fn lscoTakeFlag(mut r: LscoReader, what: str) -> bool | LscoError:
+  n = lscoTakeTo(mut r, what, 1)!
+  n == 1
+
+fn lscoTakeBytes(mut r: LscoReader, what: str) -> Bytes | LscoError:
+  size = lscoTake(mut r, f'the length of ${what}')!
+  end = r.at.add(size, saturate)
+  piece = (
+    r.bytes.slice(r.at, end)
+    ?: return lscoBad(r, f'${what} runs past the object\'s ${r.bytes.length()} bytes')
+  )
+  now r.at = end
+  piece
+
+// The header of `r`'s x86_64 object: the magic, the version and the arch;
+// its count of globals.
+fn lscoTakeHeader(mut r: LscoReader) -> int | LscoError:
+  lscoTakeHeaderOf(mut r, lsco_arch)
+
+// The header of `r`'s object, which must be for `arch`; its count of
+// globals.
+fn lscoTakeHeaderOf(mut r: LscoReader, want: str) -> int | LscoError:
+  magic = r.bytes.slice(0, 4) ?: return lscoBad(r, "the object is too short for its magic")
+  if magic != lsco_magic.bytes(): return lscoBad(r, "the file is not a .lsco object")
+  version = r.bytes.u32Le(4) ?: return lscoBad(r, "the version is truncated")
+  if version != uint32(lsco_version):
+    return lscoBad(r, f'the .lsco version ${version} is not ${lsco_version}')
+  now r.at = 8
+  arch = lscoTakeBytes(mut r, "the arch")!
+  if arch != want.bytes(): return lscoBad(r, f'the object is not for `${want}`')
+  lscoTake(mut r, "the count of globals")
+
+// The start object's record: the program's function count, its data and
+// thread-local storage, its preamble's spans and the functions with no FDE.
+struct LscRoot:
+  funcs: int
+  data: Bytes
+  tls: elf.Tls | null
+  tcb: int
+  tcb_at: int
+  spans: List<codegen.UnwindSpan>
+  no_fde: List<int>
+
+// The start object's record, from `r`, in an object of `globals` globals:
+// its data with the thread-local block laid out after it.
+fn lscoTakeRoot(mut r: LscoReader, globals: int) -> LscRoot | LscoError:
+  funcs = lscoTakeTo(mut r, "the function count", globals)!
+  mut data = lscoTakeBytes(mut r, "the data")!
+  let tls: elf.Tls | null = null
+  let tcb = -1
+  let tcb_at = -1
+  has_tls = lscoTakeFlag(mut r, "the thread-local flag")!
+  if has_tls:
+    image = lscoTakeBytes(mut r, "the thread-local image")!
+    now tcb = lscoTake(mut r, "the thread pointer's global")!
+    if tcb >= globals:
+      return lscoBad(r, f'the thread pointer\'s global ${tcb} is not one of its ${globals}')
+    block = codegen.tlsMainBlockInto(mut data, image)
+    now tls = block.tls
+    now tcb_at = block.pointer
+  span_count = lscoTake(mut r, "the span count")!
+  mut spans: List<codegen.UnwindSpan> = []
+  let s = 0
+  while s < span_count:
+    start = lscoTake(mut r, "a span's start")!
+    end = lscoTake(mut r, "a span's end")!
+    outermost = lscoTakeFlag(mut r, "a span's outermost flag")!
+    row_count = lscoTake(mut r, "a span's row count")!
+    mut rows: List<codegen.UnwindRow> = []
+    let k = 0
+    while k < row_count:
+      at = lscoTake(mut r, "a row's place")!
+      reg = lscoTake(mut r, "a row's register")!
+      off = lscoTake(mut r, "a row's offset")!
+      saved = lscoTakeFlag(mut r, "a row's rbp flag")!
+      if reg < 6 or reg > 7: return lscoBad(r, f'a row\'s register ${reg} is not 6 or 7')
+      if off < 8 or off > 64: return lscoBad(r, f'a row\'s offset ${off} is not 8 to 64')
+      now rows.push(codegen.UnwindRow(at: at, reg: reg, off: off, rbp_saved: saved))
+      now k = k.add(1, saturate)
+    now spans.push(codegen.UnwindSpan(start: start, end: end, rows: rows, outermost: outermost))
+    now s = s.add(1, saturate)
+  fde_count = lscoTake(mut r, "the no-FDE count")!
+  mut no_fde: List<int> = []
+  let f = 0
+  while f < fde_count:
+    now no_fde.push(lscoTakeTo(mut r, "a function with no FDE", funcs.sub(1, saturate))!)
+    now f = f.add(1, saturate)
+  LscRoot(
+    funcs: funcs
+    data: data
+    tls: tls
+    tcb: tcb
+    tcb_at: tcb_at
+    spans: spans
+    no_fde: no_fde
+  )
+
+// Why a span of `root` lies outside the `size` bytes of the start's text,
+// or null.
+fn lscRootSpansFit(root: LscRoot, size: int) -> null | LscoError:
+  for span in root.spans:
+    if span.start > span.end or span.end > size:
+      return LscoError(
+        message: f'object 0: a span from ${span.start} to ${span.end} lies outside its ${size} bytes of text'
+      )
+    for row in span.rows:
+      if row.at < span.start or row.at > span.end:
+        return LscoError(
+          message: f'object 0: a row at ${row.at} lies outside its span from ${span.start} to ${span.end}'
+        )
+  null
+
+// Where the second pass goes on in each object: its text's place and
+// size, the byte its text starts at, and the byte its locals start at.
+struct LscPlaced:
+  base: int
+  size: int
+  text_at: int
+  at: int
+
+// The executable's text and data, linked from `objects`, the start
+// object first, or why they do not link. The second pass patches each
+// object's text in a task of its own.
+fn lscLinkX86[task](objects: List<Bytes>) waits -> LscLinked | LscoError:
+  placed_or <= lscPlaceX86(objects)
+  placing = placed_or!
+  start = placing.root
+  mut table = placing.table
+  layout = elf.layoutWith(elf.x86Linux(), placing.end, start.data.length(), start.tls)
+  data_base = layout.data_addr.sub(layout.text_addr, saturate)
+  let d = 0
+  while d.add(1, saturate) < placing.data_defs.length():
+    id = placing.data_defs.get(d) ?: 0
+    offset = placing.data_defs.get(d.add(1, saturate)) ?: 0
+    lscDefine(mut table, id, data_base.add(offset, saturate), 0)!
+    now d = d.add(2, saturate)
+  if start.tcb >= 0: lscDefine(mut table, start.tcb, data_base.add(start.tcb_at, saturate), 0)!
+  runs <= lscPatchedText(objects, placing.placed, table)
+  mut entries: List<int> = []
+  now entries.reserve(start.funcs)
+  while entries.length() < start.funcs:
+    now entries.push(table.get(entries.length()) ?: -1)
+  LscLinked(
+    runs: runs!
+    data: start.data
+    tls: start.tls
+    layout: layout
+    entries: entries
+    spans: start.spans
+    frame_marks: placing.marks
+    no_fde: start.no_fde
+    pre_fdes: lscFdesGathered(objects, placing.fdes)
+  )
+
+// What the first pass of `lscLinkX86` reads: the table of globals, with
+// those in the text placed; those in the data, as an id and an offset each,
+// placed once the data is; the frame marks and pre-encoded FDEs at their
+// places in the text; each object's place; the start object's record; and
+// the text's end.
+struct LscPlacing:
+  table: List<int>
+  data_defs: List<int>
+  marks: List<int>
+  fdes: LscFdes
+  placed: List<LscPlaced>
+  root: LscRoot
+  end: int in 0..2147483647
+
+// The first pass of `lscLinkX86` over `objects`: each object's text placed
+// on its pin past the one before, and its globals, frame marks and
+// pre-encoded FDEs read. The parts' objects are read first, in runs, each
+// in a task (`lscReadRuns`), and then placed in order (`lscPlaceRead`).
+// A global defined twice, or an object a run could not read whole, goes
+// to the reader below, which gives the error.
+fn lscPlaceX86[task](objects: List<Bytes>) waits -> LscPlacing | LscoError:
+  if objects.length() == 0: return LscoError(message: "there are no objects to link")
+  // The start's count of globals, for the parts' runs: where its header
+  // is refused, the reading below gives the error.
+  mut head = LscoReader(bytes: objects.get(0) ?: Bytes(), at: 0, object: 0)
+  head_globals = lscoTakeHeader(mut head)
+  reads <= lscReadRuns(
+    objects
+    if head_globals is LscoError: -1 else: head_globals
+    lsco_arch
+    false
+  )
+  let ri = 0
+  mut table: List<int> = []
+  mut data_defs: List<int> = []
+  mut marks: List<int> = []
+  mut fdes = LscFdes(entries: [], ends: [], ranges: [])
+  mut placed: List<LscPlaced> = []
+  now placed.reserve(objects.length())
+  let globals = 0
+  let root: LscRoot | null = null
+  let text_base = 0
+  // The text's end so far: each object's text goes on its pin past it.
+  let end = 0
+  let i = 0
+  while i < objects.length():
+    bytes = objects.get(i) ?: Bytes()
+    if i > 0:
+      while ri < reads.length() and i >= (reads.get(ri)?.to ?: 0):
+        now ri = ri.add(1, saturate)
+      if run := reads.get(ri):
+        j = i.sub(run.from, saturate)
+        if i >= run.from and j < run.count and table.length() > 0:
+          read = lscPlaceRead(run, j, i, text_base, end, mut table, mut marks, mut fdes)
+          if read is LscPlaced:
+            now end = read.base.add(read.size, saturate)
+            now placed.push(read)
+            now i = i.add(1, saturate)
+            continue
+    mut r = LscoReader(bytes: bytes, at: 0, object: i)
+    g = lscoTakeHeader(mut r)!
+    if i == 0:
+      now globals = g
+      now table.reserve(g)
+      while table.length() < g:
+        now table.push(-1)
+    elif g != globals:
+      return lscoBad(r, f'it has ${g} globals, where the start object has ${globals}')
+    is_root = lscoTakeFlag(mut r, "the start flag")!
+    if is_root != (i == 0): return lscoBad(r, "the start object must come first, and only once")
+    let data_size = 0
+    if is_root:
+      made = lscoTakeRoot(mut r, globals)!
+      now root = made
+      now text_base = elf.textOffset(made.tls)
+      now data_size = made.data.length()
+    align = lscoTake(mut r, "the text's alignment")!
+    phase = lscoTake(mut r, "the text's phase")!
+    if align < 1 or align > 64 or align.bitAnd(align.sub(1, saturate)) != 0:
+      return lscoBad(r, f'the text\'s alignment ${align} is not a power of two up to 64')
+    if phase >= align or phase > 63:
+      return lscoBad(r, f'the text\'s phase ${phase} is not below its alignment ${align}')
+    size = lscoTake(mut r, "the length of the text")!
+    text_at = r.at
+    now r.at = r.at.add(size, saturate)
+    if r.at > r.bytes.length(): return lscoBad(r, "the text runs past the object's end")
+    base = end.add(codegen.alignPad(text_base.add(end, saturate), align, phase), saturate)
+    if is_root and base != 0:
+      return lscoBad(
+        r
+        f'its text, pinned ${phase} past ${align}, cannot start the text at ${text_base}'
+      )
+    now end = base.add(size, saturate)
+    lscTakeDefs(mut r, mut table, mut data_defs, base, size, data_size)!
+    lscTakeUnwind(mut r, mut marks, mut fdes, base, size)!
+    now placed.push(LscPlaced(base: base, size: size, text_at: text_at, at: r.at))
+    now i = i.add(1, saturate)
+  start = root ?: return LscoError(message: "object 0: it is not the start object")
+  lscRootSpansFit(start, (placed.get(0) ?: LscPlaced(base: 0, size: 0, text_at: 0, at: 0)).size)!
+  if start.data.length() > 0x7fffffff: return LscoError(message: "the data reaches 2 GiB")
+  if end < 0 or end > 0x7fffffff: return LscoError(message: "the text reaches 2 GiB")
+  LscPlacing(
+    table: table
+    data_defs: data_defs
+    marks: marks
+    fdes: fdes
+    placed: placed
+    root: start
+    end: end
+  )
+
+// The pre-encoded FDEs the first pass reads, at their places in the text:
+// each one's entry and the end of its bytes, counted over all of them, and
+// where they are, as three numbers for each object that has some: the
+// object, and the first byte and the end of its FDEs' bytes.
+struct LscFdes:
+  entries: List<int>
+  ends: List<int>
+  ranges: List<int>
+
+// `fdes`, the pre-encoded FDEs of `objects`, with their bytes copied out
+// of the objects into one buffer of their size.
+fn lscFdesGathered(objects: List<Bytes>, fdes: LscFdes) -> codegen.X86PreFdes:
+  total = fdes.ends.last() ?: 0
+  if total <= 0 or total > 2147483647:
+    return codegen.X86PreFdes(entries: fdes.entries, ends: fdes.ends, data: Bytes())
+  mut data = Bytes(size: total)
+  let at = 0
+  let k = 0
+  while k.add(2, saturate) < fdes.ranges.length():
+    object = fdes.ranges.get(k) ?: 0
+    from = fdes.ranges.get(k.add(1, saturate)) ?: 0
+    to = fdes.ranges.get(k.add(2, saturate)) ?: 0
+    _ = now data.setBytes(at, objects.get(object) ?: Bytes(), from, to)
+    now at = at.add(to.sub(from, saturate), saturate)
+    now k = k.add(3, saturate)
+  codegen.X86PreFdes(entries: fdes.entries, ends: fdes.ends, data: data)
+
+// What the first pass reads of a run of parts' objects, `from` to `to -
+// 1`, in a task of its own before any text's place is known
+// (`lscReadRun`): every number of each object read whole, the fast way
+// (`lscoVarAt`), so the first pass only places them (`lscPlaceRead`).
+// `count` objects from `from` read so; the next one, where it refused
+// anything, and the rest are the first pass's own to read.
+struct LscRunRead:
+  from: int
+  to: int
+  count: int
+  // Seven numbers for each object: its text's alignment, phase and size,
+  // the byte its text starts at, the byte its locals start at, and the
+  // first byte and the end of its FDEs' bytes.
+  heads: List<int>
+  // Its definitions, a global's id and its offset in the text for each.
+  defs: List<int>
+  // Its frame marks, offsets in its text.
+  marks: List<int>
+  // Its pre-encoded FDEs: each one's entry, in its text, and the end of
+  // its bytes, counted over its own.
+  fde_entries: List<int>
+  fde_ends: List<int>
+  // Where each object's definitions, marks and FDEs start in the lists
+  // above, one more than the objects read, the last their ends.
+  def_at: List<int>
+  mark_at: List<int>
+  fde_at: List<int>
+
+// The parts' objects of `objects`, past the start, read in runs, each in a
+// task (`lscReadRun`), for a link of `globals` globals of objects for
+// `arch`: none where the start's header says no count. Each is read as an
+// arm64 part (`lscReadArmOne`) where `arm`, else as an x86_64 one
+// (`lscReadOne`).
+fn lscReadRuns[task](
+  objects: List<Bytes>
+  globals: int
+  arch: str
+  arm: bool
+) waits -> List<LscRunRead>:
+  n = objects.length()
+  if globals < 0 or n < 2: return []
+  mut start_of_part = Bytes()
+  lscoHeaderOf(mut start_of_part, arch, globals)
+  lscoPushFlag(mut start_of_part, false)
+  let total = 0
+  for one in objects:
+    now total = total.add(one.length(), saturate)
+  // About 64 runs of objects, by their bytes, each a task.
+  share = total / 64 + 1
+  mut runs: List<Task<LscRunRead>> = []
+  now runs.reserve(65)
+  let from = 1
+  while from < n:
+    let to = from
+    let bytes = 0
+    while to < n and (to == from or bytes < share):
+      now bytes = bytes.add((objects.get(to) ?: Bytes()).length(), saturate)
+      now to = to.add(1, saturate)
+    now runs.push(task lscReadRun(objects, from, to, start_of_part, globals, arm))
+    now from = to
+  read <= runs
+  read
+
+// Objects `from` to `to - 1` of `objects`, parts', read as
+// `LscRunRead` says, up to the first that does not start with `prefix`
+// (a part's header for the link's `globals`) or that `lscReadOne`, or
+// `lscReadArmOne` where `arm`, refuses.
+fn lscReadRun(
+  objects: List<Bytes>
+  from: int
+  to: int
+  prefix: Bytes
+  globals: int
+  arm: bool
+) -> LscRunRead:
+  mut heads: List<int> = []
+  now heads.reserve(to.sub(from, saturate).mul(7, saturate))
+  mut defs: List<int> = []
+  mut marks: List<int> = []
+  mut fde_entries: List<int> = []
+  mut fde_ends: List<int> = []
+  mut def_at: List<int> = [0]
+  mut mark_at: List<int> = [0]
+  mut fde_at: List<int> = [0]
+  let i = from
+  while i < to:
+    bytes = objects.get(i) ?: break
+    if prefix.length() == 0 or not bytes.startsWith(prefix): break
+    heads_from = heads.length()
+    let ok = false
+    if arm:
+      now ok = lscReadArmOne(bytes, prefix.length(), globals, mut heads, mut defs)
+    else:
+      now ok = lscReadOne(
+        bytes
+        prefix.length()
+        globals
+        mut heads
+        mut defs
+        mut marks
+        mut fde_entries
+        mut fde_ends
+      )
+    if not ok:
+      _ = now heads.truncate(heads_from)
+      _ = now defs.truncate(def_at.last() ?: 0)
+      _ = now marks.truncate(mark_at.last() ?: 0)
+      _ = now fde_entries.truncate(fde_at.last() ?: 0)
+      _ = now fde_ends.truncate(fde_at.last() ?: 0)
+      break
+    now def_at.push(defs.length())
+    now mark_at.push(marks.length())
+    now fde_at.push(fde_entries.length())
+    now i = i.add(1, saturate)
+  LscRunRead(
+    from: from
+    to: to
+    count: i.sub(from, saturate)
+    heads: heads
+    defs: defs
+    marks: marks
+    fde_entries: fde_entries
+    fde_ends: fde_ends
+    def_at: def_at
+    mark_at: mark_at
+    fde_at: fde_at
+  )
+
+// A part's object, `bytes`, read the fast way (`lscoVarAt`, its place in
+// a local) from byte `from` past its prefix, every number checked as
+// `lscPlaceX86`'s own reading checks it but whether a global is defined
+// already, which only the first pass knows: false where it would refuse
+// anything, leaving what it pushed for `lscReadRun` to take back.
+fn lscReadOne(
+  bytes: Bytes
+  from: int
+  globals: int
+  mut heads: List<int>
+  mut defs: List<int>
+  mut marks: List<int>
+  mut fde_entries: List<int>
+  mut fde_ends: List<int>
+) -> bool:
+  let p = from
+  packed_align = lscoVarAt(bytes, p)
+  if packed_align < 0: return false
+  now p = p.add(packed_align.bitAnd(7), saturate)
+  packed_phase = lscoVarAt(bytes, p)
+  if packed_phase < 0: return false
+  now p = p.add(packed_phase.bitAnd(7), saturate)
+  packed_size = lscoVarAt(bytes, p)
+  if packed_size < 0: return false
+  now p = p.add(packed_size.bitAnd(7), saturate)
+  align = packed_align.shiftRight(3)
+  phase = packed_phase.shiftRight(3)
+  size = packed_size.shiftRight(3)
+  if align < 1 or align > 64 or align.bitAnd(align.sub(1, saturate)) != 0: return false
+  if phase < 0 or phase >= align or phase > 63: return false
+  text_at = p
+  now p = p.add(size, saturate)
+  if p > bytes.length(): return false
+  packed_defs = lscoVarAt(bytes, p)
+  if packed_defs < 0: return false
+  now p = p.add(packed_defs.bitAnd(7), saturate)
+  def_count = packed_defs.shiftRight(3)
+  let last = -1
+  let k = 0
+  while k < def_count:
+    a = lscoVarAt(bytes, p)
+    if a < 0: return false
+    now p = p.add(a.bitAnd(7), saturate)
+    b = lscoVarAt(bytes, p)
+    if b < 0: return false
+    now p = p.add(b.bitAnd(7), saturate)
+    c = lscoVarAt(bytes, p)
+    if c < 0: return false
+    now p = p.add(c.bitAnd(7), saturate)
+    id = last.add(1, saturate).add(a.shiftRight(3), saturate)
+    // A part defines globals in its text only (`lscoInText`).
+    if b.shiftRight(3) != lscoInText():
+      return false
+    offset = c.shiftRight(3)
+    if offset > size: return false
+    if id < 0 or id >= globals: return false
+    now defs.push(id)
+    now defs.push(offset)
+    now last = id
+    now k = k.add(1, saturate)
+  packed_marks = lscoVarAt(bytes, p)
+  if packed_marks < 0: return false
+  now p = p.add(packed_marks.bitAnd(7), saturate)
+  mark_count = packed_marks.shiftRight(3)
+  now k = 0
+  while k < mark_count:
+    m = lscoVarAt(bytes, p)
+    if m < 0: return false
+    now p = p.add(m.bitAnd(7), saturate)
+    mark = m.shiftRight(3)
+    if mark > size: return false
+    now marks.push(mark)
+    now k = k.add(1, saturate)
+  packed_fdes = lscoVarAt(bytes, p)
+  if packed_fdes < 0: return false
+  now p = p.add(packed_fdes.bitAnd(7), saturate)
+  fde_count = packed_fdes.shiftRight(3)
+  let fde_from = p
+  let fde_to = p
+  if fde_count > 0:
+    let last_entry = -1
+    let fde_end = 0
+    now k = 0
+    while k < fde_count:
+      e = lscoVarAt(bytes, p)
+      if e < 0: return false
+      now p = p.add(e.bitAnd(7), saturate)
+      s = lscoVarAt(bytes, p)
+      if s < 0: return false
+      now p = p.add(s.bitAnd(7), saturate)
+      entry = last_entry.add(1, saturate).add(e.shiftRight(3), saturate)
+      if entry >= size: return false
+      now fde_end = fde_end.add(s.shiftRight(3), saturate)
+      now fde_entries.push(entry)
+      now fde_ends.push(fde_end)
+      now last_entry = entry
+      now k = k.add(1, saturate)
+    now fde_from = p
+    now fde_to = p.add(fde_end, saturate)
+    if fde_to > bytes.length(): return false
+    now p = fde_to
+  now heads.push(align)
+  now heads.push(phase)
+  now heads.push(size)
+  now heads.push(text_at)
+  now heads.push(p)
+  now heads.push(fde_from)
+  now heads.push(fde_to)
+  true
+
+// A part's arm64 object, `bytes`, read the fast way (`lscoVarAt`, its place
+// in a local) from byte `from` past its prefix, every number checked as
+// `lscPlaceArm64`'s own reading checks it but whether a global is defined
+// already: its text, whole words, and its definitions, in its text only
+// (a part holds no data). Its seven numbers are pushed as `lscReadOne`
+// pushes an x86_64 part's, with no pin (alignment 1, phase 0), so
+// `lscPlaceRead` places it right after the text before, as the code
+// generator joins arm64 parts; its "locals" byte is where its asm blocks
+// start, which the second pass reads (`lscArmTailInto`), and it has no
+// frame marks or FDEs. False where it would refuse anything, leaving what
+// it pushed for `lscReadRun` to take back.
+fn lscReadArmOne(
+  bytes: Bytes
+  from: int
+  globals: int
+  mut heads: List<int>
+  mut defs: List<int>
+) -> bool:
+  let p = from
+  packed_size = lscoVarAt(bytes, p)
+  if packed_size < 0: return false
+  now p = p.add(packed_size.bitAnd(7), saturate)
+  size = packed_size.shiftRight(3)
+  if size % 4 != 0: return false
+  text_at = p
+  now p = p.add(size, saturate)
+  if p > bytes.length(): return false
+  packed_defs = lscoVarAt(bytes, p)
+  if packed_defs < 0: return false
+  now p = p.add(packed_defs.bitAnd(7), saturate)
+  def_count = packed_defs.shiftRight(3)
+  let last = -1
+  let k = 0
+  while k < def_count:
+    a = lscoVarAt(bytes, p)
+    if a < 0: return false
+    now p = p.add(a.bitAnd(7), saturate)
+    b = lscoVarAt(bytes, p)
+    if b < 0: return false
+    now p = p.add(b.bitAnd(7), saturate)
+    c = lscoVarAt(bytes, p)
+    if c < 0: return false
+    now p = p.add(c.bitAnd(7), saturate)
+    id = last.add(1, saturate).add(a.shiftRight(3), saturate)
+    if b.shiftRight(3) != lscoInText(): return false
+    offset = c.shiftRight(3)
+    if offset > size or offset.bitAnd(3) != 0: return false
+    if id < 0 or id >= globals: return false
+    now defs.push(id)
+    now defs.push(offset)
+    now last = id
+    now k = k.add(1, saturate)
+  now heads.push(1)
+  now heads.push(0)
+  now heads.push(size)
+  now heads.push(text_at)
+  now heads.push(p)
+  now heads.push(p)
+  now heads.push(p)
+  true
+
+// Object `object`, read already as the `j`th of `run`, placed past `end`
+// as `lscPlaceX86`'s own reading places it: its definitions into `table`, its frame
+// marks onto `marks` and its pre-encoded FDEs onto `fdes`. Null where a
+// global it defines is defined already, leaving `table` as it was, for
+// the reading that gives the error.
+fn lscPlaceRead(
+  run: LscRunRead
+  j: int
+  object: int
+  text_base: int
+  end: int
+  mut table: List<int>
+  mut marks: List<int>
+  mut fdes: LscFdes
+) -> LscPlaced | null:
+  h = j.mul(7, saturate)
+  align = run.heads.get(h) ?: return null
+  phase = run.heads.get(h.add(1, saturate)) ?: return null
+  size = run.heads.get(h.add(2, saturate)) ?: return null
+  text_at = run.heads.get(h.add(3, saturate)) ?: return null
+  at = run.heads.get(h.add(4, saturate)) ?: return null
+  fde_from = run.heads.get(h.add(5, saturate)) ?: return null
+  fde_to = run.heads.get(h.add(6, saturate)) ?: return null
+  def_from = run.def_at.get(j) ?: return null
+  def_to = run.def_at.get(j.add(1, saturate)) ?: return null
+  if align < 1 or align > 64 or phase < 0 or phase > 63: return null
+  base = end.add(codegen.alignPad(text_base.add(end, saturate), align, phase), saturate)
+  defs = run.defs
+  let d = def_from
+  while d < def_to:
+    id = defs.get(d) ?: -1
+    if id < 0 or id >= table.length() or (table.get(id) ?: 0) != -1:
+      // Take back what this object defined.
+      let back = def_from
+      while back < d:
+        undo = defs.get(back) ?: -1
+        if undo >= 0 and undo < table.length(): now table[undo] = -1
+        now back = back.add(2, saturate)
+      return null
+    now table[id] = base.add(defs.get(d.add(1, saturate)) ?: 0, saturate)
+    now d = d.add(2, saturate)
+  mark_from = run.mark_at.get(j) ?: 0
+  mark_to = run.mark_at.get(j.add(1, saturate)) ?: mark_from
+  let m = mark_from
+  while m < mark_to:
+    now marks.push(base.add(run.marks.get(m) ?: 0, saturate))
+    now m = m.add(1, saturate)
+  fde_first = run.fde_at.get(j) ?: 0
+  fde_last = run.fde_at.get(j.add(1, saturate)) ?: fde_first
+  if fde_last > fde_first:
+    data_base = fdes.ends.last() ?: 0
+    let f = fde_first
+    while f < fde_last:
+      now fdes.entries.push(base.add(run.fde_entries.get(f) ?: 0, saturate))
+      now fdes.ends.push(data_base.add(run.fde_ends.get(f) ?: 0, saturate))
+      now f = f.add(1, saturate)
+    now fdes.ranges.push(object)
+    now fdes.ranges.push(fde_from)
+    now fdes.ranges.push(fde_to)
+  LscPlaced(base: base, size: size, text_at: text_at, at: at)
+
+// Global `id` defined at `at`, an offset from the text's start (past its
+// end for the data), by object `object`; refused where it is defined
+// already.
+fn lscDefine(mut table: List<int>, id: int, at: int, object: int) -> null | LscoError:
+  if (table.get(id) ?: -1) != -1:
+    return LscoError(message: f'object ${object}: global ${id} is defined twice')
+  if id >= 0 and id < table.length(): now table[id] = at
+  null
+
+// The global definitions of `r`'s object, whose text is `size` bytes at
+// `base` and whose data `data_size` bytes: those in its text into
+// `table`, those in the data onto `data_defs`, as its id and offset, to
+// place once the data is.
+fn lscTakeDefs(
+  mut r: LscoReader
+  mut table: List<int>
+  mut data_defs: List<int>
+  base: int
+  size: int
+  data_size: int
+) -> null | LscoError:
+  count = lscoTake(mut r, "the definition count")!
+  let last = -1
+  let k = 0
+  while k < count:
+    id = last.add(1, saturate).add(lscoTake(mut r, "a definition's id")!, saturate)
+    if id >= table.length():
+      return lscoBad(r, f'it defines global ${id}, past its ${table.length()}')
+    tag = lscoTake(mut r, "a definition's section")!
+    if tag == lscoInText():
+      offset = lscoTakeTo(mut r, "a definition's offset", size)!
+      lscDefine(mut table, id, base.add(offset, saturate), r.object)!
+    elif tag == lscoInData():
+      offset = lscoTakeTo(mut r, "a definition's offset", data_size)!
+      if data_size == 0: return lscoBad(r, f'it defines global ${id} in data it does not hold')
+      now data_defs.push(id)
+      now data_defs.push(offset)
+    else:
+      return lscoBad(r, f'a definition has the unknown section ${tag}')
+    now last = id
+    now k = k.add(1, saturate)
+  null
+
+// The frame marks and pre-encoded FDEs of `r`'s object, whose text is
+// `size` bytes at `base`, moved there and added to `marks` and `fdes`.
+fn lscTakeUnwind(
+  mut r: LscoReader
+  mut marks: List<int>
+  mut fdes: LscFdes
+  base: int
+  size: int
+) -> null | LscoError:
+  mark_count = lscoTake(mut r, "the frame mark count")!
+  let k = 0
+  while k < mark_count:
+    now marks.push(base.add(lscoTakeTo(mut r, "a frame mark", size)!, saturate))
+    now k = k.add(1, saturate)
+  fde_count = lscoTake(mut r, "the FDE count")!
+  if fde_count == 0: return null
+  data_base = fdes.ends.last() ?: 0
+  let last = -1
+  let end = 0
+  now k = 0
+  while k < fde_count:
+    entry = last.add(1, saturate).add(lscoTake(mut r, "an FDE's entry")!, saturate)
+    if entry >= size:
+      return lscoBad(r, f'an FDE\'s entry ${entry} lies past its ${size} bytes of text')
+    now end = end.add(lscoTake(mut r, "an FDE's size")!, saturate)
+    now fdes.entries.push(base.add(entry, saturate))
+    now fdes.ends.push(data_base.add(end, saturate))
+    now last = entry
+    now k = k.add(1, saturate)
+  to = r.at.add(end, saturate)
+  if to > r.bytes.length(): return lscoBad(r, "its FDEs' bytes run past its end")
+  now fdes.ranges.push(r.object)
+  now fdes.ranges.push(r.at)
+  now fdes.ranges.push(to)
+  now r.at = to
+  null
+
+// The text of `objects`, placed as `placed` says, each patched from
+// `table`'s globals: in runs of objects, each run's stretch of the text
+// made and patched in a task (`lscPatchedRun`), in order. The error is the
+// first object's, in their order, that does not patch.
+fn lscPatchedText[task](
+  objects: List<Bytes>
+  placed: List<LscPlaced>
+  table: List<int>
+) waits -> List<Bytes> | LscoError:
+  n = placed.length()
+  let total = 0
+  for one in objects:
+    now total = total.add(one.length(), saturate)
+  // About 64 runs of objects, by their bytes, each a task.
+  share = total / 64 + 1
+  pads = lscNopPads()
+  mut runs: List<Task<Bytes | LscoError>> = []
+  now runs.reserve(65)
+  let from = 0
+  let start = 0
+  while from < n:
+    let to = from
+    let bytes = 0
+    while to < n and (to == from or bytes < share):
+      now bytes = bytes.add((objects.get(to) ?: Bytes()).length(), saturate)
+      now to = to.add(1, saturate)
+    now runs.push(task lscPatchedRun(objects, from, to, placed, table, start, pads))
+    last = placed.get(to.sub(1, saturate)) ?: break
+    now start = last.base.add(last.size, saturate)
+    now from = to
+  made <= runs
+  mut texts: List<Bytes> = []
+  now texts.reserve(made.length())
+  for one in made:
+    if one is LscoError: return one
+    now texts.push(one)
+  texts
+
+// The whole text of `linked`, its runs joined.
+fn lscLinkedText(linked: LscLinked) -> Bytes:
+  mut text = Bytes.withCapacity(linked.layout.text_size)
+  for run in linked.runs:
+    now text.append(run)
+  text
+
+// `x86_64.nops` of each count of bytes below 64, the most an object's pin
+// pads.
+fn lscNopPads() -> List<Bytes>:
+  mut pads: List<Bytes> = []
+  let n = 0
+  while n < 64:
+    mut pad = Bytes()
+    x86_64.nops(mut pad, n)
+    now pads.push(pad)
+    now n = n.add(1, saturate)
+  pads
+
+// The stretch of the text from `start` to the end of object `to - 1`'s:
+// objects `from` to `to - 1`, each patched, with the NOPs before each one's
+// pin. The first error, in their order, is the run's.
+fn lscPatchedRun(
+  objects: List<Bytes>
+  from: int
+  to: int
+  placed: List<LscPlaced>
+  table: List<int>
+  start: int
+  pads: List<Bytes>
+) -> Bytes | LscoError:
+  last = placed.get(to.sub(1, saturate)) ?: return Bytes()
+  size = last.base.add(last.size, saturate).sub(start, saturate)
+  if size < 0 or size > 2147483647: return LscoError(message: "the text reaches 2 GiB")
+  mut chunk = Bytes(size: size)
+  mut locals: List<int> = []
+  let cursor = start
+  let i = from
+  while i < to:
+    at = placed.get(i) ?: break
+    bytes = objects.get(i) ?: Bytes()
+    pad = at.base.sub(cursor, saturate)
+    if pad > 0:
+      nop = pads.get(pad) ?: lscNops(pad)
+      _ = now chunk.setBytes(cursor.sub(start, saturate), nop, 0, nop.length())
+    off = at.base.sub(start, saturate)
+    copied = now chunk.setBytes(off, bytes, at.text_at, at.text_at.add(at.size, saturate))
+    let fast = false
+    if copied: now fast = lscPatchInto(mut chunk, off, bytes, at, table, mut locals)
+    if not fast:
+      // The reading that gives the error.
+      slow = lscPatched(bytes, i, at, table)
+      if slow is LscoError: return slow
+      _ = now chunk.setBytes(off, slow, 0, slow.length())
+    now cursor = at.base.add(at.size, saturate)
+    now i = i.add(1, saturate)
+  chunk
+
+fn lscNops(n: int) -> Bytes:
+  mut out = Bytes()
+  x86_64.nops(mut out, n)
+  out
+
+// Patches object `bytes`'s text, placed as `at` says and copied into
+// `chunk` from byte `off`, read the fast way: each number by `lscoVarAt`,
+// its place in a local, its locals in `locals`. False where `lscPatched`
+// would refuse anything; `chunk` may then be patched part way.
+fn lscPatchInto(
+  mut chunk: Bytes
+  off: int
+  bytes: Bytes
+  at: LscPlaced
+  table: List<int>
+  mut locals: List<int>
+) -> bool:
+  size = at.size
+  base = at.base
+  globals = table.length()
+  let p = at.at
+  packed_locals = lscoVarAt(bytes, p)
+  if packed_locals < 0: return false
+  local_count = packed_locals.shiftRight(3)
+  now p = p.add(packed_locals.bitAnd(7), saturate)
+  _ = now locals.truncate(0)
+  now locals.reserve(local_count)
+  let k = 0
+  while k < local_count:
+    packed = lscoVarAt(bytes, p)
+    if packed < 0: return false
+    plus = packed.shiftRight(3)
+    if plus > size.add(1, saturate): return false
+    now p = p.add(packed.bitAnd(7), saturate)
+    now locals.push(if plus == 0: -1 else: base.add(plus.sub(1, saturate), saturate))
+    now k = k.add(1, saturate)
+  packed_count = lscoVarAt(bytes, p)
+  if packed_count < 0: return false
+  count = packed_count.shiftRight(3)
+  now p = p.add(packed_count.bitAnd(7), saturate)
+  let next = 0
+  now k = 0
+  while k < count:
+    a = lscoVarAt(bytes, p)
+    if a < 0: return false
+    now p = p.add(a.bitAnd(7), saturate)
+    b = lscoVarAt(bytes, p)
+    if b < 0: return false
+    now p = p.add(b.bitAnd(7), saturate)
+    c = lscoVarAt(bytes, p)
+    if c < 0: return false
+    now p = p.add(c.bitAnd(7), saturate)
+    field = next.add(a.shiftRight(3), saturate)
+    end = field.add(4, saturate).add(b.shiftRight(3), saturate)
+    if end > size: return false
+    ref = c.shiftRight(3)
+    n = ref.shiftRight(1)
+    let target = -1
+    if ref.bitAnd(1) == 0:
+      now target = locals.get(n) ?: -1
+    elif n < globals:
+      now target = table.get(n) ?: -1
+    if target < 0: return false
+    rel32 = target.sub(base.add(end, saturate), saturate).to(int32, checked) ?: return false
+    patched = now chunk.setI32Le(off.add(field, saturate), rel32)
+    if not patched: return false
+    now next = field.add(4, saturate)
+    now k = k.add(1, saturate)
+  p == bytes.length()
+
+// The text of object `object`, whose bytes are `bytes`, placed as `at`
+// says, patched: its locals read, then each of its relocations, from
+// `table`'s globals. The object must end where its relocations do.
+fn lscPatched(bytes: Bytes, object: int, at: LscPlaced, table: List<int>) -> Bytes | LscoError:
+  mut r = LscoReader(bytes: bytes, at: at.at, object: object)
+  mut text = (
+    bytes.slice(at.text_at, at.text_at.add(at.size, saturate))
+    ?: return lscoBad(r, "its text runs past its end")
+  )
+  local_count = lscoTake(mut r, "the local count")!
+  mut locals: List<int> = []
+  now locals.reserve(local_count)
+  let k = 0
+  while k < local_count:
+    plus = lscoTakeTo(mut r, "a local's place", at.size.add(1, saturate))!
+    now locals.push(if plus == 0: -1 else: at.base.add(plus.sub(1, saturate), saturate))
+    now k = k.add(1, saturate)
+  count = lscoTake(mut r, "the relocation count")!
+  let next = 0
+  now k = 0
+  while k < count:
+    field = next.add(lscoTake(mut r, "a relocation's field")!, saturate)
+    end = field.add(4, saturate).add(lscoTake(mut r, "a relocation's addend")!, saturate)
+    ref = lscoTake(mut r, "a relocation's symbol")!
+    if end > at.size:
+      return lscoBad(
+        r
+        f'the relocation at ${field} ends at ${end}, past its ${at.size} bytes of text'
+      )
+    n = ref.shiftRight(1)
+    let target = -1
+    if ref.bitAnd(1) == 0:
+      if n >= locals.length():
+        return lscoBad(
+          r
+          f'the relocation at ${field} names local ${n}, past its ${locals.length()}'
+        )
+      now target = locals.get(n) ?: -1
+      if target < 0:
+        return lscoBad(r, f'the relocation at ${field} names local ${n}, which it never placed')
+    else:
+      if n >= table.length():
+        return lscoBad(
+          r
+          f'the relocation at ${field} names global ${n}, past its ${table.length()}'
+        )
+      now target = table.get(n) ?: -1
+      if target < 0:
+        return lscoBad(r, f'the relocation at ${field} names global ${n}, which no object defines')
+    // S + A - P, with A = field - end and P the field's place.
+    rel = target.sub(at.base.add(end, saturate), saturate)
+    rel32 = (
+      rel.to(int32, checked)
+      ?: return lscoBad(
+        r
+        f'the relocation at ${field} is ${rel} bytes from its symbol, beyond 32 bits'
+      )
+    )
+    patched = now text.setI32Le(field, rel32)
+    if not patched: return lscoBad(r, f'the relocation at ${field} lies outside the text')
+    now next = field.add(4, saturate)
+    now k = k.add(1, saturate)
+  if r.at != bytes.length():
+    return lscoBad(r, f'it has ${bytes.length().sub(r.at, saturate)} bytes past its end')
+  text
+
+// The x86_64 Linux executable of `linked`, with unwind tables built for
+// it in up to `jobs` tasks (`x86UnwindInTasks`, checking each pre-encoded
+// FDE where `verify` holds).
+//
+// The file is made in one buffer: room for its headers, the text's runs
+// after it, the tables built from the text where it lies there, then the
+// rest of the file written around it (`elf.executableAround`), the bytes
+// `elf.executableWith` writes.
+fn lscWriteX86[task](
+  linked: LscLinked
+  jobs: int
+  verify: bool
+) waits -> Bytes | codegen.CodegenError | elf.ElfError:
+  layout = linked.layout
+  room = layout.text_offset
+  // Room for the whole file, so it seldom grows: the text, the data past
+  // its page, and an estimate of the unwind tables, the pre-encoded FDEs'
+  // bytes and 48 more a function, with 1 MiB to spare.
+  mut image = Bytes.withCapacity(
+    layout.data_offset.add(
+      linked.data.length()
+      saturate
+    ).add(
+      linked.pre_fdes.data.length()
+      saturate
+    ).add(linked.entries.length().mul(48, saturate), saturate).add(1048576, saturate)
+  )
+  now image.append(Bytes(size: room))
+  for run in linked.runs:
+    now image.append(run)
+  tables <= x86UnwindInTasks(
+    image
+    layout
+    linked.entries
+    linked.spans
+    linked.frame_marks
+    linked.no_fde
+    linked.pre_fdes
+    jobs
+    verify
+    code_at: room
+  )
+  made = tables!
+  unwind = elf.Unwind(frame: made.frame, hdr: made.hdr)
+  elf.executableAround(mut image, elf.x86Linux(), linked.data, 0, linked.tls, unwind)!
+  image
+
+// The objects of `start` and `parts`: the start object, then one for each
+// part, each written in a task of its own. Each part goes from `parts` as
+// its task takes it, so a caller that holds no other reference to them
+// has each one freed once its object is written. `no_fde` is the
+// program's (`codegen.x86NoFde`).
+fn lscoObjectsInTasks[task](
+  start: codegen.X86Start
+  mut parts: List<codegen.X86Part>
+  no_fde: List<int>
+) waits -> List<Bytes> | codegen.CodegenError:
+  globals = x86_64.labelCount(start.labels)
+  mut handles: List<Task<Bytes | LscoError>> = []
+  now handles.reserve(parts.length().add(1, saturate))
+  now handles.push(task lscoOfStart(start, no_fde))
+  let at = 0
+  while at < parts.length():
+    part = parts.get(at) ?: break
+    now handles.push(task lscoOfPart(part, globals))
+    now parts[at] = codegen.X86Part(code: Bytes(), labels: x86_64.labels())
+    now at = at.add(1, saturate)
+  written <= handles
+  mut objects: List<Bytes> = []
+  now objects.reserve(written.length())
+  for one in written:
+    if one is LscoError: return lscLinkFail(f'its object could not be written: ${one.message}')
+    now objects.push(one)
+  objects
+
+// The x86_64 Linux link of `objects`, or the build's error naming the kill
+// switch.
+fn lscLinkedX86[task](objects: List<Bytes>) waits -> LscLinked | codegen.CodegenError:
+  linked <= lscLinkX86(objects)
+  if linked is LscoError: return lscLinkFail(linked.message)
+  linked
+
+fn lscLinkFail(why: str) -> codegen.CodegenError:
+  codegen.CodegenError(
+    message: f'lsc\'s linker could not link the executable: ${why}; `LSC_OBJECT_LINK=off` links it as before'
+  )
+
+// Whether a native x86_64 Linux, arm64 Linux or arm64 macOS build links
+// its executable from objects (`lscLinkX86`, `lscLinkArm64`,
+// `lscLinkArm64Macos`): yes, unless
+// `LSC_OBJECT_LINK` is `off`, the kill switch, which joins the parts and
+// links them within the code generator as before. The file is the same
+// either way, so no cache key carries it.
+fn lscObjectLinkOn[env]() -> bool:
+  onOffSwitchWanted("LSC_OBJECT_LINK")
+
+// arm64 Linux and arm64 macOS. The objects (lsco_arm64.lsc) are linked as
+// x86_64's are, in two passes, but for what arm64's code needs, by one
+// link for both (`lscLinkArm64Core`), which differs only in the file it
+// lays the code out for (`LscArmFile`):
+//
+// 1. Place. The start object comes first, its data with the thread-local
+//    block laid out after it by the code generator's own rule
+//    (`codegen.arm64TlsMainBlockInto`), and the global it names defined as
+//    the thread pointer; on macOS it holds the libraries and imports too.
+//    Each object's text follows the one before with no padding, as the
+//    code generator joins its parts; each global it defines takes its
+//    place, in the text or the data, and a global defined twice is an
+//    error. The parts' objects are read first, in runs, each in a task, the
+//    fast way (`lscReadRuns`, `lscReadArmOne`), as x86_64's are, and then
+//    placed in order (`lscPlaceRead`); one a run could not read whole, or a
+//    global defined twice, goes to the reader that gives the error, so each
+//    refusal and which object's comes first are as they were.
+// 2. Patch. compiler/elf lays out the file (`elf.layoutWith`), or on macOS
+//    compiler/macho (`macho.layoutLoading`, for the libraries and the
+//    Info.plist), and each object's locals and relocations are read again,
+//    in runs of objects, a task each, each relocation's word filled as
+//    `arm64.link` fills it (`arm64.filledWord`, its ADRP's page from the
+//    text's load address).
+//    A branch whose label, in the text, is beyond its reach
+//    (`arm64.beyondReach`) means the code generator's join would have
+//    relaxed the code (`arm64.relax`), adding words and moving what
+//    follows: then the link joins the objects' code and labels, relaxes
+//    them as the code generator does, lays the file out for the relaxed
+//    code and links it (`lscArmRelaxed`). Code with no such branch, which
+//    `relax` gives back unchanged, never pays for that. A word the patch
+//    can't fill (`arm64.filledWord`'s refusal: an ADR or ADRP beyond its
+//    reach) takes the same join, so the program's own error comes from
+//    `arm64.relax` or `arm64.link` as the code generator gives it, label
+//    numbers and all, after any relaxation that moves what it measures.
+//
+// Only a malformed object, or one the linker can't place, is the linker's
+// error, which reaches the build naming `LSC_OBJECT_LINK=off`
+// (`lscLinkFail`); a branch or address beyond its form's reach is the
+// program's, an `arm64.LabelError`, the same with the switch on or off.
+
+// The text and data `lscLinkArm64` laid out, its layout, and the
+// functions' entries, in the text (-1 for one not placed).
+struct LscArmLinked:
+  // The text, as runs of the objects' texts in order, which
+  // `lscWriteArm64` writes into the file as it makes it.
+  runs: List<Bytes>
+  data: Bytes
+  tls: elf.Tls | null
+  layout: elf.Layout
+  entries: List<int>
+
+// An arm64 object's relocation at `field` that the patch leaves to the
+// joined link (`lscArmRelaxed`): a branch beyond its reach
+// (`arm64.beyondReach`), so the code needs `arm64.relax`, or a word
+// `arm64.filledWord` can't fill, the program's error for `arm64.link` to
+// give as the code generator gives it.
+struct LscArmRejoin:
+  object: int
+  field: int
+
+// Where an arm64 object's text is patched for: the text's load address,
+// and the data's start past the text's.
+struct LscArmAt:
+  // ELF's below 2^33, Mach-O's from 2^32: either within `arm64.link`'s.
+  text_addr: int in 0..8589934592
+  data_base: int
+
+// The start object's record: the program's function count, its data with
+// its thread-local block, and the thread pointer's global and its place in
+// the data; on macOS, the libraries past libSystem the program loads and
+// the symbols it imports.
+struct LscArmRoot:
+  funcs: int
+  data: Bytes
+  tls: elf.Tls | null
+  tcb: int
+  tcb_at: int
+  libraries: List<str> = []
+  imports: List<macho.Import> = []
+
+// The file an arm64 link lays its code out for: arm64 Linux's ELF, or,
+// where `macos`, arm64 macOS's Mach-O, with an Info.plist of `plist` bytes
+// in its __TEXT (0 for none). One past `macho.mostInfoPlist()` is the code
+// generator's refusal, which it gives after relaxing the code
+// (`lscArmRelaxed`), as `codegen.arm64MacosUnsignedWith` does.
+struct LscArmFile:
+  macos: bool
+  plist: int
+
+fn lscArmLinuxFile() -> LscArmFile:
+  LscArmFile(macos: false, plist: 0)
+
+// Whether `file`'s Info.plist is one the Mach-O can't hold.
+fn lscArmPlistTooLarge(file: LscArmFile) -> bool:
+  file.macos and file.plist > macho.mostInfoPlist()
+
+// The Info.plist's size `macho.layoutLoading` lays out for `file`: 0 for
+// none, or one it can't hold, which the link refuses before it lays out.
+fn lscArmPlistSize(file: LscArmFile) -> int in 0..67108864:
+  plist = file.plist
+  if plist < 0 or plist > 67108864: return 0
+  plist
+
+// The Mach-O layout of a text of `size` bytes with `root`'s data and
+// libraries and `file`'s Info.plist, as `codegen.arm64MacosUnsignedWith`
+// lays it out.
+fn lscArmMachoLayout(
+  file: LscArmFile
+  root: LscArmRoot
+  size: int in 0..2147483647
+) -> macho.Layout:
+  macho.layoutLoading(size, root.data.length(), root.libraries, lscArmPlistSize(file))
+
+// Where a text of `size` bytes and `root`'s data load in `file`.
+fn lscArmAtOf(file: LscArmFile, root: LscArmRoot, size: int in 0..2147483647) -> LscArmAt:
+  if file.macos:
+    mac = lscArmMachoLayout(file, root, size)
+    return LscArmAt(text_addr: mac.text_addr, data_base: mac.data_addr.sub(mac.text_addr, saturate))
+  layout = elf.layoutWith(elf.arm64Linux(), size, root.data.length(), root.tls)
+  LscArmAt(text_addr: layout.text_addr, data_base: layout.data_addr.sub(layout.text_addr, saturate))
+
+// A global of `lscLinkArm64`'s table at `offset` in the data: -2 less the
+// offset, below -1, which is a global not defined; one at or past 0 is a
+// place in the text.
+fn lscArmInData(offset: int) -> int:
+  (-2).sub(offset, saturate)
+
+// The data offset of `entry`, a global of the table in the data.
+fn lscArmDataOffset(entry: int) -> int:
+  (-2).sub(entry, saturate)
+
+// The start object's record, from `r`, in an object of `globals` globals,
+// with its libraries and imports where `macos`: each import's library one
+// the file loads and its word on 8 bytes inside the data before the
+// thread-local block, as compiler/macho needs them.
+fn lscoTakeArmRoot(mut r: LscoReader, globals: int, macos: bool) -> LscArmRoot | LscoError:
+  funcs = lscoTakeTo(mut r, "the function count", globals)!
+  mut data = lscoTakeBytes(mut r, "the data")!
+  data_size = data.length()
+  let tls: elf.Tls | null = null
+  let tcb = -1
+  let tcb_at = -1
+  has_tls = lscoTakeFlag(mut r, "the thread-local flag")!
+  if has_tls:
+    image = lscoTakeBytes(mut r, "the thread-local image")!
+    now tcb = lscoTake(mut r, "the thread pointer's global")!
+    if tcb >= globals:
+      return lscoBad(r, f'the thread pointer\'s global ${tcb} is not one of its ${globals}')
+    block = codegen.arm64TlsMainBlockInto(mut data, image)
+    now tls = block.tls
+    now tcb_at = block.pointer
+  mut libraries: List<str> = []
+  mut imports: List<macho.Import> = []
+  if macos:
+    library_count = lscoTake(mut r, "the library count")!
+    let k = 0
+    while k < library_count:
+      raw = lscoTakeBytes(mut r, "a library's path")!
+      path = raw.text()
+      if path is Utf8Error: return lscoBad(r, "a library's path is not UTF-8")
+      now libraries.push(path)
+      now k = k.add(1, saturate)
+    import_count = lscoTake(mut r, "the import count")!
+    most = libraries.length().add(1, saturate)
+    now k = 0
+    while k < import_count:
+      raw = lscoTakeBytes(mut r, "an import's name")!
+      name = raw.text()
+      if name is Utf8Error: return lscoBad(r, "an import's name is not UTF-8")
+      library = lscoTake(mut r, "an import's library")!
+      if library < 1 or library > most:
+        return lscoBad(r, f'the import `${name}` names library ${library}, not 1 to ${most}')
+      word = lscoTake(mut r, "an import's word")!
+      if word % 8 != 0 or word.add(8, saturate) > data_size:
+        return lscoBad(
+          r
+          f'the import `${name}`\'s word at ${word} is not on 8 bytes inside its ${data_size} bytes of data'
+        )
+      now imports.push(macho.Import(name: name, library: library, word: word))
+      now k = k.add(1, saturate)
+  LscArmRoot(
+    funcs: funcs
+    data: data
+    tls: tls
+    tcb: tcb
+    tcb_at: tcb_at
+    libraries: libraries
+    imports: imports
+  )
+
+// The global definitions of `r`'s arm64 object, whose text is `size` bytes
+// at `base` and whose data `data_size` bytes, into `table`.
+fn lscTakeArmDefs(
+  mut r: LscoReader
+  mut table: List<int>
+  base: int
+  size: int
+  data_size: int
+) -> null | LscoError:
+  count = lscoTake(mut r, "the definition count")!
+  let last = -1
+  let k = 0
+  while k < count:
+    id = last.add(1, saturate).add(lscoTake(mut r, "a definition's id")!, saturate)
+    if id >= table.length():
+      return lscoBad(r, f'it defines global ${id}, past its ${table.length()}')
+    tag = lscoTake(mut r, "a definition's section")!
+    if tag == lscoInText():
+      offset = lscoTakeTo(mut r, "a definition's offset", size)!
+      if offset.bitAnd(3) != 0:
+        return lscoBad(r, f'a text definition\'s offset ${offset} is not on a word')
+      lscDefine(mut table, id, base.add(offset, saturate), r.object)!
+    elif tag == lscoInData():
+      offset = lscoTakeTo(mut r, "a definition's offset", data_size)!
+      if data_size == 0: return lscoBad(r, f'it defines global ${id} in data it does not hold')
+      lscDefine(mut table, id, lscArmInData(offset), r.object)!
+    else:
+      return lscoBad(r, f'a definition has the unknown section ${tag}')
+    now last = id
+    now k = k.add(1, saturate)
+  null
+
+// The arm64 fixup kind numbered `n` (compiler/arm64/labels.lsc), or null.
+fn lscArmKind(n: int) -> int in 0..4 | null:
+  if n == 0: return arm64.branch26()
+  if n == 1: return arm64.cond19()
+  if n == 2: return arm64.page21()
+  if n == 3: return arm64.lo12()
+  if n == 4: return arm64.adr21()
+  null
+
+// The executable's text and data, linked from arm64 Linux `objects`, the
+// start object first, or why they do not link (`lscLinkArm64Core`).
+fn lscLinkArm64[task](objects: List<Bytes>) waits -> LscArmLinked | LscoError | arm64.LabelError:
+  core_or <= lscLinkArm64Core(objects, lscArmLinuxFile())
+  // A Linux link lays out no Mach-O, so it never refuses an Info.plist.
+  if core_or is macho.MachoError:
+    return LscoError(message: core_or.message)
+  core = core_or!
+  start = core.root
+  layout = elf.layoutWith(elf.arm64Linux(), core.size, start.data.length(), start.tls)
+  LscArmLinked(
+    runs: core.runs
+    data: start.data
+    tls: start.tls
+    layout: layout
+    entries: core.entries
+  )
+
+// The text and data of an arm64 macOS executable, linked from arm64 macOS
+// `objects`, its layout (`macho.layoutLoading`, as
+// `codegen.arm64MacosUnsignedWith` lays it out), the functions' entries,
+// in the text (-1 for one not placed), and the libraries and imports the
+// start object holds.
+struct LscArmMacLinked:
+  // The text, as runs of the objects' texts in order.
+  runs: List<Bytes>
+  data: Bytes
+  layout: macho.Layout
+  entries: List<int>
+  libraries: List<str>
+  imports: List<macho.Import>
+
+// The text and data of an arm64 macOS executable, linked from `objects`,
+// the start object first, for a Mach-O with `info_plist` in its __TEXT, or
+// why they do not link (`lscLinkArm64Core`): one more than
+// `macho.mostInfoPlist()` bytes of Info.plist is the code generator's
+// refusal, given where it gives it.
+fn lscLinkArm64Macos[task](
+  objects: List<Bytes>
+  info_plist: Bytes | null
+) waits -> LscArmMacLinked | LscoError | arm64.LabelError | macho.MachoError:
+  let plist = 0
+  if given := info_plist: now plist = given.length()
+  file = LscArmFile(macos: true, plist: plist)
+  core_or <= lscLinkArm64Core(objects, file)
+  core = core_or!
+  start = core.root
+  LscArmMacLinked(
+    runs: core.runs
+    data: start.data
+    layout: lscArmMachoLayout(file, start, core.size)
+    entries: core.entries
+    libraries: start.libraries
+    imports: start.imports
+  )
+
+// The unsigned Mach-O of `linked`, with the symbol table of `symbols` (lsc's
+// `--no-traps` or `--symbols`) and `info_plist`, as
+// `codegen.arm64MacosUnsignedWith` lays it out: the build hashes its pages
+// and signs it (compile.lsc, `finishMachoInTasks`).
+fn lscArmMacUnsigned(
+  linked: LscArmMacLinked
+  symbols: List<macho.Symbol>
+  info_plist: Bytes | null
+) -> macho.UnsignedMacho | macho.MachoError:
+  macho.layoutUnsigned(
+    lscArmMacText(linked)
+    linked.data
+    0
+    null
+    symbols
+    linked.libraries
+    linked.imports
+    info_plist
+  )
+
+// The whole text of `linked`, its runs joined.
+fn lscArmMacText(linked: LscArmMacLinked) -> Bytes:
+  if linked.runs.length() == 1: return linked.runs.get(0) ?: Bytes()
+  mut text = Bytes.withCapacity(linked.layout.text_size)
+  for run in linked.runs:
+    now text.append(run)
+  text
+
+// The arm64 link of `objects` for `file`: its text, as runs, the start
+// object's record, the text's size and the functions' entries, in the text
+// (-1 for one not placed). The second pass patches the objects' texts in
+// runs, a task each (`lscArmPatchedRun`); a branch beyond its reach, a word
+// the patch can't fill, or an Info.plist the Mach-O can't hold sends the
+// link to the joined link (`lscArmRelaxed`), which gives the code
+// generator's own bytes or error.
+struct LscArmCore:
+  runs: List<Bytes>
+  root: LscArmRoot
+  size: int in 0..2147483647
+  entries: List<int>
+
+fn lscLinkArm64Core[task](
+  objects: List<Bytes>
+  file: LscArmFile
+) waits -> LscArmCore | LscoError | arm64.LabelError | macho.MachoError:
+  placing_or <= lscPlaceArm64(objects, file.macos)
+  placing = placing_or!
+  start = placing.root
+  table = placing.table
+  placed = placing.placed
+  globals = table.length()
+  // The code generator refuses an Info.plist the Mach-O can't hold after it
+  // relaxes the code, so a branch relax refuses is the error first.
+  if lscArmPlistTooLarge(file):
+    return lscArmRelaxed(objects, placed, table, start, globals, file)
+  at = lscArmAtOf(file, start, placing.end)
+  // The texts in runs of objects, by their bytes, each patched in a task
+  // (`lscArmPatchedRun`), as x86_64's are (`lscPatchedText`).
+  let total = 0
+  for one in objects:
+    now total = total.add(one.length(), saturate)
+  share = total / 64 + 1
+  mut patching: List<Task<Bytes | LscoError | LscArmRejoin>> = []
+  now patching.reserve(65)
+  let from = 0
+  n = placed.length()
+  while from < n:
+    let to = from
+    let bytes = 0
+    while to < n and (to == from or bytes < share):
+      now bytes = bytes.add((objects.get(to) ?: Bytes()).length(), saturate)
+      now to = to.add(1, saturate)
+    now patching.push(task lscArmPatchedRun(objects, from, to, placed, table, at))
+    now from = to
+  patched <= patching
+  mut runs: List<Bytes> = []
+  now runs.reserve(patched.length())
+  let rejoin = false
+  for one in patched:
+    if one is LscoError: return one
+    if one is LscArmRejoin: now rejoin = true else: now runs.push(one)
+  if rejoin: return lscArmRelaxed(objects, placed, table, start, globals, file)
+  mut entries: List<int> = []
+  now entries.reserve(start.funcs)
+  while entries.length() < start.funcs:
+    entry = table.get(entries.length()) ?: -1
+    now entries.push(if entry >= 0: entry else: -1)
+  LscArmCore(runs: runs, root: start, size: placing.end, entries: entries)
+
+// What the first pass of an arm64 link reads: the table of globals, those
+// in the text placed and those in the data as `lscArmInData` holds them,
+// the thread pointer's included; each object's place; the start object's
+// record; and the text's end.
+struct LscArmPlacing:
+  table: List<int>
+  placed: List<LscPlaced>
+  root: LscArmRoot
+  end: int in 0..2147483647
+
+// The first pass of an arm64 link over `objects`, each for arm64 macOS if
+// `macos`, else for arm64 Linux: each object's text placed right after the
+// one before, and its globals read. The parts' objects are read first, in
+// runs, each in a task (`lscReadRuns`, `lscReadArmOne`), and then placed in
+// order (`lscPlaceRead`), as x86_64's are (`lscPlaceX86`). A global defined
+// twice, or an object a run could not read whole, goes to the reader
+// below, which gives the error.
+fn lscPlaceArm64[task](objects: List<Bytes>, macos: bool) waits -> LscArmPlacing | LscoError:
+  if objects.length() == 0: return LscoError(message: "there are no objects to link")
+  arch = lscoArmArch(macos)
+  // The start's count of globals, for the parts' runs: where its header
+  // is refused, the reading below gives the error.
+  mut head = LscoReader(bytes: objects.get(0) ?: Bytes(), at: 0, object: 0)
+  head_globals = lscoTakeHeaderOf(mut head, arch)
+  reads <= lscReadRuns(objects, if head_globals is LscoError: -1 else: head_globals, arch, true)
+  let ri = 0
+  mut table: List<int> = []
+  // An arm64 part has no frame marks or FDEs, so these stay empty.
+  mut marks: List<int> = []
+  mut fdes = LscFdes(entries: [], ends: [], ranges: [])
+  mut placed: List<LscPlaced> = []
+  now placed.reserve(objects.length())
+  let globals = 0
+  let root: LscArmRoot | null = null
+  // The text's end so far: each object's text follows it.
+  let end = 0
+  let i = 0
+  while i < objects.length():
+    if i > 0:
+      while ri < reads.length() and i >= (reads.get(ri)?.to ?: 0):
+        now ri = ri.add(1, saturate)
+      if run := reads.get(ri):
+        j = i.sub(run.from, saturate)
+        if i >= run.from and j < run.count and table.length() > 0:
+          read = lscPlaceRead(run, j, i, 0, end, mut table, mut marks, mut fdes)
+          if read is LscPlaced:
+            now end = read.base.add(read.size, saturate)
+            now placed.push(read)
+            now i = i.add(1, saturate)
+            continue
+    mut r = LscoReader(bytes: objects.get(i) ?: Bytes(), at: 0, object: i)
+    g = lscoTakeHeaderOf(mut r, arch)!
+    if i == 0:
+      now globals = g
+      now table.reserve(g)
+      while table.length() < g:
+        now table.push(-1)
+    elif g != globals:
+      return lscoBad(r, f'it has ${g} globals, where the start object has ${globals}')
+    is_root = lscoTakeFlag(mut r, "the start flag")!
+    if is_root != (i == 0): return lscoBad(r, "the start object must come first, and only once")
+    let data_size = 0
+    if is_root:
+      made = lscoTakeArmRoot(mut r, globals, macos)!
+      now root = made
+      now data_size = made.data.length()
+    size = lscoTake(mut r, "the length of the text")!
+    if size % 4 != 0: return lscoBad(r, f'its text\'s ${size} bytes are not whole words')
+    text_at = r.at
+    now r.at = r.at.add(size, saturate)
+    if r.at > r.bytes.length(): return lscoBad(r, "the text runs past the object's end")
+    base = end
+    now end = base.add(size, saturate)
+    lscTakeArmDefs(mut r, mut table, base, size, data_size)!
+    now placed.push(LscPlaced(base: base, size: size, text_at: text_at, at: r.at))
+    now i = i.add(1, saturate)
+  start = root ?: return LscoError(message: "object 0: it is not the start object")
+  if start.tcb >= 0: lscDefine(mut table, start.tcb, lscArmInData(start.tcb_at), 0)!
+  if start.data.length() > 0x7fffffff: return LscoError(message: "the data reaches 2 GiB")
+  if end < 0 or end > 0x7fffffff: return LscoError(message: "the text reaches 2 GiB")
+  LscArmPlacing(table: table, placed: placed, root: start, end: end)
+
+// The text of objects `from` to `to - 1`, one after another from the first
+// one's place, each patched for `link`'s addresses (`lscArmTailInto`): its
+// asm blocks' names and locals read, then each of its relocations, from
+// `table`'s globals. The first object's error, in their order, or else
+// `LscArmRejoin` where any leaves a relocation to the joined link.
+fn lscArmPatchedRun(
+  objects: List<Bytes>
+  from: int
+  to: int
+  placed: List<LscPlaced>
+  table: List<int>
+  link: LscArmAt
+) -> Bytes | LscoError | LscArmRejoin:
+  first = placed.get(from) ?: return Bytes()
+  last = placed.get(to.sub(1, saturate)) ?: return Bytes()
+  size = last.base.add(last.size, saturate).sub(first.base, saturate)
+  if size < 0 or size > 2147483647: return LscoError(message: "the text reaches 2 GiB")
+  mut chunk = Bytes(size: size)
+  mut fixups: List<arm64.Fixup> = []
+  mut locals_at: List<int> = []
+  let rejoin: LscArmRejoin | null = null
+  let i = from
+  while i < to:
+    at = placed.get(i) ?: break
+    bytes = objects.get(i) ?: Bytes()
+    off = at.base.sub(first.base, saturate)
+    copied = now chunk.setBytes(off, bytes, at.text_at, at.text_at.add(at.size, saturate))
+    if not copied:
+      return lscoBad(LscoReader(bytes: bytes, at: at.at, object: i), "its text runs past its end")
+    got = lscArmTailInto(mut chunk, off, bytes, i, at, table, link, 0, mut fixups, mut locals_at)
+    if got is LscoError: return got
+    if got is LscArmRejoin and rejoin is null: now rejoin = got
+    now i = i.add(1, saturate)
+  if found := rejoin: return found
+  chunk
+
+// The rest of arm64 object `object` past its definitions, read as `at`
+// says: its asm blocks' names, its locals and its relocations, every one
+// checked. With `link`, its text patched for those addresses (or
+// `LscArmRejoin` for the first relocation it leaves to the joined link);
+// without, its text as it is, each local's place in the whole text (or
+// -1) pushed onto `locals_at` and each relocation onto `fixups` as the
+// code generator's join has it, its local labels numbered from
+// `local_from` (`lscArmRelaxed`).
+fn lscArmTail(
+  bytes: Bytes
+  object: int
+  at: LscPlaced
+  table: List<int>
+  link: LscArmAt | null
+  local_from: int
+  mut fixups: List<arm64.Fixup>
+  mut locals_at: List<int>
+) -> Bytes | LscoError | LscArmRejoin:
+  mut text = (
+    bytes.slice(at.text_at, at.text_at.add(at.size, saturate))
+    ?: return lscoBad(
+      LscoReader(bytes: bytes, at: at.at, object: object)
+      "its text runs past its end"
+    )
+  )
+  read = lscArmTailInto(
+    mut text
+    0
+    bytes
+    object
+    at
+    table
+    link
+    local_from
+    mut fixups
+    mut locals_at
+  )
+  if read is LscoError: return read
+  if read is LscArmRejoin: return read
+  text
+
+// `lscArmTail`, its text a copy at byte `off` of `text` already, patched
+// there.
+fn lscArmTailInto(
+  mut text: Bytes
+  off: int
+  bytes: Bytes
+  object: int
+  at: LscPlaced
+  table: List<int>
+  link: LscArmAt | null
+  local_from: int
+  mut fixups: List<arm64.Fixup>
+  mut locals_at: List<int>
+) -> null | LscoError | LscArmRejoin:
+  mut r = LscoReader(bytes: bytes, at: at.at, object: object)
+  name_count = lscoTake(mut r, "the asm block count")!
+  mut names: List<str> = []
+  let k = 0
+  while k < name_count:
+    raw = lscoTakeBytes(mut r, "an asm block's name")!
+    name = raw.text()
+    if name is Utf8Error: return lscoBad(r, "an asm block's name is not UTF-8")
+    now names.push(name)
+    now k = k.add(1, saturate)
+  local_count = lscoTake(mut r, "the local count")!
+  mut locals: List<int> = []
+  now locals.reserve(local_count)
+  now k = 0
+  while k < local_count:
+    plus = lscoTakeTo(mut r, "a local's place", at.size.add(1, saturate))!
+    if plus > 0 and plus.sub(1, saturate).bitAnd(3) != 0:
+      return lscoBad(r, f'a local\'s offset ${plus.sub(1, saturate)} is not on a word')
+    now locals.push(if plus == 0: -1 else: at.base.add(plus.sub(1, saturate), saturate))
+    now k = k.add(1, saturate)
+  count = lscoTake(mut r, "the relocation count")!
+  let next = 0
+  now k = 0
+  while k < count:
+    words = lscoTake(mut r, "a relocation's field")!
+    field = next.add(words.mul(4, saturate), saturate)
+    kinds = lscoTake(mut r, "a relocation's kind")!
+    ref = lscoTake(mut r, "a relocation's symbol")!
+    kind = (
+      lscArmKind(kinds % 5)
+      ?: return lscoBad(r, f'the relocation at ${field} has the unknown kind ${kinds}')
+    )
+    // `lscoArmKinds()`, 5, kinds a block.
+    block = kinds / 5
+    if block > names.length():
+      return lscoBad(
+        r
+        f'the relocation at ${field} names asm block ${block.sub(1, saturate)}, past its ${names.length()}'
+      )
+    if field.add(4, saturate) > at.size:
+      return lscoBad(r, f'the relocation at ${field} lies past its ${at.size} bytes of text')
+    n = ref.shiftRight(1)
+    // The symbol's place from the text's start, or its global's entry in
+    // the table where it is in the data.
+    let target = -1
+    let in_text = true
+    if ref.bitAnd(1) == 0:
+      if n >= locals.length():
+        return lscoBad(
+          r
+          f'the relocation at ${field} names local ${n}, past its ${locals.length()}'
+        )
+      now target = locals.get(n) ?: -1
+      if target < 0:
+        return lscoBad(r, f'the relocation at ${field} names local ${n}, which it never placed')
+    else:
+      if n >= table.length():
+        return lscoBad(
+          r
+          f'the relocation at ${field} names global ${n}, past its ${table.length()}'
+        )
+      now target = table.get(n) ?: -1
+      if target == -1:
+        return lscoBad(r, f'the relocation at ${field} names global ${n}, which no object defines')
+      now in_text = target >= 0
+    if not in_text and (kind == arm64.branch26() or kind == arm64.cond19()):
+      return lscoBad(r, f'the relocation at ${field} branches to data global ${n}')
+    place = at.base.add(field, saturate)
+    if addresses := link:
+      if in_text and arm64.beyondReach(kind, place, target):
+        return LscArmRejoin(object: object, field: field)
+      to = if in_text: target else: addresses.data_base.add(lscArmDataOffset(target), saturate)
+      word = (
+        text.u32Le(off.add(field, saturate))
+        ?: return lscoBad(r, f'the relocation at ${field} lies outside the text')
+      )
+      filled = arm64.filledWord(
+        word
+        kind
+        addresses.text_addr.add(place, saturate)
+        addresses.text_addr.add(to, saturate)
+        f'object ${object}: the relocation at ${field}'
+      )
+      // The program's error, which the joined link gives as `arm64.link`
+      // gives it, after any relaxation.
+      if filled is arm64.LabelError:
+        return LscArmRejoin(object: object, field: field)
+      put = now text.setU32Le(off.add(field, saturate), filled)
+      if not put: return lscoBad(r, f'the relocation at ${field} lies outside the text')
+    else:
+      label = if ref.bitAnd(1) == 0: local_from.add(n, saturate) else: n
+      asm = if block == 0: "" else: names.get(block.sub(1, saturate)) ?: ""
+      now fixups.push(
+        arm64.Fixup(field: place, kind: kind, label: arm64.Label(id: label), asm: asm)
+      )
+    now next = field.add(4, saturate)
+    now k = k.add(1, saturate)
+  if r.at != bytes.length():
+    return lscoBad(r, f'it has ${bytes.length().sub(r.at, saturate)} bytes past its end')
+  if link is null:
+    for local in locals:
+      now locals_at.push(local)
+  null
+
+// The link of `objects`, placed as `placed` says, their globals in
+// `table`, whose code has a branch beyond its reach or a word the patch
+// can't fill (`LscArmRejoin`): their texts joined
+// and their labels with them, numbered as the code generator's join
+// numbers them; relaxed (`arm64.relax`); laid out for the relaxed code's
+// size in `file`; the data's labels placed; and linked (`arm64.link`), as
+// `codegen.arm64Joined` and `codegen.arm64Linked` (or, for macOS,
+// `codegen.arm64MacosUnsignedWith`) do, so the bytes are theirs, and so is
+// a refusal of `relax`, of an Info.plist the Mach-O can't hold, or of
+// `link`, in that order: the program's error (an `arm64.LabelError` or a
+// `macho.MachoError`), not the linker's.
+fn lscArmRelaxed(
+  objects: List<Bytes>
+  placed: List<LscPlaced>
+  table: List<int>
+  start: LscArmRoot
+  globals: int
+  file: LscArmFile
+) -> LscArmCore | LscoError | arm64.LabelError | macho.MachoError:
+  mut code = Bytes()
+  mut fixups: List<arm64.Fixup> = []
+  mut locals_at: List<int> = []
+  let i = 0
+  while i < objects.length():
+    at = placed.get(i) ?: break
+    one = lscArmTail(
+      objects.get(i) ?: Bytes()
+      i
+      at
+      table
+      null
+      globals.add(locals_at.length(), saturate)
+      mut fixups
+      mut locals_at
+    )
+    if one is LscoError: return one
+    if one is LscArmRejoin: return LscoError(message: f'object ${i}: it was not read whole')
+    now code.append(one)
+    now i = i.add(1, saturate)
+  mut labels = arm64.labels()
+  now labels.count = globals.add(locals_at.length(), saturate)
+  let id = 0
+  while id < table.length():
+    entry = table.get(id) ?: -1
+    if entry >= 0:
+      put = now labels.place(arm64.Label(id: id), entry)
+      put!
+    now id = id.add(1, saturate)
+  let k = 0
+  for local in locals_at:
+    if local >= 0:
+      put = now labels.place(arm64.Label(id: globals.add(k, saturate)), local)
+      put!
+    now k = k.add(1, saturate)
+  now labels.fixups = fixups
+  _ = arm64.relax(mut code, mut labels)!
+  if lscArmPlistTooLarge(file): return macho.MachoError(message: macho.infoPlistTooLarge())
+  size = code.length()
+  if size < 0 or size > 0x7fffffff: return LscoError(message: "the text reaches 2 GiB")
+  at = lscArmAtOf(file, start, size)
+  now id = 0
+  while id < table.length():
+    entry = table.get(id) ?: -1
+    if entry < -1:
+      put = now labels.place(
+        arm64.Label(id: id)
+        at.data_base.add(lscArmDataOffset(entry), saturate)
+      )
+      put!
+    now id = id.add(1, saturate)
+  arm64.link(mut code, labels, at.text_addr)!
+  mut entries: List<int> = []
+  now entries.reserve(start.funcs)
+  while entries.length() < start.funcs:
+    now entries.push(labels.offset(arm64.Label(id: entries.length())) ?: -1)
+  LscArmCore(runs: [code], root: start, size: size, entries: entries)
+
+// The arm64 Linux executable of `linked`, as `codegen.arm64Linked` writes
+// it: made in one buffer, as `lscWriteX86` makes x86_64's, room for its
+// headers, the text's runs after it, then the rest of the file written
+// around it (`elf.executableAround`).
+fn lscWriteArm64(linked: LscArmLinked) -> Bytes | elf.ElfError:
+  layout = linked.layout
+  mut image = Bytes.withCapacity(
+    layout.data_offset.add(linked.data.length(), saturate).add(1048576, saturate)
+  )
+  now image.append(Bytes(size: layout.text_offset))
+  for run in linked.runs:
+    now image.append(run)
+  elf.executableAround(mut image, elf.arm64Linux(), linked.data, 0, linked.tls)!
+  image
+
+// The whole text of `linked`, its runs joined.
+fn lscArmLinkedText(linked: LscArmLinked) -> Bytes:
+  mut text = Bytes.withCapacity(linked.layout.text_size)
+  for run in linked.runs:
+    now text.append(run)
+  text
+
+// The arm64 objects of `start` and `parts`: the start object, then one for
+// each part, each written in a task of its own, each part taken from
+// `parts` as its task takes it (as `lscoObjectsInTasks`).
+fn lscoArmObjectsInTasks[task](
+  start: codegen.Arm64Start
+  mut parts: List<codegen.Arm64Part>
+) waits -> List<Bytes> | codegen.CodegenError:
+  globals = arm64.labelCount(start.labels)
+  macos = start.g.macos
+  mut handles: List<Task<Bytes | LscoError>> = []
+  now handles.reserve(parts.length().add(1, saturate))
+  now handles.push(task lscoOfArmStart(start))
+  let at = 0
+  while at < parts.length():
+    part = parts.get(at) ?: break
+    now handles.push(task lscoOfArmPart(part, globals, macos))
+    now parts[at] = codegen.Arm64Part(code: Bytes(), labels: arm64.labels())
+    now at = at.add(1, saturate)
+  written <= handles
+  mut objects: List<Bytes> = []
+  now objects.reserve(written.length())
+  for one in written:
+    if one is LscoError: return lscLinkFail(f'its object could not be written: ${one.message}')
+    now objects.push(one)
+  objects
+
+// The arm64 Linux link of `objects`; for a malformed object, the build's
+// error naming the kill switch; for a branch or address beyond its form's
+// reach, the program's error as the code generator gives it
+// (`arm64.LabelError`), which the switch does not change.
+fn lscLinkedArm64[task](
+  objects: List<Bytes>
+) waits -> LscArmLinked | codegen.CodegenError | arm64.LabelError:
+  linked <= lscLinkArm64(objects)
+  if linked is LscoError: return lscLinkFail(linked.message)
+  linked
+
+// The arm64 macOS link of `objects` for a Mach-O with `info_plist`, as
+// `lscLinkedArm64` gives arm64 Linux's: a malformed object is the build's
+// error naming the kill switch; a branch or address beyond its form's
+// reach, or an Info.plist the Mach-O can't hold, is the program's error as
+// the code generator gives it.
+fn lscLinkedArm64Macos[task](
+  objects: List<Bytes>
+  info_plist: Bytes | null
+) waits -> LscArmMacLinked | codegen.CodegenError | arm64.LabelError | macho.MachoError:
+  linked <= lscLinkArm64Macos(objects, info_plist)
+  if linked is LscoError: return lscLinkFail(linked.message)
+  linked

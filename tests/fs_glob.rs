@@ -25,6 +25,9 @@
 //!    directory below that can't be listed fails the glob; a directory
 //!    swapped for a link out of the narrowing mid-glob never shows what is
 //!    outside.
+
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
@@ -32,6 +35,7 @@ mod lsc_test_compiler;
 #[path = "support/kind_of.rs"]
 mod kind_of;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -48,13 +52,6 @@ fn succeeded(output: Output) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -460,8 +457,8 @@ follow **: error isLink
     }
 }
 
-/// Many `**` segments never multiply the work: twenty `**` in a row then `leaf` give two matches, the leaves of
-/// the 21-deep chain `d/d0/.../d19` and of the 40-deep chain of `a`, and
+/// Many `**` segments never multiply the work: twenty `**` in a row then `leaf` give two matches, the leaves
+/// of the 21-deep chain `d/d0/.../d19` and of the 40-deep chain of `a`, and
 /// ten `**/a` pairs apart then `**/leaf` give one, the leaf of the chain
 /// of `a`; each match once, natively and on node, within 60 seconds. The
 /// first case finishes by the collapse of a run of `**` or by the dedup
@@ -718,7 +715,8 @@ fn a_match_removed_after_the_listing_is_left_out() {
 
 /// A directory below `dir` that the program may not list fails the glob
 /// with that `PermissionError`, never a silent skip of its subtree, with
-/// and without `follow`, and a link to it under `follow` too. Skipped as root, who may list it. Native and node.
+/// and without `follow`, and a link to it under `follow` too. Skipped as root, who may list it. Native and
+/// node.
 #[test]
 fn an_unreadable_directory_below_fails_the_glob() {
     if running_as_root() {

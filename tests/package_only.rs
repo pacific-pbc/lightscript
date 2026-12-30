@@ -140,8 +140,7 @@ fn the_items_only_siblings_use_are_narrowed() {
 /// word, so `lsc fix` refuses the mix and writes nothing.
 #[test]
 fn the_rule_does_not_mix_with_a_mode_that_would_drop_it() {
-    let modes =
-        ["--log-lines", "--docstrings", "--str", "--flag-catch", "--fluent", "--saturate", "--errors-only"];
+    let modes = ["--docstrings", "--str", "--flag-catch", "--fluent", "--saturate", "--errors-only"];
     for (n, &mode) in modes.iter().enumerate() {
         let dir = make(&format!("mix-{n}"), Some(LIST));
         // Either order of the flags before the sources.
@@ -321,4 +320,74 @@ fn the_scan_writes_the_cross_package_uses() {
     assert!(text.contains(&format!("keep-foreign\t{inner}\tlisted")), "{text}");
     assert!(text.contains(&format!("keep-reach\t{inner}\tHook")), "{text}");
     assert_eq!(read(&dir, "lib/inner/i.lsc"), INNER);
+}
+
+/// Shared `fxCollectUses` also captures free-function UFCS method calls
+/// through a receiver type's module: `--rule package-only` keeps such a
+/// cross-package callee `pub`, and `LSC_PACKAGE_SCAN` records it.
+#[test]
+fn the_rule_and_scan_preserve_cross_package_ufcs_method_calls() {
+    let inner = "\
+pub struct Handle:
+  n: int in 0..10
+
+pub fn make_handle() -> Handle:
+  Handle(n: 1)
+
+pub fn score(self: Handle) -> int in 0..10:
+  self.n
+
+pub fn sibling_only() -> int in 0..10:
+  2
+";
+    let lib = "\
+import inner
+
+pub fn lib_api() -> int in 0..10:
+  inner.sibling_only()
+";
+    let app = "\
+import lib
+import lib/inner as inner
+
+fn main[log]():
+  h = inner.make_handle()
+  log(h.score() + lib.lib_api())
+";
+    let dir = workspace(
+        "ufcs-shared",
+        &[
+            ("app/main.lsc", app),
+            ("lib/lib.lsc", lib),
+            ("lib/inner/i.lsc", inner),
+            ("lightscript.package-uses", ""),
+        ],
+    );
+    let scan = dir.join("scan.txt");
+    let scan_out = lsc(
+        &dir,
+        &[("LSC_PACKAGE_SCAN", scan.to_str().unwrap())],
+        &["fix", "--rule", "package-only", "--dep", "lib=lib", "app/main.lsc"],
+    );
+    let scan_err = stderr(&scan_out);
+    let scan_text = std::fs::read_to_string(&scan).unwrap_or_else(|e| panic!("{e}: {scan_err}"));
+    let inner_dir = dir.join("lib/inner").canonicalize().unwrap();
+    let inner_dir = inner_dir.to_str().unwrap();
+    assert!(
+        scan_text.contains(&format!("use\t{inner_dir}\tscore\t")),
+        "expected UFCS cross-package callee `score` in scan:\n{scan_text}"
+    );
+    assert!(
+        scan_text.contains(&format!("narrow\t{inner_dir}\tsibling_only")),
+        "expected `sibling_only` to narrow:\n{scan_text}"
+    );
+
+    let applied = lsc(&dir, &[], &["fix", "--rule", "package-only", "--dep", "lib=lib", "app/main.lsc"]);
+    assert!(applied.status.success(), "fix failed:\n{}", stderr(&applied));
+    let after = read(&dir, "lib/inner/i.lsc");
+    assert!(after.contains("pub fn score(self: Handle)"), "UFCS callee was wrongly narrowed:\n{after}");
+    assert!(after.contains("pub(package) fn sibling_only()"), "{after}");
+
+    let check = lsc(&dir, &[], &["check", "--dep", "lib=lib", "app/main.lsc"]);
+    assert!(check.status.success(), "app check failed after package-only:\n{}", stderr(&check));
 }

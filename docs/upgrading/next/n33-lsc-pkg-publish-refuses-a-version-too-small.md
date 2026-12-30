@@ -15,9 +15,9 @@ pr: lsc/registry-publish-check
    widen within a line ([P6](../../p6-publish-check.md)). Where lsc2
    stands aside at a surface, the publish goes on without the comparison
    that surface is needed for, and prints a warning that names the
-   version published and the comparison it skipped, such as `warning: the
+   version published and the comparison it skipped, such as ``warning: the
    public surface of `lsc/util` 1.1.0, the release before 1.2.0 in its
-   line, was not read, so 1.2.0 is not compared with it`.
+   line, was not read, so 1.2.0 is not compared with it``.
 2. What they see:
    ```
    `lsc/util` 1.2.0 has a breaking change since 1.1.0: publish it as 2.0.0

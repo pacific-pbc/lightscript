@@ -27,9 +27,12 @@
 
 #![cfg(unix)]
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::io::{BufRead, BufReader};
 use std::os::raw::c_int;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -45,14 +48,6 @@ unsafe extern "C" {
 }
 
 const SIGQUIT: i32 = 3;
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()

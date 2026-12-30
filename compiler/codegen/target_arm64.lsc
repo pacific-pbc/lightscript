@@ -1779,6 +1779,7 @@ fn emitArm64Op(
         arm64.movImm(mut code, x(1), offset)
         arm64.addReg(mut code, res, res, x(1))
       armWrite(mut code, slots, 0, op.dst, res)
+    | is DropIndex: return dropIndexLeft(op.callee)
     | is FuncAddr:
       entry = g.entries.get(op.callee) ?: return missingFunction(g.names, op.callee)
       res = armDst(slots, 0, x(0))
@@ -2538,6 +2539,7 @@ pub fn arm64Clobbers(op: Op, macos: bool) -> int:
     | is ThreadAddr:
       x01
     | is FuncAddr: x0
+    | is DropIndex: x0
     // A constant count up to `unrolledCopy()` moves through x4 alone; the
     // loop counts in x2 and x3.
     | is CopyBytes:
@@ -3590,7 +3592,7 @@ pub fn arm64Symbols(c: Code, image: Arm64Image) -> List<elf.Symbol> | CodegenErr
   mut entries: List<int> = []
   while entries.length() < c.funcs:
     now entries.push(image.labels.offset(arm64.Label(id: entries.length())) ?: -1)
-  textSymbols(c, entries, image.code.length(), false)
+  arm64SymbolsAt(c, entries, image.code.length())
 
 // Encodes ops `first` to `end` of `c` into `code` and `labels`, with each
 // function's values in registers where `regalloc` holds
@@ -3807,7 +3809,7 @@ pub fn arm64StartSited(
   // With thread-locals: their image, for PT_TLS, on 16 bytes; then the
   // main thread's block, on 64 bytes: its control block, where the thread
   // pointer points, and a copy of the image from the control block's end,
-  // rounded up to the block's alignment.
+  // rounded up to the block's alignment (`arm64TlsMainBlockInto`).
   image = tlsImage(c.tls)
   // On macOS every thread's block but the main thread's is a fresh, zeroed
   // mapping (runtime/darwin.lsc), so each thread-local starts at 0, as
@@ -3828,23 +3830,13 @@ pub fn arm64StartSited(
   if c.bare:
     now threads = c.bare_threads
   elif c.tls.length() > 0:
-    while data.length() % 16 != 0:
-      now data.push(0)
-    now tls = elf.Tls(offset: data.length(), size: image.bytes.length(), align: tlsAlign())
-    now data.append(image.bytes)
-    while data.length() % 64 != 0:
-      now data.push(0)
+    block = arm64TlsMainBlockInto(mut data, image.bytes)
+    now tls = block.tls
     label = now labels.fresh()
-    now placements.push((label, data.length()))
+    now placements.push((label, block.pointer))
     now tcb = label
-    control = tlsRound(tlsControl(false))
-    let k = 0
-    while k < control:
-      now data.push(0)
-      now k = k.add(1, saturate)
-    now data.append(image.bytes)
     for offset in image.offsets:
-      now threads.push(offset.add(control, saturate))
+      now threads.push(offset.add(block.reach, saturate))
   // On arm64 Linux, runtime/linux.lsc's `lsc.lse_atomics` byte, where the
   // program links it (`Code.lse_flag`).
   let lse: arm64.Label | null = null
@@ -3897,6 +3889,34 @@ pub fn arm64StartSited(
     libraries: imported.libraries
     imports: imported.imports
   )
+
+// `data` with an arm64 Linux or macOS program's thread-local `image`
+// added, as its executable carries it: the image, for PT_TLS, on
+// `tlsAlign`; then the main thread's block on `tlsBlockAlign`, where the
+// thread pointer points: its control block, `tlsControl` bytes rounded up
+// to `tlsAlign` (`reach`, how far past the pointer the block's copy of the
+// image starts), zeros, then that copy. The code generator's start
+// (`arm64StartSited`) and lsc's linker (compiler/lsc/lsc_link.lsc) both
+// lay it out through this, as x86_64's do through `tlsMainBlockInto`.
+pub fn arm64TlsMainBlockInto(mut data: Bytes, image: Bytes) -> TlsMainBlock:
+  while data.length() % tlsAlign() != 0:
+    now data.push(0)
+  tls = elf.Tls(offset: data.length(), size: image.length(), align: tlsAlign())
+  now data.append(image)
+  while data.length() % tlsBlockAlign() != 0:
+    now data.push(0)
+  pointer = data.length()
+  reach = tlsRound(tlsControl(false))
+  while data.length() < pointer.add(reach, saturate):
+    now data.push(0)
+  now data.append(image)
+  TlsMainBlock(tls: tls, reach: reach, pointer: pointer)
+
+// `arm64Symbols` of a text of `size` bytes whose functions' entries are
+// `entries` (-1 for one not placed), as lsc's linker lays it out
+// (compiler/lsc/lsc_link.lsc).
+pub fn arm64SymbolsAt(c: Code, entries: List<int>, size: int) -> List<elf.Symbol> | CodegenError:
+  textSymbols(c, entries, size, false)
 
 // `Code.imports` for compiler/macho (`importing`): the libraries past
 // libSystem, in the order an import first names each, so the first is
@@ -3995,9 +4015,44 @@ pub fn arm64MacosExecutable(
   arm64MacosLinked(image)
 
 // The arm64 macOS executable of `image`, `arm64Image(c, true, regalloc)`,
-// loading and importing what `Code.imports` names.
-pub fn arm64MacosLinked(image: Arm64Image) -> Bytes | arm64.LabelError | macho.MachoError:
-  arm64MacosLinkedWith(image, [])
+// loading and importing what `Code.imports` names, and optionally
+// embedding `info_plist` in `__TEXT,__info_plist`.
+pub fn arm64MacosLinked(
+  image: Arm64Image
+  info_plist: Bytes | null = null
+) -> Bytes | arm64.LabelError | macho.MachoError:
+  arm64MacosLinkedWith(image, [], info_plist)
+
+// Lays out `image` into an unsigned Mach-O (`macho.UnsignedMacho`) with
+// `symbols` and optional `info_plist`, so callers with `[task]` can hash pages
+// in parallel before calling `macho.finishSigned`.
+pub fn arm64MacosUnsignedWith(
+  image: Arm64Image
+  symbols: List<macho.Symbol>
+  info_plist: Bytes | null = null
+) -> macho.UnsignedMacho | arm64.LabelError | macho.MachoError:
+  let plist_size: int in 0..67108864 = 0
+  if plist := info_plist:
+    size = plist.length()
+    if size > macho.mostInfoPlist(): return macho.MachoError(message: macho.infoPlistTooLarge())
+    now plist_size = size
+  layout = macho.layoutLoading(
+    image.code.length()
+    image.data.length()
+    image.libraries
+    plist_size
+  )
+  code = linkedArm64(image, layout.text_addr, layout.data_addr)!
+  macho.layoutUnsigned(
+    code
+    image.data
+    0
+    null
+    symbols
+    image.libraries
+    image.imports
+    info_plist
+  )
 
 // `arm64MacosLinked`, with the symbol table of `symbols` (lsc's
 // `--no-traps` or `--symbols`), in one layout: a file that imports cannot
@@ -4005,7 +4060,7 @@ pub fn arm64MacosLinked(image: Arm64Image) -> Bytes | arm64.LabelError | macho.M
 pub fn arm64MacosLinkedWith(
   image: Arm64Image
   symbols: List<macho.Symbol>
+  info_plist: Bytes | null = null
 ) -> Bytes | arm64.LabelError | macho.MachoError:
-  layout = macho.layoutLoading(image.code.length(), image.data.length(), image.libraries)
-  code = linkedArm64(image, layout.text_addr, layout.data_addr)!
-  macho.importing(code, image.data, 0, image.libraries, image.imports, symbols)
+  u = arm64MacosUnsignedWith(image, symbols, info_plist)!
+  macho.finishSigned(u, macho.pageHashesRange(u.file, 0, macho.pageCount(u.file.length())))

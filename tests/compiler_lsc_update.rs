@@ -1,14 +1,14 @@
 //! `lsc update` and `lsc pin upgrade` (compiler/lsc/update.lsc and
 //! pin.lsc) pass the Rust lsc's own tests of `lsc update` and `lsc pin
 //! upgrade`: tests/lsc_update.rs and tests/lsc_pin_upgrade.rs, run again
-//! here with lsc2 (tests/support/lsc.rs) as the lsc under test, against
+//! here with lsc-bound (tests/support/lsc.rs) as the lsc under test, against
 //! the same fake forge and the same fake releases (tests/lsc_update/forge.rs).
 //!
 //! lsc is the binary the release assets carry from R-day, so it reads and
 //! writes the install root, the manifests and the pins as the Rust lsc does.
 //! Two tests still read the file `LSC_TEST_COMPILER` names where they
 //! name `lsc_test_compiler::path()` themselves: lsc's top-level `--help`,
-//! and a real release built from that lsc, which `lsc2 update` installs
+//! and a real release built from that lsc, which `lsc-bound update` installs
 //! and smoke-tests.
 //!
 //! lsc's update runs curl, so lsc is a scheduled program, which lsc
@@ -30,7 +30,7 @@ mod str_spelling;
 
 use str_spelling::find_head;
 
-/// The lsc these tests run (tests/lsc_update/forge.rs, `tool`): lsc2.
+/// The lsc these tests run (tests/lsc_update/forge.rs, `tool`): lsc-bound.
 fn lsc_under_test() -> PathBuf {
     shared_lsc::lsc().to_path_buf()
 }
@@ -57,7 +57,7 @@ fn lsc_carries_the_revoked_keys() {
 }
 
 /// The key lists have one place, so no second list can disagree with the
-/// one lsc2 carries and the release bot reads: the Rust lsc's
+/// one lsc-bound carries and the release bot reads: the Rust lsc's
 /// src/update/release-keys and revoked-keys are gone.
 #[test]
 fn the_key_lists_have_one_place() {

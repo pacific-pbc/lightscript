@@ -4,9 +4,12 @@
 //! standard output, standard error and the exit status must match byte for
 //! byte, plain and under `tests/golden_node.rs`'s poisoned prelude.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::ffi::OsStringExt;
@@ -14,14 +17,6 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 /// node's full path: each run clears the environment, `PATH` included.
 fn node() -> PathBuf {
@@ -1199,7 +1194,7 @@ fn main[fs, proc, net, listen, args, log]() -> null | IoError:
     r <= listenIt[log]()
     r!
   elif which == \"mem\":
-    await memIt[log]()
+    memIt[log]()
   null
 ";
 

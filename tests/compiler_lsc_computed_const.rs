@@ -28,12 +28,15 @@
 //!
 //! Every link takes computed constants (modules.lsc, `computedConsts`).
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/comments.rs"]
 mod comments;
 
 #[path = "support/lsc.rs"]
 mod shared_lsc;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -188,15 +191,6 @@ fn programs_print_expected_output() {
         })
         .collect();
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
-}
-
-/// Whether `node` answers. Off CI its absence skips the node runs; on CI
-/// (`CI` set) it fails, as in tests/golden_node.rs.
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 /// Part 2 of the opening comment's list, on node.

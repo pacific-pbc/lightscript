@@ -1,0 +1,548 @@
+import json
+
+// Read-only frontend queries. Resolution and token ownership come from the
+// refactor index, not from a second name resolver or a text search.
+fn queryUsage() -> str:
+  joinTexts(
+    [
+      "usage: lsc query <def|refs|type|outline|symbols> --root <dir> --json [options]"
+      "usage: lsc query --stdio --root <dir> [--entry <relpath>] [--json]"
+      "  --stdio: NDJSON requests/replies; 4 warm checked indexes, immutable snapshot."
+      "  def, refs: --at <relfile:line:col> | --symbol <dotted.path>"
+      "  type: --at <relfile:line:col>"
+      "  outline: --file <relfile>"
+      "  symbols: --query <substring>"
+      "  --entry <relpath>  select a package/file (otherwise discover nearest package)"
+      "  --limit <n>        refs: 1..200; symbols: 1..100"
+      "  --read-only --no-daemon --offline are always enabled (and accepted)."
+      "Paths are root-relative; positions are one-based character columns."
+      "No code generation, execution, network or writes. See lsc doc query."
+    ]
+    "\n"
+  )
+
+// Wire types deliberately follow the public contract. JSON serialization is
+// derived once by the compiler, including escaping and nested value encoding.
+struct QueryPlace:
+  file: str
+  line: int
+  col: int
+  end_line: int
+  end_col: int
+
+struct QueryCandidate:
+  file: str
+  line: int
+  col: int
+  end_line: int
+  end_col: int
+  symbol: str
+
+struct QueryFailureReply:
+  ok: bool = false
+  error: str
+  code: str
+  candidates: List<QueryCandidate> = []
+
+struct QueryDefinition:
+  file: str
+  line: int
+  col: int
+  end_line: int
+  end_col: int
+  signature: str
+  doc: str
+
+struct QueryReference:
+  file: str
+  line: int
+  col: int
+  end_line: int
+  end_col: int
+  role: str
+
+struct QueryDefReply:
+  ok: bool = true
+  symbol: str
+  kind: str
+  def: QueryDefinition
+
+struct QueryRefsReply:
+  ok: bool = true
+  symbol: str
+  kind: str
+  def: QueryDefinition
+  refs: List<QueryReference>
+  total: int
+  truncated: bool
+
+struct QueryOutlineItem:
+  name: str
+  symbol: str
+  kind: str
+  line: int
+  col: int
+  signature: str
+  exported: bool
+
+struct QuerySymbolItem:
+  name: str
+  symbol: str
+  kind: str
+  file: str
+  line: int
+  col: int
+  signature: str
+
+struct QueryOutlineReply:
+  ok: bool = true
+  file: str
+  items: List<QueryOutlineItem>
+
+struct QuerySymbolsReply:
+  ok: bool = true
+  items: List<QuerySymbolItem>
+  total: int
+  truncated: bool
+
+fn queryFailure[log](failure: QueryError, candidates: List<QueryCandidate> = []) -> int in 0..255:
+  log(
+    json.encode<QueryFailureReply>(
+      QueryFailureReply(error: failure.message, code: failure.code, candidates: candidates)
+    )
+  )
+  1
+
+struct QueryContext:
+  path: str = ""
+  options: QueryOptions
+  loaded: RfLoaded
+  checked: RfChecked
+  tokens: RfTokens
+  index: RfIndex
+  sources: Map<str, List<str>>
+
+// Test-mode loading keeps physical test bodies available to queries, but the
+// harness functions are compiler artifacts, not symbols in the source API.
+fn querySourceSymbol(symbol: str) -> str:
+  if rfIsField(symbol) or rfBareOf(symbol) != programMain(): return symbol
+  name = rfSymbolName(symbol)
+  rfItem((name.slice(0, name.length().sub(programMain().length(), saturate)) ?: "") + "main")
+
+fn queryHiddenSymbol(symbol: str, line: int) -> bool:
+  line >= writtenLines() or rfBareOf(symbol).startsWith(testPrefix())
+
+// Recover real source tokens for the parser's renamed main. All locations and
+// name-token lookup still come from the canonical checked nodes/token index.
+fn queryMainToken(checked: RfChecked, tokens: RfTokens, line: int, used: Map<int, bool>) -> int:
+  for node in checked.program.nodes:
+    if node.line != line or rfBare(node.text) != programMain(): continue
+    token = if node.kind == "fn":
+      tokens.declared(node.line, node.col, "main")
+    else:
+      tokens.named(node.line, node.col, "main")
+    if token >= 0 and not used.has(token): return token
+  -1
+
+fn queryIndex(checked: RfChecked, tokens: RfTokens, owned: Map<str, bool>) -> RfIndex:
+  indexed = rfIndex(checked, tokens, owned)
+  mut declarations: List<RfDeclaration> = []
+  for declaration in indexed.declarations:
+    if queryHiddenSymbol(declaration.symbol, declaration.line): continue
+    symbol = querySourceSymbol(declaration.symbol)
+    token = if symbol != declaration.symbol:
+      tokens.declared(declaration.line, declaration.col, "main")
+    else:
+      declaration.token
+    // Compiler case holders/default helpers may share a physical line, but
+    // unlike real named API declarations have no corresponding name token.
+    if token < 0:
+      continue
+    now declarations.push(RfDeclaration(...declaration, symbol: symbol, token: token))
+  // Entry functions can be outside Program.functions after linking. Recover
+  // only a physical root declaration, never the generated test runner.
+  if main := rfMainAt(tokens, rfRootLines(checked.units), 0, 0):
+    token = tokens.atPos(main.line, main.col)
+    let found = false
+    for declaration in declarations:
+      if declaration.token == token: now found = true
+    if not found:
+      now declarations.push(
+        RfDeclaration(
+          symbol: rfItem("main")
+          kind: "function"
+          line: main.line
+          col: main.col
+          token: token
+          doc: []
+          implements: []
+        )
+      )
+  mut visible = Set<str>()
+  for declaration in declarations:
+    now visible.add(declaration.symbol)
+  mut occurrences: List<RfOccurrence> = []
+  mut used = Map<int, bool>()
+  for occurrence in indexed.occurrences:
+    if queryHiddenSymbol(occurrence.symbol, occurrence.line): continue
+    symbol = querySourceSymbol(occurrence.symbol)
+    if not visible.has(symbol): continue
+    token = if symbol != occurrence.symbol and occurrence.token < 0:
+      queryMainToken(checked, tokens, occurrence.line, used)
+    else:
+      occurrence.token
+    if symbol != occurrence.symbol and token >= 0: now used[token] = true
+    now occurrences.push(RfOccurrence(...occurrence, symbol: symbol, token: token))
+  for declaration in declarations:
+    if rfBareOf(declaration.symbol) != "main": continue
+    let found = false
+    for occurrence in occurrences:
+      if occurrence.symbol == declaration.symbol and occurrence.token == declaration.token:
+        now found = true
+    if not found:
+      now occurrences.push(
+        RfOccurrence(symbol: declaration.symbol, token: declaration.token, line: declaration.line)
+      )
+  RfIndex(...indexed, declarations: declarations, occurrences: occurrences)
+
+// Decode each original file's lines once, not once per search result.
+fn querySources(loaded: RfLoaded) -> Map<str, List<str>>:
+  joined = rfJoined(loaded.units)
+  bytes = joined.bytes()
+  starts = rfLineStarts(bytes)
+  total = sourceLines(joined)
+  mut out = Map<str, List<str>>()
+  let i = 0
+  for file in loaded.files:
+    (start, count) = rfFileLines(loaded.units, loaded.starts, total, i)
+    now out[file] = refLines(rfLinesOf(bytes, starts, start, count))
+    now i = i.add(1, saturate)
+  out
+
+// Options and loaded physical paths have already been canonicalized.
+fn queryFileIndex(ctx: QueryContext, file: str) -> int:
+  let i = 0
+  for path in ctx.loaded.files:
+    if queryRelative(ctx.options.root, path) == file: return i
+    now i = i.add(1, saturate)
+  -1
+
+fn queryTarget(ctx: QueryContext) -> RfTarget | QueryError:
+  if ctx.options.at == "": return RfTarget(path: ctx.options.symbol, line: 0, col: 0)
+  parts = ctx.options.at.split(":")
+  line = rfU32(parts.get(parts.length().sub(2, saturate)) ?: "")
+  col = rfU32(parts.get(parts.length().sub(1, saturate)) ?: "")
+  if line <= 0 or col <= 0:
+    return QueryError(code: "usage", message: "--at needs file:line:col with positive positions")
+  file = queryAtFile(ctx.options.at)
+  i = queryFileIndex(ctx, file)
+  if i < 0:
+    return QueryError(code: "not_found", message: "the selected file is not in the checked program")
+  (
+    start,
+    count,
+  ) = rfFileLines(ctx.loaded.units, ctx.loaded.starts, sourceLines(rfJoined(ctx.loaded.units)), i)
+  most = if count < 1: 1 else: count
+  if line > most:
+    return QueryError(code: "not_found", message: "the selected file has no such line")
+  RfTarget(path: "", line: start.add(line.sub(1, saturate), saturate), col: col)
+
+fn queryDeclaration(index: RfIndex, symbol: str) -> RfDeclaration | null:
+  for d in index.declarations:
+    if d.symbol == symbol: return d
+  null
+
+// Source signatures reuse the doc renderer's multiline function header.
+fn querySignature(ctx: QueryContext, d: RfDeclaration) -> str:
+  (path, _, line) = rfLocateRaw(ctx.loaded.files, ctx.loaded.starts, d.line)
+  lines = ctx.sources.get(path) ?: []
+  raw = lines.get(line.sub(1, saturate)) ?: ""
+  function = (
+    d.kind == "function"
+    or d.kind == "method"
+    or d.kind == "interface method"
+    or d.kind == "service method"
+  )
+  if not function: return raw.trim()
+  // The name token immediately follows `fn`, independently of visibility,
+  // GPU qualifiers or annotations. Starting the canonical extractor there
+  // prevents pub(package)'s parentheses from opening a generic-bound colon.
+  keyword = ctx.tokens.list.get(d.token.sub(1, saturate)) ?: return raw.trim()
+  if keyword.kind != "fn" or keyword.line != d.line: return raw.trim()
+  byte = rfByteOf(raw.bytes(), [0], 1, keyword.col)
+  prefix = (raw.slice(0, byte) ?: "").trim()
+  indent = refIndent(raw)
+  mut header = [(raw.slice(0, indent) ?: "") + (raw.slice(byte) ?: "")]
+  let j = line
+  while j < lines.length():
+    next = lines.get(j) ?: ""
+    trimmed = next.trimStart()
+    // Bodyless methods must not consume a peer. Closing parameter/bound
+    // delimiters may align with fn, and still belong to this declaration.
+    closing = trimmed.startsWith(")") or trimmed.startsWith("]")
+    if next.trim() != "" and refIndent(next) <= indent and not closing: break
+    now header.push(next)
+    now j = j.add(1, saturate)
+  signature = refHeader(header, 0, false).trim()
+  (if prefix == "": "" else: prefix + " ") + signature
+
+fn queryPlace(ctx: QueryContext, token: int, fallback_line: int, fallback_col: int) -> QueryPlace:
+  t = ctx.tokens.list.get(token)
+  line = if t is Token: t.line else: fallback_line
+  col = if t is Token: t.col else: fallback_col
+  width = if t is Token: charCount(t.text.bytes(), 0, t.text.length()) else: 0
+  (path, _, local_line) = rfLocateRaw(ctx.loaded.files, ctx.loaded.starts, line)
+  QueryPlace(
+    file: queryRelative(ctx.options.root, path)
+    line: local_line
+    col: col
+    end_line: local_line
+    end_col: col.add(width, saturate)
+  )
+
+fn queryDefinition(ctx: QueryContext, d: RfDeclaration) -> QueryDefinition:
+  p = queryPlace(ctx, d.token, d.line, d.col)
+  QueryDefinition(
+    file: p.file
+    line: p.line
+    col: p.col
+    end_line: p.end_line
+    end_col: p.end_col
+    signature: querySignature(ctx, d)
+    doc: joinTexts(d.doc.map(c => c.text), "\n")
+  )
+
+// Public members inherit their container's visibility. The linked public
+// metadata also distinguishes package-only visibility from external exports.
+fn queryExported(program: Program, d: RfDeclaration) -> bool:
+  name = rfSymbolName(d.symbol)
+  owner = name.split(".").get(0) ?: name
+  program.public.contains(name) or program.public.contains(owner)
+
+fn queryOutlineItem(ctx: QueryContext, d: RfDeclaration) -> QueryOutlineItem:
+  p = queryPlace(ctx, d.token, d.line, d.col)
+  signature = querySignature(ctx, d)
+  QueryOutlineItem(
+    name: rfBareOf(d.symbol)
+    symbol: rfShownSymbol(d.symbol)
+    kind: d.kind
+    line: p.line
+    col: p.col
+    signature: signature
+    exported: queryExported(ctx.checked.source, d)
+  )
+
+fn querySymbolItem(ctx: QueryContext, d: RfDeclaration) -> QuerySymbolItem:
+  p = queryPlace(ctx, d.token, d.line, d.col)
+  QuerySymbolItem(
+    name: rfBareOf(d.symbol)
+    symbol: rfShownSymbol(d.symbol)
+    kind: d.kind
+    file: p.file
+    line: p.line
+    col: p.col
+    signature: querySignature(ctx, d)
+  )
+
+fn queryRole(ctx: QueryContext, d: RfDeclaration, o: RfOccurrence) -> str:
+  if o.token == d.token: return "decl"
+  // A static Type.method call indexes both the owner type and the method.
+  // The owner's token is a type use, not a call. Cases likewise denote a
+  // member of a type, rather than a value field.
+  if rfIsTypeKind(d.kind) or d.kind == "case" or d.kind == "union case":
+    return "type"
+  t = ctx.tokens.list.get(o.token) ?: return "ref"
+  for n in ctx.checked.program.nodes:
+    if n.line != t.line: continue
+    bare = rfBareOf(o.symbol)
+    if n.kind == "method" or n.kind == "typed-method" or n.kind == "optional-method-call":
+      if ctx.tokens.calledAt(n.line, n.col, bare) == o.token: return "method"
+    elif n.kind == "call" or n.kind == "typed-call" or (n.kind == "inlined" and not isFused(n)):
+      named = ctx.tokens.named(n.line, n.col, bare)
+      called = ctx.tokens.calledAt(n.line, n.col, bare)
+      if named == o.token or called == o.token: return "call"
+    elif n.kind == "type":
+      if ctx.tokens.named(n.line, n.col, bare) == o.token: return "type"
+  if rfIsField(o.symbol): return "field"
+  "ref"
+
+fn queryOutput(ctx: QueryContext) -> str:
+  op = ctx.options.op
+  if op == "outline" or op == "symbols":
+    if op == "outline":
+      if queryFileIndex(ctx, ctx.options.file) < 0:
+        return queryFailureText(
+          QueryError(code: "not_found", message: "the selected file is not in the checked program")
+        )
+    mut outline: List<QueryOutlineItem> = []
+    mut symbols: List<QuerySymbolItem> = []
+    mut seen = Set<str>()
+    let total = 0
+    for d in ctx.index.declarations:
+      if seen.has(d.symbol): continue
+      now seen.add(d.symbol)
+      (path, _, _) = rfLocateRaw(ctx.loaded.files, ctx.loaded.starts, d.line)
+      file = queryRelative(ctx.options.root, path)
+      if file == "": continue
+      if op == "outline" and file != ctx.options.file: continue
+      if op == "symbols" and not rfShownSymbol(d.symbol).contains(ctx.options.query): continue
+      now total = total.add(1, saturate)
+      if op == "outline":
+        now outline.push(queryOutlineItem(ctx, d))
+      elif symbols.length() < ctx.options.limit:
+        now symbols.push(querySymbolItem(ctx, d))
+    if op == "outline":
+      return (
+        json.encode<QueryOutlineReply>(QueryOutlineReply(file: ctx.options.file, items: outline))
+      )
+    else:
+      return (
+        json.encode<QuerySymbolsReply>(
+          QuerySymbolsReply(items: symbols, total: total, truncated: total > symbols.length())
+        )
+      )
+  target = queryTarget(ctx)
+  if target is QueryError: return queryFailureText(target)
+  if op == "type":
+    output = queryType(ctx, target)
+    if output is QueryError: return queryFailureText(output)
+    return (output)
+  resolved = rfResolve(ctx.index, ctx.tokens, rfRootLines(ctx.loaded.units), target, true)
+  if resolved is Diagnostic:
+    mut candidates: List<QueryCandidate> = []
+    for d in rfMatchingDeclarations(ctx.index, target.path, true):
+      shown = rfShownSymbol(d.symbol)
+      p = queryPlace(ctx, d.token, d.line, d.col)
+      now candidates.push(
+        QueryCandidate(
+          file: p.file
+          line: p.line
+          col: p.col
+          end_line: p.end_line
+          end_col: p.end_col
+          symbol: shown
+        )
+      )
+    if candidates.length() > 1:
+      return queryFailureText(
+        QueryError(code: "ambiguous", message: "symbol is ambiguous")
+        candidates
+      )
+    return queryFailureText(
+      QueryError(code: "not_found", message: "no symbol at the selected position")
+    )
+  if resolved is RfMissing:
+    if local := queryLocalOutput(ctx, target): return local
+    return queryFailureText(
+      QueryError(code: "not_found", message: "no matching symbol in the checked program")
+    )
+  d = (
+    queryDeclaration(ctx.index, resolved)
+    ?: return queryFailureText(
+      QueryError(code: "not_found", message: "symbol has no source declaration")
+    )
+  )
+  definition = queryDefinition(ctx, d)
+  symbol = rfShownSymbol(d.symbol)
+  if op == "def":
+    return (
+      json.encode<QueryDefReply>(QueryDefReply(symbol: symbol, kind: d.kind, def: definition))
+    )
+  mut refs: List<QueryReference> = []
+  mut seen = Set<int>()
+  let total = 0
+  for o in ctx.index.occurrences:
+    if o.symbol != resolved or o.token < 0 or seen.has(o.token): continue
+    now seen.add(o.token)
+    now total = total.add(1, saturate)
+    if refs.length() >= ctx.options.limit: continue
+    p = queryPlace(ctx, o.token, o.line, 1)
+    now refs.push(
+      QueryReference(
+        file: p.file
+        line: p.line
+        col: p.col
+        end_line: p.end_line
+        end_col: p.end_col
+        role: queryRole(ctx, d, o)
+      )
+    )
+  return (
+    json.encode<QueryRefsReply>(
+      QueryRefsReply(
+        symbol: symbol
+        kind: d.kind
+        def: definition
+        refs: refs
+        total: total
+        truncated: total > refs.length()
+      )
+    )
+  )
+
+fn queryTool[args, env, fs.read, log, task](given: List<str>) waits -> int in 0..255:
+  if given.contains("--help") or given.contains("-h"):
+    log(queryUsage())
+    return 0
+  parsed = queryOptions(given)
+  if parsed is QueryError: return queryFailure(parsed)
+  canonical <= queryCanonicalOptions(parsed)
+  if canonical is QueryError: return queryFailure(canonical)
+  options = canonical
+  trusted <= readCarriedHome()
+  if trusted is CompileError:
+    return queryFailure(
+      QueryError(code: "parse_error", message: "compiler source resources could not be loaded")
+    )
+  prepared <= queryPrepare(options, trusted)
+  if prepared is QueryError: return queryFailure(prepared)
+  output = queryOutput(prepared)
+  log(output)
+  if output.startsWith("{\"ok\":false"): 1 else: 0
+
+fn queryPrepare[args, env, fs.read, log, task](
+  options: QueryOptions
+  trusted: Map<str, str>
+) waits -> QueryContext | QueryError:
+  root = options.root
+  found <= queryLoadResult(options, trusted)
+  if found is QueryError: return found
+  loaded = found.loaded
+  checked <= rfCheck[
+    args
+    fs.read.under(root)
+    task
+  ](loaded.units, loaded.files, loaded.starts, trusted)
+  if checked is RfFailed:
+    return QueryError(
+      code: if checked.link: "parse_error" else: "type_error"
+      message: (
+        "the selected program does not "
+        + (if checked.link: "parse or link" else: "typecheck")
+      )
+    )
+  tokens = rfTokens(rfJoined(loaded.units))
+  if tokens is Diagnostic:
+    return QueryError(code: "parse_error", message: "the selected program does not tokenize")
+  mut owned = Map<str, bool>()
+  for unit in loaded.units:
+    if unit.logical: continue
+    now owned[
+      (if unit.package == "": "" else: unit.package + "::")
+      + modulePrefix(unit.path)
+    ] = true
+  index = queryIndex(checked, tokens, owned)
+  QueryContext(
+    path: found.path
+    options: options
+    loaded: loaded
+    checked: checked
+    tokens: tokens
+    index: index
+    sources: querySources(loaded)
+  )
+
+fn queryFailureText(failure: QueryError, candidates: List<QueryCandidate> = []) -> str:
+  json.encode<QueryFailureReply>(
+    QueryFailureReply(error: failure.message, code: failure.code, candidates: candidates)
+  )

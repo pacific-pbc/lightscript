@@ -1,0 +1,873 @@
+// The help under a range-fit failure (`fitsRange`) when the value comes from a
+// named range alias, such as `type AttrKind = int in 0..12` in another
+// package (`ui.AttrKind`). Only runs on a failed range fit (and skipped by
+// `argumentsFit`'s speculative generic-call probe), so passing programs pay
+// nothing for it.
+
+// `d` with a leading help line naming the source value's range alias when `d`
+// is a range-fit error on a target owned by the current package and expression
+// `id` carries an alias that is visible and in scope in this file.
+fn rangeAliasHelped(
+  self: Typer
+  env: Env
+  id: int
+  d: Diagnostic
+  target: Declared
+  ty: int
+  range: RangeSet
+) -> Diagnostic:
+  if isAside(d) or id < 0: return d
+  line = d.message.split("\n  help: ").get(0) ?: d.message
+  after = line.stripPrefix("cannot prove that the value fits in `") ?: return d
+  parts = after.split("`: it is in ")
+  if parts.length() < 2: return d
+  failed_target = parts.get(0) ?: return d
+  if not targetEditable(self, env, id): return d
+  let source_ty = ty
+  let source_range = range
+  let from_union = false
+  if env.kind(ty) == "union":
+    if env.kind(target.ty) != "union": return d
+    let found_member = false
+    for actual in env.members(ty):
+      if found_member: continue
+      let matched: Declared | null = null
+      for m in env.parts(target.ty):
+        if matched is null and env.fits(m.ty, actual.ty): now matched = m
+      if m := matched:
+        if env.hasRange(actual.ty) and not actual.range.isSubsetOf(m.range):
+          now source_ty = actual.ty
+          now source_range = actual.range
+          now from_union = true
+          now found_member = true
+    if not found_member: return d
+  alias = exprRangeAlias(self, env, id, source_ty, source_range, 0) ?: return d
+  if not rangeAliasVisible(self, alias): return d
+  shown = rangeAliasShownInFile(self, alias, self.nodeAt(id).line)
+  if shown == "" or shown == failed_target: return d
+  help = if from_union:
+    f'its `${env.text(source_ty)}` member is a `${shown}`; use `${shown}` instead of `${failed_target}`'
+  else:
+    f'the value is a `${shown}`; use `${shown}` instead of `${failed_target}`'
+  withHelpFirst(d, help)
+
+// The package owning linked item `name`, or `""` for the root package.
+// Reads `program.packages` directly and by module prefix (so structs and
+// aliases inherit their package from any sibling function/service without
+// altering `program.packages`), then falls back to `fix_elsewhere` and
+// registry/stdlib prefix forms for pure-type dependency packages.
+fn packageOfName(self: Typer, name: str) -> str:
+  if pkg := self.program.packages.get(name): return pkg
+  mod = modulePrefixOf(name)
+  if mod == "": return ""
+  for _, pkg in self.program.packages:
+    if pkg != "" and mod.startsWith(pkg + "::"): return pkg
+  for pkg in self.program.fix_elsewhere:
+    if pkg != "" and mod.startsWith(pkg + "::"): return pkg
+  first = mod.split("::").get(0) ?: ""
+  if first == "lsc" or first.contains("/") or first.contains("@"): return first
+  ""
+
+// Whether `name` (a linked function, struct, service, or alias) belongs to the
+// same package as the function currently being checked.
+fn samePackageName(self: Typer, name: str) -> bool:
+  if name == "" or name.startsWith("lsc-builtin::"): return false
+  packageOfName(self, name) == packageOfName(self, self.function_name)
+
+// The AST root node of the item currently being checked (function, struct
+// method, service method, struct, or service), or -1.
+fn currentItemRoot(self: Typer) -> int:
+  fid = functionNodeByName(self, self.function_name)
+  if fid >= 0: return fid
+  for sid in self.program.structs:
+    if self.nodeAt(sid).text == self.function_name: return sid
+  for sid in self.program.services:
+    if self.nodeAt(sid).text == self.function_name: return sid
+  -1
+
+// Whether the target slot receiving expression `id` was declared in the
+// current package (as opposed to an external library function/struct or a
+// compiler builtin range), so suggesting "use `<alias>` instead of `<target>`"
+// names an edit the author can make.
+fn targetEditable(self: Typer, env: Env, id: int) -> bool:
+  root = currentItemRoot(self)
+  if root < 0: return false
+  mut order: List<int> = [root]
+  mut parents = Map<int, int>()
+  let i = 0
+  while i < order.length():
+    cur = order.get(i) ?: -1
+    now i = i.add(1, saturate)
+    if cur == id: break
+    n = self.nodeAt(cur)
+    for kid in n.kids:
+      if kid >= 0 and not parents.has(kid) and kid != root:
+        now parents[kid] = cur
+        now order.push(kid)
+    if n.kind == "field-decl":
+      if def := self.program.defaults.get(cur):
+        if def >= 0 and not parents.has(def) and def != root:
+          now parents[def] = cur
+          now order.push(def)
+  let child = id
+  let steps = 0
+  while steps < 32:
+    now steps = steps.add(1, saturate)
+    pid = parents.get(child) ?: return false
+    p = self.nodeAt(pid)
+    k = p.kind
+    if k == "decl" or k == "return" or k == "yield" or k == "field-decl" or k == "service-field":
+      return true
+    if k == "assign" or k == "coalesce-assign":
+      path = self.program.names.get(pid) ?: []
+      if path.length() == 0: return true
+      return assignTargetEditable(self, env, p.text, path)
+    if k == "index-assign":
+      if (p.kids.get(1) ?: -1) != child: return false
+      steps_list = indexAssignSteps(self.program.names, pid)
+      if isPlainIndexSteps(steps_list): return true
+      return indexAssignTargetEditable(self, env, p.text, steps_list)
+    if k == "field-init":
+      gp = parents.get(pid) ?: return false
+      g = self.nodeAt(gp)
+      if g.kind == "struct-lit": return samePackageName(self, g.text)
+      now child = pid
+      continue
+    if k == "call":
+      callee = if call := self.calls.get(pid): call.name else: p.text
+      if functionNodeByName(self, callee) >= 0: return samePackageName(self, callee)
+      if self.lookup(p.text) is Binding: return true
+      return false
+    if k == "method" or k == "optional-method-call":
+      let callee = self.method_callees.get(pid) ?: ""
+      if callee == "":
+        if call := self.calls.get(pid): now callee = call.name
+      if callee != "" and functionNodeByName(self, callee) >= 0:
+        return samePackageName(self, callee)
+      if p.text == "push" or p.text == "insert" or p.text == "add" or p.text == "set":
+        recv = p.kids.get(0) ?: -1
+        if recv_ty := self.typeAt(recv):
+          rk = env.kind(recv_ty)
+          if rk == "List" or rk == "Set" or rk == "Map": return true
+      return false
+    if k == "invoke": return true
+    if k == "channel" or k == "task": return false
+    if k == "block":
+      gp = parents.get(pid) ?: return false
+      gk = self.nodeAt(gp).kind
+      if gk == "fn" or gk == "closure": return true
+      now child = pid
+      continue
+    if (
+      k == "trailing-block"
+      or k == "if"
+      or k == "pipe-if"
+      or k == "case"
+      or k == "coalesce"
+      or k == "list"
+      or k == "map"
+      or k == "set"
+      or k == "tuple"
+      or k == "pair"
+      or k == "entry"
+      or k == "arg"
+      or k == "named-arg"
+      or k == "mut-arg"
+    ):
+      now child = pid
+      continue
+    return false
+  false
+
+// The fields of struct `ty` (or `owner`) without mutating `env`.
+fn cachedFields(env: Env, ty: int, owner: str) -> List<FieldInfo>:
+  if cached := env.field_cache.get(ty): return cached
+  if def := env.definition(owner): return def.fields
+  []
+
+// Whether `now root.f1...fn = value` writes a field on a struct owned by the
+// current package.
+fn assignTargetEditable(self: Typer, env: Env, root_name: str, path: List<str>) -> bool:
+  local = self.lookup(root_name) ?: return false
+  let ty = local.ty
+  let owner = ""
+  for field in path:
+    found_owner = structOwnerName(env, ty) ?: return false
+    now owner = found_owner
+    let next_ty = -1
+    for f in cachedFields(env, ty, owner):
+      if f.name == field: now next_ty = f.declared.ty
+    if next_ty < 0: return samePackageName(self, owner)
+    now ty = next_ty
+  samePackageName(self, owner)
+
+// Whether `now root.f[i] = value` writes an element of a field on a struct
+// owned by the current package.
+fn indexAssignTargetEditable(self: Typer, env: Env, root_name: str, steps: List<str>) -> bool:
+  local = self.lookup(root_name) ?: return false
+  let ty = local.ty
+  let owner = ""
+  for step in steps:
+    if step == "":
+      k = env.kind(ty)
+      if k == "List" or k == "Set":
+        now ty = env.part(ty, 0).ty
+      elif k == "Map":
+        now ty = env.part(ty, 1).ty
+      else:
+        return false
+    else:
+      found_owner = structOwnerName(env, ty) ?: return false
+      now owner = found_owner
+      let next_ty = -1
+      for f in cachedFields(env, ty, owner):
+        if f.name == step: now next_ty = f.declared.ty
+      if next_ty < 0: return samePackageName(self, owner)
+      now ty = next_ty
+  if owner == "": return true
+  samePackageName(self, owner)
+
+// Whether `alias` (a linked alias name) can be written from the function being
+// checked: same module, `pub`, or `pub(package)` within the same package.
+fn rangeAliasVisible(self: Typer, alias: str) -> bool:
+  if alias == "" or alias.startsWith("lsc-builtin::"): return false
+  alias_mod = modulePrefixOf(alias)
+  cur_mod = modulePrefixOf(self.function_name)
+  if alias_mod == cur_mod: return true
+  if alias_mod == "": return false
+  if self.program.public.contains(alias): return true
+  if packageVisibilityOn() and self.program.public.contains(packageMark(alias)):
+    if samePackageName(self, alias): return true
+  if not pubBetweenModulesOn():
+    if samePackageName(self, alias): return true
+  false
+
+// The path segments that an `import` naming `alias_mod` writes (e.g.
+// `lsc::ui::` -> `["lsc", "ui"]`, `acme/widgets@1_2::` -> `["widgets"]`).
+fn moduleImportSegments(alias_mod: str) -> List<str>:
+  trimmed = alias_mod.stripSuffix("::") ?: alias_mod
+  if trimmed == "": return []
+  raw = trimmed.split("::")
+  mut out: List<str> = []
+  let i = 0
+  for seg in raw:
+    if i == 0:
+      no_ver = seg.split("@").get(0) ?: seg
+      slash = no_ver.split("/")
+      now out.push(slash.get(slash.length().sub(1, saturate)) ?: no_ver)
+    else:
+      now out.push(seg)
+    now i = i.add(1, saturate)
+  out
+
+// How the file at `use_line` names `alias` in source: bare when in the same
+// module, respecting `import ... as` and `import ... .{Item}` in the current
+// file, delegating default module-qualified names to `writtenName`, and
+// returning `""` when the file has no import bringing `alias` into scope.
+fn rangeAliasShownInFile(self: Typer, alias: str, use_line: int) -> str:
+  written = writtenName(alias)
+  w_parts = written.split(".")
+  item = w_parts.get(w_parts.length().sub(1, saturate)) ?: written
+  alias_mod = modulePrefixOf(alias)
+  cur_mod = modulePrefixOf(self.function_name)
+  if alias_mod == cur_mod: return item
+  if alias_mod == "": return ""
+  want_segs = moduleImportSegments(alias_mod)
+  if want_segs.length() == 0: return ""
+  // Narrow to the current module's node range.
+  let mod_start = 0
+  let mod_end = self.program.nodes.length()
+  let m = 0
+  while m < self.program.module_prefixes.length():
+    if (self.program.module_prefixes.get(m) ?: "") == cur_mod:
+      now mod_start = self.program.module_bases.get(m) ?: 0
+      now mod_end = self.program.module_bases.get(m.add(1, saturate)) ?: self.program.nodes.length()
+      break
+    now m = m.add(1, saturate)
+  // Narrow to the current file's line range when `file_starts` is populated.
+  let file_lo = 0
+  let file_hi = 0
+  if self.program.file_starts.length() > 0 and use_line > 0:
+    let fi = 0
+    while fi < self.program.file_starts.length():
+      start = self.program.file_starts.get(fi) ?: 0
+      if start <= use_line:
+        now file_lo = start
+        now file_hi = self.program.file_starts.get(fi.add(1, saturate)) ?: 0
+      now fi = fi.add(1, saturate)
+  let imp_id = mod_start
+  while imp_id < mod_end:
+    imp = self.nodeAt(imp_id)
+    now imp_id = imp_id.add(1, saturate)
+    if imp.kind != "import": continue
+    if file_lo > 0 and (imp.line < file_lo or (file_hi > 0 and imp.line >= file_hi)): continue
+    imp_path = self.program.names.get(imp_id.sub(1, saturate)) ?: []
+    if imp_path != want_segs: continue
+    if imp.kids.length() == 0:
+      if imp.value == 1 and imp.text != "": return f'${imp.text}.${item}'
+      mod_name = imp_path.get(imp_path.length().sub(1, saturate)) ?: ""
+      if mod_name != "": return f'${mod_name}.${item}'
+      return written
+    for kid in imp.kids:
+      if self.nodeAt(kid).text == item: return item
+  ""
+
+// Whether `alias` resolves to a range-constrained `int` (with optional unit) or
+// `str` matching `source_ty`, and whose declared range covers `source_range`.
+fn aliasRangeMatches(env: Env, alias: str, source_ty: int, source_range: RangeSet) -> bool:
+  let current = alias
+  let steps = 0
+  let lo: Bound | null = null
+  let high: Bound | null = null
+  let has_range = false
+  while steps < 16:
+    rhs_id = env.aliases.get(current) ?: return false
+    t = env.nodeAt(rhs_id)
+    if t.kind != "type": return false
+    if t.text == "|" or t.text == ",": return false
+    if not has_range:
+      if bounds := typeRangeOpen(t.data):
+        (r_lo, r_hi) = bounds
+        now lo = r_lo
+        now high = r_hi
+        now has_range = true
+    if env.aliases.has(t.text) and t.kids.length() == 0:
+      now current = t.text
+      now steps = steps.add(1, saturate)
+      continue
+    if not has_range: return false
+    low = lo ?: return false
+    if t.text == "str" or t.text == "String":
+      if t.kids.length() > 0 or source_ty != tyString(): return false
+      hi = high ?: boundOf(2147483647)
+      if low.below(boundZero()) or boundOf(2147483647).below(hi) or hi.below(low): return false
+      return source_range.isSubsetOf(rangeInterval(low, hi))
+    if base := intTypeId(t.text):
+      src_info = env.info(source_ty)
+      base_info = env.info(base)
+      if (
+        src_info.kind != "int"
+        or src_info.signed != base_info.signed
+        or src_info.bits != base_info.bits
+      ):
+        return false
+      let want_unit = ""
+      if t.kids.length() == 1:
+        u_node = env.nodeAt(t.kids.get(0) ?: -1)
+        if u_node.kids.length() > 0 or u_node.data.length() > 0: return false
+        looked = env.measures.lookup(u_node.text, u_node.line, u_node.col)
+        if looked is Diagnostic: return false
+        now want_unit = looked
+      elif t.kids.length() > 1:
+        return false
+      if src_info.unit != want_unit: return false
+      hi = high ?: intMax(base_info.signed, base_info.bits)
+      if (
+        low.below(intMin(base_info.signed, base_info.bits))
+        or intMax(base_info.signed, base_info.bits).below(hi)
+        or hi.below(low)
+      ):
+        return false
+      return source_range.isSubsetOf(rangeInterval(low, hi))
+    return false
+  false
+
+// The named range alias written in type node `tid` (possibly inside a union or
+// instantiated through `subst`) that matches `(source_ty, source_range)`.
+fn typeNodeRangeAlias(
+  self: Typer
+  env: Env
+  tid: int
+  source_ty: int
+  source_range: RangeSet
+  subst: Map<str, int>
+  depth: int
+) -> str | null:
+  if tid < 0 or depth > 16: return null
+  t = self.nodeAt(tid)
+  if t.kind != "type": return null
+  if t.text == "|":
+    let found: str | null = null
+    for kid in t.kids:
+      if one := typeNodeRangeAlias(
+        self
+        env
+        kid
+        source_ty
+        source_range
+        subst
+        depth.add(1, saturate)
+      ):
+        if prev := found: (if prev != one: return null) else: now found = one
+    return found
+  if mapped := subst.get(t.text):
+    return typeNodeRangeAlias(
+      self
+      env
+      mapped
+      source_ty
+      source_range
+      Map<str, int>()
+      depth.add(1, saturate)
+    )
+  if rhs := env.aliases.get(t.text):
+    if aliasRangeMatches(env, t.text, source_ty, source_range): return t.text
+    if self.nodeAt(rhs).text == "|":
+      return typeNodeRangeAlias(
+        self
+        env
+        rhs
+        source_ty
+        source_range
+        Map<str, int>()
+        depth.add(1, saturate)
+      )
+    return null
+  null
+
+// The AST node declaring the binding that expression `id` (a `name`) reads.
+fn localDeclNode(self: Typer, id: int) -> int:
+  if local_id := self.named.get(id):
+    if info := self.locals.get(local_id): return info.node
+  n = self.nodeAt(id)
+  if n.kind == "name":
+    if binding := self.lookup(n.text): return binding.node
+  -1
+
+// The `field-decl` type node of field `field_name` on struct or service
+// `owner_name`, or -1.
+fn structFieldTypeNode(self: Typer, owner_name: str, field_name: str) -> int:
+  for sid in self.program.structs:
+    s = self.nodeAt(sid)
+    if s.text != owner_name: continue
+    for fid in s.kids:
+      f = self.nodeAt(fid)
+      if f.kind == "field-decl" and f.text == field_name:
+        return f.kids.get(f.kids.length().sub(1, saturate)) ?: -1
+  for sid in self.program.services:
+    s = self.nodeAt(sid)
+    if s.text != owner_name: continue
+    for fid in s.kids:
+      f = self.nodeAt(fid)
+      if f.kind == "field-decl" and f.text == field_name:
+        return f.kids.get(f.kids.length().sub(1, saturate)) ?: -1
+  -1
+
+// The `fn` node of program function, struct method, or service method `name`,
+// or -1.
+fn functionNodeByName(self: Typer, name: str) -> int:
+  for fid in self.program.functions:
+    if self.nodeAt(fid).text == name: return fid
+  for sid in self.program.services:
+    s = self.nodeAt(sid)
+    for k in s.kids:
+      m = self.nodeAt(k)
+      if m.kind == "fn" and m.text == name: return k
+  -1
+
+// Type-parameter substitution from struct `owner_name`'s written instantiation
+// type node `inst_tid` (e.g. `Box<ui.AttrKind>` -> `{"T": <ui.AttrKind>}`).
+fn structTypeSubst(self: Typer, env: Env, owner_name: str, inst_tid: int) -> Map<str, int>:
+  mut out = Map<str, int>()
+  if inst_tid < 0: return out
+  params = env.typeParams(owner_name)
+  if params.length() == 0: return out
+  t = self.nodeAt(inst_tid)
+  if t.kind != "type": return out
+  // Unwrap a nullable/union type node to find the matching struct instantiation.
+  let target_id = inst_tid
+  if t.text == "|":
+    now target_id = -1
+    for kid in t.kids:
+      kt = self.nodeAt(kid)
+      if kt.kind == "type" and kt.text == owner_name: now target_id = kid
+  if target_id < 0: return out
+  inst = self.nodeAt(target_id)
+  if inst.text != owner_name: return out
+  let i = 0
+  while i < params.length() and i < inst.kids.length():
+    p = params.get(i) ?: ""
+    k = inst.kids.get(i) ?: -1
+    if p != "" and k >= 0: now out[p] = k
+    now i = i.add(1, saturate)
+  out
+
+// The `pos`-th member type node of a tuple type node `tid`, or -1.
+fn tupleMemberTypeNode(self: Typer, env: Env, tid: int, pos: int, depth: int) -> int:
+  if tid < 0 or pos < 0 or depth > 16: return -1
+  t = self.nodeAt(tid)
+  if t.kind != "type": return -1
+  if t.text == ",": return t.kids.get(pos) ?: -1
+  if rhs := env.aliases.get(t.text):
+    return tupleMemberTypeNode(self, env, rhs, pos, depth.add(1, saturate))
+  -1
+
+// The written element/value type node for indexing or `.get()` on a `List<E>`,
+// `Set<E>`, `Seq<E>`, `Iterator<E>`, or `Map<K, V>` type node `tid`, or -1.
+fn containerElementTypeNode(self: Typer, env: Env, tid: int, depth: int) -> int:
+  if tid < 0 or depth > 16: return -1
+  t = self.nodeAt(tid)
+  if t.kind != "type": return -1
+  if t.text == "List" or t.text == "Set" or t.text == "Seq" or t.text == "Iterator":
+    return t.kids.get(0) ?: -1
+  if t.text == "Map": return t.kids.get(1) ?: -1
+  if t.text == "|":
+    let found = -1
+    for kid in t.kids:
+      elem = containerElementTypeNode(self, env, kid, depth.add(1, saturate))
+      if elem >= 0:
+        if found >= 0 and found != elem: return -1
+        now found = elem
+    return found
+  if rhs := env.aliases.get(t.text):
+    return containerElementTypeNode(self, env, rhs, depth.add(1, saturate))
+  -1
+
+// The written type node bound to variable position `pos` (out of `arity`) of a
+// `for` loop iterating over type node `tid`: `Map<K, V>` binds `K` at 0 and `V`
+// at 1; `List`/`Set`/`Seq`/`Iterator` binds its element at arity 1 and the
+// `pos`-th tuple member at arity > 1.
+fn forElementTypeNode(self: Typer, env: Env, tid: int, pos: int, arity: int, depth: int) -> int:
+  if tid < 0 or pos < 0 or depth > 16: return -1
+  t = self.nodeAt(tid)
+  if t.kind != "type": return -1
+  if t.text == "Map":
+    if pos == 0: return t.kids.get(0) ?: -1
+    if pos == 1: return t.kids.get(1) ?: -1
+    return -1
+  if t.text == "List" or t.text == "Set" or t.text == "Seq" or t.text == "Iterator":
+    elem = t.kids.get(0) ?: -1
+    if arity <= 1: return elem
+    return tupleMemberTypeNode(self, env, elem, pos, 0)
+  if t.text == "|":
+    let found = -1
+    for kid in t.kids:
+      elem = forElementTypeNode(self, env, kid, pos, arity, depth.add(1, saturate))
+      if elem >= 0:
+        if found >= 0 and found != elem: return -1
+        now found = elem
+    return found
+  if rhs := env.aliases.get(t.text):
+    return forElementTypeNode(self, env, rhs, pos, arity, depth.add(1, saturate))
+  -1
+
+// The `(position, arity)` of loop variable `name` in `for` node `decl`, or
+// `(-1, 0)` if `name` is not bound by `decl`.
+fn forBindingPosition(self: Typer, decl: int, name: str) -> (int, int):
+  d = self.nodeAt(decl)
+  extra = self.program.names.get(decl) ?: []
+  arity = extra.length().add(1, saturate)
+  if name == d.text: return (0, arity)
+  let i = 0
+  for other in extra:
+    if name == other: return (i.add(1, saturate), arity)
+    now i = i.add(1, saturate)
+  (-1, 0)
+
+// The written `type` node describing expression `id` (used to preserve written
+// aliases through container elements, generic structs, and local bindings), or
+// -1 when none is written.
+fn exprTypeNode(self: Typer, env: Env, id: int, depth: int) -> int:
+  if id < 0 or depth > 16: return -1
+  e = self.nodeAt(id)
+  next = depth.add(1, saturate)
+  if e.kind == "name":
+    decl = localDeclNode(self, id)
+    if decl < 0: return -1
+    d = self.nodeAt(decl)
+    if d.kind == "param": return d.kids.get(0) ?: -1
+    if d.kind == "field-decl": return d.kids.get(d.kids.length().sub(1, saturate)) ?: -1
+    if d.kind == "decl" or d.kind == "service-field":
+      ann = d.kids.get(0) ?: -1
+      if ann >= 0: return ann
+      if d.value.bitAnd(1) == 0: return exprTypeNode(self, env, d.kids.get(1) ?: -1, next)
+      return -1
+    if d.kind == "for":
+      (pos, arity) = forBindingPosition(self, decl, e.text)
+      if pos < 0: return -1
+      iter_tid = exprTypeNode(self, env, d.kids.get(0) ?: -1, next)
+      return forElementTypeNode(self, env, iter_tid, pos, arity, 0)
+    if d.kind == "walrus":
+      rhs = d.kids.get(0) ?: -1
+      if d.text == "name": return exprTypeNode(self, env, rhs, next)
+      if d.text == "fields":
+        rhs_ty = self.typeAt(rhs) ?: return -1
+        return fieldTypeNodeOf(self, env, rhs_ty, rhs, e.text, next)
+    return -1
+  if e.kind == "field" or e.kind == "optional-field":
+    recv = e.kids.get(0) ?: -1
+    recv_ty = self.typeAt(recv) ?: return -1
+    return fieldTypeNodeOf(self, env, recv_ty, recv, e.text, next)
+  if e.kind == "index":
+    recv_tid = exprTypeNode(self, env, e.kids.get(0) ?: -1, next)
+    return containerElementTypeNode(self, env, recv_tid, 0)
+  if e.kind == "call":
+    callee = if call := self.calls.get(id): call.name else: e.text
+    fid = functionNodeByName(self, callee)
+    if fid >= 0: return returnTypeNode(self.program, fid)
+    return -1
+  if e.kind == "method" or e.kind == "optional-method-call":
+    if callee := self.method_callees.get(id):
+      if callee != "":
+        fid = functionNodeByName(self, callee)
+        if fid >= 0: return returnTypeNode(self.program, fid)
+    if call := self.calls.get(id):
+      fid = functionNodeByName(self, call.name)
+      if fid >= 0: return returnTypeNode(self.program, fid)
+    if e.text == "get":
+      recv_tid = exprTypeNode(self, env, e.kids.get(0) ?: -1, next)
+      return containerElementTypeNode(self, env, recv_tid, 0)
+    return -1
+  if e.kind == "bubble" or e.kind == "then-bubble" or e.kind == "task" or e.kind == "now":
+    return exprTypeNode(self, env, e.kids.get(0) ?: -1, next)
+  if e.kind == "wait" or e.kind == "await":
+    tid = exprTypeNode(self, env, e.kids.get(0) ?: -1, next)
+    if tid >= 0:
+      t = self.nodeAt(tid)
+      if t.kind == "type" and t.text == "Task": return t.kids.get(0) ?: -1
+    return tid
+  if e.kind == "coalesce":
+    rhs_id = e.kids.get(1) ?: -1
+    if rhs_ty := self.typeAt(rhs_id):
+      if rhs_ty == tyNever(): return exprTypeNode(self, env, e.kids.get(0) ?: -1, next)
+    return -1
+  if e.kind == "block":
+    last = e.kids.get(e.kids.length().sub(1, saturate)) ?: -1
+    return exprTypeNode(self, env, last, next)
+  -1
+
+// The written `type` node of `field_name` on an expression `recv` of type
+// `recv_ty`, substituting a generic type parameter from `recv`'s own type node
+// when `field_name` has a type-parameter field type.
+fn fieldTypeNodeOf(
+  self: Typer
+  env: Env
+  recv_ty: int
+  recv: int
+  field_name: str
+  depth: int
+) -> int:
+  owner = structOwnerName(env, recv_ty) ?: return -1
+  ftid = structFieldTypeNode(self, owner, field_name)
+  if ftid < 0: return -1
+  ft = self.nodeAt(ftid)
+  if env.typeParams(owner).contains(ft.text):
+    recv_tid = exprTypeNode(self, env, recv, depth)
+    subst = structTypeSubst(self, env, owner, recv_tid)
+    if mapped := subst.get(ft.text): return mapped
+  ftid
+
+// The struct or service name of `ty` (unwrapping `T | null`), or null.
+fn structOwnerName(env: Env, ty: int) -> str | null:
+  info = env.info(ty)
+  if info.kind == "adt" or info.kind == "service": return info.name
+  if info.kind == "union":
+    let found: str | null = null
+    for m in env.members(ty):
+      if m.ty == tyNull(): continue
+      mi = env.info(m.ty)
+      if mi.kind != "adt" and mi.kind != "service": return null
+      if prev := found: (if prev != mi.name: return null) else: now found = mi.name
+    return found
+  null
+
+// The named range alias that expression `id` carries for `(source_ty,
+// source_range)`, or null when none can be proven.
+fn exprRangeAlias(
+  self: Typer
+  env: Env
+  id: int
+  source_ty: int
+  source_range: RangeSet
+  depth: int
+) -> str | null:
+  if id < 0 or depth > 16: return null
+  e = self.nodeAt(id)
+  next = depth.add(1, saturate)
+  if e.kind == "name":
+    decl = localDeclNode(self, id)
+    if decl < 0: return null
+    d = self.nodeAt(decl)
+    if d.kind == "param":
+      return typeNodeRangeAlias(
+        self
+        env
+        d.kids.get(0) ?: -1
+        source_ty
+        source_range
+        Map<str, int>()
+        0
+      )
+    if d.kind == "field-decl":
+      return typeNodeRangeAlias(
+        self
+        env
+        d.kids.get(d.kids.length().sub(1, saturate)) ?: -1
+        source_ty
+        source_range
+        Map<str, int>()
+        0
+      )
+    if d.kind == "decl" or d.kind == "service-field":
+      ann = d.kids.get(0) ?: -1
+      if ann >= 0:
+        return typeNodeRangeAlias(self, env, ann, source_ty, source_range, Map<str, int>(), 0)
+      if d.value.bitAnd(1) == 0:
+        return exprRangeAlias(self, env, d.kids.get(1) ?: -1, source_ty, source_range, next)
+      return null
+    if d.kind == "for":
+      (pos, arity) = forBindingPosition(self, decl, e.text)
+      if pos < 0: return null
+      iter_tid = exprTypeNode(self, env, d.kids.get(0) ?: -1, next)
+      elem_tid = forElementTypeNode(self, env, iter_tid, pos, arity, 0)
+      return typeNodeRangeAlias(self, env, elem_tid, source_ty, source_range, Map<str, int>(), 0)
+    if d.kind == "walrus":
+      rhs = d.kids.get(0) ?: -1
+      if d.text == "name": return exprRangeAlias(self, env, rhs, source_ty, source_range, next)
+      if d.text == "fields":
+        rhs_ty = self.typeAt(rhs) ?: return null
+        return fieldRangeAlias(self, env, rhs_ty, rhs, e.text, source_ty, source_range, next)
+    return null
+  if e.kind == "field" or e.kind == "optional-field":
+    recv = e.kids.get(0) ?: -1
+    recv_ty = self.typeAt(recv) ?: return null
+    return fieldRangeAlias(self, env, recv_ty, recv, e.text, source_ty, source_range, next)
+  if e.kind == "index":
+    recv_tid = exprTypeNode(self, env, e.kids.get(0) ?: -1, next)
+    elem_tid = containerElementTypeNode(self, env, recv_tid, 0)
+    return typeNodeRangeAlias(self, env, elem_tid, source_ty, source_range, Map<str, int>(), 0)
+  if e.kind == "call":
+    callee = if call := self.calls.get(id): call.name else: e.text
+    fid = functionNodeByName(self, callee)
+    if fid >= 0:
+      return typeNodeRangeAlias(
+        self
+        env
+        returnTypeNode(self.program, fid)
+        source_ty
+        source_range
+        Map<str, int>()
+        0
+      )
+    return null
+  if e.kind == "method" or e.kind == "optional-method-call":
+    if callee := self.method_callees.get(id):
+      if callee != "":
+        fid = functionNodeByName(self, callee)
+        if fid >= 0:
+          return typeNodeRangeAlias(
+            self
+            env
+            returnTypeNode(self.program, fid)
+            source_ty
+            source_range
+            Map<str, int>()
+            0
+          )
+    if call := self.calls.get(id):
+      fid = functionNodeByName(self, call.name)
+      if fid >= 0:
+        return typeNodeRangeAlias(
+          self
+          env
+          returnTypeNode(self.program, fid)
+          source_ty
+          source_range
+          Map<str, int>()
+          0
+        )
+    if e.text == "get":
+      recv_tid = exprTypeNode(self, env, e.kids.get(0) ?: -1, next)
+      elem_tid = containerElementTypeNode(self, env, recv_tid, 0)
+      return typeNodeRangeAlias(self, env, elem_tid, source_ty, source_range, Map<str, int>(), 0)
+    return null
+  if e.kind == "bubble" or e.kind == "then-bubble" or e.kind == "task" or e.kind == "now":
+    return exprRangeAlias(self, env, e.kids.get(0) ?: -1, source_ty, source_range, next)
+  if e.kind == "wait" or e.kind == "await":
+    inner = e.kids.get(0) ?: -1
+    if found := exprRangeAlias(self, env, inner, source_ty, source_range, next): return found
+    tid = exprTypeNode(self, env, inner, next)
+    if tid >= 0:
+      t = self.nodeAt(tid)
+      if t.kind == "type" and t.text == "Task":
+        return typeNodeRangeAlias(
+          self
+          env
+          t.kids.get(0) ?: -1
+          source_ty
+          source_range
+          Map<str, int>()
+          0
+        )
+    return null
+  if e.kind == "coalesce":
+    lhs = e.kids.get(0) ?: -1
+    rhs = e.kids.get(1) ?: -1
+    if rhs_ty := self.typeAt(rhs):
+      if rhs_ty == tyNever(): return exprRangeAlias(self, env, lhs, source_ty, source_range, next)
+    left = exprRangeAlias(self, env, lhs, source_ty, source_range, next) ?: return null
+    right = exprRangeAlias(self, env, rhs, source_ty, source_range, next) ?: return null
+    if left == right: return left
+    return null
+  if e.kind == "if":
+    mut arms: List<int> = []
+    now arms.push(e.kids.get(1) ?: -1)
+    now arms.push(e.kids.get(2) ?: -1)
+    return branchRangeAlias(self, env, arms, source_ty, source_range, next)
+  if e.kind == "pipe-if":
+    first = if e.value == 1: 1 else: 0
+    mut arms: List<int> = []
+    for cid in e.kids.slice(first, e.kids.length()) ?: []:
+      c = self.nodeAt(cid)
+      now arms.push(c.kids.get(c.kids.length().sub(1, saturate)) ?: -1)
+    return branchRangeAlias(self, env, arms, source_ty, source_range, next)
+  if e.kind == "block":
+    last = e.kids.get(e.kids.length().sub(1, saturate)) ?: -1
+    return exprRangeAlias(self, env, last, source_ty, source_range, next)
+  null
+
+// The named range alias on field `field_name` of `recv` (of type `recv_ty`),
+// resolving through generic type arguments written on `recv` when present.
+fn fieldRangeAlias(
+  self: Typer
+  env: Env
+  recv_ty: int
+  recv: int
+  field_name: str
+  source_ty: int
+  source_range: RangeSet
+  depth: int
+) -> str | null:
+  owner = structOwnerName(env, recv_ty) ?: return null
+  ftid = structFieldTypeNode(self, owner, field_name)
+  if ftid < 0: return null
+  subst = if env.typeParams(owner).length() > 0:
+    structTypeSubst(self, env, owner, exprTypeNode(self, env, recv, depth))
+  else:
+    Map<str, int>()
+  typeNodeRangeAlias(self, env, ftid, source_ty, source_range, subst, 0)
+
+// The common range alias across all non-`never` arms of an `if` / `pipe-if`.
+fn branchRangeAlias(
+  self: Typer
+  env: Env
+  arms: List<int>
+  source_ty: int
+  source_range: RangeSet
+  depth: int
+) -> str | null:
+  let found: str | null = null
+  for raw_arm in arms:
+    if raw_arm < 0: continue
+    let arm = raw_arm
+    if self.nodeAt(arm).kind == "block":
+      kids = self.nodeAt(arm).kids
+      now arm = kids.get(kids.length().sub(1, saturate)) ?: -1
+    if arm < 0: continue
+    ak = self.nodeAt(arm).kind
+    if ak == "return" or ak == "break" or ak == "continue": continue
+    if arm_ty := self.typeAt(arm):
+      if arm_ty == tyNever(): continue
+    one = exprRangeAlias(self, env, arm, source_ty, source_range, depth) ?: return null
+    if prev := found: (if prev != one: return null) else: now found = one
+  found

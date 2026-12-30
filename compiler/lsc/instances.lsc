@@ -113,6 +113,9 @@ struct Copying:
   // many instances may follow them (`instanceLimit`).
   own: int
   limit: int
+  // The generics named by their arguments' ranges because a downcast
+  // marker they make may hold one (`markerRangedGenerics`).
+  marker_ranged: Map<str, bool> = Map<str, bool>()
 
   // A copy of node `id` and the nodes under it, with their types made
   // concrete by `subst`; the copy's id.
@@ -166,7 +169,11 @@ struct Copying:
     if resolved := self.methods.get(id):
       mut methods = self.methods
       now self.methods = Map<int, str>()
-      now methods[at] = resolved
+      if typed := typedCallResolved(resolved):
+        (head, cty) = typed
+        now methods[at] = f'${head}${self.concrete(mut env, cty)}'
+      else:
+        now methods[at] = resolved
       now self.methods = methods
     if trap := self.traps.get(id):
       mut traps = self.traps
@@ -344,10 +351,15 @@ struct Copying:
   // The name of the instance of generic function `call.name` for
   // `call.args`, made on its first use.
   fn instance(mut self, mut env: Env, call: CallInstance) -> str | codegen.CodegenError:
-    // A generic struct's method is named as an interface table names it,
-    // with no ranges (lower_interfaces.lsc, `implementationName`).
-    let ranged = false
-    if not call.name.contains("."):
+    // A generic struct's method is named by its arguments' ranges where
+    // its signature needs them (`sigNeedsRanges`), as a generic function
+    // is, and an interface's table finds it under the same key
+    // (lower_interfaces.lsc, `implementationNameWith`; `instanceNameFor`):
+    // with one function for `Cell<int>` and `Cell<int in 3..3>`, one call
+    // read the other's union. A generic whose downcast markers may hold
+    // its arguments' ranges is named by them too (`markerRangedGenerics`).
+    let ranged = self.marker_ranged.has(call.name)
+    if not ranged:
       if generic := self.sigs.get(call.name): now ranged = sigNeedsRanges(env, generic)
     mut naming = self.naming
     now self.naming = noInstanceNaming()
@@ -524,133 +536,715 @@ fn hasKeyMethods(generic: Map<str, bool>) -> bool:
 fn instanceLimit() -> int:
   100000
 
-// How a build names its instances: the writer of a type's text form
-// (relative, so a closure literal is named by where it sits in its module),
-// the types by their text (`by_text`, up to `scanned`), the types found to
-// share a name with another (`ambiguous`), each type's name as hex
-// (`arg_hex`), and each instance made,
-// by `instanceKey`, to its name (`made`).
+// How generic instances are named (`instanceNamed`): a relative writer
+// (`where`, so a closure literal is named by where it sits in its module),
+// lazily built on the first closure type named (`program`), a lazily indexed
+// map of declared (non-instance) methods by owner type name (`method_index`,
+// built only when a bounded type parameter is named), finalized canonical
+// 32-byte structural digests per type id (`node_digests`, computed lazily via
+// Tarjan SCC decomposition and `|SCC|`-round synchronous refinement so every
+// type's digest is path-independent and memoized globally), each top-level
+// type argument's 16-byte canonical digest as hex (`arg_hex` unbounded,
+// `bounded_arg_hex` bounded), a node-hash step counter (`digest_visits`), and
+// each instance made, by `instanceKey`, to its name (`made`).
 struct InstanceNaming:
   where: CsCtx
   // The program whose layout writes a closure literal by where it sits
   // (`namingWhere` makes it on the first closure type named, not for every
   // build); null where `where` is already the writer.
   program: Program | null = null
-  mut by_text: Map<str, int> = Map<str, int>()
-  mut group_of: List<int> = []
-  mut groups: List<List<int>> = []
-  mut scanned: int = 0
-  mut ambiguous: Map<int, bool> = Map<int, bool>()
+  // Declared (non-instance) methods indexed by owner type name, built once
+  // lazily from `sigs` only when a bounded type parameter (`T fits Shape` /
+  // `T: Shape`) is digested, excluding `<...>` generic instances so adding
+  // instances during `instantiateIn` never shifts any digest.
+  mut method_index: Map<str, List<str>> | null = null
+  // Finalized, path-independent canonical 32-byte structural digests memoized
+  // per type id across both acyclic/singleton SCCs and multi-node SCCs.
+  mut node_digests: Map<int, Bytes> = Map<int, Bytes>()
   mut arg_hex: Map<int, str> = Map<int, str>()
+  mut bounded_arg_hex: Map<int, str> = Map<int, str>()
+  mut digest_visits: int = 0
   mut made: Map<str, str> = Map<str, str>()
+  // Each package's module prefix, `pkg + "::"`, once each: from
+  // `Program.packages`' values (`package_prefixes`, null until the first
+  // `namingPackageOf` that misses `Program.packages`) and from
+  // `Program.fix_elsewhere` (`elsewhere_prefixes`); and each module prefix's
+  // canonical package (`package_by_mod`), so a type's package is found
+  // among the program's few packages, not its every linked symbol, and once
+  // per module.
+  mut package_prefixes: List<str> | null = null
+  mut elsewhere_prefixes: List<str> = []
+  mut package_by_mod: Map<str, str> = Map<str, str>()
 
-// The writer of type `ty`'s text form: relative, with the program's layout
-// made on first need, where the type is or holds a closure (a literal's node
-// id), else as `naming` has it.
+// The writer of a closure type's location: relative, with the program's layout
+// (keyed by module prefixes so module order never shifts closure names) made
+// on first need where the type is or holds a closure, else as `naming` has it.
 fn namingWhere(mut naming: InstanceNaming, env: Env, ty: int) -> CsCtx:
   if given := naming.program:
     info = env.info(ty)
-    if info.kind == "closure" or info.text.contains("closure"):
-      now naming.where = CsCtx(relative: true, layout: checkLayoutOf(given))
+    if info.kind == "closure" or info.name.contains("closure") or info.text.contains("closure"):
+      now naming.where = readsWhere(given)
       now naming.program = null
   naming.where
 
 fn noInstanceNaming() -> InstanceNaming:
   InstanceNaming(where: exactCs())
 
-// Types `naming.scanned` to the end of `env` listed by their kind and text:
-// two types of one name have one text, so only a text held twice is
-// compared further (`typeIsAmbiguous`).
-fn indexTypes(mut naming: InstanceNaming, env: Env):
-  if naming.scanned >= env.types.length(): return
-  mut by_text = naming.by_text
-  mut group_of = naming.group_of
-  mut groups = naming.groups
-  now naming.by_text = Map<str, int>()
-  now naming.group_of = []
-  now naming.groups = []
-  let id = naming.scanned
-  while id < env.types.length():
-    t = env.info(id)
-    key = t.kind + " " + t.text
-    let at = by_text.get(key) ?: -1
-    if at < 0:
-      now at = groups.length()
-      now by_text[key] = at
-      now groups.push([id])
-    else:
-      mut members = groups.get(at) ?: []
-      now members.push(id)
-      if at < groups.length(): now groups[at] = members
-    now group_of.push(at)
-    now id = id.add(1, saturate)
-  now naming.by_text = by_text
-  now naming.group_of = group_of
-  now naming.groups = groups
-  now naming.scanned = id
+// Canonical package name for a linked symbol `name`: `Program.packages`
+// first, then the longest matching package prefix from `Program.packages`,
+// then from `Program.fix_elsewhere` where none matches, then the
+// stdlib/registry prefix form; independent of map iteration order.
+// Memoized on `naming` for `program`, which the naming is for: each
+// package's module prefix is built once (`namingPackagePrefixes`), so a
+// lookup scans the program's packages, not every linked symbol, and each
+// module prefix's package is kept (`naming.package_by_mod`).
+fn namingPackageOf(mut naming: InstanceNaming, program: Program, name: str) -> str:
+  if pkg := program.packages.get(name): return pkg
+  mod = modulePrefixOf(name)
+  if mod == "": return ""
+  if known := naming.package_by_mod.get(mod): return known
+  own = naming.package_prefixes ?: namingPackagePrefixes(mut naming, program)
+  let best = ""
+  for prefix in own:
+    if prefix.length() > best.length() and mod.startsWith(prefix): now best = prefix
+  if best == "":
+    for prefix in naming.elsewhere_prefixes:
+      if prefix.length() > best.length() and mod.startsWith(prefix): now best = prefix
+  let pkg = ""
+  if best != "":
+    now pkg = best.slice(0, best.length().sub(2, saturate)) ?: ""
+  else:
+    first = mod.split("::").get(0) ?: ""
+    if first == "lsc" or first.contains("/") or first.contains("@"): now pkg = first
+  mut by_mod = naming.package_by_mod
+  now naming.package_by_mod = Map<str, str>()
+  now by_mod[mod] = pkg
+  now naming.package_by_mod = by_mod
+  pkg
 
-// Whether type `ty` has the name of another type of `env`: only a type
-// whose text another type has is named in full and compared (`typeNameOf`
-// writes every part by its own form, never by id, so a part interned after
-// the type is no exception), so a build names the types of a repeated text
-// and the argument types of its instances, not every type.
-fn typeIsAmbiguous(mut naming: InstanceNaming, env: Env, ty: int) -> bool:
-  if naming.ambiguous.has(ty): return true
-  at = naming.group_of.get(ty) ?: -1
-  if at < 0: return false
-  group = naming.groups.get(at) ?: []
-  if group.length() < 2: return false
-  mine = instanceArgHex(mut naming, env, ty)
-  let found = false
-  for other in group:
-    if other == ty: continue
-    theirs = instanceArgHex(mut naming, env, other)
-    if theirs == mine:
-      now found = true
-      break
-  if found:
-    mut ambiguous = naming.ambiguous
-    now naming.ambiguous = Map<int, bool>()
-    now ambiguous[ty] = true
-    now naming.ambiguous = ambiguous
+// Each non-empty package of `program.packages` and of
+// `program.fix_elsewhere` as its module prefix (`pkg + "::"`), once each,
+// kept on `naming`; the first list is returned.
+fn namingPackagePrefixes(mut naming: InstanceNaming, program: Program) -> List<str>:
+  mut seen = Map<str, bool>()
+  mut own: List<str> = []
+  for _, pkg in program.packages:
+    if pkg == "" or seen.has(pkg): continue
+    now seen[pkg] = true
+    now own.push(pkg + "::")
+  mut elsewhere_seen = Map<str, bool>()
+  mut elsewhere: List<str> = []
+  for pkg in program.fix_elsewhere:
+    if pkg == "" or elsewhere_seen.has(pkg): continue
+    now elsewhere_seen[pkg] = true
+    now elsewhere.push(pkg + "::")
+  now naming.package_prefixes = own
+  now naming.elsewhere_prefixes = elsewhere
+  own
+
+// Declared (non-instance) methods in `sigs` indexed by owner type name, each
+// owner's method list sorted. Instantiated generic signatures (`name.contains("<")`)
+// are excluded so creating generic instances during `instantiateIn` never
+// changes any type's canonical digest.
+fn declaredMethodsByType(sigs: Map<str, Sig>) -> Map<str, List<str>>:
+  mut index = Map<str, List<str>>()
+  for name in sigs.keys():
+    if name.contains("<"): continue
+    dot = name.indexOf(".") ?: continue
+    first_rest = name.slice(dot.add(1, saturate), name.length()) ?: ""
+    if not first_rest.contains("."):
+      prefix = name.slice(0, dot) ?: ""
+      mut methods = index.get(prefix) ?: []
+      now index[prefix] = []
+      now methods.push(first_rest)
+      now index[prefix] = methods
+      continue
+    parts = name.split(".")
+    let prefix = parts.get(0) ?: ""
+    let i = 1
+    while i < parts.length():
+      mut rest: List<str> = []
+      let j = i
+      while j < parts.length():
+        now rest.push(parts.get(j) ?: "")
+        now j = j.add(1, saturate)
+      method = joinTexts(rest, ".")
+      mut methods = index.get(prefix) ?: []
+      now index[prefix] = []
+      now methods.push(method)
+      now index[prefix] = methods
+      now prefix = prefix + "." + (parts.get(i) ?: "")
+      now i = i.add(1, saturate)
+  mut sorted = Map<str, List<str>>()
+  for owner, methods in index:
+    now sorted[owner] = methods.sorted()
+  sorted
+
+// Sorted declared method names for `owner` from `sigs`, building
+// `naming.method_index` lazily once when `sigs` is non-empty.
+fn namingMethodsOf(mut naming: InstanceNaming, sigs: Map<str, Sig>, owner: str) -> List<str>:
+  if sigs.length() == 0: return []
+  if index := naming.method_index: return index.get(owner) ?: []
+  built = declaredMethodsByType(sigs)
+  found = built.get(owner) ?: []
+  now naming.method_index = built
   found
 
-// Type `ty`'s name as hex (`typeNameOf`), made once a build.
-fn instanceArgHex(mut naming: InstanceNaming, env: Env, ty: int) -> str:
+// Hash an AST subtree rooted at `root` without line/column or node IDs
+// (preorder traversal with child counts uniquely determines the tree),
+// including `Program.names` and `Program.more` metadata so generic interface
+// parameters and capabilities are faithfully captured. `Node.value` is skipped
+// for `closure` and `field` nodes because `parser.lsc` stores a program-global
+// expression counter (`self.exprs`) there.
+fn canonicalDigAstTree(mut out: Bytes, program: Program, root: int):
+  nodes = program.nodes
+  mut stack = [root]
+  let count = 0
+  while stack.length() > 0:
+    id = now stack.pop() ?: break
+    n = nodes.get(id) ?: noNode()
+    digText(mut out, n.kind)
+    digText(mut out, n.text)
+    if n.kind != "closure" and n.kind != "field": putInt(mut out, n.value)
+    putBytes(mut out, n.data)
+    names = program.names.get(id) ?: []
+    putInt(mut out, names.length())
+    for item in names:
+      digText(mut out, item)
+    more = program.more.get(id) ?: []
+    putInt(mut out, more.length())
+    for item in more:
+      digText(mut out, item)
+    putInt(mut out, n.kids.length())
+    for kid in n.kids:
+      now stack.push(kid)
+    now count = count.add(1, saturate)
+    if count > nodes.length(): break
+
+// Transient state for one lazy Tarjan SCC traversal (`canonicalUnboundedDigest`).
+// Any node already finalized in `naming.node_digests` is treated as a closed
+// leaf: Tarjan closes SCCs in reverse topological order, so no finalized node
+// can reach an unfinalized node.
+struct CanonicalTarjanState:
+  mut next_index: int = 0
+  mut index: Map<int, int> = Map<int, int>()
+  mut lowlink: Map<int, int> = Map<int, int>()
+  mut stack: List<int> = []
+  mut on_stack: Map<int, bool> = Map<int, bool>()
+
+// Pre-extracted per-node data for finalizing an SCC so multi-node iterated
+// refinement avoids repeating local-digest hashing and `env.definition` /
+// `env.implemented` lookups across rounds.
+struct CanonicalSccNode:
+  ty: int
+  local: Bytes
+  info: TypeInfo
+  fields: List<int>
+  impls: List<int>
+
+// Single-source-of-truth structural edge extraction for `ty` in the type graph
+// (`parts`, ADT/service field types, and ADT `implemented` interface types),
+// shared by Tarjan discovery (`canonicalOutgoingTypes`) and SCC node
+// finalization (`canonicalBuildSccNode`) so no edge can ever be hashed without
+// first being visited and finalized.
+struct CanonicalTypeEdges:
+  info: TypeInfo
+  fields: List<int>
+  impls: List<int>
+
+fn canonicalTypeEdges(env: Env, ty: int) -> CanonicalTypeEdges:
+  info = env.info(ty)
+  mut fields: List<int> = []
+  if info.kind == "adt" or info.kind == "service":
+    if d := env.definition(info.name):
+      for f in d.fields:
+        now fields.push(f.declared.ty)
+  impls = if info.kind == "adt": env.implemented.get(info.name) ?: [] else: []
+  CanonicalTypeEdges(info: info, fields: fields, impls: impls)
+
+// Digest for an out-of-range type id (an in-range child is always finalized
+// before its parent: `canonicalOutgoingTypes` and `canonicalBuildSccNode`
+// share one edge list via `canonicalTypeEdges`).
+fn canonicalInvalidTypeDigest(ty: int) -> Bytes:
+  mut bad = Bytes.withCapacity(40)
+  digText(mut bad, "canonical-type-arg-v1")
+  now bad.push(uint8(2))
+  putInt(mut bad, ty)
+  hash.sha256(bad).finish()
+
+// All outgoing structural child type IDs of `ty` in the type graph, derived
+// from `canonicalTypeEdges`.
+fn canonicalOutgoingTypes(env: Env, ty: int) -> List<int>:
+  edges = canonicalTypeEdges(env, ty)
+  mut out: List<int> = []
+  for p in edges.info.parts:
+    now out.push(p.ty)
+  for f_ty in edges.fields:
+    now out.push(f_ty)
+  for it in edges.impls:
+    now out.push(it)
+  out
+
+// Pure local structural 32-byte digest of `ty` (zero neighbor hashes, zero
+// `Env.types` integer IDs):
+//   - Identity: type `kind`, canonical `(pkg, mod_path, bare_name)`, `signed`,
+//     `bits`, `is_error` (error struct trailing trace pointer), `params`,
+//     `unit`, and for closures the module-prefix-relative literal location.
+//   - Non-union part count and part ranges (union arm ranges are paired with
+//     sorted arm digests during child hashing).
+//   - Struct / ADT / service definitions: `d.name`, `d.params`, and `d.fields`
+//     metadata in declared (layout-semantic) order (`name`, `mutable`, range),
+//     plus enum/cases (`env.cases`), `implementations`, `derived`,
+//     `struct_bounds`, and `invariant_params`.
+//   - Interface declarations: AST subtree (`env.interface_nodes`) without
+//     line/column or node IDs.
+fn canonicalLocalDigest(mut naming: InstanceNaming, env: Env, ty: int) -> Bytes:
+  info = env.info(ty)
+  mut out = Bytes.withCapacity(256)
+  digText(mut out, "canonical-type-arg-local-v1")
+  digText(mut out, info.kind)
+  if info.kind == "closure":
+    where = namingWhere(mut naming, env, ty)
+    csTypeText(mut out, where, info.name)
+    csPutNode(mut out, where, info.closure)
+  else:
+    pkg = namingPackageOf(mut naming, env.program, info.name)
+    mod_path = modulePrefixOf(info.name)
+    bare_name = info.name.slice(mod_path.length(), info.name.length()) ?: info.name
+    digText(mut out, pkg)
+    digText(mut out, mod_path)
+    if bare_name.contains("closure"):
+      where = namingWhere(mut naming, env, ty)
+      csTypeText(mut out, where, bare_name)
+    else:
+      digText(mut out, bare_name)
+  putBool(mut out, info.signed)
+  putInt(mut out, info.bits)
+  putBool(mut out, info.is_error)
+  putBool(mut out, info.params)
+  digText(mut out, info.unit)
+
+  putInt(mut out, info.parts.length())
+  if info.kind != "union":
+    for p in info.parts:
+      csPutRange(mut out, p.range)
+
+  if info.kind == "adt" or info.kind == "service":
+    if d := env.definition(info.name):
+      now out.push(uint8(1))
+      if d.name.contains("closure"):
+        where = namingWhere(mut naming, env, ty)
+        csTypeText(mut out, where, d.name)
+      else:
+        digText(mut out, d.name)
+      putInt(mut out, d.params.length())
+      for tp in d.params:
+        digText(mut out, tp)
+      putInt(mut out, d.fields.length())
+      for f in d.fields:
+        digText(mut out, f.name)
+        putBool(mut out, f.mutable)
+        csPutRange(mut out, f.declared.range)
+    else:
+      now out.push(uint8(0))
+
+  if info.kind == "adt":
+    if case_type := env.cases.get(info.name):
+      now out.push(uint8(1))
+      digText(mut out, case_type.owner)
+      digText(mut out, case_type.holder)
+      putInt(mut out, case_type.names.length())
+      for cn in case_type.names:
+        digText(mut out, cn)
+    else:
+      now out.push(uint8(0))
+    impls = (env.implementations.get(info.name) ?: []).sorted()
+    putInt(mut out, impls.length())
+    for imp in impls:
+      digText(mut out, imp)
+    derived = (env.derived.get(info.name) ?: []).sorted()
+    putInt(mut out, derived.length())
+    for drv in derived:
+      digText(mut out, drv)
+    sbounds = env.struct_bounds.get(info.name) ?: []
+    putInt(mut out, sbounds.length())
+    for sb in sbounds:
+      canonicalDigAstTree(mut out, env.program, sb)
+    inv = env.invariant_params.get(info.name) ?: []
+    putInt(mut out, inv.length())
+    for flag in inv:
+      putBool(mut out, flag)
+
+  if info.kind == "interface":
+    if node := env.interface_nodes.get(info.name):
+      now out.push(uint8(1))
+      canonicalDigAstTree(mut out, env.program, node)
+    else:
+      now out.push(uint8(0))
+
+  hash.sha256(out).finish()
+
+// Pre-extract one node's local digest and structural child lists for SCC
+// finalization using the shared `canonicalTypeEdges` edge list.
+fn canonicalBuildSccNode(mut naming: InstanceNaming, env: Env, ty: int) -> CanonicalSccNode:
+  edges = canonicalTypeEdges(env, ty)
+  local = canonicalLocalDigest(mut naming, env, ty)
+  CanonicalSccNode(ty: ty, local: local, info: edges.info, fields: edges.fields, impls: edges.impls)
+
+// Look up child `c`'s current digest from the active SCC round (`cur`), the
+// parent's own previous digest (`prev ?: local` for direct self-edges), or
+// finalized `node_digests`.
+fn canonicalChildColor(
+  c: int
+  node: CanonicalSccNode
+  prev: Bytes | null
+  env: Env
+  scc_pos: Map<int, int>
+  cur: List<Bytes>
+  node_digests: Map<int, Bytes>
+) -> Bytes:
+  if c == node.ty: return prev ?: node.local
+  if c < 0 or c >= env.types.length(): return canonicalInvalidTypeDigest(c)
+  if pos := scc_pos.get(c): return cur.get(pos) ?: node.local
+  if d := node_digests.get(c): return d
+  canonicalInvalidTypeDigest(c)
+
+// Hash `node`'s local digest together with its outgoing children (`parts`,
+// `fields`, `impls`). Used both for singleton SCCs (`round == 0, prev == null`)
+// and each synchronous refinement round `round = 1..|SCC|` of a multi-node SCC.
+fn canonicalHashSccNode(
+  node: CanonicalSccNode
+  round: int
+  prev: Bytes | null
+  env: Env
+  scc_pos: Map<int, int>
+  cur: List<Bytes>
+  node_digests: Map<int, Bytes>
+) -> Bytes:
+  mut out = Bytes.withCapacity(256)
+  digText(mut out, "canonical-type-arg-node-v1")
+  now out.push(if round == 0: uint8(0) else: uint8(1))
+  putInt(mut out, round)
+  putBytes(mut out, node.local)
+  if prev_d := prev: putBytes(mut out, prev_d)
+
+  if node.info.kind == "union":
+    mut entries: List<str> = []
+    for p in node.info.parts:
+      tag = if p.ty == node.ty: "1:" else: "0:"
+      d = canonicalChildColor(p.ty, node, prev, env, scc_pos, cur, node_digests)
+      mut rb = Bytes.withCapacity(24)
+      csPutRange(mut rb, p.range)
+      now entries.push(tag + d.hex() + ":" + rb.hex())
+    sorted_entries = entries.sorted()
+    putInt(mut out, sorted_entries.length())
+    for entry in sorted_entries:
+      digText(mut out, entry)
+  else:
+    putInt(mut out, node.info.parts.length())
+    for p in node.info.parts:
+      now out.push(if p.ty == node.ty: uint8(1) else: uint8(0))
+      d = canonicalChildColor(p.ty, node, prev, env, scc_pos, cur, node_digests)
+      putBytes(mut out, d)
+
+  putInt(mut out, node.fields.length())
+  for f_ty in node.fields:
+    now out.push(if f_ty == node.ty: uint8(1) else: uint8(0))
+    d = canonicalChildColor(f_ty, node, prev, env, scc_pos, cur, node_digests)
+    putBytes(mut out, d)
+
+  mut impl_entries: List<str> = []
+  for it in node.impls:
+    tag = if it == node.ty: "1:" else: "0:"
+    d = canonicalChildColor(it, node, prev, env, scc_pos, cur, node_digests)
+    now impl_entries.push(tag + d.hex())
+  sorted_impls = impl_entries.sorted()
+  putInt(mut out, sorted_impls.length())
+  for entry in sorted_impls:
+    digText(mut out, entry)
+
+  hash.sha256(out).finish()
+
+// Finalize a closed strongly connected component `scc` in reverse topological
+// order and store every member's canonical 32-byte digest in
+// `naming.node_digests`:
+//   - Singleton SCC (`|scc| == 1`): single-pass hash (`O(1 + deg(u))`).
+//   - Multi-node SCC (`|scc| >= 2`): `|scc|` rounds of synchronous
+//     Weisfeiler-Lehman color refinement (`O(|SCC| * (|SCC| + |E_SCC|))`).
+//     Because every round reads only the previous round's colors and never
+//     depends on `scc`'s DFS pop order or adjacency order, every node's final
+//     digest is strictly path-independent and order-independent.
+fn canonicalFinalizeScc(mut naming: InstanceNaming, env: Env, scc: List<int>):
+  m = scc.length()
+  if m == 0: return
+  if m == 1:
+    u = scc.get(0) ?: return
+    node = canonicalBuildSccNode(mut naming, env, u)
+    empty_pos = Map<int, int>()
+    empty_cur: List<Bytes> = []
+    digest = canonicalHashSccNode(node, 0, null, env, empty_pos, empty_cur, naming.node_digests)
+    now naming.digest_visits = naming.digest_visits.add(1, saturate)
+    mut node_digests = naming.node_digests
+    now naming.node_digests = Map<int, Bytes>()
+    now node_digests[u] = digest
+    now naming.node_digests = node_digests
+    return
+
+  mut nodes: List<CanonicalSccNode> = []
+  mut scc_pos = Map<int, int>()
+  let mut cur: List<Bytes> = []
+  let i = 0
+  while i < m:
+    u = scc.get(i) ?: -1
+    node = canonicalBuildSccNode(mut naming, env, u)
+    now scc_pos[u] = i
+    now cur.push(node.local)
+    now nodes.push(node)
+    now i = i.add(1, saturate)
+
+  let round = 1
+  while round <= m:
+    mut next: List<Bytes> = []
+    let j = 0
+    while j < m:
+      node = nodes.get(j) ?: break
+      prev = cur.get(j) ?: node.local
+      d = canonicalHashSccNode(node, round, prev, env, scc_pos, cur, naming.node_digests)
+      now naming.digest_visits = naming.digest_visits.add(1, saturate)
+      now next.push(d)
+      now j = j.add(1, saturate)
+    now cur = next
+    now round = round.add(1, saturate)
+
+  mut node_digests = naming.node_digests
+  now naming.node_digests = Map<int, Bytes>()
+  let k = 0
+  while k < m:
+    u = scc.get(k) ?: -1
+    if d := cur.get(k): now node_digests[u] = d
+    now k = k.add(1, saturate)
+  now naming.node_digests = node_digests
+
+// Lazy Tarjan SCC traversal starting at `u`, skipping any node already
+// finalized in `naming.node_digests`.
+fn canonicalTarjanVisit(mut naming: InstanceNaming, env: Env, u: int, mut tj: CanonicalTarjanState):
+  if u < 0 or u >= env.types.length(): return
+  if naming.node_digests.has(u) or tj.index.has(u): return
+
+  u_idx = tj.next_index
+  now tj.next_index = u_idx.add(1, saturate)
+  mut idx_put = tj.index
+  now tj.index = Map<int, int>()
+  now idx_put[u] = u_idx
+  now tj.index = idx_put
+  mut low_put = tj.lowlink
+  now tj.lowlink = Map<int, int>()
+  now low_put[u] = u_idx
+  now tj.lowlink = low_put
+  mut stk_put = tj.stack
+  now tj.stack = []
+  now stk_put.push(u)
+  now tj.stack = stk_put
+  mut on_put = tj.on_stack
+  now tj.on_stack = Map<int, bool>()
+  now on_put[u] = true
+  now tj.on_stack = on_put
+
+  outgoing = canonicalOutgoingTypes(env, u)
+  for w in outgoing:
+    if w < 0 or w >= env.types.length(): continue
+    if naming.node_digests.has(w): continue
+    if not tj.index.has(w):
+      canonicalTarjanVisit(mut naming, env, w, mut tj)
+      w_low = tj.lowlink.get(w) ?: u_idx
+      u_low = tj.lowlink.get(u) ?: u_idx
+      if w_low < u_low:
+        mut low_upd = tj.lowlink
+        now tj.lowlink = Map<int, int>()
+        now low_upd[u] = w_low
+        now tj.lowlink = low_upd
+    elif tj.on_stack.get(w) ?: false:
+      w_idx = tj.index.get(w) ?: u_idx
+      u_low = tj.lowlink.get(u) ?: u_idx
+      if w_idx < u_low:
+        mut low_upd = tj.lowlink
+        now tj.lowlink = Map<int, int>()
+        now low_upd[u] = w_idx
+        now tj.lowlink = low_upd
+
+  if (tj.lowlink.get(u) ?: -1) == u_idx:
+    mut scc: List<int> = []
+    mut stk_pop = tj.stack
+    now tj.stack = []
+    mut on_pop = tj.on_stack
+    now tj.on_stack = Map<int, bool>()
+    while stk_pop.length() > 0:
+      v = now stk_pop.pop() ?: break
+      now on_pop.remove(v)
+      now scc.push(v)
+      if v == u: break
+    now tj.stack = stk_pop
+    now tj.on_stack = on_pop
+    canonicalFinalizeScc(mut naming, env, scc)
+
+// Full 32-byte canonical unbounded structural digest of `ty`. Uses lazy Tarjan
+// SCC decomposition and `|SCC|`-round synchronous refinement so every type's
+// digest is a pure, path-independent function of `(env, ty)` memoized globally
+// in `naming.node_digests`: O(V + E) on acyclic/singleton SCCs and DAGs above
+// closed SCCs, and strictly polynomial O(|SCC| * (|SCC| + |E_SCC|)) on any
+// multi-node SCC.
+fn canonicalUnboundedDigest(mut naming: InstanceNaming, env: Env, ty: int) -> Bytes:
+  if ty < 0 or ty >= env.types.length(): return canonicalInvalidTypeDigest(ty)
+  if cached := naming.node_digests.get(ty): return cached
+  mut tj = CanonicalTarjanState()
+  canonicalTarjanVisit(mut naming, env, ty, mut tj)
+  naming.node_digests.get(ty) ?: canonicalInvalidTypeDigest(ty)
+
+// Whether argument `arg_idx` of `call` binds a bounded type parameter of
+// `call.name` (`T: Shape` or `T fits Shape` on the generic function or its
+// enclosing generic struct, `sig.bounds`).
+fn callArgHasBound(env: Env, sigs: Map<str, Sig>, call: CallInstance, arg_idx: int) -> bool:
+  sig = sigs.get(call.name) ?: return false
+  if sig.bounds.length() == 0: return false
+  param = sig.type_params.get(arg_idx) ?: return false
+  for b in sig.bounds:
+    if env.nodeAt(b).text == param: return true
+  false
+
+// Canonical 16-byte structural digest of type argument `ty`: first 16 bytes of
+// SHA-256 over `ty`'s recursive canonical identity, fields/layout facts,
+// union/enum members, and interface defs.
+//
+// Declared methods, for a bounded type parameter (`T fits Shape` / `T: Shape`):
+// hashed only when `include_methods` is true, as every declared (non-`<`)
+// method symbol of the type and its full signature from `sigs`, so editing a
+// method never renames an unbounded generic's instance. Each method parameter
+// and return type is digested independently via `canonicalUnboundedDigest`
+// (empty traversal stack, `include_methods = false`), so bounded digests are
+// strictly pure functions of `(env, sigs, ty)` and never depend on what the
+// same `InstanceNaming` digested earlier.
+fn canonicalTypeArgDigest(
+  mut naming: InstanceNaming
+  env: Env
+  ty: int
+  sigs: Map<str, Sig>
+  include_methods: bool = false
+) -> Bytes:
+  base = canonicalUnboundedDigest(mut naming, env, ty)
+  if not include_methods: return base.slice(0, 16) ?: base
+  mut out = Bytes.withCapacity(256)
+  digText(mut out, "canonical-type-arg-bounded-v1")
+  putBytes(mut out, base)
+  if ty >= 0 and ty < env.types.length():
+    info = env.info(ty)
+    if info.kind == "adt" or info.kind == "interface" or info.kind == "service":
+      methods = namingMethodsOf(mut naming, sigs, info.name)
+      putInt(mut out, methods.length())
+      for m in methods:
+        full = info.name + "." + m
+        digText(mut out, m)
+        if sig := sigs.get(full):
+          now out.push(uint8(1))
+          digText(mut out, namingPackageOf(mut naming, env.program, full))
+          digText(mut out, full)
+          putInt(mut out, sig.type_params.length())
+          for tp in sig.type_params:
+            digText(mut out, tp)
+          putInt(mut out, sig.params.length())
+          for p in sig.params:
+            if p.ty == ty:
+              now out.push(uint8(0))
+            else:
+              now out.push(uint8(1))
+              putBytes(mut out, canonicalUnboundedDigest(mut naming, env, p.ty))
+            csPutRange(mut out, p.range)
+          putInt(mut out, sig.names.length())
+          for pn in sig.names:
+            digText(mut out, pn)
+          putInt(mut out, sig.mutables.length())
+          for pm in sig.mutables:
+            putBool(mut out, pm)
+          putInt(mut out, sig.defaults.length())
+          for pd in sig.defaults:
+            putBool(mut out, pd)
+          if sig.ret.ty == ty:
+            now out.push(uint8(0))
+          else:
+            now out.push(uint8(1))
+            putBytes(mut out, canonicalUnboundedDigest(mut naming, env, sig.ret.ty))
+          csPutRange(mut out, sig.ret.range)
+          putInt(mut out, sig.capabilities.length())
+          for cap in sig.capabilities:
+            digText(mut out, cap)
+          putBool(mut out, sig.gpu)
+          putBool(mut out, sig.rest)
+          if sig.waits: putBool(mut out, true)
+          putInt(mut out, sig.bounds.length())
+          for b in sig.bounds:
+            canonicalDigAstTree(mut out, env.program, b)
+          putInt(mut out, sig.withheld.length())
+          for w in sig.withheld:
+            digText(mut out, w.package)
+            digText(mut out, w.capability)
+            digText(mut out, w.name)
+            digText(mut out, w.by)
+            digText(mut out, w.dep)
+        else:
+          now out.push(uint8(0))
+  full = hash.sha256(out).finish()
+  full.slice(0, 16) ?: full
+
+// Type `ty`'s canonical argument digest as 32 lowercase hex chars, memoized
+// per type id (separately for unbounded vs bounded arguments) for the duration
+// of `naming`.
+fn instanceArgHex(
+  mut naming: InstanceNaming
+  env: Env
+  ty: int
+  sigs: Map<str, Sig>
+  include_methods: bool = false
+) -> str:
+  if include_methods:
+    if hex := naming.bounded_arg_hex.get(ty): return hex
+    hex = canonicalTypeArgDigest(mut naming, env, ty, sigs, true).hex()
+    mut bounded = naming.bounded_arg_hex
+    now naming.bounded_arg_hex = Map<int, str>()
+    now bounded[ty] = hex
+    now naming.bounded_arg_hex = bounded
+    return hex
   if hex := naming.arg_hex.get(ty): return hex
-  base = namingWhere(mut naming, env, ty)
-  where = CsCtx(...base, type_env: env)
-  hex = typeNameOf(ty, where).hex()
+  hex = canonicalTypeArgDigest(mut naming, env, ty, sigs, false).hex()
   mut arg_hex = naming.arg_hex
   now naming.arg_hex = Map<int, str>()
   now arg_hex[ty] = hex
   now naming.arg_hex = arg_hex
   hex
 
-// An instance's name: the function's, then each type argument as the type
-// is (`typeNameOf`: the hex of the first 16 bytes of the sha256 of the
-// check's text form of it; where another type shares that name, `!` and
-// its id) and, where `ranged`, the argument's own range. A type that an
-// unrelated module interns earlier moves no instance's name, nor does a
-// node added in an earlier module (a closure literal is written by where
-// it sits). The instance's body is made for both (`instance`'s `subst`
-// holds each argument's range), so where a range changes a union's
-// members, as `wrap(3)` and `wrap(n)` with `List<T> | List<int>`, whose
-// `T` is `int in 3..3` in one and `int` in the other, they are two
-// instances: with one, the first made served both, and a union of two
-// members read the other's layout of one. Only there (`sigNeedsRanges`),
-// as the Rust lsc keyed them
+// An instance's name: the function's, then each type argument by its canonical
+// structural digest (`canonicalTypeArgDigest`: 32 lowercase hex chars of the
+// first 16 bytes of SHA-256 over the type's canonical `(pkg, mod_path, name)`,
+// fields/layout facts recursively, union/enum members, interface defs, and —
+// for bounded type parameters — declared method signatures, never
+// program-global interned type IDs) and, where `ranged`, the argument's own
+// range. A type that an unrelated module interns earlier moves no instance's
+// name, nor does module link order or a node added in an earlier module (a
+// closure literal is written relative to its module prefix and item). The
+// instance's body is made for both (`instance`'s `subst` holds each argument's
+// range), so where a range changes a union's members, as `wrap(3)` and
+// `wrap(n)` with `List<T> | List<int>`, whose `T` is `int in 3..3` in one and
+// `int` in the other, they are two instances: with one, the first made served
+// both, and a union of two members read the other's layout of one. Only there
+// (`sigNeedsRanges`), as the Rust lsc keyed them
 // (`generic_instance_symbols_keep_the_ranges_a_union_needs`), so a literal
 // argument elsewhere makes no instance of its own.
 //
-// The name is the instance's identity, so two different types must never
-// share one (`instanceNamed`).
+// Two types that differ in structure never share one; identical twins (only
+// `LSC_LOWER_TEST_TWIN` makes them) share their instance (`instanceNamed`).
 //
 // The name of the instance of `call`: the one `naming` made for the same
-// generic and argument ids where `sigs` holds it (a type interned later that
-// shares an argument's name does not make a second instance), else
-// `instanceName`'s, each argument by its hex name or, where its type
-// shares a name with another, as a `!` and its id.
+// generic and argument ids where `sigs` holds it, else each argument by its
+// canonical structural digest (`instanceArgHex`), with no `!` + type-id
+// fallback.
 fn instanceNamed(
   mut naming: InstanceNaming
   env: Env
@@ -661,33 +1255,44 @@ fn instanceNamed(
   key = instanceKey(call, ranged)
   if name := naming.made.get(key):
     if sigs.has(name): return name
-  indexTypes(mut naming, env)
-  let ids = ""
-  for arg in call.args:
-    if ids != "": now ids = ids + ","
-    shared = typeIsAmbiguous(mut naming, env, arg.ty)
-    if shared:
-      now ids = ids + "!" + arg.ty.text()
-    else:
-      now ids = ids + instanceArgHex(mut naming, env, arg.ty)
-    if ranged: now ids = ids + "@" + internRangeKey(arg.range)
-  name = call.name + "<" + ids + ">"
+  name = instanceNameWith(mut naming, env, call, ranged, sigs)
   mut made = naming.made
   now naming.made = Map<str, str>()
   now made[key] = name
   now naming.made = made
   name
 
-// An instance's name as lowering makes it for a type that no instance was
-// recorded for: each argument by its hex name, none ambiguous.
-fn instanceName(env: Env, call: CallInstance, ranged: bool = false) -> str:
-  where = CsCtx(...exactCs(), type_env: env)
+// An instance's name using a caller-owned shared `InstanceNaming` memo
+// (avoiding per-call `declaredMethodsByType` / `checkLayoutOf` rebuilds on
+// lowering's fallback path).
+fn instanceNameWith(
+  mut naming: InstanceNaming
+  env: Env
+  call: CallInstance
+  ranged: bool = false
+  sigs: Map<str, Sig> = Map<str, Sig>()
+) -> str:
   let ids = ""
+  let idx = 0
   for arg in call.args:
     if ids != "": now ids = ids + ","
-    now ids = ids + typeNameOf(arg.ty, where).hex()
+    bounded = callArgHasBound(env, sigs, call, idx)
+    now ids = ids + instanceArgHex(mut naming, env, arg.ty, sigs, bounded)
     if ranged: now ids = ids + "@" + internRangeKey(arg.range)
+    now idx = idx.add(1, saturate)
   call.name + "<" + ids + ">"
+
+// An instance's name as lowering makes it for a type that no instance was
+// recorded for: each argument by its canonical structural digest
+// (`canonicalTypeArgDigest`), consistent with `instanceNamed`.
+fn instanceName(
+  env: Env
+  call: CallInstance
+  ranged: bool = false
+  sigs: Map<str, Sig> = Map<str, Sig>()
+) -> str:
+  mut naming = InstanceNaming(where: exactCs(), program: env.program)
+  instanceNameWith(mut naming, env, call, ranged, sigs)
 
 // The key an instance is recorded under (`Typed.instance_names`): its
 // generic's name and the ids of the types it was made for, and, where the
@@ -698,11 +1303,24 @@ fn instanceKey(call: CallInstance, ranged: bool = false) -> str:
     now ids.push(if ranged: arg.ty.text() + "@" + internRangeKey(arg.range) else: arg.ty.text())
   call.name + "|" + joinTexts(ids, ",")
 
-// The name of the instance of `call`, as it was made while instantiating
-// (`facts.instance_names`), else, where none was, as `instanceName` writes it.
-fn instanceNameFor(facts: TypeFacts, call: CallInstance) -> str:
+// The name of the instance of `call` using a shared `InstanceNaming` memo on
+// fallback.
+fn instanceNameForWith(mut naming: InstanceNaming, facts: TypeFacts, call: CallInstance) -> str:
+  if made := facts.instance_names.get(instanceKey(call, true)): return made
   if made := facts.instance_names.get(instanceKey(call)): return made
-  instanceName(facts.env, call)
+  instanceNameWith(mut naming, facts.env, call, false, facts.sigs)
+
+// The name of the instance of `call`, as it was made while instantiating
+// (`facts.instance_names`): under the key with ranges where its generic is
+// named by them (`sigNeedsRanges`), else under its arguments alone; else,
+// where none was, as `instanceName` writes it (using `facts.sigs` so it
+// agrees with `instanceNamed`). The two keys' forms differ and a generic is
+// named one way only, so at most one of them is held.
+fn instanceNameFor(facts: TypeFacts, call: CallInstance) -> str:
+  if made := facts.instance_names.get(instanceKey(call, true)): return made
+  if made := facts.instance_names.get(instanceKey(call)): return made
+  mut naming = InstanceNaming(where: exactCs(), program: facts.env.program)
+  instanceNameWith(mut naming, facts.env, call, false, facts.sigs)
 
 // Whether a generic function's instances need their arguments' own
 // ranges in their names (`instanceName`): where a parameter's or the
@@ -713,6 +1331,185 @@ fn sigNeedsRanges(env: Env, sig: Sig) -> bool:
   for p in sig.params:
     if unionHoldsParam(env, p.ty, 0): return true
   false
+
+// Whether type `ty` is, or contains in its type parts, a non-family interface
+// (`hasInterfaceValues`). `visited` marks each type id already walked, so
+// every type in `env.types` is walked at most once.
+fn holdsNonFamilyInterface(env: Env, ty: int, mut visited: List<bool>) -> bool:
+  if ty < 0 or ty >= visited.length(): return false
+  if visited[ty]: return false
+  now visited[ty] = true
+  t = env.info(ty)
+  if t.kind == "interface" and not env.isFamily(t.name): return true
+  for p in t.parts:
+    hit = holdsNonFamilyInterface(env, p.ty, mut visited)
+    if hit: return true
+  false
+
+// Whether `typed` can hold any non-family interface value: either the program
+// declares a non-family interface (`env.interface_nodes`), or a built-in
+// non-family interface (`Key`, `Order`, `Text`, `Equal`) appears in a checked
+// signature, struct/variant field, or expression type (rather than only being
+// interned for `$interpolate`, `Map` key, or `Order` conformance checks).
+// Purely local to `markerRangedGenerics` (no whole-program flag on `Env`).
+fn hasInterfaceValues(typed: Typed) -> bool:
+  env = typed.env
+  let has_builtin = false
+  for name in env.interfaces:
+    if env.isFamily(name): continue
+    if env.interface_nodes.has(name): return true
+    if env.interned.has(typeKey("interface", name, -1, [])): now has_builtin = true
+  if not has_builtin: return false
+  mut visited = [false].repeat(env.types.length())
+  for _, sig in typed.sigs:
+    ret_hit = holdsNonFamilyInterface(env, sig.ret.ty, mut visited)
+    if ret_hit: return true
+    for p in sig.params:
+      param_hit = holdsNonFamilyInterface(env, p.ty, mut visited)
+      if param_hit: return true
+  for d in env.definitions:
+    for f in d.fields:
+      field_hit = holdsNonFamilyInterface(env, f.declared.ty, mut visited)
+      if field_hit: return true
+  for _, ty in typed.types:
+    ty_hit = holdsNonFamilyInterface(env, ty, mut visited)
+    if ty_hit: return true
+  false
+
+// The generic functions whose instances are named by their arguments' own
+// ranges (`instanceName`) because a downcast marker that one of them makes
+// may hold such a range (`Env.downcastMarker`): a `fn boxPipe<T>(ch:
+// Channel<T>) -> Shape` called with `int` and with `int in 0..5` boxes a
+// `Pipe<int>` in one instance and a `Pipe<int in 0..5>` in the other, whose
+// markers differ; with one instance for both, the first made would serve
+// both, and a test for `Pipe<int>` would find one in the other's value.
+// A generic is named so where its body makes a marker of a type that holds
+// its parameters: an `as` whose value or result holds one (a box or a
+// narrowing), or an `is` or `| is` whose target names one; or where it
+// calls such a generic; or where its body's values hold a struct instance
+// of its parameters whose own methods are named so, or whose fields hold
+// one, as `==`, a map's key, an order, `text`, a `for` or a bound's method
+// may call them where no call expression shows it.
+// Where the program can hold no non-family interface value
+// (`hasInterfaceValues`), there are no markers, and none.
+fn markerRangedGenerics(program: Program, typed: Typed) -> Map<str, bool>:
+  env = typed.env
+  mut ranged = Map<str, bool>()
+  mut bodies = Map<str, int>()
+  mut params_of = Map<str, List<str>>()
+  for func in program.funcs:
+    sig = typed.sigs.get(func.name) ?: continue
+    if sig.type_params.length() == 0: continue
+    now bodies[func.name] = func.body
+    now params_of[func.name] = sig.type_params
+  if bodies.length() == 0: return ranged
+  if not hasInterfaceValues(typed): return ranged
+  mut callees = Map<str, List<str>>()
+  mut holds = Map<str, List<str>>()
+  mut memo = Map<int, List<str>>()
+  for name, body in bodies:
+    params = params_of.get(name) ?: []
+    mut called: List<str> = []
+    mut structs: List<str> = []
+    let direct = false
+    mut stack = [body]
+    while stack.length() > 0:
+      id = now stack.pop() ?: break
+      node = program.nodes.get(id) ?: continue
+      for kid in node.kids:
+        now stack.push(kid)
+      if not direct and makesMarker(program, typed, id, node, params): now direct = true
+      if call := typed.calls.get(id):
+        if bodies.has(call.name) and not called.contains(call.name): now called.push(call.name)
+      if ty := typed.types.get(id):
+        if env.hasParams(ty):
+          for s in paramStructs(env, ty, mut memo):
+            if not structs.contains(s): now structs.push(s)
+    if direct: now ranged[name] = true
+    now callees[name] = called
+    now holds[name] = structs
+  let changed = true
+  while changed:
+    now changed = false
+    marked = markerStructs(env, ranged, mut memo)
+    for name, _ in bodies:
+      if ranged.has(name): continue
+      let hit = false
+      for c in callees.get(name) ?: []:
+        if ranged.has(c): now hit = true
+      for s in holds.get(name) ?: []:
+        if marked.has(s): now hit = true
+      if hit:
+        now ranged[name] = true
+        now changed = true
+  ranged
+
+// Whether node `id`, `node`, of a generic body with type parameters
+// `params`, makes a downcast marker of a type that may hold one of them
+// (`markerRangedGenerics`): an `as` whose value or result holds one, or an
+// `is` or `| is` whose written target names one.
+fn makesMarker(program: Program, typed: Typed, id: int, node: Node, params: List<str>) -> bool:
+  env = typed.env
+  if node.kind == "interface-as":
+    if source := typed.types.get(node.kids.get(0) ?: -1):
+      if env.hasParams(source): return true
+    if result := typed.types.get(id):
+      if env.hasParams(result): return true
+    return namesParam(program, node.kids.get(1) ?: -1, params)
+  if node.kind == "is": return namesParam(program, node.kids.get(1) ?: -1, params)
+  if node.kind == "case" and node.text == "is":
+    return namesParam(program, node.kids.get(0) ?: -1, params)
+  false
+
+// Whether the written type at node `id` names one of `params`, at any
+// depth: `Pipe<T>`, `Box<List<T>>`.
+fn namesParam(program: Program, id: int, params: List<str>) -> bool:
+  mut stack = [id]
+  while stack.length() > 0:
+    at = now stack.pop() ?: break
+    node = program.nodes.get(at) ?: continue
+    if node.kind == "type" and params.contains(node.text): return true
+    for kid in node.kids:
+      now stack.push(kid)
+  false
+
+// The structs of the instances inside `ty`, at any depth, that hold a type
+// parameter, by name; `memo` holds each type's.
+fn paramStructs(env: Env, ty: int, mut memo: Map<int, List<str>>) -> List<str>:
+  if known := memo.get(ty): return known
+  mut out: List<str> = []
+  if env.hasParams(ty):
+    t = env.info(ty)
+    if t.kind == "adt": now out.push(t.name)
+    for p in t.parts:
+      for s in paramStructs(env, p.ty, mut memo):
+        if not out.contains(s): now out.push(s)
+  now memo[ty] = out
+  out
+
+// The structs whose instances' own methods may make a marker of their
+// arguments (`markerRangedGenerics`): each with a method in `ranged`, and
+// each whose fields hold an instance of one of its parameters.
+fn markerStructs(env: Env, ranged: Map<str, bool>, mut memo: Map<int, List<str>>) -> Map<str, bool>:
+  mut marked = Map<str, bool>()
+  for name, _ in ranged:
+    cut = name.lastIndexOf(".") ?: continue
+    owner = name.slice(0, cut) ?: continue
+    if env.definition(owner) != null: now marked[owner] = true
+  if marked.length() == 0: return marked
+  let changed = true
+  while changed:
+    now changed = false
+    for d in env.definitions:
+      if marked.has(d.name): continue
+      let hit = false
+      for f in d.fields:
+        for s in paramStructs(env, f.declared.ty, mut memo):
+          if marked.has(s): now hit = true
+      if hit:
+        now marked[d.name] = true
+        now changed = true
+  marked
 
 fn unionHoldsParam(env: Env, ty: int, depth: int) -> bool:
   // Past this depth, keying the ranges costs at most an extra instance,
@@ -779,8 +1576,86 @@ fn instantiateWithin(
   quiet: Map<int, bool> = Map<int, bool>()
   mode: str = "on"
 ) -> Instantiated | codegen.CodegenError:
-  program = Program(...given, funcs: withServices(given))
-  typed = concreteBounds(program, checked)
+  let mut kept = given
+  let mut kept_typed = checked
+  instantiateIn(mut kept, mut kept_typed, limit, quiet, mode, false)
+
+// `instantiate` that takes `given`'s node list and adds the instances in
+// place: where the caller holds no other reference to the list, the first
+// push does not copy it, as `instantiate`'s does (its `given` and its
+// program hold the list too). The output's instances are what
+// `instantiate` makes, node for node (instantiate_taking.test.lsc).
+// `given` is left with no nodes, except where the quiet check under
+// verify refuses it before the list moves. A large build's cut program is a 4.2M
+// node list whose copy was the build's peak, 6.4 GiB against 6.0 this way
+// on a large program's tests (Dec 6).
+fn instantiateTaking(
+  mut given: Program
+  checked: Typed
+  quiet: Map<int, bool> = Map<int, bool>()
+  mode: str = "on"
+) -> Instantiated | codegen.CodegenError:
+  let mut kept_typed = checked
+  instantiateIn(mut given, mut kept_typed, instanceLimit(), quiet, mode, true)
+
+// `instantiateTaking` that takes `checked`'s maps too: the ones the copying
+// adds the instances' entries to (`copiedMapsTaken`), and `given`'s names
+// by node, so that where the caller holds no other reference to them the
+// first write to each does not copy it, as each would where `checked`, the
+// program or the caller still held it. The output is `instantiateTaking`'s
+// (instantiate_taking.test.lsc); `checked` is left without those maps and
+// `given` without its nodes and names. A large build's maps are each
+// copied once otherwise, beside the originals: bind's peak on a large
+// program's tests was about 0.2 GiB lower this way (Dec 6).
+fn instantiateTakingAll(
+  mut given: Program
+  mut checked: Typed
+  quiet: Map<int, bool> = Map<int, bool>()
+  mode: str = "on"
+) -> Instantiated | codegen.CodegenError:
+  instantiateIn(mut given, mut checked, instanceLimit(), quiet, mode, true, true)
+
+// `typed` without the maps that instantiate's copying adds to
+// (`Copying`): each emptied, so that a holder lets go of it.
+fn copiedMapsTaken(mut typed: Typed):
+  now typed.types = Map<int, int>()
+  now typed.calls = Map<int, CallInstance>()
+  now typed.assignment_roots = Map<int, int>()
+  now typed.closures = Map<int, ClosureInfo>()
+  now typed.capability_passes = Map<int, List<int>>()
+  now typed.capability_masks = Map<int, List<int>>()
+  now typed.capability_checks = Map<int, List<int>>()
+  now typed.capability_sources = Map<int, List<int>>()
+  now typed.methods = Map<int, str>()
+  now typed.optional_results = Map<int, int>()
+  now typed.wait_handles = Map<int, bool>()
+  now typed.await_bubbles = Map<int, bool>()
+  now typed.narrowing_ids = Map<int, bool>()
+  now typed.overflow_traps = Map<int, str>()
+  now typed.block_params = Map<int, List<Declared>>()
+  now typed.inline_args = Map<int, int>()
+  now typed.sigs = Map<str, Sig>()
+
+// `instantiateWithin`'s work; with `take`, `given`'s list is moved into the
+// copying and appended to in place, once everything that reads the
+// program's nodes before the walk (`withServices`, `envValues`, the quiet
+// check under verify) has read them. The naming's layout, which
+// `namingWhere` makes on the first closure type named, is made at once
+// then, so the naming holds no nodes either; the layout is the same
+// either way, as it reads only the items below the linked nodes, which
+// the instances never change.
+fn instantiateIn(
+  mut given: Program
+  mut checked: Typed
+  limit: int
+  quiet: Map<int, bool>
+  mode: str
+  take: bool
+  take_maps: bool = false
+) -> Instantiated | codegen.CodegenError:
+  n0 = given.nodes.length()
+  let program = Program(...given, funcs: withServices(given))
+  let mut typed = concreteBounds(program, checked)
   mut functions = Map<str, Func>()
   mut generic = Map<str, bool>()
   mut funcs: List<Func> = []
@@ -798,7 +1673,9 @@ fn instantiateWithin(
         now quiet_bodies.push(func.body)
       else:
         now bodies.push(func.body)
-  if generic.length() == 0: return Instantiated(program: program, typed: typed)
+  if generic.length() == 0:
+    if take: now given.nodes = []
+    return Instantiated(program: program, typed: typed)
   // A program with generic key methods makes instances by each node's
   // type (`keyInstances`), which the cut's walk does not note: every
   // body is walked, in the program's order.
@@ -819,17 +1696,23 @@ fn instantiateWithin(
         )
   mut env = typed.env
   own = funcs.length()
+  env_values = envValues(program)
+  marker_ranged = markerRangedGenerics(program, typed)
+  naming = if take:
+    InstanceNaming(where: readsWhere(program), program: null)
+  else:
+    InstanceNaming(where: exactCs(), program: program)
   mut c = Copying(
-    env_values: envValues(program)
+    env_values: env_values
     subst: Map<str, Declared>()
-    naming: InstanceNaming(where: exactCs(), program: program)
+    naming: naming
     functions: functions
     generic: generic
     sigs: typed.sigs
     method_index: null
     funcs: funcs
     bodies: bodies
-    nodes: program.nodes
+    nodes: if take: [] else: program.nodes
     names: program.names
     more: program.more
     types: typed.types
@@ -853,12 +1736,27 @@ fn instantiateWithin(
     type_subst: Map<str, Declared>()
     own: own
     limit: limit
+    marker_ranged: marker_ranged
   )
+  if take:
+    now given.nodes = []
+    now c.nodes = program.nodes
+    now program = Program(...program, nodes: [])
+  // With `take_maps`, the copying is the one holder of the maps it adds to
+  // and of the names by node: `typed`, `checked` and the program let go,
+  // and the result takes each back from the copying, as it does without.
+  if take_maps:
+    copiedMapsTaken(mut typed)
+    copiedMapsTaken(mut checked)
+    no_names = Map<int, List<str>>()
+    now program = Program(...program, names: no_names, more: no_names)
+    now given.names = no_names
+    now given.more = no_names
   keyed = hasKeyMethods(generic)
   // Which given nodes the checker resolved a call at, as a list by node id
   // (1 where `calls` holds it), so the walk reads `calls` only there; an
   // instance's copy is past its end and reads the map.
-  mut called = [0].repeat(program.nodes.length())
+  mut called = [0].repeat(n0)
   for at, _ in c.calls:
     if at >= 0 and at < called.length(): now called[at] = 1
   mut walked = Map<int, bool>()
@@ -909,7 +1807,7 @@ fn instantiateWithin(
       now passes.remove(at)
       now masks.remove(at)
       now checks.remove(at)
-      node = program.nodes.get(at) ?: continue
+      node = c.nodes.get(at) ?: continue
       for kid in node.kids:
         now todo.push(kid)
   // The instances' nodes, from the first node this made to the last, are
@@ -918,14 +1816,21 @@ fn instantiateWithin(
   // shrinks a little moves no node a later pass appends, and the lowering
   // cache's G leaves the instances out (lower_cache.lsc, `noModuleRanges`).
   let sections = program.appended_sections
-  made = c.nodes.length().sub(given.nodes.length(), saturate)
+  made = c.nodes.length().sub(n0, saturate)
   if made > 0:
-    start = given.nodes.length()
+    start = n0
     end = start.add(appendedSection(made), saturate)
     while c.nodes.length() < end:
       now c.nodes.push(noNode())
     now sections = sections.concat(
-      [AppendedSection(start: start, end: end, module: instancesSection())]
+      [
+        AppendedSection(
+          start: start
+          end: end
+          module: instancesSection()
+          pass: sectionPassInstances()
+        )
+      ]
     )
   Instantiated(
     method_index: c.method_index
@@ -958,6 +1863,8 @@ fn instantiateWithin(
       closures: c.closures
       block_params: c.block_params
       inline_args: c.inline_args
+      stop_build_checked: false
+      stop_build_error: null
     )
   )
 
@@ -1095,7 +2002,15 @@ fn concreteBounds(program: Program, typed: Typed) -> Typed:
     if out is List<int> and mask is List<int>:
       now passes[id] = out
       if mask.length() > 0: now masks[id] = mask
-  Typed(...typed, env: env, calls: calls, capability_passes: passes, capability_masks: masks)
+  Typed(
+    ...typed
+    env: env
+    calls: calls
+    capability_passes: passes
+    capability_masks: masks
+    stop_build_checked: false
+    stop_build_error: null
+  )
 
 // The struct's own method that a call of `method` through a type
 // parameter's bound reaches on a receiver of concrete type `ty`, with the

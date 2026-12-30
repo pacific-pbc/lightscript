@@ -12,26 +12,21 @@
 //! native's must be what each test pins. `fs.makeFifo` is native only: the
 //! node target refuses it at compile time.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 #[macro_use]
 #[path = "support/kind_of.rs"]
 mod kind_of;
 
+use ci::node_available;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 /// node's full path: each run clears the environment, `PATH` included.
 fn node() -> PathBuf {
@@ -1310,7 +1305,7 @@ fn fifoIn[fs](path: str) -> null | IoError:
         text(&out.stdout).lines().collect::<Vec<_>>(),
         [
             "made",
-            "other 600",
+            "pipe 600",
             "already exists exists",
             "exact",
             "null mode",
@@ -1530,4 +1525,65 @@ fn main[log]():
             "\"\\3c /style\\3e \\3c script\\3e \"",
         ],
     );
+}
+
+/// UTF-8 bytes and Unicode scalar indexes have separate direct reads.
+#[test]
+fn direct_string_index_reads_match_native() {
+    if !node_available() {
+        return;
+    }
+    let b = build("string-at", include_str!("compiler_lsc_checked_heap/string-at.lsc"));
+    same("string-at", &b, &vec!["true"; 23]);
+}
+
+#[test]
+fn direct_string_index_reads_are_typed_and_immutable() {
+    for method in ["byteAt", "charAt"] {
+        refused(
+            &format!("{method}-arg-type"),
+            &format!("fn main():\n  _ = \"abc\".{method}(\"one\")\n"),
+            &["int"],
+        );
+        refused(
+            &format!("{method}-missing-arg"),
+            &format!("fn main():\n  _ = \"abc\".{method}()\n"),
+            &["takes 1 argument"],
+        );
+        refused(
+            &format!("{method}-extra-arg"),
+            &format!("fn main():\n  _ = \"abc\".{method}(0, 1)\n"),
+            &["takes 1 argument"],
+        );
+        refused(
+            &format!("{method}-pure"),
+            &format!("fn main():\n  let s = \"abc\"\n  now s.{method}(0)\n"),
+            &["does not change"],
+        );
+    }
+    refused(
+        "byteAt-is-optional",
+        "fn f(s: str) -> uint8:\n  s.byteAt(0)\n\nfn main():\n  _ = f(\"a\")\n",
+        &["null"],
+    );
+    refused(
+        "charAt-is-optional",
+        "fn f(s: str) -> str:\n  s.charAt(0)\n\nfn main():\n  _ = f(\"a\")\n",
+        &["null"],
+    );
+}
+
+#[test]
+fn direct_string_index_names_keep_own_functions_explicit() {
+    for (method, result, value) in [("byteAt", "uint8", "7"), ("charAt", "str", "\"own\"")] {
+        let own = format!("fn {method}(s: str, i: int) -> {result}:\n  {value}\n\n");
+        refused(
+            &format!("own-{method}-method"),
+            &format!("{own}fn main():\n  _ = \"abc\".{method}(0)\n"),
+            &[&format!("built-in method `{method}`, not your function `{method}`")],
+        );
+        let (ok, diagnostics) =
+            check(&format!("own-{method}-plain"), &format!("{own}fn main():\n  _ = {method}(\"abc\", 0)\n"));
+        assert!(ok, "{method}: plain call failed: {diagnostics}");
+    }
 }

@@ -1,0 +1,223 @@
+// End-to-end object-link mode coverage with the compiler built from this tree.
+// The debugger backtrace is DWARF unwind evidence, not a language panic.
+// The returned-error trace is a separate native language diagnostic.
+// gdb and ptrace are required, as for tests/compiler_lsc_unwind.rs.
+
+fn v2CliTls(image: Bytes) -> (int, int) | null:
+  phoff = unwindU64(image, 0x20)
+  size = int(image.u16Le(0x36) ?: return null)
+  count = int(image.u16Le(0x38) ?: return null)
+  if phoff < 0 or size < 56: return null
+  let i = 0
+  while i < count:
+    at = phoff.add(i.mul(size, saturate), saturate)
+    if image.u32Le(at) == uint32(7):
+      offset = unwindU64(image, at.add(8, saturate))
+      length = unwindU64(image, at.add(32, saturate))
+      if offset < 0 or length <= 0 or offset.add(length, saturate) > image.length(): return null
+      return (offset, length)
+    now i = i.add(1, saturate)
+  null
+
+fn v2CliRun[env, proc](
+  binary: str
+  cwd: str
+  args: List<str>
+  mode: str
+  cache: str
+) waits -> ProcessOutput | IoError:
+  await proc.output(
+    binary
+    args: args
+    cwd: cwd
+    inherit: true
+    unset: ["LSC_PARENT_IDENTITY", "LSC_PARENT_IDENTITY_ACK"]
+    env: [
+      "LSC_OBJECT_LINK=on"
+      "LSC_OBJECT_V2=" + mode
+      "LSC_OBJECT_V2_LOG=on"
+      "LSC_BUILD_CACHE=off"
+      "LSC_RUN_CACHE=off"
+      "LSC_FRONT_DOOR=off"
+      "LSC_FIX=off"
+      "LSC_DIAGNOSTICS_LOG=off"
+      "LSC_COMPILE_ROOT="
+      "XDG_CACHE_HOME=" + cache
+    ]
+    timeout_ms: 300_000
+    max_bytes: 1048576
+  )
+
+// Receipts prove the selected object path ran, rather than the flag being ignored.
+fn v2CliReceipt(stderr: str, mode: str) -> null | V2TestFail:
+  let found = false
+  for line in stderr.lines():
+    if line.startsWith("lsco v2: "):
+      if mode == "off": return v2Fail("v2 receipt with mode off")
+      if not line.contains("mode=" + mode + " "): continue
+      parity = if mode == "verify": "parity=ok" else: "parity=skipped"
+      if not line.contains(parity): return v2Fail(mode + ": missing expected parity: " + line)
+      let objects = 0
+      for field in line.split(" "):
+        if field.startsWith("objects="):
+          parts = field.split("=")
+          now objects = (boundOfText(parts.get(1) ?: "") ?: boundZero()).toInt() ?: 0
+      if objects <= 0: return v2Fail(mode + ": missing positive object count: " + line)
+      now found = true
+  if mode != "off" and not found: return v2Fail(mode + ": missing v2 object receipt: " + stderr)
+  null
+
+fn v2CliTrace[proc](exe: str, symbols: str) waits -> null | V2TestFail | IoError:
+  out <= proc.output(
+    "gdb"
+    args: [
+      "-batch"
+      "-nx"
+      "-ex"
+      "symbol-file " + symbols
+      "-ex"
+      "break leaf"
+      "-ex"
+      "run"
+      "-ex"
+      "bt"
+      exe
+    ]
+    env: ["PATH=/usr/bin:/bin"]
+    timeout_ms: 30_000
+  )!
+  if out.status != 0: return v2Fail(f'gdb status ${out.status}: ${out.stderr.textLossy()}')
+  let step = 0
+  for line in out.stdout.textLossy().lines():
+    if line.startsWith("#"):
+      if step == 0 and line.contains("leaf"):
+        now step = 1
+      elif step == 1 and line.contains("middle"):
+        now step = 2
+      elif step == 2 and line.contains("outer"):
+        now step = 3
+      elif step == 3 and line.contains("main"):
+        now step = 4
+  if step != 4:
+    return v2Fail("missing ordered leaf/middle/outer/main frames: " + out.stdout.textLossy())
+  null
+
+fn v2CliBody[env, fs.read, fs.write, proc](work: str) waits -> null | V2TestFail | IoError:
+  stage1 = under(work, "lsc-stage1")
+  home_file = under(work, "home")
+  binary = under(work, "lsc-candidate")
+  built1 <= v2CliRun(
+    "lsc"
+    ".",
+    ["build", "compiler/lsc", "-o", stage1]
+    "off"
+    under(work, "build-cache")
+  )!
+  if built1.status != 0: return v2Fail("stage1 compiler build: " + built1.stderr.textLossy())
+  wrote_home <= v2CliRun(
+    stage1
+    ".",
+    ["--write-home", "-o", home_file]
+    "off"
+    under(work, "build-cache")
+  )!
+  if wrote_home.status != 0: return v2Fail("write-home: " + wrote_home.stderr.textLossy())
+  built <= v2CliRun(
+    stage1
+    ".",
+    ["build", "--home", home_file, "compiler/lsc", "-o", binary]
+    "off"
+    under(work, "build-cache")
+  )!
+  if built.status != 0: return v2Fail("candidate compiler build: " + built.stderr.textLossy())
+  tls_dir = under(work, "tls")
+  err_dir = under(work, "error")
+  await fs.makeDirs(tls_dir, mode: 0o700)!
+  await fs.makeDirs(err_dir, mode: 0o700)!
+  tls_source = "fn leaf(n: int) -> int:\n  if n <= 0: return 1\n  leaf(n.sub(1, saturate)).add(1, saturate)\n\nfn middle(n: int, d: int) -> int:\n  if d > 0: return middle(n, d.sub(1, saturate)).add(0, saturate)\n  leaf(n).add(leaf(0), saturate)\n\nfn outer(n: int, d: int) -> int:\n  if d > 0: return outer(n, d.sub(1, saturate)).add(0, saturate)\n  middle(n, 1).sub(2, saturate)\n\nfn main[log, task]():\n  xs: List<int in 0..10> = [1, 2, 3, 4]\n  squares = xs.parallelMap(x => x * x)\n  let total = 0\n  for s in squares:\n    now total = total.add(s, saturate)\n  log(outer(total, 1))\n"
+  error_source = "error struct Bad:\n  message: str\n  code: int\n\nfn inner(n: int in 0..100) -> int in 0..100 | Bad:\n  if n > 2: return Bad(message: \"too big\", code: n)\n  n\n\nfn outer(n: int in 0..100) -> int in 0..200 | Bad:\n  x = inner(n)!\n  x + 1\n\nfn main() -> null | Bad:\n  v = outer(5)!\n  null\n"
+  await fs.writeText(under(tls_dir, "main.lsc"), tls_source)!
+  await fs.writeText(under(err_dir, "main.lsc"), error_source)!
+  // A symbolized build may bypass object linking; use it only for gdb names.
+  // The mode builds below omit --symbols and must have identical text/addresses.
+  symbols = under(tls_dir, "program-symbols")
+  sym_build <= v2CliRun(
+    binary
+    tls_dir,
+    ["build", "--dev", "--symbols", "main.lsc", "-o", symbols]
+    "off"
+    under(work, "cache-symbols")
+  )!
+  if sym_build.status != 0:
+    return v2Fail("symbol reference compile: " + sym_build.stderr.textLossy())
+  sym_image <= fs.readBytes(symbols)!
+  sym_text = unwindSection(sym_image, ".text") ?: return v2Fail("symbol reference has no text")
+  let first_tls = Bytes()
+  let first_error = Bytes()
+  let tls_record: (int, int) | null = null
+  for mode in ["off", "on", "verify"]:
+    cache = under(work, "cache-" + mode)
+    tls_exe = under(tls_dir, "program-" + mode)
+    err_exe = under(err_dir, "program-" + mode)
+    t_build <= v2CliRun(
+      binary
+      tls_dir,
+      ["build", "--dev", "main.lsc", "-o", tls_exe]
+      mode
+      cache
+    )!
+    if t_build.status != 0: return v2Fail(f'${mode} TLS compile: ${t_build.stderr.textLossy()}')
+    v2CliReceipt(t_build.stderr.textLossy(), mode)!
+    t_image <= fs.readBytes(tls_exe)!
+    tls = v2CliTls(t_image) ?: return v2Fail(mode + ": missing or malformed PT_TLS")
+    if mode == "off":
+      now first_tls = t_image
+      now tls_record = tls
+    elif t_image != first_tls or tls_record != tls:
+      return v2Fail(mode + ": TLS ELF bytes or PT_TLS differ from v1")
+    ran <= proc.output(tls_exe, args: [], timeout_ms: 30_000)!
+    if ran.status != 0 or ran.stdout != "30\n".bytes():
+      return v2Fail(
+        f'${mode} TLS run status ${ran.status}: ${ran.stdout.textLossy()} ${ran.stderr.textLossy()}'
+      )
+    text = unwindSection(t_image, ".text") ?: return v2Fail(mode + ": no text")
+    if (
+      text.addr != sym_text.addr
+      or text.size != sym_text.size
+      or t_image.slice(text.offset, text.offset.add(text.size, saturate))
+      != sym_image.slice(sym_text.offset, sym_text.offset.add(sym_text.size, saturate))
+    ):
+      return v2Fail(mode + ": symbol reference text or address differs")
+    await v2CliTrace(tls_exe, symbols)!
+    e_build <= v2CliRun(
+      binary
+      err_dir,
+      ["build", "--dev", "main.lsc", "-o", err_exe]
+      mode
+      cache
+    )!
+    if e_build.status != 0: return v2Fail(f'${mode} error compile: ${e_build.stderr.textLossy()}')
+    v2CliReceipt(e_build.stderr.textLossy(), mode)!
+    e_image <= fs.readBytes(err_exe)!
+    if mode == "off":
+      now first_error = e_image
+    elif e_image != first_error:
+      return v2Fail(mode + ": error-trace ELF bytes differ from v1")
+    e_run <= proc.output(err_exe, args: [], timeout_ms: 30_000)!
+    expected = "Bad: too big\n  code: 5\n  at inner (main.lsc:6)\n  at outer (main.lsc:10)\n  at main (main.lsc:14)\n"
+    if e_run.status != 1 or e_run.stderr != expected.bytes():
+      return v2Fail(f'${mode} error trace status ${e_run.status}: ${e_run.stderr.textLossy()}')
+  null
+
+describe "lsco v2 compiler modes":
+  it "preserves real TLS, native error traces and debugger unwinding" [
+    env
+    fs.read
+    fs.write
+    proc
+  ]:
+    if env.platform != "linux" or env.machine != "x86_64": return null
+    work <= fs.makeTempDir("lsco-v2-cli-")!
+    res <= v2CliBody(work)
+    _ <= fs.removeTree(work)!
+    res!

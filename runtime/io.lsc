@@ -90,6 +90,53 @@ fn printLock(fd: int32)
 @extern("lsc.print_unlock")
 fn printUnlock(fd: int32)
 
+// runtime/heap.lsc's: waits until each start whose clone began before the
+// call has executed or ended, so none holds a copy of a descriptor this
+// call wrote a program through and closed (Linux's ETXTBSY).
+@extern("lsc.spawn_drain")
+fn spawnDrain()
+
+// After a write or a mode change that leaves `mode` on a file: with an
+// execute bit (0o111), the starts in flight drain (`spawnDrain`), so a
+// start of the file, or a child's `exec` of it, cannot meet ETXTBSY from
+// a child that copied the write's descriptor. Only Linux drains: only
+// Linux's start counts itself (runtime/processes.lsc, `spawn`), and the
+// failure this answers is Linux's execve refusing a file open for
+// writing (deny_write_access), so macOS skips the drain and its fstat.
+@export("lsc.program_drain")
+fn drainForProgram(mode: int):
+  if drainsPrograms() and mode.bitAnd(73) != 0: spawnDrain()
+
+@target("linux-x86_64", "linux-arm64")
+fn drainsPrograms() -> bool:
+  true
+
+@target("macos-arm64")
+fn drainsPrograms() -> bool:
+  false
+
+// The mode of the open file `fd` for `drainForProgram`, read before its
+// close: on Linux one fstat(2) (a rewrite of a program drains too, so a
+// write that is not given a mode pays it: one more system call for each
+// fs.writeText, fs.writeBytes and fs.appendText and each close of a
+// write handle), 0 where it fails or the file is not a regular file. On
+// macOS no call and 0: nothing there drains.
+@export("lsc.program_close_mode")
+@target("linux-x86_64", "linux-arm64")
+fn modeForDrain(fd: int32) -> int:
+  status = rt.scratch(uint64, 18)
+  if systemFstat(fd, status) != 0: return 0
+  mode = status.offset(modeAt()).load(uint32).to(int, wrap)
+  // S_IFMT (0o170000) is S_IFREG (0o100000).
+  if mode.bitAnd(61440) != 32768:
+    return 0
+  mode
+
+@export("lsc.program_close_mode")
+@target("macos-arm64")
+fn modeForDrain(fd: int32) -> int:
+  0
+
 @extern("lsc_lock")
 fn lock(word: Addr)
 
@@ -110,6 +157,9 @@ fn readOpenFileStated(fd: int32, out: Addr, status: Addr) -> bool
 @extern("lsc.io_write_all")
 fn writeOpenFile(fd: int32, text: Span) -> bool
 
+@extern("lsc.io_write_all_errno")
+fn writeOpenFileErrno(fd: int32, data: Addr, length: int) -> int
+
 // A FIFO's reads and writes on the event loop, and the timer that a write
 // waits on for a reader (runtime/streams.lsc).
 @extern("lsc.fifo_read")
@@ -117,6 +167,9 @@ fn fifoRead(fd: int32, out: Addr) -> bool
 
 @extern("lsc.fifo_write")
 fn fifoWrite(fd: int32, text: Span) -> bool
+
+@extern("lsc.fifo_write_result")
+fn fifoWriteResult(out: Addr, fd: int32, data: Addr)
 
 // 1, or 0 where the clock could not be read and the pause ended at once
 // (runtime/streams.lsc, `sleepMsChecked`).
@@ -460,6 +513,21 @@ fn modifiedAt() -> int:
 fn modifiedAt() -> int:
   48
 
+// st_blocks, the count of 512-byte blocks allocated to the file, a signed
+// 8 bytes. At 64 on both Linux targets: x86_64's `struct stat`
+// (arch/x86/include/uapi/asm/stat.h) and asm-generic/stat.h, which arm64
+// uses, lay out st_dev to st_rdev differently (st_nlink and st_mode swap
+// places and widths), but both have st_size at 48, st_blksize at 56 (8
+// bytes on x86_64; 4 and a pad on arm64) and st_blocks at 64. At 104 in
+// macOS's `struct stat64`, after st_size at 96 (xnu's bsd/sys/stat.h).
+@target("linux-x86_64", "linux-arm64")
+fn blocksAt() -> int:
+  64
+
+@target("macos-arm64")
+fn blocksAt() -> int:
+  104
+
 // st_dev: 64 bits at 0 on Linux, 32 bits at 0 on macOS, before st_mode.
 @target("linux-x86_64", "linux-arm64")
 fn deviceOf(status: Addr) -> uint64:
@@ -695,7 +763,7 @@ fn leaseHeld() -> int:
 
 // The shared error texts, compiler/lsc/lower_io.lsc's `ioTexts` in order.
 fn text(index: int) -> Addr:
-  rt.external(uint64, 1014, "lsc.io.texts").offset(index.mul(104, wrap))
+  rt.external(uint64, 1027, "lsc.io.texts").offset(index.mul(104, wrap))
 
 fn deniedText() -> Addr:
   text(0)
@@ -735,6 +803,9 @@ fn kindText(kind: uint32) -> Addr:
   if kind == directoryKind(): return text(12)
   if kind == linkKind(): return text(13)
   if kind == 49152: return text(14)
+  // A pipe or FIFO, S_IFIFO: text 78, appended after the others.
+  if kind == fifoKind():
+    return text(78)
   text(15)
 
 fn notEmptyText() -> Addr:
@@ -797,6 +868,11 @@ fn noProcFileModeText() -> Addr:
 // rather than give the name with U+FFFD.
 fn notUtf8NameText() -> Addr:
   text(60)
+
+// A wait whose deadline needs the monotonic clock, which could not be read,
+// at 70 (compiler/lsc/lower_io.lsc, `ioTexts`).
+fn clockText() -> Addr:
+  text(70)
 
 // fs.readBytes's file past the largest Bytes, at 71 (`readAll`).
 fn tooLargeFileText() -> Addr:
@@ -1893,10 +1969,10 @@ fn parentOf(canonical: Addr, name_at: Addr) -> int:
 //
 // The count is per file for the whole process, not per call or per handle
 // (docs/file-handle.md, "Native" item 3.4.3): the caller calls
-// `lsc.io.lock_count(device, inode, 1)` before the F_SETLK that takes the
-// process's first lock on the file, and `lsc.io.lock_count(device, inode,
-// -1)` after the F_UNLCK that leaves the process no lock on it, or after
-// that first F_SETLK fails; or, on a task's worker,
+// `lsc.io.lock_count(device, inode, 1, programs)` before the F_SETLK that
+// takes the process's first lock on the file, and `lsc.io.lock_count(device,
+// inode, -1, programs)` after the F_UNLCK that leaves the process no lock on
+// it, or after that first F_SETLK fails; or, on a task's worker,
 // `lsc.io.lock_count_try`, then `lsc.io.lock_count_held` under the guard it
 // took, then `lsc.io.lock_count_done` (runtime/files.lsc, `lockRun`). So
 // the count is above zero while the process holds any lock on the file.
@@ -1906,8 +1982,8 @@ fn parentOf(canonical: Addr, name_at: Addr) -> int:
 // held-back descriptor, 24 bytes: 0 the next, 8 the descriptor (int32), 16
 // its own buffer. An entry exists only while its count is above zero. The
 // guard is a spin lock of its own (`lsc_lock`), as core's io guard is:
-// under it run only an allocation or a release, fstat, close, and a task
-// worker's F_SETLK, which never waits (runtime/files.lsc, `lockRun`), none
+// under it run only an allocation or a release, fstat, F_GETFL, close, and
+// a task worker's F_SETLK, which never waits (runtime/files.lsc, `lockRun`), none
 // of which may let a lock be counted between a check and its close.
 fn lockGuard() -> Addr:
   rt.global(int32, 1, "lsc.io.lock_guard")
@@ -1935,16 +2011,47 @@ fn lockedEntry(device: uint64, inode: uint64) -> Addr:
 // new count, or -1, with nothing changed, when no memory is left for a new
 // entry. At 0 the entry goes, and each descriptor held back for it closes,
 // under the guard, so no lock counted after it can be dropped.
+// A held-back descriptor open for writing on a program (a write handle's
+// close the locks held back, runtime/files.lsc's `closeWork`, or this
+// unit's own `closeFile` after a write) owes the drain of the starts in
+// flight its close would have made at once (`drainForProgram`): a child
+// cloned while it was open may still hold a copy (Linux's ETXTBSY). This
+// call does not drain: it stores 1 at `programs` (the caller's word, which
+// it leaves alone otherwise), and its one caller, runtime/files.lsc's
+// `lockRun`, drains once it has let go of its own range guard too, so no
+// other close or lock waits behind the drain.
 @export("lsc.io.lock_count")
-fn lockCount(device: uint64, inode: uint64, delta: int) -> int:
+fn lockCount(device: uint64, inode: uint64, delta: int, programs: Addr) -> int:
   lock(lockGuard())
-  r = lockCountHeld(device, inode, delta)
+  r = lockCountClosing(device, inode, delta, programs)
   unlock(lockGuard())
   r
 
-// `lsc.io.lock_count`'s work, under the guard, which it leaves held.
+// 1 while this process holds a POSIX record lock on any file, else 0.
+// `proc.fork()` refuses then (runtime/processes.lsc, `forkHold`): fork(2)
+// gives the child none of the process's record locks, while this table
+// and runtime/files.lsc's ranges, copied with the memory, would tell the
+// child it holds them.
+@export("lsc.io.record_locks_held")
+fn recordLocksHeld() -> int32:
+  lock(lockGuard())
+  held = not lockedFiles().load(Addr).isNull()
+  unlock(lockGuard())
+  if held: int32(1) else: int32(0)
+
+// `lsc.io.lock_count`'s work, under the guard, which it leaves held. It
+// closes no held-back descriptor, so it owes no drain: its caller, a
+// task's worker (runtime/files.lsc, `lockRun`), calls it only where
+// `lsc.io.lock_count_try` found that the change closes nothing, and hands
+// any other change to an I/O thread's `lsc.io.lock_count`.
 @export("lsc.io.lock_count_held")
 fn lockCountHeld(device: uint64, inode: uint64, delta: int) -> int:
+  lockCountClosing(device, inode, delta, rt.frame(int, 1))
+
+// `lsc.io.lock_count`'s and `lsc.io.lock_count_held`'s work, under the
+// guard: 1 at `programs` where a descriptor it closed was open for writing
+// on a program (`heldProgram`).
+fn lockCountClosing(device: uint64, inode: uint64, delta: int, programs: Addr) -> int:
   let entry = lockedEntry(device, inode)
   if entry.isNull():
     if delta <= 0: return 0
@@ -1968,7 +2075,7 @@ fn lockCountHeld(device: uint64, inode: uint64, delta: int) -> int:
   link.store(Addr, entry.load(Addr))
   let held = entry.offset(40).load(Addr)
   while not held.isNull():
-    systemClose(held.offset(8).load(int32))
+    closeHeldBack(held.offset(8).load(int32), programs)
     next = held.load(Addr)
     rt.release(held.offset(16).load(Addr))
     now held = next
@@ -1978,12 +2085,31 @@ fn lockCountHeld(device: uint64, inode: uint64, delta: int) -> int:
   if lockedFiles().load(Addr).isNull():
     let unknown = unknownHeld().load(Addr)
     while not unknown.isNull():
-      systemClose(unknown.offset(8).load(int32))
+      closeHeldBack(unknown.offset(8).load(int32), programs)
       next = unknown.load(Addr)
       rt.release(unknown.offset(16).load(Addr))
       now unknown = next
     unknownHeld().store(Addr, rt.null())
   0
+
+// The close of a descriptor held back for the locks, under the guard,
+// with 1 at `programs` where it was open for writing on a program
+// (`heldProgram`).
+fn closeHeldBack(fd: int32, programs: Addr):
+  if heldProgram(fd): programs.store(int, 1)
+  systemClose(fd)
+
+// Whether `fd`, about to close, is open for writing (F_GETFL, 3: its
+// access mode, the low two bits, is not O_RDONLY) on a regular file with
+// an execute bit (`modeForDrain`), read from the descriptor itself, so
+// every holder's close is judged alike. Linux only, where starts drain
+// (`drainsPrograms`); two system calls, only for a close the locks held
+// back.
+fn heldProgram(fd: int32) -> bool:
+  if not drainsPrograms(): return false
+  access = systemFcntl(fd, 3, 0)
+  if access < 0 or access.bitAnd(3) == 0: return false
+  modeForDrain(fd).bitAnd(73) != 0
 
 // The guard for a lock or unlock that a task's worker makes itself
 // (runtime/files.lsc, `lockRun`), which never waits: 1 with the guard
@@ -2138,13 +2264,18 @@ fn holdOrClose(fd: int32, device: uint64, inode: uint64) -> int:
 
 // fs.makeDir, fs.remove and fs.info: the C's io_file_callback.
 
+fn storePhase(phase_out: Addr, phase: int):
+  if not phase_out.isNull(): phase_out.store(int, phase)
+
 // fchmodat2's EOPNOTSUPP under AT_SYMLINK_NOFOLLOW: ELOOP, "is a symbolic
 // link", when the name is a link now, else EOPNOTSUPP, a filesystem that
 // refuses the mode change, or fstatat's own error. The check only picks
 // the message: no case sets a mode by name.
 fn refusedMode(dir: int32, name: Addr) -> int:
   status = rt.scratch(uint64, 18)
-  stated = systemFstatat(dir, name, status, noFollowAt())
+  let stated = systemFstatat(dir, name, status, noFollowAt())
+  while stated == -4:
+    now stated = systemFstatat(dir, name, status, noFollowAt())
   if stated < 0: return 0.sub(stated, wrap)
   if kindOf(status) == linkKind(): return tooManyLinks()
   unsupported()
@@ -2173,47 +2304,96 @@ fn setDirectoryMode(dir: int32, name: Addr, mode: int32) -> int:
     return if changed < 0: 0.sub(changed, wrap) else: 0
   modeThroughPath(dir, name, mode, true)
 
-// fs.chmod's: a link at the name is refused, and the mode is set with
-// AT_SYMLINK_NOFOLLOW. fchmodat2's EOPNOTSUPP, for a link that replaced
-// the file after the caller's check or from a filesystem that refuses the
-// mode, is an error, never a fallback (`refusedMode`). Without fchmodat2
-// (before Linux 6.6), the file itself is opened with O_NOFOLLOW and its
-// descriptor gets the mode; if it cannot be opened (no read bit, or a
-// socket), `modeThroughPath` sets it through an O_PATH descriptor, as
-// `setDirectoryMode`'s last step does.
-fn setFileMode(dir: int32, name: Addr, mode: int32) -> int:
+// Shared mode change relative to held directory `dir`: used by both
+// `fs.chmod` (`chmodCall`) and `DirHandle.chmod` (`runtime/files.lsc` via
+// `lsc.io.chmod_at`). A link at `name` is refused without following it, and
+// when `phase_out` is non-null, it is set to 1 only while a mutating mode
+// syscall runs (and reset to 0 on non-mutating prechecks, fallbacks,
+// `refusedMode`, or missing `/proc`) so `DirHandle.chmod` maps EIO/EINTR
+// from the mutating call alone to `UncertainError`.
+fn setFileModeWithPhase(
+  dir: int32
+  name: Addr
+  mode: int32
+  allow_open: bool
+  phase_out: Addr
+) -> int:
   let got = 0.sub(noSystemCall(), wrap)
-  if not noFchmodat2Hook(): now got = systemFchmodat2(dir, name, mode, chmodNoFollow())
+  if not noFchmodat2Hook():
+    storePhase(phase_out, 1)
+    now got = systemFchmodat2(dir, name, mode, chmodNoFollow())
   if got == 0: return 0
-  if got == 0.sub(unsupported(), wrap): return refusedMode(dir, name)
+  if got == 0.sub(unsupported(), wrap):
+    storePhase(phase_out, 0)
+    return refusedMode(dir, name)
   if got != 0.sub(noSystemCall(), wrap): return 0.sub(got, wrap)
-  fd = systemOpenat(dir, name, noFollow().bitOr(fileNonBlocking()).bitOr(closeOnExec()), 0)
-  if fd >= 0:
-    changed = systemFchmod(fd.to(int32, wrap), mode)
-    closeFile(fd.to(int32, wrap))
-    return if changed < 0: 0.sub(changed, wrap) else: 0
-  modeThroughPath(dir, name, mode, false)
+  storePhase(phase_out, 0)
+  if allow_open:
+    fd = systemOpenat(dir, name, noFollow().bitOr(fileNonBlocking()).bitOr(closeOnExec()), 0)
+    if fd >= 0:
+      storePhase(phase_out, 1)
+      changed = systemFchmod(fd.to(int32, wrap), mode)
+      closeFile(fd.to(int32, wrap))
+      return if changed < 0: 0.sub(changed, wrap) else: 0
+  modeThroughPathWithPhase(dir, name, mode, false, phase_out)
+
+// fs.chmod's and makeFifo's: a link at the name is refused, and the mode is
+// set with AT_SYMLINK_NOFOLLOW.
+fn setFileMode(dir: int32, name: Addr, mode: int32) -> int:
+  setFileModeWithPhase(dir, name, mode, true, rt.null())
+
+// Full descriptor-relative chmod shared by `fs.chmod` and `DirHandle.chmod`:
+// non-mutating `fstatat(AT_SYMLINK_NOFOLLOW)` precheck (retrying EINTR,
+// refusing links with `tooManyLinks()`), `setFileModeWithPhase` (skipping
+// `openat(O_RDONLY)` for non-regular/non-directory entries so device/tty
+// nodes go straight to `O_PATH`), and `drainForProgram` for regular files.
+// Gives 0, a positive errno, or `noProcMode()` (4098).
+@export("lsc.io.chmod_at")
+fn chmodAt(dir: int32, name: Addr, mode: int32, phase_out: Addr) -> int:
+  storePhase(phase_out, 0)
+  status = rt.scratch(uint64, 18)
+  let stated = systemFstatat(dir, name, status, noFollowAt())
+  while stated == -4:
+    now stated = systemFstatat(dir, name, status, noFollowAt())
+  if stated < 0: return 0.sub(stated, wrap)
+  kind = kindOf(status)
+  if kind == linkKind(): return tooManyLinks()
+  if writablePauseHook(): systemPoll(rt.null(), 0, 10)
+  allow_open = kind == regularKind() or kind == directoryKind()
+  set = setFileModeWithPhase(dir, name, mode, allow_open, phase_out)
+  if set == 0 and kind == regularKind(): drainForProgram(mode.to(int, wrap))
+  set
 
 // The last step of `setDirectoryMode` and `setFileMode` before Linux 6.6,
-// for a file that can't be opened to fchmod. An O_PATH open with
+// for a file that can't be opened to fchmod, or is neither a regular file
+// nor a directory (`chmodAt`). An O_PATH open with
 // O_NOFOLLOW needs no permission on the file and follows no link: on a
 // link it opens the link itself, which its fstat shows, so a link at the
 // name is refused, ELOOP ("is a symbolic link") from its fstat, as
 // `refusedMode` refuses one; with `directory`, the O_DIRECTORY open may
 // refuse a link itself, ENOTDIR, as it refuses anything but a directory.
-// Then `modeOfHeld` changes the mode of the inode the descriptor holds, so
-// a name changed after the check changes nothing: LSC_TEST_SLOW_CHMOD
-// waits 10 ms between the two, for a test that swaps a link in there.
-// Gives 0, an error number, or `noProcMode()`.
+// Then `modeOfHeldWithPhase` changes the mode of the inode the descriptor
+// holds, so a name changed after the check changes nothing:
+// LSC_TEST_SLOW_CHMOD waits 10 ms between the two, for a test that swaps a
+// link in there. Gives 0, an error number, or `noProcMode()`.
 @target("linux-x86_64", "linux-arm64")
-fn modeThroughPath(dir: int32, name: Addr, mode: int32, directory: bool) -> int:
+fn modeThroughPathWithPhase(
+  dir: int32
+  name: Addr
+  mode: int32
+  directory: bool
+  phase_out: Addr
+) -> int:
+  storePhase(phase_out, 0)
   let flags = pathOnly().bitOr(noFollow()).bitOr(closeOnExec())
   if directory: now flags = flags.bitOr(directoryOnly())
   opened = systemOpenat(dir, name, flags, 0)
   if opened < 0: return 0.sub(opened, wrap)
   fd = opened.to(int32, wrap)
   held = rt.scratch(uint64, 18)
-  got = systemFstat(fd, held)
+  let got = systemFstat(fd, held)
+  while got == -4:
+    now got = systemFstat(fd, held)
   let number = 0
   if got < 0:
     now number = 0.sub(got, wrap)
@@ -2223,30 +2403,45 @@ fn modeThroughPath(dir: int32, name: Addr, mode: int32, directory: bool) -> int:
     now number = notDirectory()
   else:
     if writablePauseHook(): systemPoll(rt.null(), 0, 10)
-    now number = modeOfHeld(fd, mode)
+    now number = modeOfHeldWithPhase(fd, mode, phase_out)
   systemClose(fd)
   number
 
 // macOS never gets here: its fchmodat2 (runtime/darwin.lsc) is never
 // ENOSYS.
 @target("macos-arm64")
-fn modeThroughPath(dir: int32, name: Addr, mode: int32, directory: bool) -> int:
+fn modeThroughPathWithPhase(
+  dir: int32
+  name: Addr
+  mode: int32
+  directory: bool
+  phase_out: Addr
+) -> int:
   noSystemCall()
+
+fn modeThroughPath(dir: int32, name: Addr, mode: int32, directory: bool) -> int:
+  modeThroughPathWithPhase(dir, name, mode, directory, rt.null())
 
 // Sets the mode of the inode the O_PATH descriptor `fd` holds:
 // fchmodat of /proc/self/fd/<n>, which changes that inode, never a name.
 // With no /proc (ENOENT, or EACCES where it can't be reached) it is
 // `noProcMode()`. LSC_TEST_NO_PROC chmods a path no host has
 // (`noProcHook`). Linux only: macOS has no /proc.
-fn modeOfHeld(fd: int32, mode: int32) -> int:
+fn modeOfHeldWithPhase(fd: int32, mode: int32, phase_out: Addr) -> int:
   own = rt.scratch(uint64, 4)
   selfDescriptorPath(own, fd.to(int, wrap))
   if noProcHook():
     // "/lsc-no-proc", a path no host has.
     rt.copy(own, rt.table(uint8, [47, 108, 115, 99, 45, 110, 111, 45, 112, 114, 111, 99, 0]), 13)
+  storePhase(phase_out, 1)
   set = systemFchmodat(here(), own, mode)
-  if set == 0.sub(notFound(), wrap) or set == -13: return noProcMode()
+  if set == 0.sub(notFound(), wrap) or set == -13:
+    storePhase(phase_out, 0)
+    return noProcMode()
   if set < 0: 0.sub(set, wrap) else: 0
+
+fn modeOfHeld(fd: int32, mode: int32) -> int:
+  modeOfHeldWithPhase(fd, mode, rt.null())
 
 // The packet: the result, the path, the capability, the mode, and for
 // fs.info the info and whether it has the times.
@@ -2563,18 +2758,29 @@ fn linksOf(status: Addr) -> int:
 fn linksOf(status: Addr) -> int:
   int(status.offset(6).load(uint16))
 
+// `FileInfo.allocatedBytes`: st_blocks times 512, the bytes the file
+// system allocated to the file, in its 512-byte units (stat(2): st_blocks
+// counts 512-byte blocks on Linux and on macOS, whatever st_blksize is).
+// -1, which the program reads as `none`, where st_blocks is negative or
+// times 512 would pass an int's range (above 2^54 - 1 blocks).
+fn allocatedOf(status: Addr) -> int:
+  blocks = status.offset(blocksAt()).load(int)
+  if blocks < 0 or blocks > 18014398509481983: return -1
+  blocks.mul(512, wrap)
+
 // The words after `modifiedNs` in a `FileInfo` the runtime fills: at 80
 // nothing (`modifiedMs` is the program's, from `modifiedNs`), then
-// `uid`, `gid`, `links` and `changedNs` at 88, 96, 104 and 112
-// (lower_io.lsc, `fileInfo`).
+// `uid`, `gid`, `links`, `changedNs` and `allocatedBytes` (-1 for none)
+// at 88, 96, 104, 112 and 120 (lower_io.lsc, `fileInfo`).
 fn fillIdentity(info: Addr, status: Addr):
   info.offset(80).store(int, 0)
   info.offset(88).store(int, int(status.offset(userAt()).load(uint32)))
   info.offset(96).store(int, groupOf(status))
   info.offset(104).store(int, linksOf(status))
   info.offset(112).store(int, changedNs(status))
+  info.offset(120).store(int, allocatedOf(status))
 
-// A whole `FileInfo`, 120 bytes at `info`, from the `struct stat` at
+// A whole `FileInfo`, 128 bytes at `info`, from the `struct stat` at
 // `status`, as `fs.info` gives it: for the files unit's `f.info()`,
 // `d.info()` and `d.infoAt(name)`, which read a held descriptor
 // (runtime/files.lsc; docs/file-handle.md, "Held identity").
@@ -3074,14 +3280,23 @@ fn namesInto(out: Addr, fd: int32, entries: Addr, raw: bool, calls: int) -> int:
   let room = 0
   let length = 0
   let made = 0
+  // Small directories finish in one 4 KiB stack read; larger full reads
+  // (`calls == 0`) switch to a 64 KiB heap buffer after the first full
+  // read so directories with hundreds of thousands of entries take ~16x
+  // fewer `getdents64` syscalls (falling back to `entries` if the memory
+  // budget refuses the larger buffer).
+  let big = rt.null()
+  let buf = entries
+  let buf_size = uint64(4096)
   item = rt.scratch(uint64, 2)
   while true:
     if calls > 0 and made >= calls:
       releaseNames(names)
       return 3
-    got = systemGetdents(fd, entries, 4096)
+    got = systemGetdents(fd, buf, buf_size)
     now made = made.add(1, wrap)
     if got < 0:
+      if not big.isNull(): rt.release(big)
       releaseNames(names)
       if calls > 0 and (got == 0.sub(interrupted(), wrap) or got == 0.sub(tryAgain(), wrap)):
         return 3
@@ -3095,18 +3310,20 @@ fn namesInto(out: Addr, fd: int32, entries: Addr, raw: bool, calls: int) -> int:
       return 3
     let at = 0
     while at < got:
-      entry = entries.offset(at)
+      entry = buf.offset(at)
       now at = at.add(int(entry.offset(16).load(uint16)), wrap)
       name = entryName(entry)
       if not dotName(name):
         size = lengthOf(name)
         if not raw and not validUtf8(name, size):
+          if not big.isNull(): rt.release(big)
           releaseNames(names)
           return 2
         if length == room:
           now room = if room == 0: 64 else: room.mul(2, wrap)
           grown = grownNames(names, length, room)
           if grown.isNull():
+            if not big.isNull(): rt.release(big)
             releaseNames(names)
             return 1
           now names = grown
@@ -3118,6 +3335,7 @@ fn namesInto(out: Addr, fd: int32, entries: Addr, raw: bool, calls: int) -> int:
         else:
           lossyString(name, size, item)
         if item.load(Addr).isNull():
+          if not big.isNull(): rt.release(big)
           releaseNames(names)
           return 1
         items = rt.data(names)
@@ -3125,6 +3343,12 @@ fn namesInto(out: Addr, fd: int32, entries: Addr, raw: bool, calls: int) -> int:
         items.offset(length.mul(16, wrap).add(8, wrap)).store(int, item.offset(8).load(int))
         now length = length.add(1, wrap)
         rt.setLength(names, length.to(uint64, wrap))
+    if calls == 0 and made == 1 and got > 4096.sub(longestEntry(), wrap):
+      now big = rt.tryAlloc(65536, rt.null())
+      if not big.isNull():
+        now buf = rt.data(big)
+        now buf_size = 65536
+  if not big.isNull(): rt.release(big)
   // No name was read, so no list was made.
   if length == 0:
     return 0
@@ -3181,7 +3405,7 @@ fn rawNamesOf(out: Addr, fd: int32) -> int:
 // `names` gives up before it is released; null, with `names` untouched,
 // when the memory budget refuses it.
 fn grownNames(names: Addr, length: int, room: int) -> Addr:
-  grown = rt.tryAlloc(room.mul(16, wrap).to(uint64, wrap), rt.function(dropNames))
+  grown = rt.tryAlloc(room.mul(16, wrap).to(uint64, wrap), rt.drop(dropNames))
   if grown.isNull() or length == 0: return grown
   rt.copy(rt.data(grown), rt.data(names), length.mul(16, wrap).to(uint64, wrap))
   rt.setLength(grown, length.to(uint64, wrap))
@@ -3451,7 +3675,7 @@ fn statsOf(out: Addr, fd: int):
   let index = 0
   while index < count:
     now total = total.add(
-      120
+      128
       wrap
     ).add(textLength(items.offset(index.mul(16, wrap).add(8, wrap)).load(int)), wrap)
     now index = index.add(1, wrap)
@@ -3479,7 +3703,7 @@ fn statsOf(out: Addr, fd: int):
     if cString(from, length, name):
       now stated = systemFstatat(fd.to(int32, wrap), name, status, noFollowAt())
     statWords(words, stated, status, user)
-    now at = at.add(120, wrap).add(length, wrap)
+    now at = at.add(128, wrap).add(length, wrap)
     now index = index.add(1, wrap)
   rt.setLength(buffer, total.to(uint64, wrap))
   systemClose(fd.to(int32, wrap))
@@ -3487,15 +3711,14 @@ fn statsOf(out: Addr, fd: int):
   out.offset(24).store(Addr, buffer)
   out.offset(32).store(int, total)
 
-// One entry's fourteen words: 0 when fstatat gave `status`, 1 when the
-// name was not found, 2 for any other failure (fs_listing.lsc then asks
-// fs.info for its error); the kind, 0 file, 1 dir, 2 link, 3 socket, 4
-// other; then fs.info's mode, mine, size, modified, device, inode,
-// rootOwned, modifiedNs, uid, gid, links and changedNs, as `infoCall`
-// gives them.
+// One entry's fifteen words: 0 when fstatat gave `status`, 1 when the name was not found, 2 for any
+// other failure (fs_listing.lsc then asks fs.info for its error); the kind, 0 file, 1 dir, 2 link,
+// 3 socket, 4 other, 5 pipe (`fileKindCode`; node's `$fsKindCodes` the same); then fs.info's mode,
+// mine, size, modified, device, inode, rootOwned, modifiedNs, uid, gid, links, changedNs and
+// allocatedBytes (-1 for none), as `infoCall` gives them.
 fn statWords(words: Addr, stated: int, status: Addr, user: int):
   let index = 0
-  while index < 14:
+  while index < 15:
     words.offset(index.mul(8, wrap)).store(int, 0)
     now index = index.add(1, wrap)
   if stated < 0:
@@ -3515,6 +3738,7 @@ fn statWords(words: Addr, stated: int, status: Addr, user: int):
   words.offset(88).store(int, groupOf(status))
   words.offset(96).store(int, linksOf(status))
   words.offset(104).store(int, changedNs(status))
+  words.offset(112).store(int, allocatedOf(status))
 
 // `kindText`'s kinds as `statWords` numbers them.
 fn fileKindCode(kind: uint32) -> int:
@@ -3522,6 +3746,10 @@ fn fileKindCode(kind: uint32) -> int:
   if kind == directoryKind(): return 1
   if kind == linkKind(): return 2
   if kind == 49152: return 3
+  // A pipe or FIFO; 4 is any other kind (compiler/lsc/carried/fs_listing.lsc,
+  // `kindName`).
+  if kind == fifoKind():
+    return 5
   4
 
 // `fs.listInfo`'s one call (compiler/lsc/carried/fs_listing.lsc's
@@ -3532,7 +3760,7 @@ fn fileKindCode(kind: uint32) -> int:
 // hand-offs. It takes fs.list's route (`listWith`): a small directory and
 // its lstats on the task's worker, a bigger one on an I/O thread. The
 // result is Bytes: for each name in fs.list's order, its length in 8
-// bytes, its bytes, then the fourteen 8-byte words of `statWords`, each
+// bytes, its bytes, then the fifteen 8-byte words of `statWords`, each
 // little-endian (`statsOf`). node's `$fsListStatsOp` writes the same.
 @export("lsc_fs_list_stats")
 fn fsListStats(out: Addr, path: Addr, cap: Addr):
@@ -3649,7 +3877,7 @@ fn removeContents(tree: Addr, full: Addr, entries: Addr, fd: int32, base: int) -
   let names = rt.null()
   let length = 0
   if count > 0:
-    now names = rt.tryAlloc(count.mul(16, wrap).to(uint64, wrap), rt.function(dropNames))
+    now names = rt.tryAlloc(count.mul(16, wrap).to(uint64, wrap), rt.drop(dropNames))
     if names.isNull():
       systemClose(fd)
       return treeFail(tree, full, base, outOfMemoryText())
@@ -3742,7 +3970,8 @@ fn noProcHook() -> bool:
 // or change another folder, and the walk must not enter one.
 // `modeThroughPath` waits 10 ms too, between its check of the O_PATH
 // descriptor and the mode change through it, where a link swapped in at
-// the name must change nothing.
+// the name must change nothing. `chmodAt` waits 10 ms between its fstatat
+// precheck and the mode change, for both `fs.chmod` and `d.chmod`.
 fn writablePauseHook() -> bool:
   writableHook(
     rt.table(uint8, [76, 83, 67, 95, 84, 69, 83, 84, 95, 83, 76, 79, 87, 95, 67, 72, 77, 79, 68, 0])
@@ -4427,6 +4656,14 @@ fn fsReadLink(out: Addr, path: Addr, cap: Addr):
   packet.offset(16).store(Addr, cap)
   workerCall(rt.function(readLinkCall), packet)
 
+// `openat` with optional O_NONBLOCK, retrying without O_NONBLOCK on a Linux
+// regular-file lease (EAGAIN). A FIFO never holds a lease.
+fn openAtForWrite(dir: int32, name: Addr, open_flags: int32, bits: int32, nonblocking: bool) -> int:
+  if not nonblocking: return systemOpenat(dir, name, open_flags, bits)
+  fd = systemOpenat(dir, name, open_flags.bitOr(fileNonBlocking()), bits)
+  if fd == 0.sub(leaseHeld(), wrap): return systemOpenat(dir, name, open_flags, bits)
+  fd
+
 // fs.writeText and fs.writeBytes with createNew: or mode:, fs.appendText
 // and fs.appendBytes. Every open has O_NOFOLLOW, so a link at the path is
 // never followed. createNew: (flag 1) adds O_CREAT and O_EXCL, which
@@ -4439,40 +4676,95 @@ fn fsReadLink(out: Addr, path: Addr, cap: Addr):
 // between, creation is tried again. Append is flag 2.
 //
 // Gives the descriptor, or a negated error number; `created` receives 1
-// when this call made the file.
-fn openForWrite(dir: int32, name: Addr, flags: int, mode: int, created: Addr) -> int:
+// when this call made the file. With `nonblocking` true, opens with O_NONBLOCK
+// so a FIFO's open never blocks an I/O thread (macOS's `/dev/fd/N` ignores it;
+// see `isNonBlockingFifo`), retrying without O_NONBLOCK only on a Linux
+// regular-file lease. With `again` true (a retry after ENXIO on a FIFO with
+// no reader yet), neither O_CREAT nor O_TRUNC is passed.
+fn openForWrite(
+  dir: int32
+  name: Addr
+  flags: int
+  mode: int
+  created: Addr
+  nonblocking: bool
+  again: bool
+) -> int:
   append = if flags.bitAnd(2) != 0: appending() else: int32(0)
   base = int32(1).bitOr(noFollow()).bitOr(closeOnExec()).bitOr(append)
+  nb = if nonblocking: fileNonBlocking() else: int32(0)
   bits = if flags.bitAnd(4) != 0: mode.to(int32, wrap) else: int32(438)
   created.store(int, 0)
+  if again: return systemOpenat(dir, name, base.bitOr(nb), 0)
   if flags.bitAnd(1) != 0:
-    fd = systemOpenat(dir, name, base.bitOr(createNew()), bits)
+    fd = systemOpenat(dir, name, base.bitOr(createNew()).bitOr(nb), bits)
     if fd >= 0: created.store(int, 1)
     return fd
   truncate = if append == 0: truncating() else: int32(0)
   existing_flags = base.bitOr(truncate)
-  if flags.bitAnd(4) == 0: return systemOpenat(dir, name, existing_flags.bitOr(creating()), bits)
+  if flags.bitAnd(4) == 0:
+    return openAtForWrite(dir, name, existing_flags.bitOr(creating()), bits, nonblocking)
   let attempt = 0
   while attempt < 16:
-    fd = systemOpenat(dir, name, base.bitOr(createNew()), bits)
+    fd = systemOpenat(dir, name, base.bitOr(createNew()).bitOr(nb), bits)
     if fd >= 0:
       created.store(int, 1)
       return fd
     if fd != 0.sub(existing(), wrap): return fd
-    opened = systemOpenat(dir, name, existing_flags, 0)
+    opened = openAtForWrite(dir, name, existing_flags, 0, nonblocking)
     if opened >= 0 or opened != 0.sub(notFound(), wrap): return opened
     now attempt = attempt.add(1, wrap)
   // The last open's ENOENT, as the C gave: each of 16 tries met a name
   // made, then removed.
   0.sub(notFound(), wrap)
 
-// The packet: the result, the path, the data, the capability, the mode
-// and the flags.
+// Whether `name` in open directory `dir` names a FIFO, not following a link.
+fn dirPathIsFifo(dir: int32, name: Addr) -> bool:
+  status = rt.scratch(uint64, 18)
+  systemFstatat(dir, name, status, noFollowAt()) == 0 and kindOf(status) == fifoKind()
+
+// Whether the open file `fd` is a FIFO whose open file description is
+// nonblocking, so the event loop's `streamWrite` cannot block the readiness
+// thread (on macOS `/dev/fd/N` copies descriptor N without honoring openat's
+// O_NONBLOCK).
+fn isNonBlockingFifo(fd: int32) -> bool:
+  if not isFifo(fd): return false
+  fl = systemFcntl(fd, 3, 0)
+  fl >= 0 and fl.bitAnd(int(fileNonBlocking())) != 0
+
+// Post-open classification shared by `writeFileCall` and `writeTextOpen`:
+//   >= 0: open nonblocking FIFO descriptor to hand to the event loop
+//     -2: `again` was true, meaning the FIFO was removed or replaced while
+//         waiting for a reader (`fd` has been closed)
+//     -1: regular file or blocking descriptor; caller writes on this thread
+fn classifyOpenedForFifo(fd: int32, looped: bool, again: bool) -> int32:
+  if looped and isNonBlockingFifo(fd): return fd
+  if again:
+    closeFile(fd)
+    return -2
+  -1
+
+// One wait step shared by `fsWriteFile` and `writeText` when an O_NONBLOCK
+// FIFO open sees ENXIO (no reader yet): sleeps `wait` ms (1..64 ms exponential
+// backoff) on the event loop timer, checking task cancellation before and
+// after. Returns the next backoff (> 0) to retry, 0 when the task is stopping,
+// or -1 when the monotonic clock could not be read.
+fn fifoWriterWait(wait: int) -> int:
+  if taskStopping(): return 0
+  if sleepMs(wait) == 0: return -1
+  if taskStopping(): return 0
+  if wait < 64: wait.mul(2, wrap) else: wait
+
+// The packet: the result, the path, the data, the capability, the mode,
+// the flags and the FIFO slot (-1 done, -2 retry open for a FIFO with no
+// reader yet, or >= 0 an open nonblocking FIFO descriptor for the event loop).
 fn writeFileCall(packet: Addr):
   out = packet.load(Addr)
   data = packet.offset(16).load(Addr)
   mode = packet.offset(32).load(int)
   flags = packet.offset(40).load(int)
+  again = packet.offset(48).load(int32) == -2
+  packet.offset(48).store(int32, -1)
   canonical = rt.scratch(uint64, 512)
   clear(out)
   if flags.bitAnd(4) != 0 and (mode < 0 or mode > 511):
@@ -4485,34 +4777,43 @@ fn writeFileCall(packet: Addr):
   if dir < 0:
     failNumbered(out, 0.sub(dir, wrap))
     return
+  dir32 = dir.to(int32, wrap)
+  name = canonical.offset(name_at.load(int))
   created = rt.scratch(int, 1)
-  fd = openForWrite(dir.to(int32, wrap), canonical.offset(name_at.load(int)), flags, mode, created)
-  systemClose(dir.to(int32, wrap))
+  fd = openForWrite(dir32, name, flags, mode, created, true, again)
+  if fd == 0.sub(noReader(), wrap) and dirPathIsFifo(dir32, name):
+    systemClose(dir32)
+    packet.offset(48).store(int32, -2)
+    return
+  systemClose(dir32)
   if fd < 0:
     openFailure(out, 0.sub(fd, wrap))
     return
+  fd32 = fd.to(int32, wrap)
+  routed = classifyOpenedForFifo(fd32, true, again)
+  if routed >= 0:
+    packet.offset(48).store(int32, routed)
+    return
+  if routed == -2:
+    fail(out, failedText())
+    return
   let number = 0
   if created.load(int) == 1 and flags.bitAnd(4) != 0:
-    changed = systemFchmod(fd.to(int32, wrap), mode.to(int32, wrap))
+    changed = systemFchmod(fd32, mode.to(int32, wrap))
     if changed < 0: now number = 0.sub(changed, wrap)
   word = data.offset(8).load(int)
   length = textLength(word)
-  from = if length > 0: textData(data.load(Addr), word) else: rt.null()
-  let done = 0
-  while number == 0 and done < length:
-    count = systemWrite(
-      fd.to(int32, wrap)
-      from.offset(done)
-      length.sub(done, wrap).to(uint64, wrap)
-    )
-    if count > 0:
-      now done = done.add(count, wrap)
-    elif count == 0:
-      now number = noErrno()
-    elif count != 0.sub(interrupted(), wrap):
-      now number = 0.sub(count, wrap)
-  closed = closeFile(fd.to(int32, wrap))
+  if number == 0 and length > 0:
+    written = writeOpenFileErrno(fd32, textData(data.load(Addr), word), length)
+    if written < 0: now number = noErrno() elif written > 0: now number = written
+  // The file's mode, for the drain after the close (`drainForProgram`):
+  // the one given to a file this call made, else the file's own, so a
+  // rewrite of a program drains too.
+  let file_mode = mode
+  if created.load(int) != 1 or flags.bitAnd(4) == 0: now file_mode = modeForDrain(fd32)
+  closed = closeFile(fd32)
   if number == 0 and closed < 0: now number = 0.sub(closed, wrap)
+  drainForProgram(file_mode)
   if number != 0: failNumbered(out, number)
 
 // The syncs of fs.writeAtomic, the file's and its directory's: on
@@ -4649,6 +4950,10 @@ fn writeAtomicCall(packet: Addr):
   if number == 0: now number = durableSync(fd32)
   closed = closeFile(fd32)
   if number == 0 and closed < 0: now number = 0.sub(closed, wrap)
+  // Before the program takes its name (`drainForProgram`): a start of it
+  // after this call returns meets no child holding the write's descriptor.
+  if number == 0 and given:
+    drainForProgram(mode)
   if number == 0:
     renamed = systemRenameat2(dir32, temp, dir32, name, uint32(0))
     if renamed < 0: now number = 0.sub(renamed, wrap)
@@ -4665,17 +4970,32 @@ fn writeAtomicCall(packet: Addr):
 
 @export("lsc_fs_write_file")
 fn fsWriteFile(out: Addr, path: Addr, data: Addr, flags: int, mode: int, cap: Addr):
-  packet = rt.frame(uint64, 6)
+  packet = rt.frame(uint64, 7)
   packet.store(Addr, out)
   packet.offset(8).store(Addr, path)
   packet.offset(16).store(Addr, data)
   packet.offset(24).store(Addr, cap)
   packet.offset(32).store(int, mode)
   packet.offset(40).store(int, flags)
+  packet.offset(48).store(int32, -1)
   if flags.bitAnd(8) != 0:
     systemCall(rt.function(writeAtomicCall), packet)
-  else:
+    return
+  let wait = 1
+  while true:
     systemCall(rt.function(writeFileCall), packet)
+    fd = packet.offset(48).load(int32)
+    if fd == -1: return
+    if fd >= 0:
+      fifoWriteResult(out, fd, data)
+      return
+    now wait = fifoWriterWait(wait)
+    if wait == -1:
+      fail(out, clockText())
+      return
+    if wait == 0:
+      fail(out, failedText())
+      return
 
 // fs.readBytes: the file's exact bytes, with no UTF-8 decoding. It follows
 // a link at `path` itself, as fs.readText does, so the fully resolved path
@@ -5065,16 +5385,9 @@ fn writeText(cap: Addr, path: Span, text: Span, kind: Addr) -> (bool, Span):
     if fd >= 0:
       if not fifoWrite(fd, text): return (false, textFailure(false))
       return (true, Span(data: rt.null(), length: 0))
-    // A FIFO with no reader yet: 1 ms, then twice as long each time, up to
-    // 64 ms. A pause that ended at once for want of a clock fails the
-    // write with the clock's error rather than try again at once.
-    if sleepMs(wait) == 0:
-      return (false, clockFailure())
-    // Its sleep ended at once: the failure is never read, since the task
-    // stops at the check after this call.
-    if taskStopping():
-      return (false, textFailure(false))
-    if wait < 64: now wait = wait.mul(2, wrap)
+    now wait = fifoWriterWait(wait)
+    if wait == -1: return (false, clockFailure())
+    if wait == 0: return (false, textFailure(false))
   return (false, textFailure(false))
 
 // fs.readText's and fs.writeText's failure of kind code `kind`: "permission
@@ -5163,7 +5476,7 @@ fn readTextOpen(cap: Addr, path: Span, fifo: Addr) -> (bool, Span):
 // each than Rust's read_to_string). Any failure (a link, a missing name,
 // a lease, no openat2, no descriptor left) gives -1 and the caller takes
 // the slow route, which gives the error itself, as `openNoLinks`'s callers
-// do. A file a fanotify listener denies is so opened, and denied, twice
+// do. A file a fanotify listener denies is opened, and denied, twice
 // (here, then on the slow route): the program sees the same error, and
 // the listener one more denial. A narrowed `fs` always takes the slow
 // route: its check of the resolved path comes before any open that a
@@ -5230,15 +5543,14 @@ fn blocking(fifo: Addr) -> bool:
 
 // Whether the resolved `path` names a FIFO, not following a link.
 fn pathIsFifo(path: Addr) -> bool:
-  status = rt.scratch(uint64, 18)
-  systemFstatat(here(), path, status, noFollowAt()) == 0 and kindOf(status) == fifoKind()
+  dirPathIsFifo(here(), path)
 
-// On an I/O thread: `text` written to the file at `path`; or, for a FIFO,
-// its open descriptor at `fifo` (int32), or -2 there while it has no
-// reader. -2 at `fifo` on entry is a FIFO's next open: it neither creates
-// nor truncates, and a file that is no longer a FIFO fails. A null `fifo`,
-// or -3 there, keeps the earlier blocking write (the open waits for a
-// reader), as `readTextOpen`'s does (`blocking`).
+// On an I/O thread: `text` written to the file at `path`; or, for a
+// nonblocking FIFO (`isNonBlockingFifo`), its open descriptor at `fifo`
+// (int32), or -2 there while it has no reader. -2 at `fifo` on entry is a
+// FIFO's next open: it neither creates nor truncates, and a file that is no
+// longer a FIFO fails. A null `fifo`, or -3 there, keeps the earlier blocking
+// write (the open waits for a reader), as `readTextOpen`'s does (`blocking`).
 @export("lsc.write_text_open")
 fn writeTextOpen(cap: Addr, path: Span, text: Span, fifo: Addr) -> (bool, Span):
   looped = not blocking(fifo)
@@ -5265,22 +5577,47 @@ fn writeTextOpen(cap: Addr, path: Span, text: Span, fifo: Addr) -> (bool, Span):
     if opened == 0.sub(tooManyLinks(), wrap) and not cap.isNull(): return textError(fifo, 4)
     return textError(fifo, kindCode(0.sub(opened, wrap)))
   fd = opened.to(int32, wrap)
-  if looped and isFifo(fd):
-    fifo.store(int32, fd)
+  routed = classifyOpenedForFifo(fd, looped, again)
+  if routed >= 0:
+    fifo.store(int32, routed)
     return (true, Span(data: rt.null(), length: 0))
-  // The FIFO was removed or replaced while the writer waited for a reader.
-  if again:
-    closeFile(fd)
-    return (false, textFailure(false))
+  if routed == -2: return (false, textFailure(false))
   if not writeOpenFile(fd, text):
     closeFile(fd)
     return (false, textFailure(false))
-  if closeFile(fd) != 0: return (false, textFailure(false))
+  // A rewrite of a program drains after the close (`drainForProgram`):
+  // the file's mode, read before it.
+  file_mode = modeForDrain(fd)
+  closed = closeFile(fd)
+  // A close that fails has still let the descriptor go: drain either way,
+  // as `writeFileCall` does.
+  drainForProgram(file_mode)
+  if closed != 0: return (false, textFailure(false))
   return (true, Span(data: rt.null(), length: 0))
 
+// Darwin permits same-vnode exclusive renames on insensitive volumes.
+// These non-mutating checks reject stable aliases; failures return before
+// any rename or unsupported-syscall fallback. Linux needs no prechecks.
+@target("linux-x86_64", "linux-arm64")
+fn renameEntryCheck(dir: int32, name: Addr, source: bool) -> int:
+  0
+
+@target("macos-arm64")
+fn renameEntryCheck(dir: int32, name: Addr, source: bool) -> int:
+  status = rt.scratch(uint64, 18)
+  let stated = systemFstatat(dir, name, status, noFollowAt())
+  while stated == 0.sub(interrupted(), wrap):
+    now stated = systemFstatat(dir, name, status, noFollowAt())
+  if source: return (if stated < 0: stated else: 0)
+  if stated >= 0: return 0.sub(existing(), wrap)
+  if stated == -2: return 0
+  stated
+
 // fs.rename: renameat2, which replaces the target atomically. noReplace:
-// (`keep` 1) adds RENAME_NOREPLACE, so an existing target is refused in the
-// same step. fs.swap (`keep` 2) is RENAME_EXCHANGE, which swaps the two
+// (`keep` 1) adds RENAME_NOREPLACE. Darwin first checks source and target
+// without following links to reject pre-existing same-vnode aliases. A
+// concurrent source substitution or link can still reach its alias exception.
+// fs.swap (`keep` 2) is RENAME_EXCHANGE, which swaps the two
 // names in one step (renameatx_np with RENAME_SWAP on macOS,
 // runtime/darwin.lsc); both must exist, and a file system or a kernel that
 // cannot swap answers EINVAL, ENOSYS, ENOTSUP or EOPNOTSUPP, each "not
@@ -5304,6 +5641,12 @@ fn renameCall(packet: Addr):
   if from_dir < 0:
     failNumbered(out, 0.sub(from_dir, wrap))
     return
+  if keep == 1:
+    checked = renameEntryCheck(from_dir.to(int32, wrap), from.offset(from_at.load(int)), true)
+    if checked < 0:
+      systemClose(from_dir.to(int32, wrap))
+      failNumbered(out, 0.sub(checked, wrap))
+      return
   // One path given twice to fs.swap swaps nothing: a no-follow fstatat of
   // the name in its directory says whether it is there, and nothing is
   // renamed, so neither a kernel without renameat2 nor a read-only mount
@@ -5325,6 +5668,13 @@ fn renameCall(packet: Addr):
     systemClose(from_dir.to(int32, wrap))
     failNumbered(out, 0.sub(to_dir, wrap))
     return
+  if keep == 1:
+    checked = renameEntryCheck(to_dir.to(int32, wrap), to.offset(to_at.load(int)), false)
+    if checked < 0:
+      systemClose(from_dir.to(int32, wrap))
+      systemClose(to_dir.to(int32, wrap))
+      failNumbered(out, 0.sub(checked, wrap))
+      return
   let flags = uint32(0)
   if keep == 2: now flags = uint32(2) elif keep == 1: now flags = uint32(1)
   let renamed = 0
@@ -5616,15 +5966,8 @@ fn chmodCall(packet: Addr):
     failNumbered(out, 0.sub(dir, wrap))
     return
   name = canonical.offset(name_at.load(int))
-  status = rt.scratch(uint64, 18)
-  stated = systemFstatat(dir.to(int32, wrap), name, status, noFollowAt())
-  if stated < 0:
-    failNumbered(out, 0.sub(stated, wrap))
-  elif kindOf(status) == linkKind():
-    fail(out, linkText())
-  else:
-    set = setFileMode(dir.to(int32, wrap), name, mode.to(int32, wrap))
-    if set != 0: openFailure(out, set)
+  set = chmodAt(dir.to(int32, wrap), name, mode.to(int32, wrap), rt.null())
+  if set != 0: openFailure(out, set)
   systemClose(dir.to(int32, wrap))
 
 @export("lsc_fs_chmod")
@@ -6176,6 +6519,9 @@ fn copyFileCall(packet: Addr):
       now number = copied
   closed = closeFile(to)
   if number == 0 and refused.isNull() and closed < 0: now number = 0.sub(closed, wrap)
+  // A copy of a program is one (`drainForProgram`).
+  if number == 0 and refused.isNull():
+    drainForProgram(mode.to(int, wrap))
   closeFile(from)
   if created and (number != 0 or not refused.isNull()): systemUnlinkat(dir, name, 0)
   systemClose(dir)
@@ -6521,7 +6867,34 @@ fn stdioFill() -> int32:
         systemWrite(2, message, 68)
         return 0
     now fd = fd.add(1, wrap)
+  inheritedRecord()
   1
+
+// The descriptors from 3 to 9 that this process started with, which
+// `stdio.inherited(fd: n)` may take (runtime/streams.lsc,
+// `stdioInheritedCall`): bit n set for each that was open, and bit 63 once
+// the record is made. It is made here, before the runtime or the program
+// opens anything, by F_GETFL on each of the seven: only EBADF means
+// closed. Not poll(2) with no events: macOS's poll registers no kevent
+// for a descriptor asked for no events and so never reports POLLNVAL for
+// it (XNU bsd/kern/sys_generic.c, `poll_nocancel`), which marked a closed
+// 7 open on a Mac. The flags F_GETFL gives are kept too
+// (runtime/streams.lsc, `inheritedStart`): a take puts back these, the
+// ones the parent left, not the ones it finds, which a use of standard
+// input or an earlier take of the same pipe may already have made
+// non-blocking.
+fn inheritedRecord():
+  start = rt.global(int32, 10, "lsc.io.stdio_inherited_start")
+  let open = uint64(1).shiftLeft(63, wrap)
+  let fd = int32(3)
+  while fd < 10:
+    flags = systemFcntl(fd, 3, 0)
+    if flags != 0.sub(badDescriptor(), wrap):
+      now open = open.bitOr(uint64(1).shiftLeft(int(fd), wrap))
+    if flags >= 0:
+      start.offset(int(fd).mul(4, wrap)).store(int32, flags.add(1, wrap).to(int32, wrap))
+    now fd = fd.add(1, wrap)
+  rt.global(uint64, 1, "lsc.io.inherited_open").store(uint64, open)
 
 // env.userName(): the running account's login name, from /etc/passwd's
 // first entry for the effective user ID, never $USER, which a child's
@@ -7793,7 +8166,7 @@ fn argsExecutable(out: Addr) -> int32:
 // its `device` and `inode` compare with `fs.info(path)`'s: equal while the
 // file at the path is the one running, different once another file was
 // renamed over it. The kernel's own answer for the image, never a stat of
-// a path. Null where it can't say. The packet: the address of the 120-byte info,
+// a path. Null where it can't say. The packet: the address of the 128-byte info,
 // then a word set to 1 when it was filled.
 //
 // On Linux, stat of /proc/self/exe: the kernel follows the link to the
@@ -8090,6 +8463,8 @@ fn redirectOpen(out: Addr, cap: Addr, path: Addr, writing: int32, append: int32)
       if append != 0: 2 else: 0
       0
       created
+      false
+      false
     )
     systemClose(dir.to(int32, wrap))
     if fd < 0:
@@ -9111,7 +9486,8 @@ fn osFiles(out: Addr, pid: int):
 // (`pidfd_send_signal`) is refused once the process is reaped, even if
 // its pid names another by then, and it polls readable once the process
 // has ended. Its identity, `linux:<boot id>:<pidfs inode>`, names that
-// process and no other: pidfs (Linux 6.9) gives each process an inode
+// process and no other (a `proc.attach(s)` handle on Linux 6.5 to 6.8
+// has none, `heldFinishPeer`): pidfs (Linux 6.9) gives each process an inode
 // number once per boot, so a later process at the same pid, in the same
 // clock tick or not, or one in another PID namespace, has another. The
 // carried module (compiler/lsc/carried/proc_read.lsc, `attach`) checks a
@@ -9155,12 +9531,18 @@ fn heldPid(stream: Addr) -> int
 
 // An attach's or a held op's refusal, by `which`: 0 a /proc of another
 // PID namespace, 1 a kernel with no pidfs (before 6.9) or no pidfd
-// (before 5.3), 3 macOS, which has no attach yet, and 4 macOS's signal,
-// each `UnsupportedError` (kind 10); 2 a child already reaped,
+// (before 5.3), 3 `proc.attach(s)` on macOS, which gives no handle that
+// pins a peer, and 4 macOS's signal, each `UnsupportedError` (kind 10); 2 a child already reaped,
 // `NotFoundError` (kind 1); 5 a /proc file of this program's own that is
 // missing (`heldReadFile`), `OtherIoError` (kind 0); 6 a group send
 // through a handle whose process does not lead its group, `InvalidError`
-// (kind 11).
+// (kind 11); 7 a kernel with no SO_PEERPIDFD (before 6.5) and 8 a peer
+// with no pid in /proc's PID namespace, each `proc.attach(s)`'s
+// (`streamAttachPeer`), `UnsupportedError`; 9 a group send on a kernel
+// with no PIDFD_SIGNAL_PROCESS_GROUP (before 6.9), which only a
+// `proc.attach(s)` handle reaches there, `UnsupportedError`; 10 a macOS
+// attach whose pid named a new process at each of its tries
+// (`attachCall`), `OtherIoError`.
 fn heldRefused(out: Addr, which: int):
   let length = 38
   let kind = 10
@@ -9173,8 +9555,8 @@ fn heldRefused(out: Addr, which: int):
     now kind = 1
     now message = rt.external(uint8, 36, "lsc.io.proc_attach_reaped")
   elif which == 3:
-    now length = 38
-    now message = rt.external(uint8, 38, "lsc.io.proc_attach_macos")
+    now length = 79
+    now message = rt.external(uint8, 79, "lsc.io.proc_attach_macos")
   elif which == 4:
     now length = 54
     now message = rt.external(uint8, 54, "lsc.io.proc_signal_macos")
@@ -9186,6 +9568,19 @@ fn heldRefused(out: Addr, which: int):
     now length = 91
     now kind = 11
     now message = rt.external(uint8, 91, "lsc.io.proc_signal_not_leader")
+  elif which == 7:
+    now length = 59
+    now message = rt.external(uint8, 59, "lsc.io.proc_attach_peer_kernel")
+  elif which == 8:
+    now length = 49
+    now message = rt.external(uint8, 49, "lsc.io.proc_attach_peer_namespace")
+  elif which == 9:
+    now length = 75
+    now message = rt.external(uint8, 75, "lsc.io.proc_signal_group_kernel")
+  elif which == 10:
+    now length = 58
+    now kind = 0
+    now message = rt.external(uint8, 58, "lsc.io.proc_attach_churn")
   buffer = rt.tryAlloc(length.to(uint64, wrap), rt.null())
   if buffer.isNull():
     fail(out, outOfMemoryText())
@@ -9207,7 +9602,8 @@ fn heldRefused(out: Addr, which: int):
 // an `OtherIoError` that says so, never the `NotFoundError` of a process
 // that has ended. `which` names the file for the test hook
 // (`heldTestMissing`): 1 /proc/self/status, 2 the pidfd's fdinfo at
-// attach, 3 boot_id at attach, 4 overflowuid, 5 the fdinfo at a read's
+// attach, 3 boot_id at attach and proc.start's identity capture
+// (`spawnIdentity`), 4 overflowuid, 5 the fdinfo at a read's
 // liveness check (`heldAliveCall`), 6 boot_id at a read's identity check
 // (`heldFacts`), 7 the fdinfo at a send's liveness check
 // (`signalHeldCall`, `signalHeldGroupCall`).
@@ -9244,7 +9640,7 @@ fn heldReadFile(path: Addr, into: Addr, room: int, which: int) -> int:
 // race's hook (runtime/processes.lsc, `attachTestOn`): that setting is 0
 // in every other build, so no program that ships reads it.
 @extern("lsc.environment_value")
-@target("linux-x86_64", "linux-arm64")
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
 fn heldTestEnvironment(name: Addr) -> Addr
 
 @target("linux-x86_64", "linux-arm64")
@@ -9259,7 +9655,7 @@ fn heldTestMissing(which: int) -> bool:
 
 // Whether the test hook's variable `value` (NUL-ended, or null where it
 // is not set) holds the digit `which` among its first 16 bytes.
-@target("linux-x86_64", "linux-arm64")
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
 fn heldTestHolds(value: Addr, which: int) -> bool:
   if value.isNull(): return false
   digit = which.add(48, wrap).to(uint8, wrap)
@@ -9392,7 +9788,17 @@ fn heldTestFutexWait(word: Addr, expected: int32, deadline: Addr) -> int
 // handle is made; 4 at a send, before `proc.signal.user(name)`'s check
 // of the process's user, whose answer `signalHeldCall` then makes
 // another user's, as a stranger at the reaped pid would give it. Digit 3
-// is `heldTestReadRace`'s.
+// is `heldTestReadRace`'s. Digits 5 and 6 kill nothing: they stand in
+// for kernels and namespaces the build hosts don't have at
+// `proc.attach(s)` (`attachPeerCall`'s ENOPROTOOPT, `heldFinishPeer`'s
+// fdinfo `Pid:` 0). Digit 0 makes `heldIdentity` treat every pidfd as
+// pidfs with inode 2^64-1, at attach and at reads too; 7 and 8 make
+// proc.start's identity capture (`spawnIdentity`) fail as unsupported
+// and as EIO; 9 kills a started child and waits for its reap before
+// `proc.start` returns (`spawnIdentityTestReap`). On macOS only digit 7
+// is read: proc.start's capture (`watchExit`, which asks
+// `spawnIdentityTestNone`) gives no identity, so `proc.attach(p)` takes the
+// identity it reads under the reaper's lock (`attachChildCall`).
 @target("linux-x86_64", "linux-arm64")
 fn heldTestReap(fd: int, when: int):
   if not heldTestReapHolds(when): return
@@ -9416,7 +9822,7 @@ fn heldTestReap(fd: int, when: int):
 
 // Whether LSC_TEST_ATTACH_REAP holds `when`'s digit, in a build with the
 // test-only `--test-clock-hook` only.
-@target("linux-x86_64", "linux-arm64")
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
 fn heldTestReapHolds(when: int) -> bool:
   if rt.setting(int, "lsc.test_clock_hook") == 0: return false
   name = rt.table(
@@ -9514,16 +9920,16 @@ fn heldFdPid(fd: int, pid: Addr, which: int) -> int:
 @target("linux-x86_64", "linux-arm64")
 fn heldIdentity(fd: int, into: Addr, which: int) -> int:
   // PIDFS_MAGIC, "PIDF" (include/uapi/linux/magic.h).
-  kind = systemFileSystemType(fd.to(int32, wrap))
+  kind = if heldTestReapHolds(0): 1346978886 else: systemFileSystemType(fd.to(int32, wrap))
   if kind < 0: return kind
   if kind != 1346978886: return -2002
   status = rt.scratch(uint64, 18)
   stated = systemFstat(fd.to(int32, wrap), status)
   if stated < 0: return stated
   // st_ino, at 8 on x86_64 and arm64.
-  inode = status.offset(8).load(int)
-  // A count from 1, never past 2^63 in one boot.
-  if inode < 1:
+  inode = if heldTestReapHolds(0): uint64(0).bitNot() else: status.offset(8).load(uint64)
+  // Preserve the full kernel inode, including its high bit.
+  if inode == 0:
     return -75
   boot = rt.scratch(uint64, 8)
   path = rt.table(
@@ -9588,6 +9994,310 @@ fn heldIdentity(fd: int, into: Addr, which: int) -> int:
     now rest = rest / 10
     now place = place.sub(1, wrap)
   43.add(digits, wrap)
+
+// proc.start's snapshot, taken before the child is published to its
+// reaper. Even an exited child holds its pid until then. Nothing here
+// consumes its wait status or takes the caller's exit-watch descriptor.
+// A missing identity must never lose a child or discard its exit watch.
+@export("lsc.io.spawn_identity")
+@target("linux-x86_64", "linux-arm64")
+fn spawnIdentity(out: Addr, fd: int):
+  out.store(Addr, rt.null())
+  out.offset(8).store(int, 0)
+  if fd < 0: return
+  text = rt.frame(uint64, 16)
+  // Test-only unsupported and post-open IO error: both leave the watch
+  // descriptor with the caller. Ordinary builds never read the env.
+  length = if heldTestReapHolds(7):
+    -2002
+  elif heldTestReapHolds(8):
+    -5
+  else:
+    heldIdentity(fd, text, 3)
+  if length < 0: return
+  buffer = rt.tryAlloc(length.to(uint64, wrap), rt.null())
+  if buffer.isNull(): return
+  rt.copy(rt.data(buffer), text, length.to(uint64, wrap))
+  rt.setLength(buffer, length.to(uint64, wrap))
+  out.store(Addr, buffer)
+  out.offset(8).store(int, length)
+
+@extern("lsc_sys_exit")
+@target("linux-x86_64", "linux-arm64")
+fn spawnTestExit(status: int32) -> int
+
+// Test-only: before proc.start returns, force the real child to exit and
+// let the ordinary reaper consume it. The fd was captured before publication;
+// assert its fdinfo has changed to Pid: -1, not just a delay.
+@export("lsc.io.spawn_identity_test_hold")
+@target("linux-x86_64", "linux-arm64")
+fn spawnIdentityTestHold(pid: int32) -> int:
+  if heldTestReapHolds(9): return systemPidOpen(pid, 0)
+  -1
+
+@export("lsc.io.spawn_identity_test_hold")
+@target("macos-arm64")
+fn spawnIdentityTestHold(pid: int32) -> int:
+  -1
+
+@export("lsc.io.spawn_identity_test_reap")
+@target("linux-x86_64", "linux-arm64")
+fn spawnIdentityTestReap(fd: int):
+  if not heldTestReapHolds(9): return
+  if fd < 0:
+    spawnTestExit(98)
+    return
+  heldTestReap(fd, 9)
+  named = rt.frame(int, 1)
+  failed = heldFdPid(fd, named, 0)
+  systemClose(fd.to(int32, wrap))
+  if failed != 0 or named.load(int) != -1: spawnTestExit(98)
+
+@export("lsc.io.spawn_identity_test_reap")
+@target("macos-arm64")
+fn spawnIdentityTestReap(fd: int):
+  return
+
+// macOS has no pidfd: its capture is `spawnIdentityPid`, by pid.
+@export("lsc.io.spawn_identity")
+@target("macos-arm64")
+fn spawnIdentity(out: Addr, fd: int):
+  out.store(Addr, rt.null())
+  out.offset(8).store(int, 0)
+
+// ---------------------------------------------------------------------
+// macOS's process identity and held process. The identity is `macos:<kern.bootsessionuuid>:
+// <p_uniqueid>:<start s.µs>`: the boot session's UUID as the kernel gives
+// it (a new one each boot), then the process's unique id in decimal, a
+// 64-bit count the kernel bumps at every fork and keeps across an exec,
+// so no two processes of one boot share it (xnu bsd/kern/kern_fork.c,
+// `nextuniqueid`), then its start time, seconds and six digits of
+// microseconds, which the kernel sets once at fork from the wall clock.
+// The counter comes from a flavor Apple leaves out of its SDK, the start
+// from a public sysctl: an old identity matches a new process only if
+// both are the same, so a change in what the private counter means can't
+// alone make a wrong match (`macIdentity`). At most 90 bytes. A handle holds a kqueue with an
+// `EVFILT_PROC` `NOTE_EXIT` watch, which the kernel ties to the one
+// process that had the pid when it was registered: its exit event comes
+// when that process exits and stays pending, since nothing here reads
+// it, so the queue polls readable from the exit on (`heldEnded`, in
+// runtime/streams.lsc, and the readiness thread's `EVFILT_READ` on it).
+
+@extern("lsc_sys_kqueue")
+@target("macos-arm64")
+fn systemQueue() -> int
+
+@extern("lsc_sys_kevent64")
+@target("macos-arm64")
+fn systemQueueEvents(
+  fd: int32
+  changes: Addr
+  change_count: int32
+  events: Addr
+  event_count: int32
+  flags: uint32
+  timeout: Addr
+) -> int
+
+@extern("lsc_sys_sysctl_text")
+@target("macos-arm64")
+fn systemSysctlText(text: Addr, length: int, into: Addr, capacity: int) -> int
+
+@extern("lsc_proc_held_identity")
+@target("macos-arm64")
+fn heldStoredIdentity(stream: Addr, into: Addr, room: int) -> int
+
+@extern("lsc_process_held_queue")
+@target("macos-arm64")
+fn processHeldQueue(process: Addr, identity: Addr) -> int
+
+@extern("lsc_process_identity")
+@target("macos-arm64")
+fn processIdentityOf(out: Addr, process: Addr)
+
+// Process `pid`'s identity, `macos:<boot>:<unique id>:<start s.µs>`, into
+// the 96 bytes at `into` (at most 90 are used): its length, or a negated
+// errno: ESRCH (-3) where no process has that pid (with `zombie` 0, no
+// live one; with 1, no live one and no zombie, a process that has exited
+// and not been reaped), EIO (-5) for a record or a boot UUID of another
+// shape than the one this reads. The unique id is proc_info (336)'s
+// PROC_INFO_CALL_PIDINFO (2) of flavor PROC_PIDUNIQIDENTIFIERINFO (17),
+// with `zombie` as its `arg` (bsd/kern/proc_info.c, `findzomb`): struct
+// proc_uniqidentifierinfo, 56 bytes, whose p_uniqueid is the uint64 at
+// 16. It reads any user's process (`NO_CHECK_SAME_USER`). The start is
+// the public sysctl kern.proc {CTL_KERN 1, KERN_PROC 14, KERN_PROC_PID 1,
+// pid}: struct kinfo_proc, 648 bytes, whose kp_proc.p_starttime is an
+// int64 of seconds at 0 and an int32 of microseconds at 8, with p_pid the
+// int32 at 40. The kernel sets it once, at fork (bsd/kern/kern_fork.c,
+// `forkproc`), keeps it across exec, and copies it on each read
+// (bsd/kern/kern_sysctl.c, `fill_user64_externproc`); it reads zombies
+// too, and any user's process, and gives 0 bytes for no process. A
+// caller that reads a live process with `zombie` 0 checks afterwards that
+// it was still alive (`attachCall`), so both reads name that one process.
+@target("macos-arm64")
+fn macIdentity(pid: int, zombie: int, into: Addr) -> int:
+  record = rt.frame(uint64, 7)
+  got = systemProcInfo(2, pid, 17, zombie, record, 56)
+  if got < 0: return got
+  if got != 56: return -5
+  unique = record.offset(16).load(uint64)
+  // The kernel's own process has 0; every forked one 1 or more.
+  if unique == 0:
+    return -5
+  name = rt.frame(int32, 4)
+  name.store(int32, 1)
+  name.offset(4).store(int32, 14)
+  name.offset(8).store(int32, 1)
+  name.offset(12).store(int32, pid.to(int32, wrap))
+  kinfo = rt.frame(uint64, 81)
+  size = rt.frame(uint64, 1)
+  size.store(uint64, uint64(648))
+  asked = systemSysctl(name, 4, kinfo, size)
+  if asked < 0: return asked
+  if size.load(uint64) == 0: return -3
+  if size.load(uint64) != 648 or kinfo.offset(40).load(int32) != pid.to(int32, wrap): return -5
+  seconds = kinfo.load(int)
+  micros = kinfo.offset(8).load(int32)
+  if seconds < 0 or micros < 0 or micros > 999999: return -5
+  boot = rt.frame(uint64, 8)
+  count = systemSysctlText(rt.external(uint8, 20, "lsc.io.boot_session"), 20, boot, 64)
+  if count < 0: return count
+  // 36 characters and the NUL.
+  if count != 37 or boot.offset(36).load(uint8) != 0:
+    return -5
+  head = rt.table(uint8, [109, 97, 99, 111, 115, 58])
+  rt.copy(into, head, uint64(6))
+  let at = 0
+  while at < 36:
+    byte = boot.offset(at).load(uint8)
+    // Hex digits of either case, as the kernel gives them, and dashes.
+    digit = byte >= 48 and byte <= 57
+    letter = (byte >= 65 and byte <= 70) or (byte >= 97 and byte <= 102)
+    if not digit and not letter and byte != 45: return -5
+    into.offset(6.add(at, wrap)).store(uint8, byte)
+    now at = at.add(1, wrap)
+  into.offset(42).store(uint8, 58)
+  now at = macDigits(into, 43, unique, 1)
+  into.offset(at).store(uint8, 58)
+  now at = macDigits(into, at.add(1, wrap), seconds.to(uint64, wrap), 1)
+  into.offset(at).store(uint8, 46)
+  macDigits(into, at.add(1, wrap), micros.to(uint64, wrap), 6)
+
+// `value` in decimal at `into` + `at`, at least `least` digits (zeros in
+// front): the offset just past it.
+@target("macos-arm64")
+fn macDigits(into: Addr, at: int, value: uint64, least: int) -> int:
+  let digits = 1
+  let rest = value / 10
+  while rest > 0:
+    now digits = digits.add(1, wrap)
+    now rest = rest / 10
+  if digits < least: now digits = least
+  now rest = value
+  let place = at.add(digits, wrap).sub(1, wrap)
+  while place >= at:
+    into.offset(place).store(uint8, (48 + rest % 10).to(uint8, wrap))
+    now rest = rest / 10
+    now place = place.sub(1, wrap)
+  at.add(digits, wrap)
+
+// proc.start's snapshot on macOS, taken under the reaper lock before the
+// child is on the reaper's list (runtime/processes.lsc, `watchExit`).
+// The reaper waits only for listed children, each by its pid, so until
+// then even a child that has already exited is this program's zombie at
+// `pid`, which the read with `arg` 1 finds: a fast exit can't lose the
+// identity, and no other process can hold the pid. Nothing here waits for
+// the child or takes its status. A failed read leaves `out` null, and the
+// start still succeeds.
+@export("lsc.io.spawn_identity_pid")
+@target("macos-arm64")
+fn spawnIdentityPid(out: Addr, pid: int32):
+  out.store(Addr, rt.null())
+  out.offset(8).store(int, 0)
+  text = rt.frame(uint64, 12)
+  length = macIdentity(int(pid), 1, text)
+  if length < 0: return
+  buffer = rt.tryAlloc(length.to(uint64, wrap), rt.null())
+  if buffer.isNull(): return
+  rt.copy(rt.data(buffer), text, length.to(uint64, wrap))
+  rt.setLength(buffer, length.to(uint64, wrap))
+  out.store(Addr, buffer)
+  out.offset(8).store(int, length)
+
+// Test-only: 1 where proc.start's capture is to give no identity
+// (LSC_TEST_ATTACH_REAP holding 7, in a `--test-clock-hook` build only), so
+// that `proc.attach(p)` takes the one it reads under the reaper's lock
+// (runtime/processes.lsc, `watchExit` and `processHeldQueue`); else 0.
+@export("lsc.io.spawn_identity_test_none")
+@target("macos-arm64")
+fn spawnIdentityTestNone() -> int:
+  if heldTestReapHolds(7): 1 else: 0
+
+// One kevent64 (369) change on queue `fd`: `filter` for `ident`, added
+// (EV_ADD, 1) with `fflags`, and with a receipt (EV_RECEIPT, 0x40), so
+// the kernel answers the change itself with EV_ERROR set and its error
+// number in `data`, 0 for none, and never waits
+// (KEVENT_FLAG_IMMEDIATE, 1). 0, or a negated errno.
+@target("macos-arm64")
+fn queueAdd(fd: int, ident: int, filter: int16, fflags: uint32) -> int:
+  change = rt.frame(uint64, 6)
+  change.store(uint64, ident.to(uint64, wrap))
+  change.offset(8).store(int16, filter)
+  change.offset(10).store(uint16, uint16(65))
+  change.offset(12).store(uint32, fflags)
+  change.offset(16).store(uint64, 0)
+  change.offset(24).store(uint64, 0)
+  change.offset(32).store(uint64, 0)
+  change.offset(40).store(uint64, 0)
+  answer = rt.frame(uint64, 6)
+  got = systemQueueEvents(fd.to(int32, wrap), change, 1, answer, 1, 1, rt.null())
+  if got < 0: return got
+  if got != 1 or answer.offset(10).load(uint16).bitAnd(16384) == 0: return -5
+  0.sub(answer.offset(16).load(int), wrap)
+
+// A new kqueue that polls readable once process `pid` has exited: an
+// `EVFILT_PROC` (-5) `NOTE_EXIT` (0x80000000) watch, which the kernel
+// ties to the live process that has `pid` now (bsd/kern/kern_event.c,
+// `filt_procattach`, by `proc_find`). The descriptor, or a negated
+// errno: ESRCH (-3) where no live process has `pid`. With `own` 1, for
+// this program's own child under the reaper lock (runtime/processes.lsc,
+// `processHeldQueue`), ESRCH means that child has exited and is still
+// its zombie, so the queue is made already ended instead: an
+// `EVFILT_USER` (-10) event added with `NOTE_TRIGGER` (0x01000000)
+// stays pending, as an exit event does. The kernel closes a kqueue in a
+// forked child, so no child of this program holds it.
+@export("lsc.io.held_queue")
+@target("macos-arm64")
+fn heldQueue(pid: int, own: int) -> int:
+  fd = systemQueue()
+  if fd < 0: return fd
+  let added = queueAdd(fd, pid, -5, uint32(2147483648))
+  if added == -3 and own != 0: now added = queueAdd(fd, 1, -10, uint32(16777216))
+  if added != 0:
+    systemClose(fd.to(int32, wrap))
+    return added
+  fd
+
+// Whether kqueue `fd` polls readable now, with no wait: 1 when an event
+// is pending (the held process has exited), 0 when none is, or a negated
+// errno.
+@target("macos-arm64")
+fn queueEnded(fd: int) -> int:
+  poll = rt.frame(uint64, 1)
+  poll.store(int32, fd.to(int32, wrap))
+  // POLLIN (1); POLLERR (8) and POLLHUP (16) always come.
+  poll.offset(4).store(int16, 1)
+  poll.offset(6).store(int16, 0)
+  let got = systemPoll(poll, 1, 0)
+  while got == -4:
+    now got = systemPoll(poll, 1, 0)
+  if got < 0: return got
+  if got == 0: return 0
+  events = poll.offset(6).load(int16)
+  // POLLNVAL (32).
+  if events.bitAnd(32) != 0:
+    return -9
+  if events.bitAnd(25) != 0: 1 else: 0
 
 // Steps 3, 5 and 6 on the pidfd `fd` of process `pid`, which this takes:
 // `out` gets the held Stream, at 8, or the error, with `fd` closed.
@@ -9667,9 +10377,78 @@ fn attachCall(packet: Addr):
     return
   heldFinish(out, pid, opened)
 
+// macOS's open: watch `pid`'s exit
+// on a new kqueue (`heldQueue`), read the identity of the live process at
+// `pid` (`macIdentity`, `arg` 0), then look at the queue without
+// waiting. No exit pending there means the watched process was alive at
+// that look, so it was alive through the read and no other process could
+// hold its pid then: the identity read is the watched process's. An exit
+// pending, or a read that found no live process, means the watched one
+// has exited and its pid may be another's by now: the queue closes and
+// it tries again, up to 16 times, so an attach can't spin without end
+// while pids churn, then gives `OtherIoError` (10), never
+// `NotFoundError`, since nothing showed the pid empty. A watch that finds
+// no live process at `pid` is `NotFoundError`; a zombie included, since
+// nothing can be read through a handle of one here (`heldAliveCall`).
 @target("macos-arm64")
 fn attachCall(packet: Addr):
-  heldRefused(packet.load(Addr), 3)
+  out = packet.load(Addr)
+  pid = packet.offset(8).load(int)
+  let tries = 0
+  while tries < 16:
+    fd = heldQueue(pid, 0)
+    if fd == -3:
+      fail(out, notFoundText())
+      return
+    if fd < 0:
+      osFailure(out, fd)
+      return
+    buffer = rt.tryAlloc(uint64(96), rt.null())
+    if buffer.isNull():
+      systemClose(fd.to(int32, wrap))
+      fail(out, outOfMemoryText())
+      return
+    length = macIdentity(pid, 0, rt.data(buffer))
+    let ended = queueEnded(fd)
+    if ended == 0 and attachTestChurn(): now ended = 1
+    if length >= 0 and ended == 0:
+      rt.setLength(buffer, length.to(uint64, wrap))
+      stream = heldNew(fd.to(int32, wrap), pid, buffer, length)
+      if stream.isNull():
+        rt.release(buffer)
+        fail(out, failedText())
+        return
+      clear(out)
+      out.offset(8).store(Addr, stream)
+      return
+    systemClose(fd.to(int32, wrap))
+    rt.release(buffer)
+    if ended < 0:
+      osFailure(out, ended)
+      return
+    // A failure other than ESRCH says nothing of the process.
+    if length < 0 and length != -3:
+      osFailure(out, length)
+      return
+    now tries = tries.add(1, wrap)
+  heldRefused(out, 10)
+
+// The churn test hook (tests/proc_macos_identity.rs,
+// `an_attach_whose_pid_churns_gives_up_with_other_io_error`): with
+// LSC_TEST_ATTACH_CHURN set, in a build with the test-only
+// `--test-clock-hook` only (as `heldTestReapHolds`), `attachCall` sees an
+// exit pending at every try, as if the pid named a new process each time,
+// so its 16-try limit and `OtherIoError` (10) can be shown; no test host
+// can make the kernel churn a pid that fast. A plain build never reads
+// the variable.
+@target("macos-arm64")
+fn attachTestChurn() -> bool:
+  if rt.setting(int, "lsc.test_clock_hook") == 0: return false
+  name = rt.table(
+    uint8,
+    [76, 83, 67, 95, 84, 69, 83, 84, 95, 65, 84, 84, 65, 67, 72, 95, 67, 72, 85, 82, 78, 0]
+  )
+  not heldTestEnvironment(name).isNull()
 
 // `proc.osAttach(pid)`, which only the hidden `grants` module calls
 // (carried/proc_read.lsc, `attach`): `out` gets the held Stream of
@@ -9711,9 +10490,42 @@ fn attachChildCall(packet: Addr):
     return
   heldFinish(out, processPid(process), opened)
 
+// macOS's: the kqueue comes under the reaper's lock
+// (runtime/processes.lsc, `processHeldQueue`), so the child is still this
+// program's, live or its zombie, and the queue is already ended for a
+// zombie. The identity is the one `proc.start` captured (`p.identity`),
+// or, where that is null, one read under the same lock.
 @target("macos-arm64")
 fn attachChildCall(packet: Addr):
-  heldRefused(packet.load(Addr), 3)
+  out = packet.load(Addr)
+  process = packet.offset(8).load(Addr)
+  read = rt.frame(uint64, 2)
+  fd = processHeldQueue(process, read)
+  if fd == -1000:
+    heldRefused(out, 2)
+    return
+  if fd < 0:
+    osFailure(out, fd)
+    return
+  identity = rt.frame(uint64, 2)
+  processIdentityOf(identity, process)
+  if identity.load(Addr).isNull():
+    identity.store(Addr, read.load(Addr))
+    identity.offset(8).store(int, read.offset(8).load(int))
+  else:
+    rt.release(read.load(Addr))
+  buffer = identity.load(Addr)
+  if buffer.isNull():
+    systemClose(fd.to(int32, wrap))
+    osFailure(out, -5)
+    return
+  stream = heldNew(fd.to(int32, wrap), processPid(process), buffer, identity.offset(8).load(int))
+  if stream.isNull():
+    rt.release(buffer)
+    fail(out, failedText())
+    return
+  clear(out)
+  out.offset(8).store(Addr, stream)
 
 // `p.osAttach()`, which only the hidden `grants` module calls
 // (`attachChild`, for `proc.attach(p)`): the held Stream of this
@@ -9725,6 +10537,136 @@ fn processAttach(out: Addr, process: Addr):
   packet.store(Addr, out)
   packet.offset(8).store(Addr, process)
   systemCall(rt.function(attachChildCall), packet)
+
+// `proc.attach(s)`: the process that made the connection of the Unix
+// stream `s`, by the kernel's own pidfd of it (runtime/streams.lsc,
+// `streamPeerPidfd`, SO_PEERPIDFD), never by its pid.
+@extern("lsc_stream_peer_pidfd")
+@target("linux-x86_64", "linux-arm64")
+fn streamPeerPidfd(stream: Addr) -> int
+
+@extern("lsc_stream_attach_failure")
+fn streamAttachFailure(out: Addr, code: int) -> int
+
+// Steps 3, 5 and 6 on the peer pidfd `fd`, which this takes, as
+// `heldFinish`'s, with two differences. The pid is the pidfd's own, its
+// fdinfo `Pid:` (`heldFdPid`), since no pid was asked for: -1, a peer
+// reaped since (a kernel from about 6.16 gives a pidfd for one), is
+// `NotFoundError`, and 0, a peer with no pid in /proc's PID namespace,
+// `UnsupportedError`. And a pidfd that is no pidfs file (Linux 6.5 to
+// 6.8, `heldIdentity`'s -2002) gives a handle with no identity rather
+// than a refusal: the pidfd still names that one process, so every read
+// and send through it acts on that process or fails, never on another at
+// the same pid, but there is no identity to name it by later. The held stream's first read is the
+// pid in decimal, a line feed, then the identity, none for that case
+// (carried/proc_read.lsc, `heldPeerHandle`).
+@target("linux-x86_64", "linux-arm64")
+fn heldFinishPeer(out: Addr, fd: int):
+  buffer = rt.tryAlloc(uint64(160), rt.null())
+  if buffer.isNull():
+    systemClose(fd.to(int32, wrap))
+    fail(out, outOfMemoryText())
+    return
+  identity = rt.frame(uint64, 16)
+  let length = heldIdentity(fd, identity, 3)
+  let failed = (if length < 0 and length != -2002: length else: 0)
+  if length == -2002: now length = 0
+  named = rt.frame(int, 1)
+  named.store(int, 0)
+  if failed == 0: heldTestReap(fd, 1)
+  if failed == 0: now failed = heldFdPid(fd, named, 2)
+  // The test hook's digit 6 (`heldTestReapHolds`): a peer whose fdinfo
+  // `Pid:` is 0, as one in a sibling PID namespace gives.
+  if failed == 0 and named.load(int) > 0 and heldTestReapHolds(6):
+    named.store(int, 0)
+  pid = named.load(int)
+  if failed == 0 and pid > 0: heldTestReap(fd, 2)
+  if failed != 0 or pid < 1:
+    systemClose(fd.to(int32, wrap))
+    rt.release(buffer)
+    if failed != 0:
+      heldFailure(out, failed)
+    elif pid == -1:
+      fail(out, notFoundText())
+    else:
+      heldRefused(out, 8)
+    return
+  data = rt.data(buffer)
+  let digits = 1
+  let rest = pid / 10
+  while rest > 0:
+    now digits = digits.add(1, wrap)
+    now rest = rest / 10
+  now rest = pid
+  let place = digits.sub(1, wrap)
+  while place >= 0:
+    data.offset(place).store(uint8, (48 + rest % 10).to(uint8, wrap))
+    now rest = rest / 10
+    now place = place.sub(1, wrap)
+  data.offset(digits).store(uint8, 10)
+  rt.copy(data.offset(digits.add(1, wrap)), identity, length.to(uint64, wrap))
+  total = digits.add(1, wrap).add(length, wrap)
+  rt.setLength(buffer, total.to(uint64, wrap))
+  stream = heldNew(fd.to(int32, wrap), pid, buffer, total)
+  if stream.isNull():
+    rt.release(buffer)
+    fail(out, failedText())
+    return
+  clear(out)
+  out.offset(8).store(Addr, stream)
+
+// `s.osAttachPeer()`'s open, on an I/O thread (packet: 0 the result, 8 the Stream, 16 a code
+// `streamAttachPeer` turns into the error, or 0). The stream's checks come first, so a closed or
+// given stream is the error `s.peer()` gives and a wrong one the same kind; then step 1, with the
+// pidfd already taken, so a peer that ends meanwhile is still that peer.
+@target("linux-x86_64", "linux-arm64")
+fn attachPeerCall(packet: Addr):
+  out = packet.load(Addr)
+  let opened = streamPeerPidfd(packet.offset(8).load(Addr))
+  // The test hook's digit 5 (`heldTestReapHolds`): the kernel's answer
+  // before 6.5, ENOPROTOOPT, in place of the pidfd it gave.
+  if opened >= 0 and heldTestReapHolds(5):
+    systemClose(opened.to(int32, wrap))
+    now opened = -92
+  if opened < 0:
+    packet.offset(16).store(int, opened)
+    return
+  if not heldOwnChecked(out):
+    systemClose(opened.to(int32, wrap))
+    return
+  heldFinishPeer(out, opened)
+
+@target("macos-arm64")
+fn attachPeerCall(packet: Addr):
+  heldRefused(packet.load(Addr), 3)
+
+// `s.osAttachPeer()`, which only the hidden `grants` module calls
+// (`attachChild`, for `proc.attach(s)`): the held Stream of the process
+// at the other end of the Unix stream `stream`. It needs no capability:
+// the connected stream is one, as for `s.peer()`. A stream that is
+// closed or given to a child gives `s.peer()`'s error, and one that is no
+// Unix stream socket the same kind with a message naming
+// `proc.attach(s)` (runtime/streams.lsc, `streamAttachFailure`); a kernel before 6.5
+// (ENOPROTOOPT) `UnsupportedError`; a peer with no live thread group
+// left (EINVAL, ESRCH, or ENODATA for a socket that kept no peer)
+// `NotFoundError`.
+@export("lsc_stream_attach_peer")
+fn streamAttachPeer(out: Addr, stream: Addr):
+  clear(out)
+  packet = rt.frame(uint64, 3)
+  packet.store(Addr, out)
+  packet.offset(8).store(Addr, stream)
+  packet.offset(16).store(int, 0)
+  systemCall(rt.function(attachPeerCall), packet)
+  code = packet.offset(16).load(int)
+  if code == 0: return
+  if streamAttachFailure(out, code) != 0: return
+  if code == -92:
+    heldRefused(out, 7)
+  elif code == -22 or code == -3 or code == -61:
+    fail(out, notFoundText())
+  else:
+    osFailure(out, code)
 
 // Whether held stream `stream`'s process has not been reaped: 1, 0 once
 // it has, or a negated error number (EBADF for a closed handle). The pid
@@ -9760,7 +10702,10 @@ fn heldSignal(stream: Addr, signal: int) -> int:
 // then its pidfd's identity (a length and its bytes), read again through
 // a copy of the pidfd, so a read through a `proc.Handle` checks the
 // handle's own `pid` and `identity` against them, not trusting fields a
-// program can set.
+// program can set. A pidfd that is no pidfs file (Linux 6.5 to 6.8,
+// which only `proc.attach(s)` holds: `heldFinishPeer`) gives an empty
+// identity, which only a handle whose `identity` is null matches
+// (carried/proc_read.lsc, `heldMatches`).
 @target("linux-x86_64", "linux-arm64")
 fn heldFacts(out: Addr, stream: Addr):
   copy = heldDup(stream)
@@ -9768,8 +10713,9 @@ fn heldFacts(out: Addr, stream: Addr):
     osFailure(out, copy)
     return
   into = rt.frame(uint64, 16)
-  length = heldIdentity(copy, into, 6)
+  let length = heldIdentity(copy, into, 6)
   systemClose(copy.to(int32, wrap))
+  if length == -2002: now length = 0
   if length < 0:
     heldFailure(out, length)
     return
@@ -9799,9 +10745,38 @@ fn heldAliveCall(packet: Addr):
   else:
     heldFailure(out, alive)
 
+// macOS's: while the handle's kqueue has no exit pending, its process is
+// alive, so no other can hold its pid, and the facts are the pid and
+// identity the stream was made with (`heldStoredIdentity`), which a
+// program can't change. Once it has exited, `NotFoundError`, a zombie
+// included: stricter than Linux, which still reads one.
 @target("macos-arm64")
 fn heldAliveCall(packet: Addr):
-  heldRefused(packet.load(Addr), 3)
+  out = packet.load(Addr)
+  stream = packet.offset(8).load(Addr)
+  copy = heldDup(stream)
+  if copy < 0:
+    osFailure(out, copy)
+    return
+  ended = queueEnded(copy)
+  systemClose(copy.to(int32, wrap))
+  if ended < 0:
+    osFailure(out, ended)
+    return
+  if ended == 1:
+    fail(out, notFoundText())
+    return
+  into = rt.frame(uint64, 16)
+  length = heldStoredIdentity(stream, into, 128)
+  if length < 0:
+    osFailure(out, length)
+    return
+  b = rt.frame(uint64, 3)
+  osEmpty(b)
+  if not osWord(b, heldPid(stream)) or not osText(b, into, length):
+    osRefused(out, b)
+    return
+  osDone(out, b)
 
 // `heldAliveCall` for a leaf whose narrowing links are `mark` (-3
 // `proc.read.user`, -4 `proc.inspect.user`): any other link in the chain
@@ -10141,7 +11116,15 @@ fn signalHeldGroupCall(packet: Addr):
     return
   sent = systemPidSignalGroup(copy.to(int32, wrap), signal.to(int32, wrap))
   systemClose(copy.to(int32, wrap))
-  if sent == -3: fail(out, notFoundText()) elif sent < 0: osFailure(out, sent)
+  // EINVAL: a kernel before 6.9 takes no flags, so no
+  // PIDFD_SIGNAL_PROCESS_GROUP; only a `proc.attach(s)` handle gets here
+  // there, since the other forms need pidfs (6.9).
+  if sent == -3:
+    fail(out, notFoundText())
+  elif sent == -22:
+    heldRefused(out, 9)
+  elif sent < 0:
+    osFailure(out, sent)
 
 @target("macos-arm64")
 fn signalHeldGroupCall(packet: Addr):

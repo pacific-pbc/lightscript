@@ -1,0 +1,943 @@
+// Unit tests for T2f incremental compile speedups:
+// 1. `stopTakeBuildCheck` reuse of `checkEndStopped` / `checkStopsKept` exact
+//    verdict (clean, check-level error, build-only exact error via local
+//    waiting closure, and invalidation after `fuseGenerators`, `unswitchLoops`,
+//    `inlineBlocks`, and `instantiate`).
+// 2. `fuseGeneratorsTasked`, `fuseGens` (top-level, struct, service),
+//    `fuseCandidatesTasked`, `holdsRegions`,
+//    and `unswitchLoops` borrowed-indexing equivalence.
+// 3. `expandSpreadsTasked` and `nativeSpreadTasked` multi-chunk equivalence
+//    against `expandSpreads` and `nativeSpread`.
+// 4. `regionChunks` + `applyRegionChunks` exact equivalence against
+//    `regionNodes` (including misaligned error order).
+// 5. `unpassedCapabilityIn` + `inBlockBodyByParents` exact equivalence against
+//    `unpassedCapability(..., blockBodies(program))` (clean, block-fn body,
+//    unheld trailing-block, shared-kid DAG fallback, and real pass/mask errors).
+// 6. `functionNameTable`, `relocateRefusalWith`, and `mergeJob` exact
+//    equivalence with dense `func_names` vs empty `[]` (unchanged, moved,
+//    missing, and mismatched facts).
+// 7. `parentsScanOf` and `programSites` exact content equivalence.
+// 8. `leaves` dense tracked algorithm exact equivalence against `leavesMap`
+//    (multi-round chain, candidate cycles, unchecked cycles, frameBytes limit,
+//    taken/uncalled/through/ops limits, duplicates, out-of-range callees,
+//    negative-index fallback, and sparse huge-index fallback).
+import codegen
+
+error struct T2fCheck:
+  message: str
+
+fn t2fExpect(cond: bool, msg: str) -> null | T2fCheck:
+  if cond: return null
+  T2fCheck(message: msg)
+
+fn t2fCheck[args, fs.read, task](name: str, source: str) waits -> Checking | T2fCheck:
+  checked <= testCheckProgram(source, file: name)
+  if checked is LowerPipelineError: return T2fCheck(message: f'${name}: ${checked.message}')
+  checked.checking
+
+fn t2fSameDiag(what: str, a: null | Diagnostic, b: null | Diagnostic) -> null | T2fCheck:
+  if a is null and b is null: return null
+  if a is Diagnostic and b is Diagnostic:
+    if a.line == b.line and a.col == b.col and a.message == b.message: return null
+    return T2fCheck(
+      message: f'${what}: got ${a.line}:${a.col} ${a.message}, expected ${b.line}:${b.col} ${b.message}'
+    )
+  T2fCheck(message: f'${what}: one diagnostic is null and the other is not')
+
+struct T2fLowered:
+  program: Program
+  facts: TypeFacts
+  l: Lowering
+
+fn t2fLowering[args, fs.read, task](name: str, source: str) waits -> T2fLowered | T2fCheck:
+  started <= testStartLowering(source, file: name)
+  if started is LowerPipelineError: return T2fCheck(message: f'${name}: ${started.message}')
+  T2fLowered(program: started.bound.program, facts: started.bound.bindings.facts, l: started.l)
+
+fn t2fPadNodes(program: Program, min_nodes: int) -> Program:
+  mut nodes = program.nodes
+  while nodes.length() < min_nodes:
+    now nodes.push(noNode())
+  Program(...program, nodes: nodes)
+
+fn t2fSameNodes(what: str, a: List<Node>, b: List<Node>) -> null | T2fCheck:
+  if a.length() != b.length():
+    return T2fCheck(message: f'${what}: length ${a.length()} != ${b.length()}')
+  let i = 0
+  while i < a.length() and i < b.length():
+    if a[i] != b[i]: return T2fCheck(message: f'${what}: node ${i} differs')
+    now i = i.add(1, saturate)
+  null
+
+fn t2fSameBoolMap(what: str, a: Map<int, bool>, b: Map<int, bool>) -> null | T2fCheck:
+  if a.length() != b.length():
+    return T2fCheck(message: f'${what}: map length ${a.length()} != ${b.length()}')
+  for k, v in a:
+    if not b.has(k) or (b.get(k) ?: false) != v:
+      return T2fCheck(message: f'${what}: key ${k} differs')
+  null
+
+fn t2fFlags(size: int, ones: List<int>, beyond: Map<int, bool> = Map<int, bool>()) -> Flags:
+  mut below = [false].repeat(size)
+  for idx in ones:
+    if idx >= 0 and idx < below.length(): now below[idx] = true
+  Flags(below: below, beyond: beyond)
+
+fn t2fFnOps(
+  calls: List<int>
+  count: int = 8
+  values: int = 2
+  kept: int = 0
+  through: bool = false
+) -> FunctionOps:
+  FunctionOps(
+    enter: codegen.Enter(index: 0, params: 0, values: values, kept: kept, noinline: false)
+    count: count
+    area: 0
+    args: 0
+    asm: false
+    line: false
+    through: through
+    calls: calls
+  )
+
+describe "T2f incremental compile speedups":
+  it "reuses exact stopTakeBuildCheck verdict and invalidates on program rewrite" [
+    args
+    fs.read
+    task
+  ]:
+    // 1. Clean program: `stop_build_checked` is true, `stop_build_error` is null.
+    clean_src = "struct Box:\n  xs: List<int>\n\nfn bump(mut b: Box) -> int:\n  mut xs = b.xs\n  now xs.push(1)\n  now b.xs = xs\n  b.xs.length()\n\nfn main():\n  mut b = Box(xs: [1])\n  _ = bump(mut b)\n"
+    clean_c <= t2fCheck("t2f_stop_clean.lsc", clean_src)!
+    clean_t = clean_c.typed
+    if clean_t is Diagnostic:
+      T2fCheck(message: f'unexpected diagnostic: ${clean_t.message}')!
+      return null
+    t2fExpect(clean_t.stop_build_checked, "clean check should set stop_build_checked")!
+    t2fExpect(clean_t.stop_build_error is null, "clean check should have null stop_build_error")!
+    got_clean <= stopTakeBuildCheck(clean_t)
+    want_clean <= stopTakes(clean_t, true)
+    t2fSameDiag("clean stopTakeBuildCheck", got_clean, want_clean)!
+    // Cached diagnostic is returned when `stop_build_checked` holds, ignored when false.
+    fake = diagnostic(7, 3, "synthetic cached stop error")
+    cached_t = Typed(...clean_t, stop_build_checked: true, stop_build_error: fake)
+    got_cached <= stopTakeBuildCheck(cached_t)
+    t2fSameDiag("cached error honored", got_cached, fake)!
+    stale_t = Typed(...clean_t, stop_build_checked: false, stop_build_error: fake)
+    got_stale <= stopTakeBuildCheck(stale_t)
+    t2fSameDiag("unchecked ignores stale error", got_stale, null)!
+
+    // 2. Build-only stop error: passes `stopTakeCheck` (exact: false), fails
+    //    `stopTakeBuildCheck` (exact: true) via a local closure that waits.
+    build_only_src = "struct Vault:\n  items: List<int>\n\nfn keepAcross[clock](mut v: Vault) -> int:\n  f = => clock.sleepMs(10).await\n  mut items = v.items\n  f()\n  now items.push(4)\n  now v.items = items\n  v.items.length()\n\nfn main[clock]():\n  mut v = Vault(items: [1, 2, 3])\n  _ <= keepAcross(mut v)\n"
+    bo_c <= t2fCheck("t2f_stop_build_only.lsc", build_only_src)!
+    bo_t = bo_c.typed
+    if bo_t is Diagnostic:
+      T2fCheck(message: f'build-only case should pass check, got: ${bo_t.message}')!
+      return null
+    t2fExpect(bo_t.stop_build_checked, "build-only case should set stop_build_checked")!
+    t2fExpect(
+      bo_t.stop_build_error is Diagnostic
+      "build-only case should record exact stop_build_error"
+    )!
+    got_bo <= stopTakeBuildCheck(bo_t)
+    want_bo <= stopTakes(bo_t, true)
+    t2fSameDiag("build-only stopTakeBuildCheck", got_bo, want_bo)!
+    t2fExpect(got_bo is Diagnostic, "build-only stopTakeBuildCheck must report Diagnostic")!
+
+    // 3. Rewriting passes invalidate `stop_build_checked` and `stop_build_error`.
+    rw_src = "struct A:\n  n: int\n\nstruct B:\n  s: str\n\ntype AB = A | B\n\nfn nums(n: int) -> Seq<int>:\n  let i = 0\n  while i < n:\n    yield i\n    now i = i.add(1, saturate)\n\nfn count(u: AB, times: int) -> int:\n  let total = 0\n  let j = 0\n  while j < times:\n    if u is A: now total = total.add(u.n, saturate)\n    now j = j.add(1, saturate)\n  total\n\nfn id<T>(x: T) -> T:\n  x\n\nfn main():\n  let s = 0\n  for x in nums(4):\n    now s = s.add(x, saturate)\n  now s = s.add(count(A(n: 2), 3), saturate)\n  _ = id(s)\n"
+    rw_c <= t2fCheck("t2f_stop_rw.lsc", rw_src)!
+    rw_t = rw_c.typed
+    if rw_t is Diagnostic:
+      T2fCheck(message: f'rw check failed: ${rw_t.message}')!
+      return null
+    t2fExpect(rw_t.stop_build_checked, "rw_t starts checked")!
+    fused_t <= fuseGeneratorsTasked(rw_t)
+    t2fExpect(not fused_t.stop_build_checked, "fuseGeneratorsTasked clears stop_build_checked")!
+    t2fExpect(fused_t.stop_build_error is null, "fuseGeneratorsTasked clears stop_build_error")!
+    unswitched_t <= unswitchLoops(Typed(...rw_t, stop_build_checked: true, stop_build_error: fake))
+    t2fExpect(not unswitched_t.stop_build_checked, "unswitchLoops clears stop_build_checked")!
+    t2fExpect(unswitched_t.stop_build_error is null, "unswitchLoops clears stop_build_error")!
+    inst = instantiate(
+      rw_c.program
+      Typed(...rw_t, stop_build_checked: true, stop_build_error: fake)
+    )
+    if inst is codegen.CodegenError:
+      T2fCheck(message: f'instantiate failed: ${inst.message}')!
+      return null
+    t2fExpect(not inst.typed.stop_build_checked, "instantiate clears stop_build_checked")!
+    t2fExpect(inst.typed.stop_build_error is null, "instantiate clears stop_build_error")!
+
+  it "matches fuseGeneratorsTasked, fuseGens, fuseCandidatesTasked, holdsRegions, and unswitchLoops" [
+    args
+    fs.read
+    task
+  ]:
+    src = "struct Counter:\n  limit: int\n\n  fn up(self) -> Seq<int>:\n    let i = 0\n    while i < self.limit:\n      yield i\n      now i = i.add(1, saturate)\n\nfn topGen(n: int) -> Seq<int>:\n  let i = 0\n  while i < n:\n    yield i\n    now i = i.add(1, saturate)\n\nstruct A:\n  n: int\n\nstruct B:\n  s: str\n\ntype AB = A | B\n\nfn useBoth(u: AB, n: int) -> int:\n  let s = 0\n  for x in topGen(n):\n    now s = s.add(x, saturate)\n  c = Counter(limit: n)\n  for y in c.up():\n    now s = s.add(y, saturate)\n  let k = 0\n  while k < 3:\n    if u is A: now s = s.add(u.n, saturate)\n    now k = k.add(1, saturate)\n  s\n\nfn main():\n  _ = useBoth(A(n: 2), 5)\n"
+    c <= t2fCheck("t2f_fuse.lsc", src)!
+    t = c.typed
+    if t is Diagnostic:
+      T2fCheck(message: f'fuse check failed: ${t.message}')!
+      return null
+    // `fuseGens` finds both top-level and struct method generators.
+    gens = fuseGens(t.env.program, t)
+    t2fExpect(gens.has("topGen"), "fuseGens must find top-level generator")!
+    t2fExpect(gens.has("Counter.up"), "fuseGens must find struct method generator")!
+    // `fuseGeneratorsTasked` matches `fuseGenerators` exactly.
+    serial = fuseGenerators(t)
+    parallel <= fuseGeneratorsTasked(t)
+    t2fExpect(parallel == serial, "fuseGeneratorsTasked must equal fuseGenerators")!
+    t2fExpect(holdsRegions(parallel), "fused generator program must hold regions")!
+    // Multi-batch `fuseCandidatesTasked` matches `fuseCandidatesOf` in order.
+    empty_labeled = Map<int, bool>()
+    ft = FuseTables(
+      nodes: t.env.program.nodes
+      labeled: empty_labeled
+      rest_lists: t.rest_lists
+      sources: t.capability_sources
+      calls: t.calls
+      gens: gens
+      sigs: t.sigs
+      types: t.types
+    )
+    want_cands = fuseCandidatesOf(ft, t.env, t.env.program.functions)
+    got_cands <= fuseCandidatesTasked(t.env.program, t, gens, empty_labeled)
+    t2fExpect(got_cands == want_cands and got_cands.length() == 1, "fuseCandidatesTasked parity")!
+    // `unswitchLoops` preserves exact semantics and produces unswitch regions.
+    unswitched <= unswitchLoops(parallel)
+    t2fExpect(holdsRegions(unswitched), "unswitched program must hold regions")!
+
+  it "matches expandSpreadsTasked and nativeSpreadTasked across multi-chunk programs" [
+    args
+    fs.read
+    task
+  ]:
+    src = "struct Pair:\n  a: int\n  b: int\n\nfn make(p: Pair) -> Pair:\n  Pair(...p, b: 9)\n\nfn main():\n  p = Pair(a: 1, b: 2)\n  _ = make(p)\n"
+    c <= t2fCheck("t2f_spread.lsc", src)!
+    t = c.typed
+    if t is Diagnostic:
+      T2fCheck(message: f'spread check failed: ${t.message}')!
+      return null
+    // Pad past `nodeChunkThreshold()` so multi-chunk task path executes.
+    padded = t2fPadNodes(c.program, nodeChunkThreshold().add(600, saturate))
+    exp_serial = expandSpreads(padded)
+    exp_parallel <= expandSpreadsTasked(padded)
+    t2fExpect(exp_parallel == exp_serial, "expandSpreadsTasked must equal expandSpreads")!
+    nat_serial = nativeSpread(padded)
+    nat_parallel <= nativeSpreadTasked(padded)
+    t2fExpect(nat_parallel == nat_serial, "nativeSpreadTasked must equal nativeSpread")!
+
+  it "matches regionChunks + applyRegionChunks against regionNodes" [args, fs.read, task]:
+    src = "fn twice(body: (int) -> unit):\n  body(1)\n  body(2)\n\nfn sum(tag: str, ...xs: List<int>) -> int:\n  let s = tag.length()\n  for x in xs:\n    now s = s.add(x, saturate)\n  s\n\nfn main():\n  twice(): n => print(n.text())\n  _ = sum(\"a\", 1, 2, 3)\n"
+    c <= t2fCheck("t2f_regions.lsc", src)!
+    t = c.typed
+    if t is Diagnostic:
+      T2fCheck(message: f'regions check failed: ${t.message}')!
+      return null
+    fused <= unswitchLoops(fuseGenerators(t))
+    base = expandSpreads(c.program)
+    lists = restListNodes(base, fused.rest_lists) ?: []
+    inlined = fused.env.program
+    n_old = regionNodes(base.nodes, lists, inlined.nodes)
+    ch_new <= regionChunks(base.nodes, lists, inlined.nodes)
+    if n_old is codegen.CodegenError or ch_new is codegen.CodegenError:
+      T2fCheck(message: "valid regions program should not error")!
+      return null
+    mut n_new = base.nodes
+    applyRegionChunks(mut n_new, inlined.nodes, ch_new)
+    t2fSameNodes("applyRegionChunks vs regionNodes", n_new, n_old)!
+    // Negative case: misaligned node in `inlined` produces the exact same error.
+    if base.nodes.length() > 2:
+      mut bad_inlined = inlined.nodes
+      if bad_inlined.length() > 1:
+        now bad_inlined[1] = Node(...noNode(), kind: "bogus-misalign", text: "x", line: 1, col: 1)
+      err_old = regionNodes(base.nodes, lists, bad_inlined)
+      err_new <= regionChunks(base.nodes, lists, bad_inlined)
+      t2fExpect(
+        err_old is codegen.CodegenError and err_new is codegen.CodegenError
+        "misaligned regions must error in both paths"
+      )!
+      if err_old is codegen.CodegenError and err_new is codegen.CodegenError:
+        t2fExpect(err_new.message == err_old.message, "misaligned error message must match")!
+
+  it "matches unpassedCapabilityIn against unpassedCapability including block bodies, DAG fallback, and errors" [
+    args
+    fs.read
+    task
+  ]:
+    low <= t2fLowering("t2f_cap.lsc", "fn main():\n  pass\n")!
+    // Build a synthetic Program with:
+    //  0: trailing-block (unheld) with kids [1, 5]
+    //  1: block with kid [2] (capability pass inside unheld trailing-block)
+    //  2: call `inBlock`
+    //  3: regular fn `normal` with kids [4, 5]
+    //  4: call `outsideCall` (outside any block body)
+    //  5: shared-kid call `sharedDagCall` held by BOTH n0 (trailing-block) and n3 (regular fn).
+    //     Because n3 > n0, `parentsScanOf` records `parents[5] = 3`, so `inBlockBodyByParents`
+    //     returns false and `unpassedCapabilityIn` must fall back to `blockBodies(prog)`!
+    n0 = Node(...noNode(), kind: "trailing-block", line: 1, col: 1, kids: [1, 5])
+    n1 = Node(...noNode(), kind: "block", line: 1, col: 1, kids: [2])
+    n2 = Node(...noNode(), kind: "call", text: "inBlock", line: 2, col: 3)
+    n3 = Node(...noNode(), kind: "fn", text: "normal", line: 4, col: 1, kids: [4, 5])
+    n4 = Node(...noNode(), kind: "call", text: "outsideCall", line: 5, col: 3)
+    n5 = Node(...noNode(), kind: "call", text: "sharedDagCall", line: 6, col: 3)
+    nodes = [n0, n1, n2, n3, n4, n5]
+    prog = Program(...low.program, nodes: nodes)
+    scan = parentsScanOf(nodes)
+    bodies = blockBodies(prog)
+    t2fExpect(bodies.has(2), "node 2 must be in blockBodies")!
+    t2fExpect(inBlockBodyByParents(prog, scan.parents, 2), "node 2 proven by parents")!
+    t2fExpect(bodies.has(5), "node 5 must be in blockBodies via n0")!
+    t2fExpect(
+      not inBlockBodyByParents(prog, scan.parents, 5)
+      "node 5 not proven by single parent"
+    )!
+    t2fExpect(not bodies.has(4), "node 4 must NOT be in blockBodies")!
+
+    mut l = low.l
+    now l.nodes = nodes
+    now l.carried = true
+    now l.parents = scan.parents
+
+    // Case 1: unpassed nodes only in block body (2) and shared-kid DAG (5) -> both return null.
+    mut passes_ok = Map<int, List<int>>()
+    now passes_ok[2] = [0]
+    now passes_ok[5] = [0]
+    mut masks_ok = Map<int, List<int>>()
+    now masks_ok[2] = [1]
+    now masks_ok[5] = [1]
+    facts_ok = TypeFacts(...low.facts, capability_passes: passes_ok, capability_masks: masks_ok)
+    got_ok = unpassedCapabilityIn(l, prog, facts_ok)
+    want_ok = unpassedCapability(l, facts_ok, bodies)
+    t2fExpect(got_ok is null and want_ok is null, "block body and DAG fallback must both pass")!
+
+    // Case 2: genuine unpassed capability_passes at node 4 -> identical CodegenError.
+    mut passes_err = Map<int, List<int>>()
+    now passes_err[4] = [0]
+    facts_pass_err = TypeFacts(
+      ...low.facts
+      capability_passes: passes_err
+      capability_masks: Map<int, List<int>>()
+    )
+    got_pe = unpassedCapabilityIn(l, prog, facts_pass_err)
+    want_pe = unpassedCapability(l, facts_pass_err, bodies)
+    t2fExpect(
+      got_pe is codegen.CodegenError and want_pe is codegen.CodegenError
+      "unpassed pass must error in both"
+    )!
+    if got_pe is codegen.CodegenError and want_pe is codegen.CodegenError:
+      t2fExpect(got_pe.message == want_pe.message, "unpassed pass error message mismatch")!
+
+    // Case 3: genuine unpassed capability_masks at node 4 -> identical CodegenError.
+    mut masks_err = Map<int, List<int>>()
+    now masks_err[4] = [0]
+    facts_mask_err = TypeFacts(
+      ...low.facts
+      capability_passes: Map<int, List<int>>()
+      capability_masks: masks_err
+    )
+    got_me = unpassedCapabilityIn(l, prog, facts_mask_err)
+    want_me = unpassedCapability(l, facts_mask_err, bodies)
+    t2fExpect(
+      got_me is codegen.CodegenError and want_me is codegen.CodegenError
+      "unpassed mask must error in both"
+    )!
+    if got_me is codegen.CodegenError and want_me is codegen.CodegenError:
+      t2fExpect(got_me.message == want_me.message, "unpassed mask error message mismatch")!
+
+    // Case 4: once node 4 is marked in `l.passed`, both return null.
+    mut passed_4 = l.passed
+    now passed_4[4] = true
+    now l.passed = passed_4
+    t2fExpect(
+      unpassedCapabilityIn(l, prog, facts_pass_err) is null
+      "passed node clears pass error"
+    )!
+    t2fExpect(
+      unpassedCapabilityIn(l, prog, facts_mask_err) is null
+      "passed node clears mask error"
+    )!
+
+  it "matches functionNameTable, relocateRefusalWith, and mergeJob with and without func_names" [
+    args
+    fs.read
+    task
+  ]:
+    low <= t2fLowering(
+      "t2f_jobs.lsc"
+      "fn alpha() -> int:\n  1\n\nfn beta() -> int:\n  2\n\nfn main():\n  pass\n"
+    )!
+    mut l_base = low.l
+    mut base_fns = Map<str, int>()
+    now base_fns["alpha"] = 0
+    now base_fns["beta"] = 1
+    now base_fns["gamma"] = 2
+    now base_fns["out_of_range"] = 99
+    now l_base.functions = base_fns
+    names = functionNameTable(l_base.functions, 3)
+    t2fExpect(
+      names.length() == 3 and names[0] == "alpha" and names[1] == "beta" and names[2] == "gamma"
+      "functionNameTable maps in-bounds indices"
+    )!
+    start = stageStart(l_base)
+    mut c_names_same = Map<int, str>()
+    now c_names_same[0] = "alpha"
+    now c_names_same[1] = "beta"
+    callees_same = JobCallees(
+      funcs: 3
+      helpers: l_base.helpers
+      made_base: l_base.helpers.add(helperCount(l_base.budgets), saturate)
+      start: start
+      names: c_names_same
+      facts: Map<int, Bytes>()
+    )
+    job_ops: List<codegen.Op> = [
+      codegen.Enter(index: 0, params: 0, values: 0, kept: 0, noinline: false)
+      codegen.Call(dst: 0, callee: 1, args: [])
+    ]
+    done_same = JobDone(
+      parts: [job_ops]
+      labels: 0
+      data: []
+      symbols: Map<int, str>()
+      tls: []
+      thread_symbols: Map<int, str>()
+      made: []
+      traces: ["site.a", "site.b", "site.a"]
+      whole: Map<int, List<codegen.Operand>>()
+      suspended: Map<int, List<Suspension>>()
+      passed: Map<int, bool>()
+      tasked: Map<int, int>()
+      callees: callees_same
+    )
+    mut memo_a = Map<int, Bytes>()
+    mut memo_b = Map<int, Bytes>()
+    r_same_a = relocateRefusalWith(l_base, done_same, start, mut memo_a, [])
+    r_same_b = relocateRefusalWith(l_base, done_same, start, mut memo_b, names)
+    t2fExpect(r_same_a == "" and r_same_b == "", "unchanged callees accepted in both")!
+
+    mut c_names_moved = Map<int, str>()
+    now c_names_moved[0] = "beta"
+    now c_names_moved[1] = "alpha"
+    done_moved = JobDone(...done_same, callees: JobCallees(...callees_same, names: c_names_moved))
+    r_mov_a = relocateRefusalWith(l_base, done_moved, start, mut memo_a, [])
+    r_mov_b = relocateRefusalWith(l_base, done_moved, start, mut memo_b, names)
+    t2fExpect(r_mov_a == r_mov_b and r_mov_a == "", "moved callees accepted in both")!
+
+    mut c_names_miss = Map<int, str>()
+    now c_names_miss[0] = "missing_fn"
+    done_miss = JobDone(...done_same, callees: JobCallees(...callees_same, names: c_names_miss))
+    r_miss_a = relocateRefusalWith(l_base, done_miss, start, mut memo_a, [])
+    r_miss_b = relocateRefusalWith(l_base, done_miss, start, mut memo_b, names)
+    t2fExpect(
+      r_miss_a == r_miss_b and r_miss_a == "no function missing_fn now"
+      "missing callee refusal must match"
+    )!
+
+    for test_done in [done_same, done_moved]:
+      mut l1 = l_base
+      mut l2 = l_base
+      mut p1: List<OpsPart> = []
+      mut p2: List<OpsPart> = []
+      mergeJob(mut l1, mut p1, test_done, start, 3, [])
+      mergeJob(mut l2, mut p2, test_done, start, 3, names)
+      t2fExpect(p1 == p2, "mergeJob ops must match with func_names")!
+      t2fExpect(l1.traces == l2.traces, "mergeJob traces must match with func_names")!
+
+  it "matches programSites trace interning and leaves against leavesMap across cycles and limits" [
+    args
+    fs.read
+    task
+  ]:
+    low <= t2fLowering("t2f_sites.lsc", "fn main():\n  pass\n")!
+    f1 = Func(
+      name: "f1"
+      line: 10
+      col: 1
+      log: false
+      params: []
+      ret: "null"
+      ret_node: -1
+      body: -1
+      node: -1
+    )
+    f2 = Func(
+      name: "f2"
+      line: 20
+      col: 1
+      log: false
+      params: []
+      ret: "null"
+      ret_node: -1
+      body: -1
+      node: -1
+    )
+    prog = Program(...low.program, funcs: [f1, f2], files: ["a.lsc"], file_starts: [1])
+    mut l = low.l
+    mut named = l.named
+    now named[stopLineSymbol()] = 0
+    now l.named = named
+    before_texts = l.traces.texts.length()
+    sites = programSites(mut l, prog)
+    t2fExpect(sites.length() == 2, "programSites emits one site per func")!
+    t2fExpect(
+      l.traces.texts.length() == before_texts.add(2, saturate)
+      "programSites interns both unique trace texts"
+    )!
+    sites2 = programSites(mut l, prog)
+    t2fExpect(sites == sites2, "programSites reuses existing trace ids")!
+    t2fExpect(
+      l.traces.texts.length() == before_texts.add(2, saturate)
+      "programSites does not duplicate texts"
+    )!
+
+    // 2. `leaves` vs `leavesMap`:
+    //    0: leaf (calls nothing)
+    //    1: calls 0 (becomes leaf in round 2)
+    //    2: calls 1 (becomes leaf in round 3)
+    //    3 <-> 4: candidate cycle (neither becomes leaf)
+    //    5: calls unchecked cycle 6 <-> 7 (small frames -> 5 becomes leaf without hanging!)
+    //    8: calls unchecked 9 whose frame + 8's frame > leafBytes() (4096) -> NOT a leaf
+    //    10: taken address -> NOT a leaf
+    //    11: uncalled -> NOT a leaf
+    //    12: calls through -> NOT a leaf
+    //    13: count > leafOps() -> NOT a leaf
+    //    14: calls out-of-range callee 999 -> becomes leaf
+    mut fns = Map<int, FunctionOps>()
+    now fns[0] = t2fFnOps([])
+    now fns[1] = t2fFnOps([0])
+    now fns[2] = t2fFnOps([1])
+    now fns[3] = t2fFnOps([4])
+    now fns[4] = t2fFnOps([3])
+    now fns[5] = t2fFnOps([6])
+    now fns[6] = t2fFnOps([7], values: 4)
+    now fns[7] = t2fFnOps([6], values: 4)
+    now fns[8] = t2fFnOps([9], values: 200)
+    now fns[9] = t2fFnOps([], values: 400)
+    now fns[10] = t2fFnOps([])
+    now fns[11] = t2fFnOps([])
+    now fns[12] = t2fFnOps([], through: true)
+    now fns[13] = t2fFnOps([], count: leafOps().add(1, saturate))
+    now fns[14] = t2fFnOps([999])
+    called = t2fFlags(16, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14])
+    taken = t2fFlags(16, [10])
+    facts = OpsFacts(functions: fns, called: called, taken: taken)
+    // Include duplicate candidates [0, 2] to verify deduplication parity.
+    cands = [0, 1, 2, 3, 4, 5, 8, 10, 11, 12, 13, 14, 0, 2]
+    got = leaves(facts, cands)
+    want = leavesMap(facts, cands)
+    t2fSameBoolMap("leaves vs leavesMap complex graph", got, want)!
+    t2fExpect(
+      got.has(0) and got.has(1) and got.has(2) and got.has(5) and got.has(14)
+      "expected leaves present"
+    )!
+    t2fExpect(
+      (
+        not got.has(3)
+        and not got.has(4)
+        and not got.has(8)
+        and not got.has(10)
+        and not got.has(11)
+        and not got.has(12)
+        and not got.has(13)
+      )
+      "expected non-leaves absent"
+    )!
+    // Negative-index fallback matches `leavesMap`.
+    mut neg_fns = fns
+    now neg_fns[-1] = t2fFnOps([])
+    neg_facts = OpsFacts(...facts, functions: neg_fns)
+    t2fSameBoolMap(
+      "leaves negative key fallback"
+      leaves(neg_facts, cands)
+      leavesMap(neg_facts, cands)
+    )!
+    // Sparse huge-index fallback matches `leavesMap`.
+    mut sparse_fns = Map<int, FunctionOps>()
+    now sparse_fns[2000000] = t2fFnOps([])
+    mut sparse_called = Map<int, bool>()
+    now sparse_called[2000000] = true
+    sparse_facts = OpsFacts(
+      functions: sparse_fns
+      called: t2fFlags(0, [], sparse_called)
+      taken: t2fFlags(0, [])
+    )
+    t2fSameBoolMap(
+      "leaves sparse huge-index fallback"
+      leaves(sparse_facts, [2000000])
+      leavesMap(sparse_facts, [2000000])
+    )!
+
+  it "matches cameraRefusal dense scan and gpuHostRefusalTasked across positive, negative, cycle, and multi-chunk cases" [
+    args
+    fs.read
+    task
+  ]:
+    cases: List<(str, str, bool, bool)> = [
+      (
+        "clean recursive struct cycle",
+        "struct Node:\n  kids: List<Node>\n  v: int\n\nfn main():\n  n = Node(kids: [], v: 1)\n  _ = n.v\n",
+        false,
+        false,
+      ),
+      (
+        "bare Camera local value outside signature or struct",
+        "fn main():\n  cam: Camera | null = null\n  _ = cam\n",
+        true,
+        false,
+      ),
+      (
+        "multiple Camera-holding types outside signature or struct",
+        "fn main():\n  cams: List<Camera> = []\n  one: Camera | null = null\n  _ = cams\n  _ = one\n",
+        true,
+        false,
+      ),
+      (
+        "GpuBuffer in struct",
+        "struct Holder:\n  buf: GpuBuffer<float32>\n\nfn main():\n  pass\n",
+        false,
+        true,
+      ),
+      (
+        "GpuBuffer local value without struct or signature",
+        "fn main():\n  b: GpuBuffer<float32> | null = null\n  _ = b\n",
+        false,
+        true,
+      ),
+      (
+        "gpu.budget narrowing without any GpuBuffer type",
+        "fn work[gpu]():\n  pass\n\nfn main[gpu]():\n  work[gpu.budget(GpuBudget(maxBytes: 4096, maxMs: 1000))]()\n",
+        false,
+        true,
+      )
+    ]
+    for c in cases:
+      (label, src, want_cam, want_gpu) = c
+      checked <= t2fCheck("t2f_refusals.lsc", src)!
+      t = checked.typed
+      if t is Diagnostic:
+        T2fCheck(message: f'${label}: check failed: ${t.message}')!
+        return null
+      p = checked.program
+      cam_fast = refusalScanText(cameraRefusal(p, t, "x86_64-linux", false, "fast"))
+      cam_old = refusalScanText(cameraRefusal(p, t, "x86_64-linux", false, "old"))
+      cam_verify = refusalScanText(cameraRefusal(p, t, "x86_64-linux", false, "verify"))
+      t2fExpect(cam_fast == cam_old, f'${label}: camera fast vs old: ${cam_fast} vs ${cam_old}')!
+      t2fExpect(cam_verify == cam_fast, f'${label}: camera verify mismatch')!
+      t2fExpect((cam_fast != "no refusal") == want_cam, f'${label}: camera expected ${want_cam}')!
+      gpu_fast = refusalScanText(gpuHostRefusal(p, t, "fast"))
+      gpu_old = refusalScanText(gpuHostRefusal(p, t, "old"))
+      gpu_tasked_d <= gpuHostRefusalTasked(p, t, "fast")
+      gpu_tasked = refusalScanText(gpu_tasked_d)
+      gpu_verify_d <= gpuHostRefusalTasked(p, t, "verify")
+      gpu_verify = refusalScanText(gpu_verify_d)
+      t2fExpect(gpu_fast == gpu_old, f'${label}: gpu fast vs old: ${gpu_fast} vs ${gpu_old}')!
+      t2fExpect(gpu_tasked == gpu_old, f'${label}: gpu tasked vs old')!
+      t2fExpect(gpu_verify == gpu_old, f'${label}: gpu verify mismatch')!
+      t2fExpect((gpu_tasked != "no refusal") == want_gpu, f'${label}: gpu expected ${want_gpu}')!
+      // Pad past `nodeChunkThreshold()` so `gpuHostNodeUsesTasked` runs multi-chunk.
+      padded = t2fPadNodes(p, nodeChunkThreshold().add(512, saturate))
+      gpu_padded_d <= gpuHostRefusalTasked(padded, t, "fast")
+      gpu_padded_tasked = refusalScanText(gpu_padded_d)
+      t2fExpect(gpu_padded_tasked == gpu_old, f'${label}: gpu padded tasked vs old')!
+
+  it "matches allowedLintsTasked against allowedLints across >16 files preserving exact order" [
+    fs.read
+    fs.write
+    proc
+    task
+  ]:
+    dir = f'/tmp/lsc-t2f-lints-${proc.selfPid()}'
+    _ <= fs.makeDirs(dir)
+    mut files: List<str> = []
+    let i = 0
+    while i < 20:
+      file = f'${dir}/f${i}.lsc'
+      content = if:
+        | i == 2: "// allow: naming\nfn main(): pass\n"
+        | i == 7: "// allow: redundant-coalesce\nfn main(): pass\n"
+        | i == 11: "// allow: bogus-lint\nfn main(): pass\n"
+        | i == 17: "fn f(s: str):\n  _ = json.codec<int>().decode(s)\n"
+        | else: "fn main(): pass\n"
+      _ <= fs.writeText(file, content)
+      now files.push(file)
+      now i = i.add(1, saturate)
+    serial <= allowedLints(files)
+    parallel <= allowedLintsTasked(files)
+    _ <= fs.removeTree(dir)
+    t2fExpect(parallel.naming_off == serial.naming_off, "naming_off must match")!
+    t2fExpect(parallel.coalesce_off == serial.coalesce_off, "coalesce_off must match")!
+    t2fExpect(parallel.unknown == serial.unknown, "unknown must match")!
+    t2fExpect(parallel.codec_direct == serial.codec_direct, "codec_direct must match")!
+    t2fExpect(parallel.naming_off.length() == 1, "expected 1 naming_off")!
+    t2fExpect(parallel.coalesce_off.length() == 1, "expected 1 coalesce_off")!
+    t2fExpect(parallel.unknown.length() == 1, "expected 1 unknown")!
+    t2fExpect(parallel.codec_direct.length() == 1, "expected 1 codec_direct")!
+
+  it "matches fusePlanTasked and fuseGeneratorsInPlace against fuseGenerators across in-place, unclosed-accessor, rest-list, and multi-chunk cases" [
+    args
+    fs.read
+    task
+  ]:
+    // Case 1: block call (so inlineBlocks closes all accessors -> can_in_place == true),
+    // multiple generators, nested fusible loops, closure-skipped loop, and non-candidate fn.
+    src_in_place = "struct Box:\n  n: int\n\nfn twice(body: (int) -> unit):\n  body(1)\n  body(2)\n\nfn genA(n: int) -> Seq<int>:\n  yield n\n  yield n.add(1, saturate)\n\nfn genB(x: int) -> Seq<int>:\n  yield x.mul(2, saturate)\n\nfn quiet(x: int) -> int:\n  x.add(1, saturate)\n\nfn inBlockOnly() -> int:\n  let s = 0\n  twice(): k =>\n    for v in genA(k):\n      now s = s.add(v, saturate)\n  s\n\nfn caller(xs: List<Box>) -> int:\n  let total = 0\n  twice(): k => now total = total.add(k, saturate)\n  _ = xs.map(.n)\n  for a in genA(3):\n    for b in genB(a):\n      now total = total.add(b, saturate)\n  total\n\nfn main():\n  _ = caller([Box(n: 5)])\n  _ = inBlockOnly()\n  _ = quiet(1)\n"
+    c1 <= t2fCheck("t2f_fuse_inplace.lsc", src_in_place)!
+    t1 = c1.typed
+    if t1 is Diagnostic:
+      T2fCheck(message: f'fuse in-place check failed: ${t1.message}')!
+      return null
+    ref1 = fuseGenerators(t1)
+    plan1 <= fusePlanTasked(t1)
+    t2fExpect(plan1.candidates.length() == 1, "expected exactly 1 fuse candidate function")!
+    t2fExpect(plan1.can_in_place, "closed-accessor non-rest program must be can_in_place")!
+    from_plan1 = fuseGeneratorsFromPlan(t1, plan1)
+    let mut owned1 = t1
+    in_place1_got = fuseGeneratorsInPlace(mut owned1, plan1)
+    if in_place1_got is codegen.CodegenError:
+      T2fCheck(message: f'fuseGeneratorsInPlace unexpected error: ${in_place1_got.message}')!
+      return null
+    in_place1 = in_place1_got
+    t2fSameNodes(
+      "fuseGeneratorsFromPlan vs fuseGenerators"
+      from_plan1.env.program.nodes
+      ref1.env.program.nodes
+    )!
+    t2fSameNodes(
+      "fuseGeneratorsInPlace vs fuseGenerators"
+      in_place1.env.program.nodes
+      ref1.env.program.nodes
+    )!
+    t2fExpect(
+      in_place1.env.program.appended_sections == ref1.env.program.appended_sections
+      "fuseGeneratorsInPlace appended_sections mismatch"
+    )!
+    t2fExpect(in_place1.types == ref1.types, "fuseGeneratorsInPlace types mismatch")!
+    t2fExpect(not in_place1.stop_build_checked, "mutated fuse must clear stop_build_checked")!
+
+    // Case 2: unclosed accessor (no block calls -> inlineBlocks did not rewrite accessors ->
+    // can_in_place == false fallback still matches fuseGenerators).
+    src_unclosed = "struct Box:\n  n: int\n\nfn gen(n: int) -> Seq<int>:\n  yield n\n\nfn main():\n  xs = [Box(n: 2)]\n  _ = xs.map(.n)\n  let s = 0\n  for v in gen(4):\n    now s = s.add(v, saturate)\n  _ = s\n"
+    c2 <= t2fCheck("t2f_fuse_unclosed.lsc", src_unclosed)!
+    t2 = c2.typed
+    if t2 is Diagnostic:
+      T2fCheck(message: f'fuse unclosed check failed: ${t2.message}')!
+      return null
+    ref2 = fuseGenerators(t2)
+    plan2 <= fusePlanTasked(t2)
+    t2fExpect(plan2.candidates.length() == 1, "unclosed accessor case must still find candidate")!
+    t2fExpect(not plan2.can_in_place, "unclosed accessor must set can_in_place == false")!
+    let mut owned2 = t2
+    in_place2_got = fuseGeneratorsInPlace(mut owned2, plan2)
+    if in_place2_got is codegen.CodegenError:
+      T2fCheck(message: f'unclosed accessor fuse unexpected error: ${in_place2_got.message}')!
+      return null
+    in_place2 = in_place2_got
+    t2fSameNodes(
+      "unclosed accessor fuse fallback"
+      in_place2.env.program.nodes
+      ref2.env.program.nodes
+    )!
+    t2fExpect(in_place2.types == ref2.types, "unclosed accessor fuse types mismatch")!
+
+    // Case 3: candidate body contains a rest-args call -> can_in_place == false fallback
+    // returns original `typed` cleanly if refused, matching `fuseGenerators`; and if a
+    // refused walk ever reaches the in-place path directly, it fails loudly with a
+    // CodegenError naming `fuseGeneratorsInPlace`.
+    src_rest = "fn twice(body: (int) -> unit):\n  body(1)\n\nfn addAll(...xs: List<int>) -> int:\n  let s = 0\n  for x in xs:\n    now s = s.add(x, saturate)\n  s\n\nfn gen(n: int) -> Seq<int>:\n  yield addAll(n, 1)\n\nfn main():\n  twice(): _ => pass\n  let s = 0\n  for v in gen(2):\n    now s = s.add(v, saturate)\n  _ = s\n"
+    c3 <= t2fCheck("t2f_fuse_rest.lsc", src_rest)!
+    t3 = c3.typed
+    if t3 is Diagnostic:
+      T2fCheck(message: f'fuse rest check failed: ${t3.message}')!
+      return null
+    ref3 = fuseGenerators(t3)
+    plan3 <= fusePlanTasked(t3)
+    t2fExpect(not plan3.can_in_place, "rest-args in generator must disable in-place fusion")!
+    let mut owned3 = t3
+    in_place3_got = fuseGeneratorsInPlace(mut owned3, plan3)
+    if in_place3_got is codegen.CodegenError:
+      T2fCheck(message: f'rest-args fallback unexpected error: ${in_place3_got.message}')!
+      return null
+    in_place3 = in_place3_got
+    t2fSameNodes("rest-args fuse fallback", in_place3.env.program.nodes, ref3.env.program.nodes)!
+    let mut forced3 = t3
+    forced_err = fuseGeneratorsInPlace(mut forced3, FusePlan(...plan3, can_in_place: true))
+    t2fExpect(
+      forced_err is codegen.CodegenError and forced_err.message.contains("fuseGeneratorsInPlace")
+      "refused walk reaching fuseGeneratorsInPlace must fail loudly"
+    )!
+
+    // Case 3b: unrelated rest-args call in the candidate function outside the fused
+    // loop, plus an unused generator with a rest-args call -> still `can_in_place == true`
+    // and produces identical output to `fuseGenerators`.
+    src_rest_outside = "fn twice(body: (int) -> unit):\n  body(1)\n\nfn addAll(...xs: List<int>) -> int:\n  let s = 0\n  for x in xs:\n    now s = s.add(x, saturate)\n  s\n\nfn unusedGen(n: int) -> Seq<int>:\n  yield addAll(n, 1)\n\nfn cleanGen(n: int) -> Seq<int>:\n  yield n\n  yield n.add(1, saturate)\n\nfn main():\n  twice(): _ => pass\n  let s = addAll(1, 2, 3)\n  for v in cleanGen(2):\n    now s = s.add(v, saturate)\n  _ = s\n"
+    c3b <= t2fCheck("t2f_fuse_rest_outside.lsc", src_rest_outside)!
+    t3b = c3b.typed
+    if t3b is Diagnostic:
+      T2fCheck(message: f'fuse rest-outside check failed: ${t3b.message}')!
+      return null
+    ref3b = fuseGenerators(t3b)
+    plan3b <= fusePlanTasked(t3b)
+    t2fExpect(
+      plan3b.can_in_place
+      "unrelated rest-args outside fused loop and in unused generator must stay can_in_place"
+    )!
+    let mut owned3b = t3b
+    in_place3b_got = fuseGeneratorsInPlace(mut owned3b, plan3b)
+    if in_place3b_got is codegen.CodegenError:
+      T2fCheck(message: f'rest-outside unexpected error: ${in_place3b_got.message}')!
+      return null
+    in_place3b = in_place3b_got
+    t2fSameNodes(
+      "rest-args outside fused loop in-place match"
+      in_place3b.env.program.nodes
+      ref3b.env.program.nodes
+    )!
+    t2fExpect(in_place3b.types == ref3b.types, "rest-args outside fused loop types match")!
+
+    // Case 4: no candidates -> preserves `stop_build_checked` and returns untouched `typed`.
+    c4 <= t2fCheck("t2f_fuse_none.lsc", "fn main():\n  _ = 1\n")!
+    t4 = c4.typed
+    if t4 is Diagnostic:
+      T2fCheck(message: f'fuse none check failed: ${t4.message}')!
+      return null
+    plan4 <= fusePlanTasked(t4)
+    t2fExpect(plan4.candidates.length() == 0, "no-generator program must have 0 fuse candidates")!
+    let mut owned4 = Typed(...t4, stop_build_checked: true)
+    in_place4_got = fuseGeneratorsInPlace(mut owned4, plan4)
+    if in_place4_got is codegen.CodegenError:
+      T2fCheck(message: f'no-op fuse unexpected error: ${in_place4_got.message}')!
+      return null
+    in_place4 = in_place4_got
+    t2fExpect(in_place4.stop_build_checked, "no-op fuse must preserve stop_build_checked")!
+
+    // Case 5: `fuseLastRegionsTasked` matches `fuseLastRegionsRange` across >16k nodes.
+    mut big_nodes = t1.env.program.nodes
+    per = regionsPerDeclaration()
+    while big_nodes.length() < nodeChunkThreshold().add(512, saturate):
+      now big_nodes.push(noNode())
+    now big_nodes.push(Node(...noNode(), kind: "inlined", value: per.add(3, saturate)))
+    now big_nodes.push(Node(...noNode(), kind: "inlined", value: per.add(7, saturate)))
+    now big_nodes.push(
+      Node(...noNode(), kind: "inlined", value: per.mul(2, saturate).add(1, saturate))
+    )
+    last_serial = fuseLastRegionsRange(big_nodes, 0, big_nodes.length())
+    last_parallel <= fuseLastRegionsTasked(big_nodes)
+    t2fExpect(last_parallel == last_serial, "fuseLastRegionsTasked must match serial scan")!
+    t2fExpect((last_parallel.get(per) ?: 0) == per.add(7, saturate), "max region for base per")!
+
+  it "matches unswitchPlanTasked and unswitchLoopsInPlace against unswitchLoops across kind (a)/(b), nested, refused, and combined pipelines" [
+    args
+    fs.read
+    task
+  ]:
+    src = "struct A:\n  x: int\n\nstruct B:\n  y: int\n\nfn twice(body: (int) -> unit):\n  body(1)\n\nfn gen(n: int) -> Seq<int>:\n  yield n\n\nfn both(u: A | B, v: A | B, n: int) -> int:\n  let total = 0\n  twice(): k => now total = total.add(k, saturate)\n  for g in gen(n):\n    now total = total.add(g, saturate)\n  let i = 0\n  while i < n:\n    c = u\n    if c is A:\n      let j = 0\n      while j < 2:\n        if v is B: now total = total.add(v.y, saturate)\n        now j = j.add(1, saturate)\n    else:\n      now total = total.add(c.y, saturate)\n    now i = i.add(1, saturate)\n  // Refused loop (mutates union binding).\n  let w: A | B = u\n  let k = 0\n  while k < 2:\n    if w is A: now w = B(y: 1)\n    now k = k.add(1, saturate)\n  total\n\nfn main():\n  _ = both(A(x: 1), B(y: 2), 3)\n"
+    c <= t2fCheck("t2f_unswitch_inplace.lsc", src)!
+    t = c.typed
+    if t is Diagnostic:
+      T2fCheck(message: f'unswitch in-place check failed: ${t.message}')!
+      return null
+    // Reference: `fusedUnswitched` (non-in-place).
+    ref <= fusedUnswitched(t, false)
+    // Candidate pipeline: `fusePlanTasked` -> `inlinerMapsTaken` -> `fuseGeneratorsInPlace` ->
+    // `unswitchPlanTasked` -> `unswitchLoopsInPlace`.
+    f_plan <= fusePlanTasked(t)
+    let mut dropped = t
+    let mut owned = t
+    inlinerMapsTaken(mut dropped)
+    fused_got = fuseGeneratorsInPlace(mut owned, f_plan)
+    if fused_got is codegen.CodegenError:
+      T2fCheck(message: f'combined fuse unexpected error: ${fused_got.message}')!
+      return null
+    now owned = fused_got
+    u_cands <= unswitchPlanTasked(owned)
+    t2fExpect(u_cands.length() == 1, "expected 1 unswitch candidate function")!
+    cand_got = unswitchLoopsInPlace(mut owned, u_cands)
+    if cand_got is codegen.CodegenError:
+      T2fCheck(message: f'combined unswitch unexpected error: ${cand_got.message}')!
+      return null
+    cand = cand_got
+    t2fSameNodes(
+      "in-place fuse+unswitch vs fusedUnswitched"
+      cand.env.program.nodes
+      ref.env.program.nodes
+    )!
+    t2fExpect(
+      cand.env.program.appended_sections == ref.env.program.appended_sections
+      "in-place fuse+unswitch appended_sections mismatch"
+    )!
+    t2fExpect(cand.types == ref.types, "in-place fuse+unswitch types mismatch")!
+    t2fExpect(cand.capability_passes == ref.capability_passes, "capability_passes mismatch")!
+    t2fExpect(not cand.stop_build_checked, "mutated unswitch must clear stop_build_checked")!
+
+    // No-op unswitch preserves `stop_build_checked`.
+    c_none <= t2fCheck("t2f_unswitch_none.lsc", "fn main():\n  _ = 1\n")!
+    t_none = c_none.typed
+    if t_none is Diagnostic:
+      T2fCheck(message: f'unswitch none check failed: ${t_none.message}')!
+      return null
+    u_none <= unswitchPlanTasked(t_none)
+    t2fExpect(u_none.length() == 0, "expected 0 unswitch candidates")!
+    let mut owned_none = Typed(...t_none, stop_build_checked: true)
+    kept_none_got = unswitchLoopsInPlace(mut owned_none, u_none)
+    if kept_none_got is codegen.CodegenError:
+      T2fCheck(message: f'no-op unswitch unexpected error: ${kept_none_got.message}')!
+      return null
+    kept_none = kept_none_got
+    t2fExpect(kept_none.stop_build_checked, "no-op unswitch must preserve stop_build_checked")!
+
+    // Unclosed accessor with `made == 0` returns original unclosed program unchanged,
+    // matching `unswitchLoopsIn`.
+    src_u_unclosed = "struct Box:\n  n: int\n\nfn main():\n  xs = [Box(n: 2)]\n  _ = xs.map(.n)\n  let i = 0\n  while i < 2:\n    now i = i.add(1, saturate)\n"
+    c_uu <= t2fCheck("t2f_unswitch_unclosed.lsc", src_u_unclosed)!
+    t_uu = c_uu.typed
+    if t_uu is Diagnostic:
+      T2fCheck(message: f'unswitch unclosed check failed: ${t_uu.message}')!
+      return null
+    t2fExpect(hasUnclosedAccessors(t_uu.env.program, t_uu), "expected unclosed accessor")!
+    let mut owned_uu = t_uu
+    kept_uu_got = unswitchLoopsInPlace(mut owned_uu, t_uu.env.program.functions)
+    if kept_uu_got is codegen.CodegenError:
+      T2fCheck(message: f'unclosed made==0 unexpected error: ${kept_uu_got.message}')!
+      return null
+    t2fSameNodes(
+      "unswitchLoopsInPlace made==0 with unclosed accessor must return original program"
+      kept_uu_got.env.program.nodes
+      t_uu.env.program.nodes
+    )!
+    t2fExpect(
+      hasUnclosedAccessors(kept_uu_got.env.program, kept_uu_got)
+      "unclosed accessor must remain unclosed when made == 0"
+    )!
+
+  it "clears LowerInputs cleanly in freedInputs on both small and parallel >=100k-node paths" [
+    args
+    fs.read
+    task
+  ]:
+    low <= t2fLowering("t2f_free.lsc", "fn main():\n  _ = 1\n")!
+    empty_b = Bindings(
+      checked: low.l.checked
+      facts: low.facts
+      returns: []
+      params: []
+      functions: Map<str, int>()
+    )
+    start = LoweringStart(l: low.l, strings: [])
+    // Small synchronous path (< 100k nodes).
+    let mut small = LowerInputs(program: low.program, bindings: empty_b, start: start)
+    await freedInputs(mut small, null)
+    t2fExpect(
+      small.program is null and small.bindings is null and small.start is null
+      "small freedInputs must null all fields"
+    )!
+    // Large synchronous parallel drop path (>= 100k nodes).
+    big_prog = t2fPadNodes(low.program, 100_050)
+    let mut large = LowerInputs(program: big_prog, bindings: empty_b, start: start)
+    await freedInputs(mut large, null)
+    t2fExpect(
+      large.program is null and large.bindings is null and large.start is null
+      "parallel freedInputs must null all fields"
+    )!

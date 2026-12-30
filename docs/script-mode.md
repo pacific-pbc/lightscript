@@ -31,7 +31,8 @@ and the other packages under `lib/` with no `--dep` flag and no
 `package.lsc`, since lsc carries `lib/` in its own binary.
 
 1. A release lsc carries the `.lsc` sources of each `lib/<package>/`
-   that compiler/lsc/carried.lsc lists, packed into its binary by
+   that compiler/lsc/carried.lsc and its shards under
+   compiler/lsc/carried_shards/ list, packed into its binary by
    compiler/lsc/home_file.lsc; an lsc built in a checkout without
    `--home` reads the same files from its home folder. They leave out
    `package.lsc`, `package.lock`, `tests/` and `harness/` (the programs
@@ -39,19 +40,20 @@ and the other packages under `lib/` with no `--dep` flag and no
    tools/docs-packages.lsc writes here from lib/, are:
    <!-- docs-packages: list -->
    `bigint`, `browser`, `catalog_server`, `catalog_web`, `crdt`, `css`,
-   `csv`, `done`, `flags`, `git`, `gzip`, `hold`, `http`, `https`,
-   `icons`, `jobs`, `json`, `jsonpath`, `jsonschema`, `log`, `migrate`,
-   `notedb`, `oslog`, `ot`, `outbox`, `outbox_durable`, `page`, `path`,
-   `pin`, `plist`, `push`, `regex`, `retry`, `scrub`, `search`, `sha1`,
-   `sha256`, `sourcelines`, `sqlite`, `sqlite_disk`, `sqlite_reader`,
-   `sqlite_registry`, `sse`, `store`, `svc`, `sync`, `testing`, `time`,
-   `tls`, `tls_client`, `tls_roots`, `toml`, `tzdata`, `ui`, `url`,
-   `utf8`, `wasm`, `web`, `websocket`, `which`, `yaml` and `zoneinfo`.
+   `csv`, `done`, `flags`, `git`, `gzip`, `hold`, `html`, `http`,
+   `https`, `icons`, `ids`, `jobs`, `json`, `jsonpath`, `jsonschema`,
+   `log`, `migrate`, `notedb`, `oslog`, `ot`, `outbox`,
+   `outbox_durable`, `page`, `path`, `pin`, `plist`, `push`, `regex`,
+   `retry`, `scrub`, `search`, `sha1`, `sha256`, `sourcelines`,
+   `sqlite`, `sqlite_disk`, `sqlite_reader`, `sqlite_registry`, `sse`,
+   `store`, `svc`, `sync`, `testing`, `time`, `tls`, `tls_client`,
+   `tls_roots`, `toml`, `tzdata`, `ui`, `url`, `utf8`, `wasm`, `web`,
+   `websocket`, `which`, `yaml` and `zoneinfo`.
    <!-- /docs-packages: list -->
-   1. tests/compiler_lsc_n7.rs fails while compiler/lsc/carried.lsc
-      is stale, and writes it again from these files with
-      `LSC_WRITE_CARRIED=1`, so a package added under `lib/` is carried
-      once that file is written again.
+   1. tests/compiler_lsc_n7.rs fails while compiler/lsc/carried.lsc or
+      compiler/lsc/carried_shards/ is stale, and writes them again from
+      these files with `LSC_WRITE_CARRIED=1`, so a package added under
+      `lib/` is carried once those files are written again.
 2. `import a/b` (P0) resolves, in order:
    1. the directory `a/b` under the importing module's package root;
    2. else the module `b` of a dependency `a` given with `--dep a=dir`, or,
@@ -66,7 +68,7 @@ and the other packages under `lib/` with no `--dep` flag and no
    a script whose `#!` line is line 1 and `import lsc/nosuch` line 2,
    naming every package under `lib/`:
    <!-- docs-packages: error -->
-   `` typo.lsc:2:1: error: `import lsc/nosuch` names no module: lsc carries bigint, browser, catalog_server, catalog_web, crdt, css, csv, done, flags, git, gzip, hold, http, https, icons, jobs, json, jsonpath, jsonschema, log, migrate, notedb, oslog, ot, outbox, outbox_durable, page, path, pin, plist, push, regex, retry, scrub, search, sha1, sha256, sourcelines, sqlite, sqlite_disk, sqlite_reader, sqlite_registry, sse, store, svc, sync, testing, time, tls, tls_client, tls_roots, toml, tzdata, ui, url, utf8, wasm, web, websocket, which, yaml, zoneinfo ``
+   `` typo.lsc:2:1: error: `import lsc/nosuch` names no module: lsc carries bigint, browser, catalog_server, catalog_web, crdt, css, csv, done, flags, git, gzip, hold, html, http, https, icons, ids, jobs, json, jsonpath, jsonschema, log, migrate, notedb, oslog, ot, outbox, outbox_durable, page, path, pin, plist, push, regex, retry, scrub, search, sha1, sha256, sourcelines, sqlite, sqlite_disk, sqlite_reader, sqlite_registry, sse, store, svc, sync, testing, time, tls, tls_client, tls_roots, toml, tzdata, ui, url, utf8, wasm, web, websocket, which, yaml, zoneinfo ``
    <!-- /docs-packages: error -->
    A package lsc
    removed names what replaced it instead: `import lsc/base64` says
@@ -172,8 +174,11 @@ and the other packages under `lib/` with no `--dep` flag and no
       for its output's file name as it writes it, as Apple's linker does
       (compiler/lsc/home_file.lsc, `signedFor`): there the same file
       name, in any folder, gives the same bytes, and lsc's own release
-      binaries do not depend on that name. On Linux the output's name
-      changes no byte.
+      binaries do not depend on that name. With the same sources, compiler
+      and build options, compare hashes using the same `-o` base name as the
+      other build, not a name it was renamed to later: build with the final
+      installed name when comparing hashes only if it was built under that
+      name too. On Linux the output's name changes no byte.
 2. The key is the sha256 of length-prefixed fields (compiler/lsc/run.lsc,
    `runKey`):
    1. lsc's own identity (compiler/lsc/build_cache.lsc, `ownBuildIdentity`):
@@ -240,7 +245,10 @@ and the other packages under `lib/` with no `--dep` flag and no
       source gives (lsc itself, the folder of its runtime files, the
       flags, the budgets, the cut, lowering and verify switches
       `runSwitchWords` gives, the source as given and the working
-      directory).
+      directory), and sealed, as each entry's meta file is, by
+      `<name>.manifest.id`, a symbolic link whose target is the unpadded
+      base64url of the sha256 of its bytes: a manifest whose bytes are not the ones lsc wrote is
+      none (`manifestKey`).
       It lists what can change the load, as it was right after the load,
       with nothing changed since 2 s before it: the source and the
       read-overrides list beside it; unless `LSC_HAND_JSON=off`, the
@@ -315,12 +323,15 @@ and the other packages under `lib/` with no `--dep` flag and no
       from its home rather than carrying it (a stage built without
       `--home`) keep no manifest, and load their sources on each hit as
       before.
-4. An entry is two files:
+4. Each named program in an entry is two files and a seal:
    1. `<key>/<name>`, the program, mode 0700, in a folder of its own named
       by the key, mode 0700;
-   2. `<key>.meta`, the program's size, inode and modification time and
-      the warnings, a set for each way the sources were written (at most
-      8), mode 0600.
+   2. `<key>.<name>.meta`, the program's size, inode, modification time and
+      status change time and the warnings, a set for each way the sources were written (at most
+      8), mode 0600, sealed by `<key>.<name>.meta.id` (a symbolic link
+      whose target is the unpadded base64url of its sha256). Keeping one
+      meta file and seal per `<name>` lets two distinct run names under one
+      cache key hit without invalidating each other's meta.
 
    The program's file has the program's name, so `ps`, `top` and Activity
    Monitor show it, since an OS names a process after its executable's
@@ -354,8 +365,10 @@ and the other packages under `lib/` with no `--dep` flag and no
 5. A build links in a fresh `.build-<pid>-<time>` directory inside the cache,
    then renames the program into its key's folder and its `.meta` file into
    place. A reader never sees half a file.
-6. A hit needs both files, owned by this user, and the program's size,
-   inode and modification time to match the `.meta` file. A truncated
+6. A hit needs the program, its meta file and its seal, owned by this user, and the program's size,
+   inode, modification time and status change time to match the `.meta`
+   file (the status change time, which a write, chmod, link or unlink
+   through any name sets, is taken after the program's rename). A truncated
    program, a missing or cut `.meta` file, or a wrong mode rebuilds the
    entry. The size limit counts the files in each key's folder, and an
    evicted entry's folder goes whole.
@@ -414,7 +427,8 @@ and the other packages under `lib/` with no `--dep` flag and no
    3. A leftover build at the cache's top, a file or folder whose name
       starts with `.build-`, is removed once it is a day old, and a
       `.build-renew-` file once it is a minute old. Nothing inside other
-      folders is removed this way.
+      folders is removed this way, but for the build cache's `outputs/`
+      (item 9.5).
    4. A kept program is leased from its check until it exits. `lsc run` and `lsc test` take a
       shared flock(2) of `<key>.lock`, an empty file beside the entry,
       before they check it; `lsc run` holds it until its program has
@@ -434,6 +448,25 @@ and the other packages under `lib/` with no `--dep` flag and no
       anyway, as an older lsc's prune, which takes no lock, can leave it,
       is built again once; a second loss fails with "the kept program ...
       was removed before it started".
+   5. The build cache's `outputs/` holds a record for each file
+      `lsc build -o` wrote, which says that file still holds an entry's
+      bytes, so a hit need not write it again, and each record's seal,
+      `<record>.id`. Each walk of the build cache prunes it too
+      (compiler/lsc/cache.lsc, `outputsPrune`). A record goes with its
+      seal where it names no entry the cache or its read layer
+      (`LSC_BUILD_CACHE_READ`, whose hits record their outputs here) holds,
+      where its seal is not that of its bytes, or where no build has
+      written it for a day (or it is dated more than a minute ahead, as a
+      clock set back leaves it). A seal whose record is gone and a
+      `.build-` file there a day old go too. A record under a minute old
+      stays. A build finds a removed record current only once its entry
+      is stored again, so a removed record costs at most one write of its
+      output, at that output's next build, which records it again. These
+      files count toward no limit. A walk removes at most 4096 records,
+      so a large backlog goes over several walks rather than slowing one
+      build. `outputs/` is opened once and each name is read and removed
+      in the folder held; an `outputs` that is a symbolic link is passed
+      over.
 10. Environment:
     1. `LSC_RUN_CACHE=off` turns the cache off. `LSC_RUN_CACHE=verify`
        keeps it on, and loads and keys the sources even where a manifest
@@ -441,15 +474,15 @@ and the other packages under `lib/` with no `--dep` flag and no
        `LSC_LOWER_CACHE`, `LSC_LINK_CACHE`, `LSC_CHECK_CACHE`,
        `LSC_ENCODE_CACHE`, `LSC_SOURCES_CACHE` (the tree cache),
        `LSC_CODEC_TREE` (the codecs' kept tree), `LSC_LINK_CODECS` (the kept
-       link of the json codecs), `LSC_TREE_MOVE=verify` (the tree cache's
-       moves checked; `serial` leaves the run cache on, since it changes no
-       output) and `LSC_CHECK_END_KEPT`
+       link of the json codecs) and `LSC_CHECK_END_KEPT`
        (the check end's kept facts; each `off`, `verify` or `on`), and
        `LSC_LOWER_RELOCATE` (`off` or `on`), `LSC_LOWER_INSTANCES_IN_G`
        (`off` or `on`), `LSC_LOWER_TYPES` (`names` or `ids`),
        `LSC_LOWER_INSTANCE_RUNS` (`off` or `on`), `LSC_LOWER_KEY` (`slot`
        or `reach`), `LSC_REFUSAL_SCANS` (`fast`, `old` or `verify`),
        `LSC_KEEP_FACTS_STATIC` (`off` or `on`, which
+       leaves the run cache on, since it changes no output),
+       `LSC_TREE_MOVE` (`tasks`, `serial` or `verify`, where `serial`
        leaves the run cache on, since it changes no output) and
        `LSC_KEY_PRESENCE` (`on`, `off` or `verify`, which leaves the run
        cache on in every mode, since it changes no output; unset is
@@ -457,6 +490,7 @@ and the other packages under `lib/` with no `--dep` flag and no
        `on` there, so set `on` only to measure the shipped mode), are read
        before any hit, by `lsc run` and `lsc test`: any other value is
        refused, as `lsc build` refuses it, and `off` or `verify` (for
+       `LSC_TREE_MOVE`, only `verify`; for
        `LSC_ENCODE_CACHE`, only `verify`, since an encode with the cache
        off gives the same bytes; for `LSC_LOWER_RELOCATE`, `off`; for
        `LSC_LOWER_INSTANCES_IN_G`, `on`; for `LSC_LOWER_TYPES`, `ids`; for
@@ -503,6 +537,28 @@ and the other packages under `lib/` with no `--dep` flag and no
        of system time on each miss (CI's main lanes, Nov 24 2026).
     4. `LSC_RUN_CACHE_WAIT_S` sets how long a miss waits for another run's
        build of the same program, 600 by default, 0 for no wait (item 14).
+    5. `LSC_RUN_CACHE_READ=<dir>` adds a read-only run-cache layer laid out as
+       `lsc/run/` is, read by `lsc run` and `lsc test` after the private cache
+       misses (and when no private cache is available). It is used only where
+       this user cannot write to it: `<dir>`'s real path and every ancestor up
+       to `/` must be another user's with no group or other write (unless
+       sticky); each entry folder (`<key>`), meta file (`<key>.<name>.meta`) and
+       executable (`<key>/<name>`) must not be a symlink, must be another
+       user's with no group or other write, and each executable must have
+       neither setuid nor setgid bits and must be executable by others
+       (`0o001`). Otherwise lsc prints one line,
+       `lsc: LSC_RUN_CACHE_READ=<dir> is not used: <why>`, and continues
+       without it; a bad entry is a miss, quiet by default and logged with its
+       path and reason under `LSC_RUN_CACHE_LOG=1`. Matching binaries are
+       executed directly from the layer with no writes, locks, leases, mtime
+       touches, copies or prunes in it, and `LSC_RUN_CACHE_LOG=1` logs
+       `cache hit from the read layer`. Because layer hits hold no lease, a
+       published layer snapshot must stay in place until no run that opened it
+       can still read it; if a layer binary disappears anyway before it starts,
+       `lsc run` and `lsc test` (including `--file-times` and
+       `// lsc test: parallel` runs) rebuild it once. `LSC_RUN_CACHE=off`,
+       cache-disabling build modes, and `lsc run --os-sandbox` ignore
+       `LSC_RUN_CACHE_READ`.
 11. `lsc run --target node` is not cached: it compiles to JavaScript, which
     is fast, and runs `node` as before.
 12. lsc keeps the runtime units' ops that a build lowered with the build

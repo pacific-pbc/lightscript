@@ -25,7 +25,8 @@ pr: 33444
    marker above a checkout is another tree's and does not reach into it.
    With the file found, the build behaves as with `--no-fix` and says
    so: "the automatic fix is off here: <folder>/.lsc-no-autofix keeps it
-   out of this tree; to repair by hand run `lsc fix <sources>`". A
+   out of this tree; to repair by hand run `lsc fix <sources>`" (with
+   `--prod` first for a native prod build, check or run). A
    checkout that only syncs from elsewhere puts the file at its root, so
    a failed build there leaves no local edit for a pull to refuse.
    The diagnostics log's `fix_gate` reads `off_flag` for it.

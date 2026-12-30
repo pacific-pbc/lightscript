@@ -197,6 +197,14 @@ fn systemUnmap(address: Addr, length: uint64) -> int:
   (result, failed) = systemCall2(73, bits(address), length.to(int, wrap))
   convert(result, failed)
 
+// select(2) directly (93). The kernel accepts a bitmap sized for `count`,
+// not libc's fixed fd_set size. A nonnull zero timeval makes this a probe.
+@export("lsc_sys_select_read")
+@target("macos-arm64")
+fn systemSelectRead(count: int32, readers: Addr, timeout: Addr) -> int:
+  (result, failed) = systemCall5(93, int(count), bits(readers), 0, 0, bits(timeout))
+  convert(result, failed)
+
 // poll(2) directly (230): (fds, nfds, timeout). macOS has poll, so no ppoll
 // with a timespec as arm64 Linux needs.
 @export("lsc_sys_poll")
@@ -789,6 +797,43 @@ fn systemUtimensat(dir: int32, path: Addr, times: Addr, flags: int32) -> int:
     result,
     failed,
   ) = systemCall6(524, int(dir), bits(path), bits(request), bits(values), size, options)
+  convert(result, failed)
+
+// futimens on a descriptor, which macOS has not as a system call:
+// fsetattrlist (229; xnu bsd/kern/syscalls.master: fd, alist, buffer,
+// size, options) with ATTR_CMN_MODTIME (0x400) and ATTR_CMN_ACCTIME
+// (0x1000), as `lsc_sys_utimensat` sets them by path, so nothing is
+// looked up by name. `times` is two `struct timespec`s, access then
+// modified; a nanosecond count of -2 (UTIME_OMIT, runtime/files.lsc's
+// `timeOmitted`) leaves that time, and -1 (UTIME_NOW), which no caller
+// passes, is -22 (EINVAL). The buffer holds the times in the attributes'
+// bit order, modified then access, each a 16-byte `struct timespec`.
+@export("lsc_sys_futimens")
+@target("macos-arm64")
+fn systemFutimens(fd: int32, times: Addr) -> int:
+  values = rt.frame(int, 4)
+  let attributes = 0
+  let size = 0
+  let at = 16
+  while at >= 0:
+    time = times.offset(at)
+    nanos = time.offset(8).load(int)
+    if nanos == -1: return -22
+    if nanos != -2:
+      values.offset(size).store(int, time.load(int))
+      values.offset(size.add(8, wrap)).store(int, nanos)
+      now size = size.add(16, wrap)
+      now attributes = attributes.bitOr(if at == 16: 1024 else: 4096)
+    now at = at.sub(16, wrap)
+  if attributes == 0: return 0
+  // `struct attrlist`: the bitmap count (5), a reserved half word, then the
+  // common group and four more, all 0 but the common.
+  request = rt.frame(uint64, 3)
+  request.store(uint64, 5)
+  request.offset(8).store(uint64, 0)
+  request.offset(16).store(uint64, 0)
+  request.offset(4).store(uint32, attributes.to(uint32, wrap))
+  (result, failed) = systemCall5(229, int(fd), bits(request), bits(values), size, 0)
   convert(result, failed)
 
 // mknodat (554). A FIFO (S_IFIFO, 0o010000, in `mode`, with device 0) is
@@ -2653,6 +2698,15 @@ fn sysctlInto(name: Addr, count: int, into: Addr, capacity: int) -> int:
 // numbers, then those are asked. The bytes it gave, or a negated errno.
 @target("macos-arm64")
 fn sysctlNamed(text: Addr, length: int, into: Addr) -> int:
+  sysctlNamedInto(text, length, into, 8)
+
+// `sysctlNamed` into the `capacity` bytes at `into` (at least 8), for a
+// string such as kern.bootsessionuuid, whose bytes include its NUL
+// (runtime/io.lsc, `macIdentity`). The bytes it gave, or a negated errno:
+// ENOMEM (-12) where the value is longer than `capacity`.
+@export("lsc_sys_sysctl_text")
+@target("macos-arm64")
+fn sysctlNamedInto(text: Addr, length: int, into: Addr, capacity: int) -> int:
   query = rt.frame(int32, 2)
   query.store(int32, 0)
   query.offset(4).store(int32, 3)
@@ -2663,7 +2717,7 @@ fn sysctlNamed(text: Addr, length: int, into: Addr) -> int:
   if failed != 0: return 0.sub(result, wrap)
   count = size.load(uint64).to(int, wrap) / 4
   if count < 1 or count > 12: return -5
-  sysctlInto(oid, count, into, 8)
+  sysctlInto(oid, count, into, capacity)
 
 // A sysctl number of 4 or 8 bytes at `into`, of which `got` came: the
 // number, or `got` where it is a negated errno, and EIO (-5) for any
@@ -2674,3 +2728,717 @@ fn sysctlNumber(got: int, into: Addr) -> int:
   if got == 4: return int(into.load(uint32))
   if got == 8: return into.load(int).max(0)
   -5
+
+// ---------------------------------------------------------------------
+// 18MENT: tracked containment's private XNU seam. Keep wire layouts here,
+// not in the scheduler. Darwin arm64 probes verified the
+// MIG 3413/3414 requests, 32-descriptor 3414 reply, and traps -40/-77.
+// All helpers below run on a worker, except the nonblocking message drain.
+
+@target("macos-arm64")
+fn machTrap3(number: int, a: int, b: int, c: int) -> int:
+  asm arm64 -> int in x0:
+    "svc #0x80"
+    use x16 = number
+    use x0 = a
+    use x1 = b
+    use x2 = c
+    clobber x1, x16, x17, cc, memory
+
+@target("macos-arm64")
+fn machTrap5(number: int, a: int, b: int, c: int, d: int, e: int) -> int:
+  asm arm64 -> int in x0:
+    "svc #0x80"
+    use x16 = number
+    use x0 = a
+    use x1 = b
+    use x2 = c
+    use x3 = d
+    use x4 = e
+    clobber x1, x16, x17, cc, memory
+
+@target("macos-arm64")
+fn machTrap7(number: int, a: int, b: int, c: int, d: int, e: int, f: int, g: int) -> int:
+  asm arm64 -> int in x0:
+    "svc #0x80"
+    use x16 = number
+    use x0 = a
+    use x1 = b
+    use x2 = c
+    use x3 = d
+    use x4 = e
+    use x5 = f
+    use x6 = g
+    clobber x1, x16, x17, cc, memory
+
+@target("macos-arm64")
+fn containZero(buffer: Addr, bytes: int):
+  let at = 0
+  words_end = bytes.bitAnd(-8)
+  while at < words_end:
+    buffer.offset(at).store(uint64, 0)
+    now at = at.add(8, wrap)
+  while at < bytes:
+    buffer.offset(at).store(uint8, 0)
+    now at = at.add(1, wrap)
+
+// 0 or a Mach kern_return_t. The caller owns one receive and one send
+// right. Out is uint32; no heap allocation is needed after raw fork.
+@export("lsc.darwin.contain_port_create")
+@target("macos-arm64")
+fn containPortCreate(out: Addr) -> int:
+  out.store(uint32, 0)
+  owner = taskPort()
+  made = machTrap3(-16, owner, 1, bits(out))
+  if made != 0: return made
+  port = int(out.load(uint32))
+  inserted = machTrap4(-21, owner, port, port, 20)
+  if inserted != 0:
+    machTrap4(-25, owner, port, 0, 0)
+    out.store(uint32, 0)
+  inserted
+
+@export("lsc.darwin.contain_port_drop_send")
+@target("macos-arm64")
+fn containPortDropSend(port: int) -> int:
+  if port == 0 or port == 4294967295: return 0
+  machTrap2(-18, taskPort(), port)
+
+@export("lsc.darwin.contain_port_destroy")
+@target("macos-arm64")
+fn containPortDestroy(port: int) -> int:
+  if port == 0: return 0
+  machTrap4(-25, taskPort(), port, 0, 0)
+
+// mps_srights is boolean_t, NOT a count: 0 or 1, or a negated Mach kr.
+// Probe11: MACH_PORT_RECEIVE_STATUS, 10 uint32 words, offset24.
+// XNU osfmk/mach/port.h: RECEIVE_STATUS=2 (LIMITS_INFO=1 is different).
+@export("lsc.darwin.contain_port_status")
+@target("macos-arm64")
+fn containPortStatus(port: int) -> int:
+  status = rt.frame(uint32, 10)
+  words = rt.frame(uint32, 1)
+  words.store(uint32, 10)
+  containZero(status, 40)
+  answer = machTrap5(-40, taskPort(), port, 2, bits(status), bits(words))
+  if answer != 0: return 0.sub(answer, wrap)
+  if words.load(uint32) != 10: return -5
+  rights = int(status.offset(24).load(uint32))
+  if rights != 0 and rights != 1: return -5
+  rights
+
+// sync=1 prevents an immediate notification before the first make-send.
+@export("lsc.darwin.contain_port_notify")
+@target("macos-arm64")
+fn containPortNotify(port: int) -> int:
+  previous = rt.frame(uint32, 1)
+  previous.store(uint32, 0)
+  answer = machTrap7(-77, taskPort(), port, 70, 1, port, 21, bits(previous))
+  prior = int(previous.load(uint32))
+  if prior != 0 and prior != 4294967295:
+    // Returned prior notification is a send-once right, not a send right.
+    machTrap4(-19, taskPort(), prior, 2, -1)
+  answer
+
+// Kernel-object call: SAME packing as machCallReceiving, but 3413 also
+// has one complex port descriptor (low half of desc_rcv).
+@target("macos-arm64")
+fn containMachCall(message: Addr, send_bytes: int, id: int, descriptors: int, reply: int) -> int:
+  header = int(message.load(uint32)).bitOr(send_bytes.shiftLeft(32, wrap))
+  ports = taskPort().bitOr(reply.shiftLeft(32, wrap))
+  desc_rcv = descriptors.bitOr(reply.shiftLeft(32, wrap))
+  let result = machTrap8(
+    -47
+    bits(message)
+    8589934595
+    header
+    ports
+    id.shiftLeft(32, wrap)
+    desc_rcv
+    1024
+    0
+  )
+  while result == 268435463:
+    now result = machTrap8(
+      -47
+      bits(message)
+      8589934595
+      header
+      ports
+      id.shiftLeft(32, wrap)
+      desc_rcv
+      1024
+      0
+    )
+  while result == 268451845:
+    now result = machTrap8(-47, bits(message), 2, 0, 0, 0, reply.shiftLeft(32, wrap), 1024, 0)
+  result
+
+@target("macos-arm64")
+fn containMachHeader(message: Addr, bytes: int, id: int, reply: int, complex: bool):
+  containZero(message, 1024)
+  let flags = uint32(5395)
+  if complex: now flags = flags.bitOr(2147483648)
+  message.store(uint32, flags)
+  message.offset(4).store(uint32, bytes.to(uint32, wrap))
+  message.offset(8).store(uint32, taskPort().to(uint32, wrap))
+  message.offset(12).store(uint32, reply.to(uint32, wrap))
+  message.offset(20).store(uint32, id.to(uint32, wrap))
+
+// tuple: four uint32 words (mask, port, behavior, flavor). One mask bit
+// is requested so exactly one tuple can describe it, including NULL.
+// The returned port owns an extra send reference. Dead-name slots are
+// reclaimed as NULL; no live exception handler is ever overwritten here.
+@export("lsc.darwin.contain_exception_get")
+@target("macos-arm64")
+fn containExceptionGet(mask: int, tuple: Addr) -> int:
+  tuple.store(uint32, mask.to(uint32, wrap))
+  tuple.offset(4).store(uint32, 0)
+  tuple.offset(8).store(uint32, 1)
+  tuple.offset(12).store(uint32, 5)
+  message = rt.frame(uint64, 128)
+  reply = machTrap0(-26)
+  if reply == 0: return 5
+  containMachHeader(message, 36, 3414, reply, false)
+  message.offset(28).store(uint32, 1)
+  message.offset(32).store(uint32, mask.to(uint32, wrap))
+  answer = containMachCall(message, 36, 3414, 0, reply)
+  machTrap4(-19, taskPort(), reply, 1, -1)
+  if answer != 0: return answer
+  if message.offset(20).load(uint32) != 3514: return 5
+  if message.load(uint32).bitAnd(2147483648) == 0:
+    code = int(message.offset(32).load(uint32))
+    if code != 0: return code
+    return 5
+  size = int(message.offset(4).load(uint32))
+  descriptors = int(message.offset(24).load(uint32))
+  // Kernel MIG has 32 output descriptor slots even for one mask.
+  if descriptors != 32 or size > 1024 or size < 424:
+    return 5
+  count = int(message.offset(420).load(uint32))
+  let valid = count >= 1 and count <= 32 and size == 424.add(count.mul(12, wrap), wrap)
+  let selected = false
+  let index = 0
+  while index < descriptors:
+    at = message.offset(28.add(index.mul(12, wrap), wrap))
+    port = int(at.load(uint32))
+    // Received send rights have disposition MACH_MSG_TYPE_PORT_SEND=17.
+    if at.offset(11).load(uint8) != 0:
+      now valid = false
+    let keep = false
+    if valid and index < count:
+      got_mask = int(message.offset(424.add(index.mul(4, wrap), wrap)).load(uint32))
+      if got_mask.bitAnd(mask) != 0:
+        if selected: now valid = false
+        now selected = true
+        tuple.offset(4).store(uint32, port.to(uint32, wrap))
+        tuple.offset(
+          8
+        ).store(
+          uint32
+          message.offset(424.add(count.add(index, wrap).mul(4, wrap), wrap)).load(uint32)
+        )
+        tuple.offset(
+          12
+        ).store(
+          uint32
+          message.offset(
+            424.add(count.mul(2, wrap).add(index, wrap).mul(4, wrap), wrap)
+          ).load(uint32)
+        )
+        now keep = true
+    if not keep: containPortDropSend(port)
+    now index = index.add(1, wrap)
+  if not valid or not selected:
+    containPortDropSend(int(tuple.offset(4).load(uint32)))
+    tuple.offset(4).store(uint32, 0)
+    return 5
+  port = int(tuple.offset(4).load(uint32))
+  if port == 4294967295:
+    tuple.offset(4).store(uint32, 0)
+  elif port != 0:
+    kind = rt.frame(uint32, 1)
+    kind.store(uint32, 0)
+    typed = machTrap3(-76, taskPort(), port, bits(kind))
+    if typed != 0:
+      containPortDropSend(port)
+      tuple.offset(4).store(uint32, 0)
+      return typed
+    if kind.load(uint32).bitAnd(1048576) != 0:
+      // MACH_PORT_TYPE_DEAD_NAME: drop its dead-name user reference.
+      machTrap4(-19, taskPort(), port, 4, -1)
+      tuple.offset(4).store(uint32, 0)
+  0
+
+@export("lsc.darwin.contain_exception_set")
+@target("macos-arm64")
+fn containExceptionSet(tuple: Addr) -> int:
+  message = rt.frame(uint64, 128)
+  reply = machTrap0(-26)
+  if reply == 0: return 5
+  containMachHeader(message, 60, 3413, reply, true)
+  message.offset(24).store(uint32, 1)
+  message.offset(28).store(uint32, tuple.offset(4).load(uint32))
+  message.offset(38).store(uint8, 19)
+  message.offset(44).store(uint32, 1)
+  message.offset(48).store(uint32, tuple.load(uint32))
+  message.offset(52).store(uint32, tuple.offset(8).load(uint32))
+  message.offset(56).store(uint32, tuple.offset(12).load(uint32))
+  answer = containMachCall(message, 60, 3413, 1, reply)
+  machTrap4(-19, taskPort(), reply, 1, -1)
+  if answer != 0: return answer
+  if message.offset(20).load(uint32) != 3513 or message.load(uint32).bitAnd(2147483648) != 0:
+    return 5
+  int(message.offset(32).load(uint32))
+
+// Cross-user process identity (NO_CHECK_SAME_USER). arg=1 also finds a
+// zombie: a just-exited direct child still has a stable containment ID.
+// The existing 24-byte result is unique64@0, creator64@8, version32@16,
+// original-parent-version32@20 (kernel proc_uniqidentifierinfo offset36).
+@export("lsc.darwin.contain_uniq")
+@target("macos-arm64")
+fn containUnique(pid: int, into: Addr) -> int:
+  info = rt.frame(uint64, 7)
+  got = systemProcInfo(2, pid, 17, 1, info, 56)
+  if got < 0: return got
+  if got != 56 or info.offset(16).load(uint64) == 0: return -5
+  into.store(uint64, info.offset(16).load(uint64))
+  into.offset(8).store(uint64, info.offset(24).load(uint64))
+  into.offset(16).store(uint32, info.offset(32).load(uint32))
+  into.offset(20).store(uint32, info.offset(36).load(uint32))
+  0
+
+// kern.proc is public across UIDs (PIDTBSDINFO is NOT). Shared with
+// proc_read.lsc's checked arm64 kinfo_proc ABI: size648, stat36, pid40,
+// effective UID420. A missing process is ESRCH, never an all-zero record.
+// Preserve this original eight-byte result for existing callers.
+// Extended result: state32@0, effective-uid32@4, current-parent-pid32@8,
+// p-flag32@12 (extern_proc.p_flag at offset32). Callers reserve 16 bytes.
+// XNU user64_kinfo_proc.e_ppid is at560: extern_proc296 + pointers16 +
+// pcred104 + ucred76 + align4 + vmspace64. kern_sysctl.c fills e_ppid from
+// p_ppid, not extern_proc.p_oppid.
+@export("lsc.darwin.contain_state")
+@target("macos-arm64")
+fn containState(pid: int, into: Addr) -> int:
+  containStateRead(pid, into, rt.null(), rt.null())
+
+@export("lsc.darwin.contain_state_parent")
+@target("macos-arm64")
+fn containStateParent(pid: int, into: Addr) -> int:
+  containStateRead(pid, into, into.offset(8), into.offset(12))
+
+@target("macos-arm64")
+fn containStateRead(pid: int, into: Addr, parent: Addr, flags: Addr) -> int:
+  name = rt.frame(int32, 4)
+  name.store(int32, 1)
+  name.offset(4).store(int32, 14)
+  name.offset(8).store(int32, 1)
+  name.offset(12).store(int32, pid.to(int32, wrap))
+  info = rt.frame(uint64, 81)
+  size = rt.frame(uint64, 1)
+  size.store(uint64, 648)
+  asked = systemSysctl(name, 4, info, size)
+  if asked < 0: return asked
+  if size.load(uint64) == 0: return -3
+  if size.load(uint64) != 648 or info.offset(40).load(int32) != pid.to(int32, wrap): return -5
+  state = int(info.offset(36).load(uint8))
+  if state < 1 or state > 5: return -5
+  if not parent.isNull():
+    ppid = info.offset(560).load(int32)
+    if ppid < 0: return -5
+    parent.store(int32, ppid)
+  if not flags.isNull(): flags.store(uint32, info.offset(32).load(uint32))
+  into.store(int32, state.to(int32, wrap))
+  into.offset(4).store(uint32, info.offset(420).load(uint32))
+  0
+
+// This is the raw syscall result in BYTES (unlike proc_listallpids).
+@export("lsc.darwin.contain_pids")
+@target("macos-arm64")
+fn containPids(buffer: Addr, bytes: int) -> int:
+  systemProcInfo(1, 1, 0, 0, buffer, bytes)
+
+// Signal one proven incarnation. ESRCH can mean an exiting process
+// (SZOMB or P_WEXIT), a gone/recycled PID, or a bumped exec version;
+// no retry may ever target a different never-reused unique ID.
+@export("lsc.darwin.contain_signal")
+@target("macos-arm64")
+fn containSignal(pid: int, unique: uint64, version: uint32, signal: int) -> int:
+  token = rt.frame(uint64, 4)
+  containZero(token, 32)
+  token.offset(20).store(uint32, pid.to(uint32, wrap))
+  let current_version = version
+  let retries = 0
+  while true:
+    token.offset(28).store(uint32, current_version)
+    sent = systemProcInfo(17, 0, signal, 0, token, 32)
+    if sent != -3: return sent
+    current = rt.frame(uint64, 3)
+    got = containUnique(pid, current)
+    if got == -3: return 0
+    if got != 0: return got
+    if current.load(uint64) != unique: return 0
+    // A matching zombie or P_WEXIT (0x2000) process has entered kernel
+    // exit teardown, where proc_signal_with_audittoken returns ESRCH
+    // even though proc_info and kern.proc still find it.
+    state = rt.frame(uint32, 4)
+    known = containStateRead(pid, state, rt.null(), state.offset(12))
+    if known == -3: return 0
+    if known != 0: return known
+    if state.load(int32) == 5 or state.offset(12).load(uint32).bitAnd(8192) != 0: return 0
+    if retries >= 3 or current.offset(16).load(uint32) == current_version: return -5
+    now current_version = current.offset(16).load(uint32)
+    now retries = retries.add(1, wrap)
+  -5
+
+// The standalone visibility probe owns one scratch map. Discovery uses
+// the same helper with a scan-local map reused across eligible candidates.
+// A NULL token reads and scrubs the initial environment but never matches.
+@export("lsc.darwin.contain_env_has")
+@target("macos-arm64")
+fn containEnvHas(pid: int, token: Addr) -> int:
+  scratch = rt.frame(uint64, 2)
+  scratch.store(Addr, rt.null())
+  scratch.offset(8).store(int, 0)
+  answer = containEnvHasScratch(pid, token, scratch)
+  containEnvScratchRelease(scratch)
+  answer
+
+// Scratch is 16 bytes: map address0, capacity8. Allocate lazily, after
+// the caller's identity/UID/creator filters. Every byte returned by a
+// successful PROCARGS2 read is scrubbed immediately, before returning;
+// every failed read or invalid byte count conservatively wipes the full
+// capacity. No assumption about partial writes on error is required.
+@export("lsc.darwin.contain_env_has_scratch")
+@target("macos-arm64")
+fn containEnvHasScratch(pid: int, token: Addr, scratch: Addr) -> int:
+  name = rt.frame(int32, 3)
+  name.store(int32, 1)
+  size = rt.frame(uint64, 1)
+  let buffer = scratch.load(Addr)
+  let capacity = scratch.offset(8).load(int)
+  if buffer.isNull():
+    name.offset(4).store(int32, 8)
+    maximum = rt.frame(uint32, 1)
+    size.store(uint64, 4)
+    asked = systemSysctl(name, 2, maximum, size)
+    if asked < 0: return asked
+    if size.load(uint64) != 4: return -5
+    argmax = int(maximum.load(uint32))
+    if argmax < 4 or argmax > 67108864: return -5
+    // PROCARGS2 reserves argc before applying the KERN_ARGMAX cap.
+    now capacity = argmax.add(4, wrap)
+    mapped = systemMap(rt.null(), capacity.to(uint64, wrap), 3, 4098, -1, 0)
+    if mapped < 0: return mapped
+    now buffer = rt.address(mapped.to(uint64, wrap))
+    scratch.store(Addr, buffer)
+    scratch.offset(8).store(int, capacity)
+  name.offset(4).store(int32, 49)
+  name.offset(8).store(int32, pid.to(int32, wrap))
+  size.store(uint64, capacity.to(uint64, wrap))
+  result = systemSysctl(name, 3, buffer, size)
+  let answer = result
+  let wipe = capacity
+  if result == 0:
+    count = size.load(uint64).to(int, wrap)
+    if count < 4 or count > capacity:
+      now answer = -5
+    else:
+      now wipe = count
+      if not token.isNull(): now answer = containEnvMatch(buffer, count, token)
+  containZero(buffer, wipe)
+  answer
+
+// All reads were scrubbed by containEnvHasScratch, including failures.
+// This common cleanup also accepts an unused, still-null scratch frame.
+@export("lsc.darwin.contain_env_scratch_release")
+@target("macos-arm64")
+fn containEnvScratchRelease(scratch: Addr):
+  buffer = scratch.load(Addr)
+  if buffer.isNull(): return
+  systemUnmap(buffer, scratch.offset(8).load(int).to(uint64, wrap))
+  scratch.store(Addr, rt.null())
+  scratch.offset(8).store(int, 0)
+
+// Skip argc, exec path + its alignment NULs, then exactly argc argv
+// strings. Searching the entire byte block would mistake an argv for env.
+@target("macos-arm64")
+fn containEnvMatch(buffer: Addr, count: int, token: Addr) -> int:
+  argc = int(buffer.load(int32))
+  if argc < 0 or argc > count.sub(4, wrap): return -5
+  let at = 4
+  while at < count and buffer.offset(at).load(uint8) != 0:
+    now at = at.add(1, wrap)
+  if at == count: return -5
+  // kern_exec.c aligns executable_path= + path + NUL to an eight-byte
+  // pointer boundary before argv. kern_sysctl.c removes the 16-byte
+  // prefix, leaving that alignment gap in PROCARGS2. Do not skip an
+  // arbitrary NUL run: a legal argv[0] (or more leading args) can be empty.
+  path_bytes = at.sub(4, wrap).add(1, wrap)
+  padding = int(8).sub(path_bytes.add(16, wrap) % 8, wrap) % 8
+  now at = at.add(1, wrap)
+  gap_end = at.add(padding, wrap)
+  if gap_end > count: return -5
+  while at < gap_end:
+    if buffer.offset(at).load(uint8) != 0: return -5
+    now at = at.add(1, wrap)
+  let argument = 0
+  while argument < argc:
+    while at < count and buffer.offset(at).load(uint8) != 0:
+      now at = at.add(1, wrap)
+    if at == count: return -5
+    now at = at.add(1, wrap)
+    now argument = argument.add(1, wrap)
+  key = rt.table(uint8, [95, 95, 76, 83, 67, 95, 67, 79, 78, 84, 65, 73, 78, 61])
+  while at < count:
+    start = at
+    while at < count and buffer.offset(at).load(uint8) != 0:
+      now at = at.add(1, wrap)
+    if at == count: return -5
+    end = at
+    if end.sub(start, wrap) >= 30:
+      let index = 0
+      while (
+        index < 14
+        and buffer.offset(start.add(index, wrap)).load(uint8) == key.offset(index).load(uint8)
+      ):
+        now index = index.add(1, wrap)
+      if index == 14:
+        let part = start.add(14, wrap)
+        while part < end:
+          let next = part
+          while next < end and buffer.offset(next).load(uint8) != 44:
+            now next = next.add(1, wrap)
+          if next.sub(part, wrap) == 16:
+            let same = true
+            now index = 0
+            while index < 16:
+              byte = buffer.offset(part.add(index, wrap)).load(uint8)
+              hex = (byte >= 48 and byte <= 57) or (byte >= 97 and byte <= 102)
+              if not hex or byte != token.offset(index).load(uint8): now same = false
+              now index = index.add(1, wrap)
+            if same: return 1
+          now part = next.add(1, wrap)
+    now at = at.add(1, wrap)
+  0
+
+// Fail-closed visibility/record-ABI checks, before a user child starts.
+// Returns 0 or -1 listpids, -2 KERN_PROC_PID, -3 unique ID, -4 procargs.
+// No KERN_PROCARGS2 data escapes; PID-list saturation is retried rather
+// than accepting a truncated snapshot as evidence of full visibility.
+@export("lsc.darwin.contain_probe")
+@target("macos-arm64")
+fn containProbe() -> int:
+  (self, self_failed) = systemCall0(20)
+  (parent, parent_failed) = systemCall0(39)
+  if self_failed != 0 or parent_failed != 0: return -1
+  let capacity = containPids(rt.null(), 0)
+  if capacity < 0: return -1
+  now capacity = capacity.add(256, wrap)
+  let tries = 0
+  let complete = false
+  while tries < 4:
+    if capacity <= 0 or capacity > 67108864: return -1
+    mapped = systemMap(rt.null(), capacity.to(uint64, wrap), 3, 4098, -1, 0)
+    if mapped < 0: return -1
+    list = rt.address(mapped.to(uint64, wrap))
+    got = containPids(list, capacity)
+    let found1 = false
+    let found_self = false
+    let found_parent = false
+    if got > 0 and got < capacity and got % 4 == 0:
+      let at = 0
+      while at < got:
+        pid = int(list.offset(at).load(int32))
+        if pid == 1: now found1 = true
+        if pid == self: now found_self = true
+        if pid == parent: now found_parent = true
+        now at = at.add(4, wrap)
+      now complete = found1 and found_self and found_parent
+    systemUnmap(list, capacity.to(uint64, wrap))
+    if got < 0: return -1
+    if complete: break
+    if got < capacity: return -1
+    now capacity = capacity.mul(2, wrap)
+    now tries = tries.add(1, wrap)
+  if not complete: return -1
+  identity = rt.frame(uint64, 3)
+  own = containUnique(self, identity)
+  if own != 0: return -3
+  if identity.offset(8).load(uint64) == 0: return -3
+  cross = containUnique(1, identity)
+  if cross != 0: return -3
+  state = rt.frame(uint32, 2)
+  own_state = containState(self, state)
+  if own_state != 0: return -2
+  (effective, uid_failed) = systemCall0(25)
+  if uid_failed != 0 or state.load(int32) == 5 or int(state.offset(4).load(uint32)) != effective:
+    return -2
+  cross_state = containState(1, state)
+  if cross_state != 0: return -2
+  if containEnvHas(self, rt.null()) != 0: return -4
+  0
+
+// Run ONLY in the parent's raw-fork ABI-check child. Uses frames/raw
+// traps only. Parent interprets any failure or signal as UnsupportedError.
+@export("lsc.darwin.contain_abi_check")
+@target("macos-arm64")
+fn containAbiCheck() -> int:
+  // Stage exit codes are stable diagnostics for the scratch fork. Keep
+  // both slot exhaustion (1000) and the first failed operation distinct.
+  // 3 task-self, 4/5 get RPC/EMULATION, 6 create, 7 initial status,
+  // 8 notify, 9 set, 10 readback call, 11 readback mismatch, 12 restore,
+  // 13 drop-send, 14 final status, 15 destroy.
+  own_task = machTrap0(-28)
+  if own_task == 0: return 3
+  rt.global(int, 1, "lsc.darwin.task_port").store(int, own_task, relaxed)
+  saved = rt.frame(uint32, 4)
+  selected = containExceptionGet(512, saved)
+  if selected != 0: return 4
+  if saved.offset(4).load(uint32) != 0:
+    containPortDropSend(int(saved.offset(4).load(uint32)))
+    other = containExceptionGet(16, saved)
+    if other != 0: return 5
+    if saved.offset(4).load(uint32) != 0:
+      containPortDropSend(int(saved.offset(4).load(uint32)))
+      return 1000
+  output = rt.frame(uint32, 1)
+  made = containPortCreate(output)
+  if made != 0: return 6
+  port = int(output.load(uint32))
+  let answer = 0
+  if containPortStatus(port) != 1: now answer = 7
+  if answer == 0 and containPortNotify(port) != 0: now answer = 8
+  installed = rt.frame(uint32, 4)
+  installed.store(uint32, saved.load(uint32))
+  installed.offset(4).store(uint32, port.to(uint32, wrap))
+  installed.offset(8).store(uint32, 1)
+  // XNU mach/arm/thread_status.h: THREAD_STATE_NONE=5 (x86 uses 13).
+  installed.offset(12).store(uint32, 5)
+  let changed = false
+  if answer == 0:
+    set = containExceptionSet(installed)
+    now changed = set == 0
+    if set != 0: now answer = 9
+  if answer == 0:
+    readback = rt.frame(uint32, 4)
+    got = containExceptionGet(int(saved.load(uint32)), readback)
+    if got != 0:
+      now answer = 10
+    else:
+      if readback.offset(4).load(uint32) != port.to(uint32, wrap): now answer = 11
+      containPortDropSend(int(readback.offset(4).load(uint32)))
+  if changed:
+    restored = containExceptionSet(saved)
+    if restored != 0 and answer == 0: now answer = 12
+  dropped = containPortDropSend(port)
+  if dropped != 0 and answer == 0: now answer = 13
+  if containPortStatus(port) != 0 and answer == 0: now answer = 14
+  destroyed = containPortDestroy(port)
+  if destroyed != 0 and answer == 0: now answer = 15
+  answer
+
+// Drop a right received in a header/descriptor. Received disposition
+// names the right itself: PORT_SEND17, PORT_SEND_ONCE18, PORT_RECEIVE16.
+@target("macos-arm64")
+fn containDropRight(port: int, disposition: int):
+  if port == 0 or port == 4294967295: return
+  if disposition == 17:
+    containPortDropSend(port)
+  elif disposition == 18:
+    machTrap4(-19, taskPort(), port, 2, -1)
+  elif disposition == 16:
+    machTrap4(-19, taskPort(), port, 1, -1)
+
+// Like mach_msg_destroy for the descriptors the kernel has copied out.
+// Out-of-line data/port arrays are receiver mappings, never user-provided
+// addresses: the Mach receive has validated and copied them. Destroy all
+// such mappings and all rights, including messages no waiter requested.
+@target("macos-arm64")
+fn containDestroyBody(message: Addr, bytes: int):
+  if message.load(uint32).bitAnd(2147483648) == 0 or bytes < 28: return
+  count = int(message.offset(24).load(uint32))
+  let at = 28
+  let index = 0
+  while index < count and at.add(12, wrap) <= bytes:
+    descriptor = message.offset(at)
+    kind = int(descriptor.offset(11).load(uint8))
+    if kind == 0:
+      containDropRight(int(descriptor.load(uint32)), int(descriptor.offset(10).load(uint8)))
+      now at = at.add(12, wrap)
+    elif (kind == 1 or kind == 2 or kind == 3) and at.add(16, wrap) <= bytes:
+      address = rt.address(descriptor.load(uint64))
+      units = int(descriptor.offset(12).load(uint32))
+      let length = units
+      if kind == 2:
+        disposition = int(descriptor.offset(10).load(uint8))
+        let port_index = 0
+        while port_index < units:
+          containDropRight(int(address.offset(port_index.mul(4, wrap)).load(uint32)), disposition)
+          now port_index = port_index.add(1, wrap)
+        now length = units.mul(4, wrap)
+      if length > 0 and not address.isNull(): systemUnmap(address, length.to(uint64, wrap))
+      now at = at.add(16, wrap)
+    else:
+      // Only kernel-validated descriptor types arrive; an unknown type
+      // is ABI drift. Never guess an address/size from arbitrary bytes.
+      return
+    now index = index.add(1, wrap)
+
+// Nonblocking readiness callback. A forged id70 is not settlement: only
+// the kernel's independently read mps_srights==0 can attest it. Bounded
+// draining leaves a still-readable port armed for the next readiness turn.
+@export("lsc.darwin.contain_message_drain")
+@target("macos-arm64")
+fn containMessageDrain(port: int) -> int:
+  message = rt.frame(uint64, 512)
+  let drained = 0
+  let settled = 0
+  while drained < 64:
+    result = machTrap8(-47, bits(message), 258, 0, 0, 0, port.shiftLeft(32, wrap), 4096, 0)
+    if result == 268451843: return settled
+    if result == 268451845: continue
+    // Without MACH_RCV_LARGE, an oversized message and all its rights
+    // are destroyed by the kernel. Keep draining, never allocate here.
+    if result == 268451844:
+      now drained = drained.add(1, wrap)
+      continue
+    if result != 0: return 0.sub(result, wrap)
+    bytes = int(message.offset(4).load(uint32))
+    if bytes < 24 or bytes > 4096: return -5
+    id = int(message.offset(20).load(uint32))
+    remote = int(message.offset(8).load(uint32))
+    disposition = int(message.load(uint32).bitAnd(255))
+    voucher = int(message.offset(16).load(uint32))
+    containDestroyBody(message, bytes)
+    if voucher != 0: containPortDropSend(voucher)
+    if id == 70:
+      status = containPortStatus(port)
+      if status < 0: return status
+      if status == 0: now settled = 1
+      containDropRight(remote, disposition)
+    elif remote != 0:
+      // MIG error reply (original id+100, NDR little endian, KERN_FAILURE).
+      // A send-once destination cannot block; a send destination gets a
+      // zero send timeout too. Never classify this as a kobject call.
+      containZero(message, 40)
+      message.store(uint32, disposition.to(uint32, wrap))
+      message.offset(4).store(uint32, 36)
+      message.offset(8).store(uint32, remote.to(uint32, wrap))
+      message.offset(20).store(uint32, id.add(100, wrap).to(uint32, wrap))
+      message.offset(28).store(uint32, 1)
+      message.offset(32).store(uint32, 5)
+      sent = machTrap8(
+        -47
+        bits(message)
+        17179869201
+        disposition.bitOr(int(36).shiftLeft(32, wrap))
+        remote
+        id.add(100, wrap).shiftLeft(32, wrap)
+        0
+        0
+        0
+      )
+      if sent != 0: containDropRight(remote, disposition)
+    now drained = drained.add(1, wrap)
+  settled

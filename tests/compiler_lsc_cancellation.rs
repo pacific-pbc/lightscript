@@ -187,6 +187,16 @@ fn a_service_method_that_stops_stops_its_caller() {
 }
 
 #[test]
+fn a_parallel_map_worker_that_stops_stops_its_caller() {
+    expect_lsc("parallel_map_stop", &[]);
+}
+
+#[test]
+fn a_parallel_map_whose_caller_stops_fills_its_list() {
+    expect_lsc("parallel_map_unrun", &[]);
+}
+
+#[test]
 fn a_stop_ends_a_connect() {
     expect_lsc("connect", &[]);
 }
@@ -408,6 +418,44 @@ fn a_waits_operands_are_released() {
 fn a_task_waits_on_a_watch() {
     let (exe, expected) = build_case("watch_next_task");
     expect(&exe, &[], &expected);
+}
+
+/// S2-02: `task fs.watch(".")` starts and closes a watch natively, and the
+/// node target refuses it (`compiler/lsc/js_gen.lsc`, `FsWatch`).
+#[test]
+fn a_task_starts_a_watch_natively_and_is_refused_on_node() {
+    let (exe, expected) = build_case("watch_task");
+    let watch_dir = fresh("watch_task-run");
+    let mut cmd = Command::new(&exe);
+    cmd.current_dir(&watch_dir);
+    let ran = run(cmd, LIMIT);
+    assert_eq!(text(&ran.stdout), expected, "stderr: {}", text(&ran.stderr));
+    assert!(ran.status.success(), "{:?}: {}", ran.status, text(&ran.stderr));
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let source = root.join("tests/compiler_lsc_cancellation/watch_task.lsc");
+    let dir = fresh("watch_task-node");
+    let script = dir.join("watch_task.mjs");
+    let want = "`task` on method `fs.watch`: not yet on the node target";
+
+    let check = Command::new(lsc())
+        .current_dir(&root)
+        .args(["check", "--target", "node"])
+        .arg(&source)
+        .checked_output();
+    assert!(!check.status.success(), "watch_task: node check accepted `task fs.watch`");
+    assert!(text(&check.stderr).contains(want), "watch_task: node check: {}", text(&check.stderr));
+
+    let out = Command::new(lsc())
+        .current_dir(&root)
+        .args(["build", "--target", "node", "--main"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&script)
+        .checked_output();
+    assert!(!out.status.success(), "watch_task: node build accepted `task fs.watch`");
+    assert!(text(&out.stderr).contains(want), "watch_task: node build: {}", text(&out.stderr));
+    assert!(!script.exists(), "watch_task: node build wrote {}", script.display());
 }
 
 /// S1-13 with Readers (S1-16): a read that a stop ends, by `within`,

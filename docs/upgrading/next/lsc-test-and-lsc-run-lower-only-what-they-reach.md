@@ -10,10 +10,11 @@ pr: 16130
    build child. That build binds, lowers
    and encodes only the functions it reaches from `main`
    (compiler/lsc/reach.lsc). A test that imports a module of 200k lines
-   now lowers the few functions it calls. A plain `lsc build` lowers every
-   function, as before, unless it is given `--reached-only` itself. Since
+   now lowers the few functions it calls. A plain `lsc build` now cuts
+   too, with the full check (docs/upgrading/next/a-plain-lsc-build-lowers-only-what-it-reaches.md),
+   and `lsc build --all-functions` lowers every function. Since
    its first stage it also checks only the library bodies
-   it reaches: lsc-test-and-lsc-run-check-only-the-library-bodies-they-reach.md.
+   it reaches: docs/upgrading/next/lsc-test-and-lsc-run-check-only-the-library-bodies-they-reach.md.
 2. What they see. The same output, from a smaller and faster build. On
    a 48-core build host, a 16-line test of the CI tool built at 2.96 GiB and 67 s,
    about 1.6 GiB of it in lower for the CI tool's core library, which it imports and
@@ -24,11 +25,11 @@ pr: 16130
    code it never reaches now builds and runs.
 3. Who it hits. A test or `lsc run --dev` script whose build failed today only
    on a lowering error in an imported module's unreached code. Such a gap
-   still fails a plain `lsc build` of any program that imports the module,
-   and CI's gap shards build every tool program that way.
+   still fails `lsc build --all-functions` of any program that imports the module,
+   and CI's gap shards build every tool program whole.
 4. What to do. Nothing. `LSC_REACHED_ONLY=off` makes `lsc test` and
    `lsc run --dev` lower every function again, for one run. A prod `lsc run`
-   lowers every function, as `lsc build` does.
+   builds as `lsc build` does.
 
 ## Behaviour change
 

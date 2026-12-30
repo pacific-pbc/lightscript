@@ -1,0 +1,280 @@
+// `p.identity` and `proc.attach(pid, identity:)` on the host's own kernel.
+// The Darwin hook runs this folder on a Mac on every main run and on every
+// pull that changes runtime/, so these cases re-run on the current macOS
+// without anyone starting them; the CI suite runs them on Linux.
+//
+// - A child that exits before anything is read has an identity, the same
+//   after a second wait, and another child has another one.
+// - `proc.attach(p.pid, identity: p.identity)` joins the live child; its
+//   `wait` times out while the child runs and returns once it exits; after
+//   the reap the same attach is `NotFoundError`.
+// - At a live child's pid, another child's identity is `NotFoundError`, a
+//   string of no identity form is `InvalidError`, and `identity: null`
+//   holds the child and gives its identity.
+// - The same number under another boot, and this boot with another number,
+//   are `NotFoundError`; `identity: null` at a reaped child's pid is
+//   `NotFoundError`; on macOS, `proc.attach(p)` of a waited `group:` child
+//   (its zombie the runtime still holds) is an ended handle.
+// - A handle literal moved to another pid or given another identity reads
+//   nothing (`InvalidError`); on macOS a send through a handle, to the
+//   process or its group, is `UnsupportedError`.
+//
+// Not here, only in tests/proc_macos_identity.rs (run by hand on a Mac
+// before a merge and at the release smoke): the omitted `identity:` compile
+// error, `proc.attach(s)` (it needs a Unix stream on standard input), pid
+// reuse, and the churn and no-capture hooks (they need a `--test-clock-hook`
+// build).
+//
+// On macOS a null identity fails the test. On Linux it can be null where
+// the kernel has no pidfs, so there the test stops
+// at the null; tests/proc_spawn_identity.rs covers Linux whole from cargo.
+// The pid-reuse case needs the pid space cycled, so it stays opt-in in
+// tests/proc_macos_identity.rs.
+// targets: native
+import lsc/testing.{expect}
+
+// Whether this is macOS: the file that names the macOS version.
+fn pidIsMac[fs]() waits -> bool:
+  st <= fs.info("/System/Library/CoreServices/SystemVersion.plist")
+  st is FileInfo
+
+// The identity's form: "macos:" on macOS, "linux:" on Linux.
+fn pidForm(mac: bool) -> str:
+  if mac: "macos:" else: "linux:"
+
+it "a fast child's identity is kept across wait" [fs, proc]:
+  mac <= pidIsMac[fs]()
+  started <= proc.start(
+    "/bin/sh"
+    args: ["-c", "exit 37"]
+    stdout: "/dev/null"
+    stderr: "/dev/null"
+  )
+  expect(started is Process, "the child started")!
+  p = started!
+  status <= p.wait(timeout_ms: 30000)
+  expect(status is int and status == 37, "the child exited 37")!
+  first = p.identity
+  if first is null:
+    expect(not mac, "macOS gave a null identity")!
+    return null
+  expect(first.startsWith(pidForm(mac)), f'the identity\'s form: ${first}')!
+  again <= p.wait(timeout_ms: 30000)
+  expect(again is int and again == 37 and p.identity == first, "the second wait keeps both")!
+  other <= proc.start("/usr/bin/true", args: [], stdout: "/dev/null", stderr: "/dev/null")
+  expect(other is Process, "the second child started")!
+  q = other!
+  before = q.identity
+  _ <= q.wait(timeout_ms: 30000)
+  expect(before is str and before != first, f'two children, two identities: ${first}')!
+  expect(q.identity == before, "the second child's identity is kept after its wait")!
+
+it "attach by identity joins a live child and ends at its exit" [fs, proc]:
+  mac <= pidIsMac[fs]()
+  started <= proc.start(
+    "/bin/sh"
+    args: ["-c", "read x; exit 19"]
+    stdout: "/dev/null"
+    stderr: "/dev/null"
+  )
+  expect(started is Process, "the child started")!
+  p = started!
+  _ = p.stopOnExit()
+  id = p.identity
+  if id is null:
+    now p.kill(force: true)
+    _ <= p.wait(timeout_ms: 30000)
+    expect(not mac, "macOS gave a null identity")!
+    return null
+  joined <= proc.attach(p.pid, identity: id)
+  if joined is IoError:
+    now p.kill(force: true)
+    _ <= p.wait(timeout_ms: 30000)
+    expect(false, f'the attach: ${joined.message}')!
+    return null
+  h = joined
+  own <= proc.attach(p)
+  let own_ok = true
+  if own is IoError:
+    // Linux before 6.9 has no pidfs identity, so its attach of a child can
+    // be refused (tests/proc_attach.rs); macOS must hold it.
+    now own_ok = not mac
+  else:
+    now own_ok = own.identity == id
+  running <= h.wait(timeout_ms: 0)
+  _ <= p.stdin.write("go\n".bytes())
+  ended <= h.wait(timeout_ms: 30000)
+  status <= p.wait(timeout_ms: 30000)
+  after <= proc.attach(p.pid, identity: id)
+  expect(
+    h.identity == id and h.pid == p.pid
+    f'the handle names the child: ${h.identity ?: "null"}'
+  )!
+  expect(own_ok, "proc.attach(p) of the live child has its identity")!
+  expect(running is TimedOutError, "the handle's wait times out while the child runs")!
+  expect(ended is not IoError, "the handle's wait returns at the exit")!
+  expect(
+    status is int and status == 19 and p.identity == id
+    "p.wait keeps the status and the identity"
+  )!
+  expect(after is NotFoundError, "after the reap the identity is not found")!
+
+it "attach refuses another identity and takes a null one" [fs, proc]:
+  mac <= pidIsMac[fs]()
+  a <= proc.start("/bin/sh", args: ["-c", "read x"], stdout: "/dev/null", stderr: "/dev/null")
+  b <= proc.start("/bin/sh", args: ["-c", "read x"], stdout: "/dev/null", stderr: "/dev/null")
+  expect(a is Process and b is Process, "two children started")!
+  p = a!
+  q = b!
+  _ = p.stopOnExit()
+  _ = q.stopOnExit()
+  id_p = p.identity
+  id_q = q.identity
+  let foreign_ok = true
+  let malformed_ok = true
+  let wildcard_ok = true
+  let note = ""
+  if id_p is str and id_q is str:
+    foreign <= proc.attach(p.pid, identity: id_q)
+    now foreign_ok = foreign is NotFoundError
+    malformed <= proc.attach(p.pid, identity: "no identity")
+    now malformed_ok = malformed is InvalidError
+    wildcard <= proc.attach(p.pid, identity: null)
+    if wildcard is IoError:
+      now wildcard_ok = false
+      now note = wildcard.message
+    else:
+      now wildcard_ok = wildcard.identity == id_p and wildcard.pid == p.pid
+  now p.kill(force: true)
+  now q.kill(force: true)
+  _ <= p.wait(timeout_ms: 30000)
+  _ <= q.wait(timeout_ms: 30000)
+  if id_p is null or id_q is null:
+    expect(not mac, "macOS gave a null identity")!
+    return null
+  expect(foreign_ok, "another child's identity at this pid is NotFoundError")!
+  expect(malformed_ok, "a string of no identity form is InvalidError")!
+  expect(wildcard_ok, f'identity: null holds the child and gives its identity ${note}')!
+
+it "attach refuses another boot's, number's or start's identity" [fs, proc]:
+  mac <= pidIsMac[fs]()
+  started <= proc.start("/bin/sh", args: ["-c", "read x"], stdout: "/dev/null", stderr: "/dev/null")
+  expect(started is Process, "the child started")!
+  p = started!
+  _ = p.stopOnExit()
+  id = p.identity
+  let boot_ok = true
+  let number_ok = true
+  let start_ok = true
+  let shape_ok = true
+  if id is str:
+    parts = id.split(":")
+    boot = parts.get(1) ?: ""
+    unique = parts.get(2) ?: ""
+    // macOS's fourth part, the start (seconds, a dot, 6 digits); none on Linux.
+    start = (if mac: ":" + (parts.get(3) ?: "") else: "")
+    now shape_ok = parts.length() == (if mac: 4 else: 3)
+    zero = "00000000-0000-0000-0000-000000000000"
+    other_boot <= proc.attach(p.pid, identity: pidForm(mac) + zero + ":" + unique + start)
+    now boot_ok = other_boot is NotFoundError
+    other_number <= proc.attach(
+      p.pid
+      identity: pidForm(mac) + boot + ":18446744073709551615" + start
+    )
+    now number_ok = other_number is NotFoundError
+    if mac:
+      // The same boot and unique id with another start: a match needs both.
+      other_start <= proc.attach(p.pid, identity: pidForm(mac) + boot + ":" + unique + ":1.000000")
+      now start_ok = other_start is NotFoundError
+  now p.kill(force: true)
+  _ <= p.wait(timeout_ms: 30000)
+  if id is null:
+    expect(not mac, "macOS gave a null identity")!
+    return null
+  expect(shape_ok, f'the identity has its platform\'s parts: ${id}')!
+  expect(boot_ok, "the same number under another boot is NotFoundError")!
+  expect(number_ok, "this boot with another number is NotFoundError")!
+  expect(start_ok, "this boot and number with another start is NotFoundError")!
+
+it "a waited group child attaches as ended, and a reaped pid is not found" [fs, proc]:
+  mac <= pidIsMac[fs]()
+  plain <= proc.start("/usr/bin/true", args: [], stdout: "/dev/null", stderr: "/dev/null")
+  expect(plain is Process, "the plain child started")!
+  q = plain!
+  _ <= q.wait(timeout_ms: 30000)
+  reaped <= proc.attach(q.pid, identity: null)
+  expect(reaped is NotFoundError, "identity: null at a reaped child's pid is NotFoundError")!
+  if not mac:
+    // Linux's attach of its own child is tested whole in tests/proc_attach.rs.
+    return null
+  started <= proc.start(
+    "/bin/sh"
+    args: ["-c", "exit 5"]
+    group: true
+    stdout: "/dev/null"
+    stderr: "/dev/null"
+  )
+  expect(started is Process, "the group child started")!
+  p = started!
+  status <= p.wait(timeout_ms: 30000)
+  expect(status is int and status == 5, "the group child exited 5")!
+  joined <= proc.attach(p)
+  if joined is IoError:
+    expect(false, f'proc.attach(p) of a waited group child: ${joined.message}')!
+    return null
+  h = joined
+  ended <= h.wait(timeout_ms: 0)
+  expect(h.identity == p.identity and h.identity is str, "the handle has the child's identity")!
+  expect(ended is not IoError, "the handle is ended: its wait returns at once")!
+
+it "a forged handle's reads are refused, and a held send is unsupported on macOS" [fs, proc]:
+  mac <= pidIsMac[fs]()
+  started <= proc.start(
+    "/bin/sh"
+    args: ["-c", "read x"]
+    group: true
+    stdout: "/dev/null"
+    stderr: "/dev/null"
+  )
+  expect(started is Process, "the child started")!
+  p = started!
+  _ = p.stopOnExit()
+  id = p.identity
+  let moved_ok = true
+  let renamed_ok = true
+  let held_ok = true
+  let send_ok = true
+  let note = ""
+  if id is str:
+    joined <= proc.attach(p.pid, identity: id)
+    if joined is IoError:
+      now held_ok = false
+      now note = joined.message
+    else:
+      h = joined
+      // A handle literal that keeps the held object but names another pid
+      // or another identity: each read checks the handle against what it
+      // holds, so neither reads anything.
+      moved = proc.Handle(...h, pid: 1)
+      moved_info <= proc.info(moved)
+      now moved_ok = moved_info is InvalidError
+      zero = "00000000-0000-0000-0000-000000000000:1"
+      forged = pidForm(mac) + zero + (if mac: ":1.000000" else: "")
+      renamed = proc.Handle(...h, identity: forged)
+      renamed_info <= proc.info(renamed)
+      now renamed_ok = renamed_info is InvalidError
+      if mac:
+        // macOS can't yet signal a process bound to its identity, so a
+        // send through a handle, to the process or its group, says so.
+        sent = proc.sendSignal(h, "term")
+        grouped = proc.sendSignal(h, "term", group: true)
+        now send_ok = sent is UnsupportedError and grouped is UnsupportedError
+  now p.kill(force: true)
+  _ <= p.wait(timeout_ms: 30000)
+  if id is null:
+    expect(not mac, "macOS gave a null identity")!
+    return null
+  expect(held_ok, f'the attach: ${note}')!
+  expect(moved_ok, "a handle moved to another pid reads nothing: InvalidError")!
+  expect(renamed_ok, "a handle given another identity reads nothing: InvalidError")!
+  expect(send_ok, "on macOS a send through a handle is UnsupportedError")!

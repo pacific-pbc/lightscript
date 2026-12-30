@@ -71,7 +71,7 @@ subset, no capabilities, no tasks.
 
 - Interface values and dispatch, `Bytes`, the `Hasher`, struct and `Bytes`
   map keys, `sortBy`, M26 structural `==`, float and int conversions,
-  `float.fromBits`/`float.parse`, and the byte-offset `String` methods; see
+  `float.fromBits`/`float.parse`, and the byte-offset `str` methods; see
   "Slice 4" below.
 
 - Packages and modules, `main`'s exit status and error line, float
@@ -103,8 +103,10 @@ subset, no capabilities, no tasks.
   `random.bytes`, `random.token`, `random.hex`,
   `env.get`, `env.list`, `env.cwd`, `env.homeDir`, `env.tempDir`,
   `env.configDir`, `env.hostname`, the constants `env.platform` and
-  `env.machine`, `args.list`/`args.executable`, `log.err`,
-  `log.errBytes`, `log.debug`, `stdio.readSecret`, and `stdio.input`/
+  `env.machine`, `args.list`/`args.executable`, `log`/`log.info`, `log.warn`,
+  `log.error`, `log.debug` (the earlier `log.out`/`log.err`/`log.outBytes`/
+  `log.errBytes` writes are now compile errors; raw byte writes live on
+  `stdio.output`/`stdio.error`), `stdio.readSecret`, and `stdio.input`/
   `stdio.output`/`stdio.error` (S2-06) as `Stream`s with `read`, `write`,
   `isTerminal` and `close`; `lsc caps --target node`; see "J2 slice C1", "S1-15:
   terminals" and "S1-17: host facts" below.
@@ -131,7 +133,7 @@ subset, no capabilities, no tasks.
   `proc.selfPid()`, and the `proc.only` narrowing; see "J2 slice C4"
   below.
 
-- Unions and `null` across a library export: `String | null`, a union of
+- Unions and `null` across a library export: `str | null`, a union of
   members JS can tell apart, nullable struct fields and list elements, and
   an interface beside other members; see "Unions and `null` across a
   library export" below.
@@ -145,9 +147,9 @@ subset, no capabilities, no tasks.
 - `signals`: `signals.next()`, `signals.next(timeout_ms: t)` and
   `signals.stop()`, through node's signal listeners; see "signals" below.
 - A generator with a `mut` parameter: the call copies the argument into
-  the generator's frame, as native does; see "signals" below. Both
-  compilers refuse a generator's `mut` parameter when they
-  check, so no program reaches that code.
+  the generator's frame, as native does; see "signals" below. lsc
+  refuses a generator's `mut` parameter when it
+  checks, so no program reaches that code.
 
 Not yet covered (a clean "not yet on the node target" build error, never
 wrong output; `tests/node_blockers.rs` lists each program's blockers):
@@ -221,7 +223,7 @@ copies each `mut` argument out of its box (`$listCopy` and the rest, as
 `copy_value` picks) and returns the generator object of `<name>$frame`,
 the body. The box is never written back with the generator's changes.
 lsc's node target writes the same text (compiler/lsc/js_gen.lsc,
-`jsGenerator`). The checkers of both compilers refuse a
+`jsGenerator`). lsc's checker refuses a
 generator's `mut` parameter, whose writes no caller ever saw, so this
 copy is reached by no program that checks.
 
@@ -261,16 +263,16 @@ runtime's comments, and needs no bundler.
    about 40% of the pass; the rest, the statements and the reach, was
    not timed apart. Making the reach cheaper is tracked separately.
 
-**Design** (`src/jsgen/shake.rs`; lsc's copy is
-compiler/lsc/js_shake.lsc, and tests/compiler_lsc_n13.rs holds the two to
-the same bytes).
+**Design** (the lsc pass, `compiler/lsc/js_shake.lsc`; its behavioral rows
+are in `compiler/lsc/js_shake.test.lsc`, with source guards in
+`tests/script_target.rs`).
 
 1. The pass runs last, on the finished module: after the hash, `ed25519`,
    `crypto`, Unicode and `math` parts are added at the marker. A page
    whose shaken code makes a `ui.Drag` then gets the drag runtime
-   (jsgen-runtime-drag.js) at the marker too, and the pass runs again. The Rust lsc runs
-   it in `jsgen::generate`, `generate_main` and, for a `--target dom`
-   page, `generate_page` (`finish`); lsc at the end of `nodeModule` and
+   (jsgen-runtime-drag.js) at the marker too, and one whose shaken code makes a
+   `ui.Scrolled`, `ui.AnchorEnd` or `ui.ScrollTo` gets the scroll runtime
+   (jsgen-runtime-scroll.js, part `"scroll"` of `jsLazyPageRuntimes()`) there, and the pass runs again. lsc runs it at the end of `nodeModule` and
    `nodeModuleFor`. A program's header goes on after it.
 2. The runtime is the text before the newline before
    `// --- runtime ready ---`. The pass lexes it once (strings, template
@@ -278,53 +280,58 @@ the same bytes).
    statements: a line at depth 0 that starts at column 0 starts one.
 3. A statement that starts `function NAME`, `async function NAME`,
    `class NAME`, or `const`/`let`/`var NAME =` (one name) declares NAME.
-   Every other statement (`import`, `$Box.prototype = $NoProto;`, a
-   freeze, a `try`) stays, and its words are roots, as are all the words
-   of the generated code outside the functions item 9 may leave out. A
-   declaration stays when a root or a kept declaration names it. Kept
+   Every other statement (`import`, a freeze, a `try`) stays, and its
+   words are roots, unless it has a subject (below), as are all the words
+   of the generated code outside the declarations item 9 may leave out. A
+   declaration stays when a root or a kept declaration names it. A
+   statement that declares nothing but has a subject is no root: it stays
+   with its subject, and goes when the subject goes. The subject is X in
+   `$X.prototype = $Y;`, or the names on the `// shake: with $a $b` lines
+   of the comment run directly above the statement
+   (the small-modules decision's subject rule). If any one subject is
+   declared by no statement (a typo), the statement is a root. Kept
    statements keep their order, so every built-in is still captured at
    load, before the marker.
 4. Each kept line loses its `//` comment and trailing spaces, and a blank
    line goes. A run of top-level comment lines that names `Copyright` is
    a licence notice and stays as it is (the `math` runtime's). The
    generated code, from the marker on, changes only by item 9.
-5. Three tests in shake.rs keep the pass safe as the runtime changes:
-   1. `the_runtime_is_laid_out_for_the_pass` holds every runtime file to
-      the layout the lexer reads: no regular-expression literal (not even
-      after an `if (...)` head), no block comment, no template literal
-      over two lines, no string that a `\` continues past its line, one
-      statement per top-level line, and each statement ending with `;` or
-      `}`.
-   2. `every_initializer_that_runs_code_at_load_is_audited` lists each
-      top-level initializer that calls or constructs something at load,
-      which the pass drops when nothing reads it. A `new` of a built-in
-      counts as running nothing only with no arguments or with number
-      literals, because a `Map`, a `Set` or a typed array iterates an
-      iterable argument. A new initializer fails the test until it is
-      audited. One whose effect must happen is written as a statement
-      that declares nothing (`let $x;`, then `$x = ...;`).
-   3. `every_pure_callee_writes_only_what_it_makes` checks each helper
-      that the audit counts as running nothing (`$muslTable`,
-      `$findGetter` and the rest). Its body may write only its own
-      locals and the values it made. It also pins to its capture each
-      built-in that those helpers call and each constructor the audit
-      trusts (`const $fround = Math.fround;`, `const $MapCtor =
-      globalThis.Map;`).
-6. A test that adds its own JS calling the runtime's internals adds it
-   before the pass, with `lsc::compile_to_js_main_with_harness` (a page's,
-   `lsc::compile_to_js_page_with_harness`), so the pass keeps what it
-   calls.
-7. Both copies of the pass shake the same small modules,
+5. `tests/script_target.rs` holds every marker-bearing carried JS file
+   to a reviewed subject-write and ownership audit (`SUBJECT_AUDIT`). Its
+   per-file entries cover all twelve marked statements: prototype edits,
+   the float slot, the base64 tables, the promise's constructor property
+   and hash-seed initialization. The pins cover entire files, so changing
+   a statement, alias, helper or captured built-in in them requires a new
+   read of the audit; a new marker-bearing file fails too. This is an
+   explicit audit snapshot, not a general JS write prover. In particular,
+   `$hasherNew` owns private seed state, rather than receiving a write to
+   its function object: `$readSeed` writes `$seedWords`, `$seedK0`,
+   `$seedK1` and `$seeded`, and calls the captured host RNG. The audit
+   records that indirect effect and the lazy retry, not a claim of purity.
+   Negative tests change a subject to an undeclared name, add an unrelated
+   write, change a helper, capture or alias, and remove or add markers.
+   The Rust shaker's older general runtime-layout, initializer and
+   pure-callee audits were deleted with it in 14f0e75ac95 and remain
+   unported. These subject checks do not replace those broader audits.
+6. A test that adds its own JS calling the runtime's internals must add
+   it before the pass, so the pass keeps what it calls. The Rust helpers
+   that did this went with the Rust lsc, and lsc has no counterpart yet.
+7. The pass shakes these small modules,
    tests/js_shake/<name>.mjs, to the same text, <name>.shaken.mjs:
    nested templates, an empty module, modules without the marker or
    with it first, licence notices, a top-level comma declaration, text
-   that is not ASCII, and generated functions left out and kept (item 9). shake.rs's `the_shared_fixtures_shake_as_written`
-   runs the Rust lsc's pass on them, and compiler/lsc/js_shake.test.lsc runs
-   lsc's (tests/compiler_lsc_unit.rs). The lsc test holds the texts as
-   string literals: a test's `describe "x" [fs.read]:` gives `main` all
-   of `fs`, which lsc's package, listing only `fs.read` and `fs.write`,
-   does not allow. The Rust test checks that each row's literals
-   match its files, and that the table has no other row.
+   that is not ASCII, and generated functions, pure vtable helpers and bare
+   caches left out and kept (item 9), plus subject-marked statements kept
+   and dropped. Helper fixtures cover dependency edges, escaped markers
+   and conservative refusals, including raw control bytes.
+   `compiler/lsc/js_shake.test.lsc` runs lsc's pass on literal copies of
+   them (`tests/compiler_lsc_unit.rs`). The source guard in
+   `tests/script_target.rs` checks the entire literal row inventory
+   against both files of every fixture pair, byte for byte, including
+   whitespace, non-ASCII text and escaped interpolation. Missing, extra
+   and orphan fixtures fail, as does a changed input or output. The table
+   stays literal because giving a test's `describe` `fs.read` gives its
+   `main` all of `fs`, beyond this package's capability list.
 8. A page keeps what its code
    reaches, as a node build does. Every page keeps the root checks
    `$domOpen` runs before `main`, and the grant readers of the parts
@@ -345,12 +352,12 @@ the same bytes).
    page tail grant readers, which every page kept, took the plain page
    to 20,411 bytes and the budget to 22 KB for a while. Since then the
    entry names only the readers of the parts `main` lists
-   (`$pageOpeners`, src/jsgen/entry.rs's `PAGE_OPENERS`), and the plain
+   (`$pageOpeners`), and the plain
    page is 17,675 bytes (71,915 raw) and the waiting page 18,860
    (76,759 raw). lsc/page's
    reply to a `net.get` (`$pageReply`) is a root of the membrane too: it
    reaches the scan of an outbound link source's reply.
-9. The generated functions.
+9. The generated declarations.
    The pass lexes the generated code too and splits it into statements
    as in item 2. A statement that is exactly one function declaration
    (its first line `function NAME(PARAMS) {`, `function*` and `async`
@@ -358,13 +365,29 @@ the same bytes).
    depth 1 or deeper, outside a template literal's text, and indented
    where it has code; its last line `}` alone at column 0) joins the
    graph of item 3 as a declaration, whose names are all its words.
-   Every other generated statement (a vtable, `main`'s run, an export,
-   the trace table) is a root, so nothing with a load-time effect is
-   ever left out. When the generated code's lex ends inside a bracket or
-   a template literal, which only a misread form can make, no function
-   goes. A function no kept code names goes, whole; the lines
-   it took go from the source map's mappings too (`shake_lines`,
-   `source_map::drop_lines`; lsc's `jsShakeLines`, `jsDropLines`). On
+   So do these exact compiler-generated declarations:
+   - A single-line `const $hN = $vtable({ __proto__: null, ... });`,
+     where N is one or more digits. Entries may only be `$c` with a
+     double-quoted marker (escaped bytes accepted, raw control bytes
+     refused), `m_` methods naming a `$f_...` function or `$hN` helper,
+     and `g_` getters in the emitted forms `(p) => p.field`,
+     `(p) => $BigInt(p.field)` or `(p) => p.t.g_field(p.v)`.
+     `$vtable` only freezes the fresh literal through the runtime's
+     captured `Object.freeze`; `tests/script_target.rs` pins and audits
+     that implementation and its capture.
+   - Bare, single-name, uninitialized `var $hNv;` literal-byte caches
+     and `var $f_...$kept;` computed-constant caches.
+
+   These functions, helpers and caches form one dependency graph; a
+   kept item keeps the declarations its words name. Unknown forms stay
+   roots, including multiline vtables, method calls, spreads, computed
+   keys, `get` accessors, arbitrary getter arrows, initialized or
+   multiple-name caches and extra statements. `main`'s run, exports and
+   the trace table also stay roots. No general initializer purity is
+   inferred. When the generated code's lex ends inside a bracket or a
+   template literal, which only a misread form can make, no generated
+   item goes. An item no kept code names goes whole; the lines it took
+   go from the source map's mappings too (`jsShakeLines`, `jsDropLines`). On
    Nov 7 (main 26b4a63c) the page that draws one `lsc/icons`
    icon went from 379,006 bytes raw and 85,519 gzipped to 331,999 and
    76,133, one icon costing 657 bytes gzipped over its `svg` written by
@@ -434,7 +457,7 @@ build of lib/ot that loads and runs in a browser.
       runs the subset.
    2. `library_scenarios_source` is a library. Each `print` appends to a
       `printed` field of `Tally`, and each function that listed `log`
-      loses it. One export, `vectors() -> String`, returns what the native
+      loses it. One export, `vectors() -> str`, returns what the native
       program prints.
 3. The test builds the library with `lsc build --target node`, checks that it
    imports no `node:` module (the hash runtime may still name
@@ -474,7 +497,7 @@ build of lib/ot that loads and runs in a browser.
    If none can be found or fetched, the test fails, naming the host: a
    missing Chrome never skips the page-membrane tests.
    `LSC_SKIP_CHROME=1` skips them on purpose, and is refused on CI (`CI`
-   or `LSC_CI_HOME` set). Each test prints the Chrome it used and the
+   or `LSC_CI_HOME` set and non-empty). Each test prints the Chrome it used and the
    host it ran on.
    Chrome gets a home in the test's directory: a runner's home is not
    writable, and Chrome's crash handler stops without one.
@@ -609,9 +632,9 @@ frontend.
       ---`, which holds no user code) imports a `node:` module, as an
       internal error that names it. No source construct gives a library
       one: no host capability crosses an export, and `ProcessOutput(...)`
-      is a compile error. The guard (`node_import` in src/main.rs,
-      `nodeImport` in compiler/lsc/main.lsc) keeps a later runtime change
-      from adding one unnoticed.
+      is a compile error. The guard (`nodeImport` in
+      compiler/lsc/node_build.lsc, which every JS-target build calls)
+      keeps a later runtime change from adding one unnoticed.
 4. The module still reads `globalThis.process` at load, three times,
    each guarded: for standard output, `env.platform` and `env.machine`.
    When the code hashes, the hash runtime calls
@@ -622,9 +645,10 @@ frontend.
    browser runtime.
 5. A waiting export whose work passes one slice runs in a browser through
    M1's browser scheduler ("Slices without `setImmediate`", above).
-6. lsc takes `lsc --target js <source> -o <out>` and writes the same
-   bytes, with the same refusals (`tests/compiler_lsc_n13_tools.rs`,
-   `lsc2_builds_for_js_as_lsc_does`).
+6. lsc takes `lsc --target js <source> -o <out>` (compiler/lsc/node_build.lsc
+   builds it). It wrote the same bytes, with the same refusals, when
+   tests/compiler_lsc_n13_tools.rs compared them; that test is gone, and
+   no test compares them today.
 
 **The tests** (`tests/js_target.rs`): both names write `lib.mjs` and
 `lib.d.mts` with the same bytes and no `lib.d.ts`; a library that loses
@@ -650,7 +674,7 @@ each unpack keeps a marker of the whole sha256 (`.tarball-sha256`), and
 the unpacks of another pin that no test used for a day are removed.
 Without one that runs (each needs `node` on PATH) a test prints a skip
 line, except with `LSC_REQUIRE_TSC=1` or on a CI runner
-(`LSC_CI_HOME`, while `RUNNERS_HAVE_TSC` is true), where it fails and
+(`LSC_CI_HOME` set and non-empty, while `RUNNERS_HAVE_TSC` is true), where it fails and
 says to put `node` on PATH. A set `LSC_TSC` that does not run
 always fails.
 
@@ -717,7 +741,7 @@ and events came in U2 (the next section); `dom.links`, `storage` and
 7. `--target dom` works with `build` and `check` only, and refuses
    `--main`, `--tests`, `--memory`, `--stack`, `--opt-level` and
    Ed25519, each with what to do instead. lsc checks a file for the
-   target its name marks and builds a page's entry as the Rust lsc does (parts 1 and 2), and stands aside at a folder that holds a file whose
+   target its name marks and builds a page's entry (parts 1 and 2), and stands aside at a folder that holds a file whose
    name marks a target, until it selects a folder's files by target.
 8. A page shares its realm with the browser's other scripts, so it locks
    less than a program ("Node's own objects", item 4):
@@ -744,8 +768,18 @@ and events came in U2 (the next section); `dom.links`, `storage` and
    2. `$listSet` drops its check of the list's own prototype on the
       invariant of section 5.2 ("Reading a list this runtime made"), not
       on the lock; a library keeps it.
+9. A running `--target dom` page exposes a non-enumerable
+   `globalThis.__lscIdle()` hook (installed in `$domOpen()` and shared across
+   mounted islands via `Symbol.for("lsc.idle")`, with one registry node per
+   mounted island and no waiter or promise allocations unless invoked).
+   Calling `globalThis.__lscIdle()` returns a `Promise` that
+   resolves at the first point where every mounted island on the page has an
+   empty task queue, no slice scheduled or running, and pending DOM writes
+   and `$flush` settled. Its scope is LightScript's task/slice scheduler and
+   DOM flush only (not external `fetch` or `clock.sleepMs` timers); unmounted
+   or failed islands leave the registry and drain any pending waiters.
 
-**The tests** (`tests/dom_target.rs`): each refusal on the command line,
+**The tests** (`tests/dom_target.rs`; item 9's hook in `tests/dom_idle.rs`): each refusal on the command line,
 file selection by suffix, the sibling check, a manifest's `targets`, the
 page module's banned words, and, in headless Chrome under a downstream app's CSP, a
 waiting and a plain `main` writing under their root with zero violations,
@@ -836,6 +870,31 @@ obs` writes a typed observer as one function for a browser-automation tool to se
       reads (`":checked"`, `":disabled"`, `"input:read-only"`); `:read-only`
       matches any element that cannot be edited, so name the control in the
       selector, and `:disabled` counts a disabled parent `fieldset`.
+      `dom.read.visible(n)` (`str`: `"yes"`, `"no"` or `"unknown"`) is a CSS-visibility
+      read, apart from `inView`'s geometry. `"yes"` only where the node is
+      connected, has a client rect with positive width and height anywhere
+      on the page (not only in the viewport), and the browser's own
+      `Element.checkVisibility({opacityProperty: true, visibilityProperty:
+      true})` is true: so `display: none`,
+      `content-visibility: hidden`, an ancestor's `opacity: 0` and a
+      `visibility: hidden` that no nearer element overrides with `visible`
+      say `"no"`, and an element scrolled far off-screen says `"yes"`.
+      `"no"` where any check fails (a detached node too). `"unknown"` where
+      `checkVisibility` is missing from the browser, the node is not an
+      Element (a text node: ask its parent) or a read throws; it is never
+      `"yes"`, so a caller that tests `== "yes"` cannot read an unsupported
+      check as visible. Compare with `== "yes"`; treat everything else,
+      `"unknown"` included, as not shown; never test `!= "no"`. `checkVisibility` is captured as the file loads
+      (`$readCheckVisibility`), so a page script that replaces or deletes it
+      later changes nothing, and a world that had none at load answers
+      `"unknown"`. It does not establish occlusion by another element,
+      `clip` or `clip-path`, colour or contrast, an off-screen position
+      (use `inView`), that a marker comes from the vendor it names, or which
+      document or origin it belongs to. Tests: tests/callable_domread.rs, run
+      as `cargo test --test callable_domread` (headless Chrome, fetched when
+      missing, `LSC_SKIP_CHROME=1` skips it); its page loads the runtime file
+      as it is, so a reader's own CSS cases are one more `<div>` and one
+      more `name=value` check there.
    5. Every struct an `A` reaches, through a field, a `List`, a `| null`
       or a union alias, has `@wire(unknown: reject, absent: reject)`,
       none says `@wire(read: lenient)`, and no field of one says
@@ -890,9 +949,10 @@ obs` writes a typed observer as one function for a browser-automation tool to se
    `callableModel`) and every refusal are the build's, in its words, and
    it writes no file (so it needs no `-o`). Its warnings print as the
    build's do. `--callable` with another target, or with none, is refused
-   as in the build, naming `--target dom`; it is given once; and `--lib`
-   and `--each` are refused with it (a callable is no library, and it is
-   one file). `lsc migrate --callable x.dom.lsc` migrates it: the same
+   as in the build, naming `--target dom`; it is given once; and `--lib`,
+   `--each`, `--dev` and `--timings` are refused with it (a callable is
+   no library, is one file, is always checked as a prod build and has no
+   phases to time). `lsc migrate --callable x.dom.lsc` migrates it: the same
    check (`callableOutput`, with the source's `--dep`s), then the file
    rules of any migrated source (a snake_case function, an old `#!`
    size); it takes no `--target` (dom's is implied), names exactly one file, records nothing as every named-source
@@ -1006,7 +1066,7 @@ compiler/lsc/domread.test.lsc lists `dom.read`'s whole surface.
    order of the answers is `busy`, `unknown_op`, `ended`, `bad_node`,
    `bad_args`; `bad_node` runs no op and ends nothing. The source may use
    the node only as the first argument of `dom.read.text`, `attr`,
-   `value`, `matches`, `closest`, `has` or `inView` (`callableNodeUse`): not
+   `value`, `matches`, `closest`, `has`, `inView` or `visible` (`callableNodeUse`): not
    assigned, stored, compared, interpolated, captured, returned or passed to
    a helper, and no `State` field's type reaches a `dom.Node` or a
    `dom.Found` (`callableReachesNode`); `event` takes none. The node is a
@@ -1028,7 +1088,7 @@ is the one definition of the patch list) gives a list of records;
 did. U4's `page.render`, `page.listen` and `page.next` reach it from
 LightScript ("The app loop", below). Nodes are small integer ids, and
 the root is 0. No operation takes or gives a node, an event or any
-other host object: `$domPatch` gives `null` or a String that names the
+other host object: `$domPatch` gives `null` or a `str` that names the
 patch it refused and why, and `$domTake` a frozen record of strings,
 numbers and booleans, or `null`. The membrane's header comment held
 these rules too, until the membrane neared its gzip budget
@@ -1056,8 +1116,16 @@ the membrane costs no budget.
    root does. The root's id is the root name, so ids are written
    `lsc-<root>-<id>`: in `id`, in each attribute that names an id, in a
    `#id` link and in a control's `name`, so a radio joins no group of the
-   page's. An id is a view's, or one lsc/ui scoped to a component
-   instance, `<mount>-<id>`, which no view's id can be (`$mIdOk`). A root
+   page's. A server's paint (`ui.html`) writes a control's or a submit
+   button's `name` bare, since that is the field name its native POST
+   sends, and a form's own `name`, which posts nothing, rooted. While the
+   island runs, the rooted names never reach a server: its submit never
+   navigates (item 4), and the page that mounts replaces the paint,
+   carrying typed text by id, never by name (item 2). After a failure
+   stops the island, its nodes stay without their listeners, so a submit
+   there posts the rooted names natively, with none of the server-only
+   hidden fields, such as a forgery token. An id is a view's, or one lsc/ui
+   scoped to a component instance, `<mount>-<id>`, which no view's id can be (`$mIdOk`). A root
    whose id is not 1 to 64 of `A-Z a-z 0-9 _` takes no patch list.
    `main` also fails when the root sits in a `p`, `a`, `button`, `label`,
    `summary`, `form`, heading or `table`, which would act on a click or a
@@ -1072,7 +1140,10 @@ the membrane costs no budget.
 2. A patch list (lib/ui/diff.lsc's table) is checked whole before any of
    it applies, with the allowlists of lib/ui/check.lsc (which the diff
    applies first) ported to JS: tags, attributes per tag, ids, URLs held
-   to the page's grants, style properties and values, SVG sizes, events
+   to the page's grants, style properties and values (each up to 1024
+   bytes, as an SVG attribute's is), SVG sizes, SVG geometry (a path's `d` and a
+   polygon's or polyline's `points`, up to 262144 bytes of path commands,
+   digits, `. , + - e E`, space, tab and newline; the check is in the lazy jsgen-runtime-geometry.js, carried only by a page that names `ui.svgAttr`, so any other page holds a `d` or `points` to 1024 bytes), events
    and key bindings, against a plan of
    the tree the list builds, patch by patch (a removed node's subtree is
    gone and its ids are free again, a node
@@ -1085,7 +1156,7 @@ the membrane costs no budget.
    the same id gets it, with a waiting input record where it listens for
    input (where it listens for change only, its next change carries it;
    where it listens for neither, it shows until a `value` patch replaces
-   it). A date, month, week, time, date-and-time or number field
+   it). A date, month, time, date-and-time or number field
    keeps a value typed before mount the same way, with a waiting input
    record where it listens for input and a change record where it
    listens for change only. A password field, a field whose
@@ -1136,7 +1207,18 @@ the membrane costs no budget.
    path through a same-origin `fetch`
    (`redirect: "error"`, an `image/*` answer) shown from a `blob:` URL, so
    a declared path that redirects shows nothing and its target is never
-   requested, and a failure is a `broken` record, never a silent drop. A path link, a `#id` link and an
+   requested, and a failure is a `broken` record, never a silent drop.
+   The one exception is a path the server's first paint loaded, or still loads:
+   `ui.html` writes a path `data-lsc-images` grants as the image's `src`,
+   so the browser loaded it before the membrane ran (following any
+   same-origin redirect, which the page's `img-src 'self'` keeps on the
+   origin). The membrane notes each such path whose paint image loaded,
+   or still loads, as the root mounts (`$mPainted`), and an image the
+   view shows there takes the path as its `src`, which the browser
+   serves from the paint's image, with no second load. A path the paint
+   could not show (a CSP without `'self'`, a 404) goes through `fetch` as
+   above, and so, once, does one whose native load fails after (an
+   `error`), its `blob:` URL replacing the refused `src`. A path link, a `#id` link and an
    image path are resolved against the document's URL and written whole,
    so a `<base>`, there or added later, sends none elsewhere. An outbound
    link gets `rel="noopener noreferrer"` and
@@ -1150,18 +1232,42 @@ the membrane costs no budget.
 4. Events are records of strings, numbers and booleans, frozen, from one
    fixed set of listeners on the root, one per type, set once at mount:
    click, input, change, submit,
-   keydown, and close, toggle, focusout and composition in capture. A
+   keydown, animationend and animationcancel, and close, toggle, focus,
+   blur, focusout and composition in capture. The `focus` and `blur`
+   (`ui.onFocus`, `ui.onBlur`) of a control or another element that takes
+   focus do not bubble, so the root hears them in capture and an element is
+   heard for its own only; a control's record carries its value as it
+   stands, or the text a composition holds, and any other element's carries
+   "" and false; a blur the app takes sets the text a control is taken to
+   know, as a change does, while a focus changes nothing. A scroller's own
+   `scroll` is heard
+   by a listener on that element, set when its first scroll listen arrives,
+   only with the scroll runtime (`$sRun`), and sent at most once a frame. A
    node gets its events only once a `listen` patch names them. A
    plain primary click on a link that listens for it, or inside an element that
    does, stays in the page; a modified one, or one nothing listens for,
    is the browser's, as is any click on or inside a save or new-tab
-   link, which gives no record. A submit never navigates: a form's
-   `action` and `method=post` serve only a native POST before the page
-   mounts, and the membrane holds `action` to data-lsc-form-posts,
-   which grants no fetch or post. A key binding matches the key, or
+   link, which gives no record. While the page runs, a submit with an app `submit` listener
+   never navigates; without one, a form with `method=post` whose resolved
+   `action` (and submitter overrides, if any) stays on a same-origin path
+   declared in `data-lsc-form-posts` with no `target` or `enctype` navigates
+   as a native POST, and every other submit is cancelled. `data-lsc-form-posts`
+   still grants no `fetch` or `net.post`. Non-radio control names stay
+   unprefixed when mounted, while `form[name]` and `<input type="radio">`
+   names stay rooted (`lsc-<root>-<name>`) in the DOM; on `formdata`, the
+   membrane rewrites checked mounted radios back to their unprefixed names so
+   native POSTs and `FormData` send literal field names identical to SSR. A key binding matches the key, or
    for a letter or digit the physical key, when the key goes down, so its
    default is prevented at once, and skips IME composition and
-   repeats. A record from a node a later list removed is dropped, so an
+   repeats. Before any binding is read, the app takes the records that
+   wait, in the key's dispatch (`$pageCatchUp`, a document listener in
+   capture): the page's listener and loop run their steps alone, ahead
+   of every other task, until both wait again (the listener for a
+   record, the loop for its inbox or what it asked for) or 50 ms have
+   passed. So a key sees the bindings its earlier events' state gives:
+   ArrowDown then Enter in one task picks the option ArrowDown made
+   active, and Enter with none stays the browser's. Other tasks, such as
+   background work the app started, take no step in a key's dispatch. A record from a node a later list removed is dropped, so an
    id reused for a new row never gets the old row's click.
    The email control builder is ui.emailInput(label: ...). Its
    input_mode: label takes InputMode (.none, .text, .decimal, .numeric,
@@ -1210,9 +1316,17 @@ the membrane costs no budget.
    shown in the top layer as the Popover API's manual popover, so its
    `position: fixed` escapes the root's `contain: paint`. The view opens
    and closes it, and it closes, with a record, when a layer or
-   `details` element that holds it closes; no Escape, press outside it or focus leaving it closes it
-   by itself. Focus stays where it is as it opens, and goes back to where
-   it was when it opened only if it closes with focus inside it.
+   `details` element that holds it closes; no Escape, press outside it
+   or focus leaving it closes it by itself. Focus stays where it is as
+   it opens, and goes back to where it was when it opened only if it
+   closes (`ui.open(false)`) with focus inside it; when the view instead
+   clears `ui.popover(manual: true)` (and `ui.open`) from an open
+   non-hidden kept element to drop it into normal inline flow, the
+   membrane removes `popover` directly without calling `hidePopover()`
+   or restoring focus to the opener, preserving DOM identity and focus
+   on any active control inside it (dropping `popover` while
+   simultaneously setting `hidden` still gives focus back to the
+   opener).
 
 **The tests** (`tests/dom_membrane.rs`): lib/ui/tests/membrane's patch
 lists, made natively by `lsc/ui`, applied in headless Chrome under a downstream app's
@@ -1232,8 +1346,7 @@ grep of the membrane's source for HTML and code sinks.
 `lsc/page`, the loop that runs a view on a page; a page's `net`,
 `dom.links` and `storage`; `main`'s grants from the page's script; and
 U2's follow-ups. Islands, `mount` and `unmount` from a `dom`
-library, are the second PR. lsc refuses `--target dom`, so
-only the Rust lsc builds it. Several page entries can share one
+library, are the second PR. Several page entries can share one
 server page, each from its own script with its own root, apart from
 the others' (compiler/lsc/carried/jsgen-runtime-dom.js, header item
 5). A page also ends an island with an `lsc-unmount` event on its
@@ -1331,6 +1444,15 @@ library are still to come.
    read (`Set-Cookie`) does not start `main`, with one console line. A
    deadline is the app's `within`, whose stop aborts the request.
    `net.request`, under it, is lsc/page's alone.
+   `r <= page.sendBytes(page.Request(...))` is the same request for a
+   body that is not text, such as a map's protobuf tiles: it goes
+   through the same membrane code (`$pageRequest` with its `raw` flag),
+   under every grant, check and bound above, and every HTTP answer is a
+   `page.BytesReply`, whose `body` is the reply's `Bytes` as they came,
+   at most 16 MiB, never decoded, with `status`, `headers`, `ok()` and
+   `header(name)` as on `page.Reply`. Its `IoError`s are `page.send`'s,
+   but for the UTF-8 check of the body, which it has none of.
+   `net.requestBytes`, under it, is lsc/page's alone.
    The attributes bound what a page may send, not why. A `PATCH` or
    `DELETE` whose path the page builds from the URL
    (`dom.links.path()`, `dom.links.query(...)`) lets another site that
@@ -1384,8 +1506,9 @@ library are still to come.
    page with a full load ("Full loads", below).
 8. `storage` is a capability only a page has: keys under
    `lsc:<prefix>:`, where `data-lsc-storage` names the prefix, kept in
-   the origin's IndexedDB database `lsc-storage`. `storage.get`, `set` and `remove` wait and give an `IoError`,
-   never a silent drop, for a key that is not 1 to 128 of
+   the origin's IndexedDB database `lsc-storage`. `storage.get`, `set`
+   and `remove` wait and give an `IoError`, never a silent drop, for a
+   key that is not 1 to 128 of
    `A-Z a-z 0-9 _ . : -`, a value over 4,194,304 UTF-16 units, a
    4,097th key, more than 67,108,864 units under the prefix, a browser
    without IndexedDB, or one that refuses. The caps keep one program
@@ -1411,7 +1534,11 @@ library are still to come.
     `main` failed; unmounting forgets nodes never inserted; a radio's
     `checked` patch compares with the radio's own state unless a record
     from its group still waits, so a refused pick checks the old radio
-    again; a popover's first focus, like `page.focus`, never moves focus
+    again; a checkbox's `indeterminate` patch (`ui.indeterminate`, a
+    property with no attribute, which a click clears) compares with the
+    element's own value unless a record from that box still waits, so a
+    model that keeps the dash after a click sets it again; a popover's
+    first focus, like `page.focus`, never moves focus
     from outside the root, and since `showModal` moves it itself, a
     dialog the view opens then stays shut and is a close record, as when
     the browser closes it; a failed root aborts the page's requests in
@@ -1429,16 +1556,17 @@ library are still to come.
     another host only for a URL that a reply from one of the
     page's `data-lsc-outbound-from` paths held whole; else the link has
     no `href`, and a `broken` record names the host. An `autocomplete`
-    token that asks for a card, a password, a one-time code or a passkey
-    is refused in a mounted page, with a password field; a server's
-    page (`ui.html`) draws them, and its form posts such a field
-    natively, never through the app's loop. A mounted page takes month
-    fields and the `min`, `max`, `pattern` and `enterkeyhint`
+    token that asks for a card, a password, a one-time code or a
+    passkey is refused in a mounted page, with a password field; a
+    server's page (`ui.html`) draws them, and its form posts such a
+    field natively, never through the app's loop. A mounted page takes
+    month fields and the `min`, `max`, `pattern` and `enterkeyhint`
     attributes, which hold no credential. The title and desktop
-    notifications are not among them: a ruling of Nov 7 holds that typed
-    text must not reach them, and the same rule holds `dom.title.set` and
-    `dom.notify.show` to text from the page's own server or its HTML, as
-    it holds links ("The page's title, status and notifications", below).
+    notifications are not among the places typed text can go: a ruling
+    of Nov 7 holds that typed text must not reach them, and the same
+    rule holds `dom.title.set` and `dom.notify.show` to text from the
+    page's own server or its HTML, as it holds links ("The page's
+    title, status and notifications", below).
 
 **The tests** (`tests/dom_app.rs`): tests/dom_app/main.dom.lsc and
 composer.dom.lsc in headless Chrome under a downstream app's CSP, with
@@ -1518,6 +1646,87 @@ brings its tag to the app, a title set and clipped, visibility, online
 and focus changes (an element's bubbled focus is none), and
 a `main` naming `dom.notify` on a page without `data-lsc-notify`.
 tests/errors holds a call without its part and a wait without `<=`.
+
+### Browser WebRTC, microphone and remote audio (`dom.rtc`)
+
+**Scope.** A minimal, fail-closed, single-session-per-island WebRTC capability
+for `--target dom` pages (microphone capture, non-trickle SDP offer/answer
+exchange, an optional data channel, and detached `<audio>` remote playback).
+
+**Takeaways.**
+
+1. Grant & peer pinning: `<script type="module" ... data-lsc-posts="<paths>" data-lsc-rtc="<post paths>">`.
+   `data-lsc-rtc` names one or more same-origin paths, each listed in
+   `data-lsc-posts` as written there; an empty value or any path not in
+   `data-lsc-posts` refuses startup. A `main` that names `dom.rtc` does not
+   start without `data-lsc-rtc`; a `main` that holds `dom` whole starts, and
+   each `openMic`, `setMicMuted`, `createOffer`, `setAnswer`, `send`,
+   `setVolume` and `setAudioMuted` is then a `SandboxError`; `state()` is
+   `"closed"`, `next()` is `null`, and `stopMic()` and `close()` do nothing.
+2. What leaves the page, for the security review: live microphone audio and
+   UTF-8 text sent through `dom.rtc.send(text)` leave the page over WebRTC
+   (SRTP/SCTP) to the peer named in the answer SDP. To keep WebRTC within the
+   page's same-origin `net` boundary, `dom.rtc.setAnswer(sdp)` accepts only an
+   answer SDP string returned whole by a successful `net.post` reply from one
+   of the script's `data-lsc-rtc` paths (either the raw reply body, such as
+   `application/sdp`, or a string value inside a JSON reply, ring of the 64
+   most recent strings up to 256 KiB each); any other answer (including typed
+   or forged SDP, or a reply from an unpinned `data-lsc-posts` path) is refused
+   with a `SandboxError`.
+3. Lazy runtime on non-RTC pages: the implementation sits in the lazy carried
+   runtime `compiler/lsc/carried/jsgen-runtime-rtc.js` (registered in
+   `jsLazyPageRuntimes()`, part `"rtc"`). Pages that do not call `dom.rtc.*`
+   ship none of `jsgen-runtime-rtc.js`; only the grant check, the shared ring /
+   feed helpers, and the `net.post` reply hook ride in `jsgen-runtime-dom.js`,
+   outside the membrane, keeping view-size and membrane budgets green.
+4. Membrane isolation: all browser built-ins (`navigator.mediaDevices.getUserMedia`,
+   `MediaStream`, `MediaStreamTrack`, `RTCPeerConnection`, `RTCDataChannel`,
+   `HTMLMediaElement` getters/setters/methods) are captured at load and invoked
+   through `$apply`. No raw JS object crosses into LightScript.
+5. Microphone: `r <= dom.rtc.openMic()` is gesture-gated via `$pageClickAt`
+   (within 5 s of a click the loop took, once a click), `dom.rtc.setMicMuted(muted)`
+   toggles `track.enabled`, and `dom.rtc.stopMic()` stops and releases tracks.
+6. Non-trickle SDP & ICE gathering: `sdp <= dom.rtc.createOffer(dc_label)`
+   attaches any open mic track (or calls `addTransceiver("audio", { direction: "recvonly" })`
+   so the offer always carries an `m=audio` line), creates a data channel when
+   `dc_label != ""`, runs `createOffer` + `setLocalDescription`, waits for
+   `iceGatheringState === "complete"` (or null `icecandidate`) with a bounded
+   2,000 ms fallback timeout (cleared on completion, `close()`, or teardown),
+   and returns `pc.localDescription.sdp`. `r <= dom.rtc.setAnswer(sdp)` applies
+   `{ type: "answer", sdp }` only when `sdp` came whole from a `data-lsc-rtc`
+   `net.post` reply.
+7. Remote audio, bounded event queue & lifecycle: incoming `ontrack` binds the
+   remote stream to a detached `<audio>` element (`autoplay = true`,
+   `playsInline = true`, CSP/Trusted-Types safe) via captured `srcObject` +
+   `play()` (ignoring benign `AbortError`). `dom.rtc.setVolume(pct)` (0..100)
+   and `dom.rtc.setAudioMuted(muted)` control playback. `ev <= dom.rtc.next()`
+   reads from a shared `$PageFeed` bounded at 256 events and delivers `"state:<s>"`,
+   `"remote:ready"`, `"dc:open"`, `"dc:msg:<text>"`, `"dc:binary:<byte_len>"`
+   (for non-string binary data-channel messages; never dropped silently),
+   `"dc:dropped:<n>"` (overflow past 256 is reported as `"dc:dropped:<n>"` before
+   queued events; `close()` and a new `createOffer()` discard events not yet taken),
+   `"dc:close"`, and `null` on close. `dom.rtc.close()` and `$islandOnEnd`
+   tear down PC/DC, mic tracks, remote `<audio>` `srcObject`, any pending ICE
+   timer, and the queue.
+
+**The tests** (`tests/dom_app.rs`, pages `rtc`, `rtcnogrant`, `rtcbadgrant`,
+`rtcunposted`, `rtcdomwhole`, and real-Chrome `rtcreal`, plus
+`tests/errors/dom-rtc-needs-part.dom.lsc` and `tests/errors/dom-rtc-waits.dom.lsc`):
+1. `rtcreal` (`a_dom_rtc_page_connects_a_real_peer_connection_in_chrome`): real
+   headless Chrome with `--use-fake-device-for-media-stream`,
+   `--use-fake-ui-for-media-stream` and ZERO JS stand-ins, exercising Chrome's
+   native `RTCPeerConnection` offerer/answerer over a pinned `data-lsc-rtc`
+   loopback `net.post` exchange: `recvonly` offer with gathered host ICE
+   candidates, `openMic()`, forged `setAnswer` refusal, pinned `setAnswer`,
+   `remote:ready` via real `ontrack`, `dc:open` + `"connected"`, data-channel
+   text round trip and binary notice (`"dc:binary:4"`), volume/mute controls,
+   and `close()` teardown.
+2. `rtc`, `rtcnogrant`, `rtcbadgrant`, `rtcunposted`, and `rtcdomwhole`:
+   headless Chrome against stand-ins covering missing/empty/unposted
+   `data-lsc-rtc`, `main[dom]` whole without grant, `getUserMedia` error-kind
+   mappings, pre-session / pre-open / forged / unpinned-post refusals, raw and
+   JSON pinned SDP replies, 260-message burst overflow (`"dc:dropped:4"`),
+   binary message notices, ICE timeout fallback, and `lsc-unmount` teardown.
 
 ### Offline: a page module is its scope's service worker
 
@@ -1785,6 +1994,90 @@ request for a loaded path. tests/errors holds each call without
 `dom.links`, and tests/dom_membrane.rs allows `location` on the
 capture's one line.
 
+## The `script` target
+
+A page that cannot take a module can take a classic script. `lsc build --target script drafts.script.lsc -o drafts` compiles one `.script.lsc` file (and the modules it imports) to `drafts.js`, one self-contained classic script for a page's `<script src="drafts.js" defer>`, and `drafts.script.sha256`. The callable (`--callable`, above) is the pattern it follows, and the design notes for the classic script build target say why.
+
+**Files.** `-o x` and `-o x.js` write `x.js` and `x.script.sha256`; with no `-o`, `drafts.script.lsc` writes `drafts.js` and `drafts.script.sha256` (the source's name less `.lsc` and a trailing `.script`, plus `.js`). `-o x.mjs` is refused: a classic script is `x.js`. `x.script.sha256` is the lowercase hex sha256 of the script's bytes and a newline. The bytes depend on the source alone: the same source gives the same file from two folders.
+
+**Output shape.** The first line is the comment `// generated by lsc build --target script`, so a host that prefixes its own `// path` line leaves valid JavaScript. The rest is one immediately-invoked function in strict mode: no `import`, `export` or `import.meta`, no `eval(` or `Function(`, and no global but the function's own scope. The build checks the finished text for those words and refuses the file if one is there (a string in the source that holds one is written another way).
+
+**Start.** `main` runs when the script evaluates. While `document.readyState` is `"loading"` (a script with no `defer` and no `async`), the start waits for `DOMContentLoaded`; a `defer` script evaluates before it and starts at once. When `main` ends and nothing listens, the script is finished.
+
+**Evaluated twice.** The function starts with a marker keyed by the sha256 of the script's text without the marker's own lines (not the digest `x.script.sha256` holds), set on `document`: a second evaluation of the same bytes (the page includes the file twice) does nothing. A different build of the script has a different key and runs.
+
+**No page lock.** The `dom` target locks `Array.prototype` and `Object.prototype` against new keys at the end of its start-up (item 8 of "The `dom` target"). A classic script shares the page with other scripts, so this one runs no lock and the page's prototypes stay extensible; the cost is that list appends keep their prototype checks.
+
+**What a script has.** `main` may hold `log`, `clock`, `random` and `cpu`, and the two page capabilities, `dom.page` and `storage.local`, below. Any other capability (`net`, `task`, `fs` and the rest) is a compile error naming the target. A script has no `<=`, `await` or `task`, in `main` and `event` alike; code that needs them is built with `--target dom`. A throw in `main` (or in `event`, below) ends the script: `ScriptError: <message>` goes to `console.error`, and the page keeps working.
+
+**What it refuses.** Each refusal names what to do instead:
+
+- `--main`, `--tests`, `--callable`, `--each`, `--grant` and `--lib`: a script runs its `main` already, is not a test program or a callable, and takes no native grants;
+- a program with no `fn main()`;
+- any `pub fn` but `event`, and any `pub service`: a script has no exports;
+- a wait (`<=`, `await`);
+- Ed25519, whose runtime asks node's `node:crypto` for the key operations (the build looks for it before it reports the wait that Ed25519's library has);
+- a `node:` import (an internal-error guard: no source reaches it);
+- `lsc run`, `lsc test` and the rest of the commands: only `build`, `check` and `sources` take `--target script`;
+- a `.script.lsc` file built for another target, and `dom.page` or `script.Event` anywhere but a `.script.lsc` file built for `script`, with a help line naming `x.script.lsc`.
+
+`lsc check` takes the target (`--target script`, or the file name's suffix) and gives the build's own refusals for the same input; `--grant`, `--tests`, `--callable` and `--each` are refused with it as with the build. A `package.lsc` whose `targets` lists `script` builds for it; one that does not list it refuses the build.
+
+**Not here.** `--map` (a source map for a script) is not built yet.
+
+### `dom.page`
+
+`dom.page` is a script's reach into its page. An element is an `int` the membrane hands out, never the element, and every selector, attribute, style property, tag and event kind is a string written in the source and named in the script's grants:
+
+```
+const page_grants: List<str> = [
+  "select [data-draft-slot]"
+  "within textarea.composer"
+  "listen input"
+  "read attr href"
+  "read value"
+  "write attr data-draft-mark"
+  "write style flex"
+  "make strong"
+  "storage app.draft."
+]
+```
+
+`page_grants` is one constant in the entry file, typed `List<str>`, a list of strings written in the source. The compiler parses it and bakes it into the script, where the membrane holds it as a second check.
+
+| Grant | Lets the script |
+|---|---|
+| `select <selector>` | query the document: `dom.page.select("...")` |
+| `within <selector>` | query below an element (`within(n, "...")`) and take its `closest` |
+| `listen input` or `listen submit` | `listen(n, kind)`: its `event` gets that event on that element |
+| `dispatch input` | `dispatch(n, "input")`: an input event, which its own `event` is not given |
+| `observe <attribute>` | `observe(n, name)`: an attribute change on that element reaches `event` |
+| `read attr <name>`, `read value`, `read text` | `attr(n, name)`, `value(n)`, `text(n)` |
+| `write attr <name>`, `write style <property>`, `write value`, `write text`, `write hidden` | `setAttr`, `setStyle`, `setValue`, `setText` (`textContent` only), `setHidden` |
+| `make <tag>` | `make(tag, text)` for `strong`, `span`, `em`, `b`, `i`, `code`, `small` or `#text`, and `append(parent, child)` |
+| `storage <key prefix>` | `storage.local` keys under the prefix |
+
+That is 16 operations: `select`, `within`, `closest`, `attr`, `setAttr`, `value`, `text`, `setValue`, `setText`, `setHidden`, `setStyle`, `make`, `append`, `listen`, `observe` and `dispatch`. (The drafts stand-in that sized the build, `tests/script_target/drafts.script.lsc`, uses five of them: `select`, `within`, `listen`, `value` and `setValue`, with `storage.local`; a bigger real script gets its own size budget when it is built.)
+
+**Refused in the compiler.** A computed selector, name, tag or kind (anything but a string written in the call) is a compile error with a help line: a computed value could reach any element. So is a string that `page_grants` does not name, a call whose own grant is not held (`dom.page.value` needs `read value`), and a grant itself that is bad: a selector over 128 characters or with a space at either end, a bare `*`, and for `select` a selector that ends in a tag alone in any of its comma-separated parts (`textarea`, `body form`, `div.a + p`), or narrows its last compound only inside a pseudo-class (`a:not(.x)`, `div:has(.y)`), which reaches every such element (reach it with `within` an element the script holds), an empty part (`a.b,`), an unclosed bracket, parenthesis or quote, and a CSS comment, which the query skips (`a/*.x*/`). A small tokenizer (`pageSelectReach`) reads the parts: white space, `>`, `+`, `~` and `,` count only outside `[...]`, `(...)` and quotes, so `[title='a b']` and `[class~=x]` build. `write attr` takes only an allow-list: `class`, `title`, `lang`, `dir`, `role`, `tabindex`, `alt`, `placeholder`, `disabled`, `readonly`, `required`, `open`, `aria-*` and `data-*` but `data-lsc-*` and the names htmx, Turbo, Rails UJS, Stimulus, Unpoly, Knockout and Bootstrap 5 load a URL or run code for (`data-hx-*`, `data-turbo*`, `data-method`, `data-remote`, `data-url`, `data-params`, `data-confirm`, `data-disable-with`, `data-controller`, `data-action`, `data-<identifier>-target`, `data-<identifier>-<name>-value`, `-param` or `-outlet`, `data-up-*`, `data-bind`, `data-bs-*`; these are the frameworks we know of, not a proof: a page running another framework that acts on `data-*`, such as Datastar, is not covered); any other attribute, a URL (`href`, `src`, SVG's `fill` or `filter`), a frame's document or an `on*` handler included, is never writable, and the membrane refuses the same names at run time. And `make` never grants `script`, `style`, `template`, `iframe` or anything not listed above. A storage prefix is 3 or more of `A-Z a-z 0-9 _ . : -` and ends with `.`, `:`, `-` or `_`.
+
+**Checked again at run time.** Each operation checks its argument against the baked grants and throws a `SandboxError` when it is not named: this is a seatbelt and an honest list for a reviewer, not isolation from code that already runs with the page's origin. A `select` or `within` that matches more than 512 elements is a `SandboxError`. `setText` on a `<style>` or `<script>` element, or on a text node in one, and `append` into one, are a `SandboxError`, since the browser runs that text as CSS or code. So is a `setStyle` value that could load something: one holding `url(`, `image(`, `image-set(`, `cross-fade(`, `element(`, `src(` or `paint(`, in any case, or a backslash, which CSS reads as an escape. `storage.local.get`, `set` and `remove` take a key that starts with a granted prefix and is longer than it (else a `SandboxError`) and is 1 to 128 of `A-Z a-z 0-9 _ . : -` (else an `IoError`), values of at most 1,048,576 UTF-16 units, and are synchronous on this target, where on `dom` they wait.
+
+### Events
+
+`main` returns the script's `State`, and the program declares one `pub fn event(mut s: State, e: script.Event)`. The membrane calls it for each granted event, one at a time and in order: a `listen` event inside the browser's dispatch, and an `observe` event, one for each mutation record, from the observer's microtask after the change (so N changes of an attribute in one task give N calls):
+
+```
+pub fn event[dom.page, storage.local](mut s: State, e: script.Event):
+  if e.kind == "input" and e.id == s.box: ...
+```
+
+`script.Event` has `kind` (`"input"`, `"submit"` or `"attribute"`), `id` (the element), `name` (the attribute's name, else `""`) and `trusted` (the event's own `isTrusted`, and true for an attribute change). Every granted event is delivered, and the source decides from `e.trusted`. `event` may hold `dom.page` and `storage.local`, nothing else, and not one that `main` lacks.
+
+An event that arrives while `main` or `event` runs waits in a FIFO queue and runs after the call returns; the queue holds 64, and one more ends the script as failed with `ScriptError: the event queue is over 64`, since a queue that drops events makes a source's view a guess. An event the script causes with `dispatch` is not delivered to `event`, and neither is an attribute change that the script's own `setAttr`, `setHidden` or `setStyle` makes, so a script that writes what it observes does not call itself again. A throw ends the instance: the membrane removes its listeners and observers, reports `ScriptError: <message>` with `console.error`, and the page works on without the script until it reloads.
+
+**The tests** (`tests/script_target.rs`, `tests/script_page.rs`, `tests/script_chrome.rs`): the two-folder byte test, the size budgets, every refusal on the command line, and, in headless Chrome under a page's CSP, both load orders (`defer`, and no `defer` while the page loads), `main` running once, the extensible prototypes, a throw, the queue's overflow and the drafts stand-in's behaviour (type then submit leaves storage empty; type then navigate restores the draft).
+
 ## Source maps
 
 **Scope.** Frontend M5's first half: a stack trace in node or Chrome
@@ -1796,13 +2089,13 @@ names the `.lsc` file and line.
    program or page, write `<out>.mjs.map` beside `<out>.mjs`, an
    ECMA-426 (version 3) map, and end the module with `//# sourceMappingURL=<name>.mjs.map`,
    `<name>` being the last part of `<out>`, URL-encoded.
-   The Rust lsc's `lsc run` and `lsc test` write none (lsc's write one beside their
-   temporary module, which nothing reads). A build whose map would be a
+   `lsc run` and `lsc test` write one beside their
+   temporary module, which nothing reads. A build whose map would be a
    file it read fails before it writes; one two of whose outputs are
    links to one file fails after, when the module or map does not read
    back as written. An output it cannot read back at all (a write-only
    one, say) fails with `cannot read back <path>: <error>` instead,
-   the error being each compiler's own I/O text.
+   the error being lsc's own I/O text.
 2. Each generated line from `// --- runtime ready ---` on has one
    segment, at column 0: the statement whose code it is, with that
    statement's line and column. The column counts UTF-16 code units, as
@@ -1831,8 +2124,10 @@ names the `.lsc` file and line.
 5. Node applies the map to `Error.stack` under `--enable-source-maps`;
    Chrome applies it in DevTools (its console and Sources panel), not to
    `Error.stack` itself.
-6. lsc writes the same bytes (tests/compiler_lsc_n13.rs compares each
-   map), and neither compiler writes the map over a file the build read.
+6. lsc wrote the same bytes when tests/compiler_lsc_n13.rs compared each
+   map; that test is gone, and compiler/lsc/js_map.test.lsc checks only the
+   maps lsc writes. lsc does not write the map over a file the build
+   read.
 
 **Design.**
 
@@ -1865,12 +2160,12 @@ its `.lsc` line; under `node --enable-source-maps` a stack taken in a JS
 object's method that LightScript calls names `lib.lsc` at the calling
 statements; in headless Chrome the same stack's `lib.mjs` frames, looked
 up in the map, give the calling statements and the export's `pub fn`
-line; and the Rust lsc, lsc's `build` and lsc's `--target node` refuse a map
+line; and lsc's `build` and its `--target node` form refuse a map
 path that is a source; and after `é` and `😀𝔸` on its line, node reads a
 statement at its UTF-16 column, in a one-file and a two-file build, from
-maps that lsc's two build forms write as the Rust lsc does; and every line of a
+maps that lsc's two build forms write; and every line of a
 JSON codec is unmapped while the library's own function maps. A
-`--target dom` page writes its map in the Rust lsc and both lsc forms,
+`--target dom` page writes its map in both lsc forms,
 byte for byte, refuses a map over a source or linked to its module, and
 in headless Chrome a stack taken inside `dom.writeText`, by a script
 that wrapped `Document.prototype.createTextNode` before the page
@@ -1997,10 +2292,10 @@ build's page module throws at load; the page module's exports and
 and 8, and the files read for the target; `tsc --strict` takes a host
 of the page and refuses a `Pair` for a `Point`; the size; and the
 follow-ups: each library's `main` left out, `lsc` beside an `lsc/`
-import, a linked declaration file and a write-only one (the Rust lsc and lsc),
-and `dom` and `targets` per library. tests/compiler_lsc_n13.rs
-(`lsc2_writes_the_page_build_lsc_writes`) compares every file lsc writes
-for the pages in tests/compiler_lsc_n13/pages.
+import, a linked declaration file and a write-only one,
+and `dom` and `targets` per library. tests/compiler_lsc_n13.rs, which compared every file lsc writes for the
+pages with the Rust lsc's, is gone, and no test in compiler/lsc compares
+them today.
 
 ## Interface values across a library export
 
@@ -2038,7 +2333,7 @@ task, below.
    2. The old handle keeps its value, as any lsc value does.
    3. A change copies each `Map` field that it writes through a binding
       (`mut counts = self.counts`, section 3.7). On a 600-entry
-      `Map<String, int>`, one such call took about 80 µs and a read about
+      `Map<str, int>`, one such call took about 80 µs and a read about
       2 µs (node 26).
    4. `tests/node_interface_handles.rs`,
       `a_handle_keeps_a_struct_with_map_fields_across_calls`, runs one.
@@ -2111,7 +2406,7 @@ task, below.
    stays as it was, also when two handles share one `{ v, t }`. For the
    same reason, two waiting calls that hold one handle at once can share
    its `{ v, t }`: neither call can change it.
-9. The `.d.ts`, for `pub fn make(prefix: String) -> Greeter`, where
+9. The `.d.ts`, for `pub fn make(prefix: str) -> Greeter`, where
    `Greeter` has a `mut self` method:
    ```ts
    export declare function make(prefix: string): Greeter;
@@ -2246,7 +2541,7 @@ that has `I`'s fields and methods. That app supplies lsc/ot's
 
 ```
 pub interface StatementVerifier:
-  fn verify(self, server_key: String, bytes: String, sig: String) -> bool
+  fn verify(self, server_key: str, bytes: str, sig: str) -> bool
 ```
 
 **Takeaways.**
@@ -2293,7 +2588,7 @@ pub interface StatementVerifier:
    4. names `Self` only as its receiver. A JS `Key.equals(self, other:
       Self)` would get a handle, and could answer differently each call;
    5. has parameter and result types that cross (`Ctx::crosses`): `int`,
-      `float`, `bool`, `String`, an interface value (as a handle), a
+      `float`, `bool`, `str`, an interface value (as a handle), a
       struct of this module with no type arguments whose fields cross and
       are not interfaces, or a `List` of a scalar or of such a struct.
    `I`'s fields must cross too.
@@ -2311,7 +2606,7 @@ pub interface StatementVerifier:
       that ignores it (`$isPromise`);
    2. it reads each field once, `o.name`, and checks it as an export
       parameter of the field's type (`emit_value_check`), with the label
-      `hello: g.name`. A field whose type admits `null` (`sub: String |
+      `hello: g.name`. A field whose type admits `null` (`sub: str |
       null`) reads as `null` when it is absent or `undefined`, so a React
       props object that leaves out an optional prop is taken. A field whose type has no `null`
       is still refused when absent, and an export's own parameters and
@@ -2787,20 +3082,23 @@ and `write_caps` in `src/jsgen/capabilities.rs` and `src/jsgen.rs`).
    `monoNs` is it times 10^6, cut. A browser coarsens it (High Resolution
    Time allows 100 µs or coarser without cross-origin isolation, 5 µs or
    coarser with it).
-6. `log.out` and `log.outBytes` make one call of the captured
-   `console.log` per line, and `log.err`, `log.errBytes` and `log.debug`
-   one of `console.error`: the text through `%s`, so a `%` in it is no
-   directive, and bytes as a `Uint8Array` copy, never decoded. On node too:
-   node's console absorbs each write's error, a later `EPIPE` from a
-   closed pipe included, so a write never ends the host, where a write of
-   `process.stdout` (a library's `print`, dev builds only) would. The gap:
-   an error the console absorbs reaches no LightScript code, so after
-   L3.2 such a write still gives no `IoError`, where a program's write on
-   node does. A console that throws at the call fails that call. A
-   second gap: `log.outBytes` and `log.errBytes` write bytes unchanged
-   with no newline in a program, but a console shows a library's
-   `Uint8Array` as an array of numbers, with a newline. A host sink for
-   `log` would close both.
+6. `log`/`log.info` make one call of the captured `console.log` per line, and
+   `log.warn`, `log.error` and `log.debug` one of `console.error`: the text
+   through `%s`, so a `%` in it is no directive, as plain non-waiting
+   statements (never returning `IoError`). On node too: node's console absorbs
+   each write's error, a later `EPIPE` from a closed pipe included, so a write
+   never ends the host, where a write of `process.stdout` (a library's `print`,
+   dev builds only) would. A console that throws at the call fails that call.
+   The remaining gap: an error the console absorbs does not reach the host's
+   exit status (unlike a program's lost log line, which fails the run); a host
+   sink for `log` would close that. (Historical note:
+   when this slice shipped, it also covered `log.out`, `log.err`, `log.outBytes`
+   and `log.errBytes`, passing bytes as a `Uint8Array` copy with an `IoError`
+   gap against L3.2 and a newline/array-display gap on console; those old names
+   are now compile errors, log lines no longer return `IoError`, and raw byte
+   writes moved to `stdio.output.write`/`stdio.error.write`, which are program
+   `Stream`s rather than library exports — see
+   `docs/upgrading/next/old-log-writes-and-waited-log-lines-are-errors.md`.)
 7. `caps`'s `.d.ts` infers the grant from the argument's own `true` keys,
    and `NoInfer` keeps a call's expected type from widening it:
    `caps<const K extends $CapsName>(grant: { readonly [P in K]: true }):
@@ -2846,7 +3144,8 @@ standard output and standard error, a sleep, a `within` that stops a 60 s
 sleep, and a call whose JS method throws while another of its tasks
 sleeps 60 s, which must not keep node alive. It also checks the `.d.ts`
 and the compile errors. `tests/compiler_lsc_n13/libraries/caps-*.lsc`
-hold lsc to the same module and `.d.ts`.
+held lsc to the same module and `.d.ts` while tests/compiler_lsc_n13.rs ran
+them; that test is gone.
 
 ## A JS method that returns a promise
 
@@ -2858,7 +3157,7 @@ any `async` method, could not meet a requirement.
 **Takeaways.**
 
 1. A requirement that lists `task`, as `fn fetch[task](self, path:
-   String) -> String | IoError`, may be met by a JS method that returns a
+   str) -> str | IoError`, may be met by a JS method that returns a
    promise. The `.d.ts` offers both: `fetch(path: string): string |
    Promise<string>`.
 2. lsc code calls such a requirement with `<=`, through an interface or a
@@ -2950,8 +3249,9 @@ twenty calls at once; a `within` that stops a wait, before and after the
 promise rejects; a failed call whose wait settles later; and a loop over
 fulfilled promises that a host timer interrupts. No run sees an unhandled
 rejection. It also checks the `.d.ts` and both compile errors.
-`tests/compiler_lsc_n13/libraries/host-promise*.lsc` hold lsc to the
-same module, `.d.ts` and errors.
+`tests/compiler_lsc_n13/libraries/host-promise*.lsc` held lsc to the
+same module, `.d.ts` and errors while tests/compiler_lsc_n13.rs ran them;
+that test is gone.
 
 ## Unions and `null` across a library export
 
@@ -2961,7 +3261,7 @@ unions of structs (items 9 to 12).
 
 **Scope.** A downstream app's TS and React frontend imports libraries built with
 `lsc build --target node`. Until this change, every union at an export
-was a "not yet" build error, `String | null` included, so a lookup that
+was a "not yet" build error, `str | null` included, so a lookup that
 can miss could not be exported. A union now crosses as a parameter, a
 result (plain or waiting), a struct field, a list element, and a JS
 object's method parameter or result.
@@ -3110,7 +3410,8 @@ compiler/lsc/js.lsc (`jsUnionProblem`, `jsUnionInterface`,
       refuse-union-*.lsc, refuse-struct-then.lsc and the
       refuse-struct-reserved, -default and -ts-type libraries and
       checks its message; `pub struct static` builds.
-2. `tests/compiler_lsc_n13.rs`: lsc writes the same `.mjs` and `.d.ts`
+2. `tests/compiler_lsc_n13.rs` (gone from main; no test in compiler/lsc
+   names these libraries today): lsc wrote the same `.mjs` and `.d.ts`
    for unions-library, structs-library and the four libraries that were
    refusals (union-param, union-return, nullable-field and
    union-two-structs), and the same first error line for each refusal.
@@ -3154,7 +3455,7 @@ them.
 3. LightScript passes a `js.Value` on, binds it, holds it in a struct, a
    `List` or a `Map` value, and tests it with `== null`, `!= null`, `is`,
    `:=` and `?:`. `==` against anything but `null`, ordering, `print`,
-   `debugText`, `log.out`, `${}`, a field read, a method call, a map key
+   `debugText`, `log`, `${}`, a field read, a method call, a map key
    and a set element are compile errors, each with a `help:` line that
    says what to write instead.
 4. Beside `js.Value` a union holds only `null`, structs and interfaces,
@@ -3162,7 +3463,7 @@ them.
    boolean, an array or a function could be the `js.Value` too, and a
    union with a tuple, `Map`, `Set` or `Bytes` is copied as a container
    where it is bound, which would copy a JS array that is the `js.Value`.
-   So `js.Value | String` is an error, and `js.Value | IoError` is fine.
+   So `js.Value | str` is an error, and `js.Value | IoError` is fine.
    Coming in, `null` and `undefined` go first, then each stamped member's
    test (an interface member takes a handle only), and anything left is
    the `js.Value`. A struct this program sent out that comes back as a
@@ -3219,8 +3520,8 @@ js.lsc; `foreignCall` and `memberTest` in js_gen.lsc).
 **Tests.** `tests/node_js_values.rs`, against lsc: identity through an
 export, a struct, a list and a JS method; a props callback called and
 passed on; `null` and `undefined`; the `.d.mts` under `tsc --strict`; and
-the compile errors (a native file, `==`, `print`, `log.out`, `${}`, a
-field read, a method call, a map key, a union with `String`).
+the compile errors (a native file, `==`, `print`, `log`, `${}`, a
+field read, a method call, a map key, a union with `str`).
 
 **Not in this unit.** A LightScript closure or block given to JS as a
 JS function; a function type that takes or gives a function; camelCase
@@ -3228,7 +3529,7 @@ field names.
 
 ## `Bytes.text`
 
-1. `b.text()` returns `String | Utf8Error`, as on native. Native's source
+1. `b.text()` returns `str | Utf8Error`, as on native. Native's source
    of truth is `@lsc.bytes.valid_utf8` (`runtime/bytes.lsc`) and the
    `Method::BytesText` arm of `src/codegen/processes.rs`.
    1. Valid UTF-8 gives the string with those exact bytes.
@@ -3261,7 +3562,7 @@ field names.
       slice-4 `DataView.prototype` patches reached the poisoned stand-in's
       own prototype, so they patched nothing the runtime uses.
 
-## Unicode `String` methods
+## Unicode `str` methods
 
 Task of Oct 9 2026.
 
@@ -3385,7 +3686,7 @@ explicit modes (`add`, `sub`, `mul` and `to` with `wrap`, `saturate` or
       data-dependent branch into constant-time code on node (src/hash.lsc's
       `compress256`). It gave the same values, so dropping it changes no
       output, and tests/l8_tls.rs's `the_node_key_schedule_has_no_select`
-      holds both compilers' node output of that code to no select.
+      holds lsc's node output of that code to no select.
    4. The helpers pick by the type, the representation, the mode and the
       count, never by a value. `$bitsFast` sign-extends a narrow
       signed type with `(r << s) >> s`, as the inline form does, where it
@@ -3523,7 +3824,7 @@ runtime's own captures. So `pub fn Math`, `process`, `Object`, `Reflect`,
 shadow a global that the runtime reads (a function declaration is hoisted
 over the whole module, and would replace `Math` before the runtime
 captured `Math.floor`). `String` cannot name a function on either target:
-it is a LightScript type. A JS reserved word works as an export name
+it is a built-in name, the old spelling of `str`. A JS reserved word works as an export name
 (`export { $e_delete as delete }`, and the same alias form in the
 `.d.ts`); `default` becomes the module's default export.
 
@@ -3572,7 +3873,7 @@ either side, cut at character boundaries: every name already goes through
 1. No return type, or `null`: status 0.
 2. `int in 0..255`: the value is the status.
 3. An error struct: its report on standard error, then status 1. The
-   first line is `Name: message` when the struct has a `message: String`
+   first line is `Name: message` when the struct has a `message: str`
    field, and `Name` otherwise (a `message` of another type does not
    count). `Name` is the struct's linked name, as native's `adt.name`: a
    dependency's error prints as `pacific/greet_kit::Oops`, lib/json's as
@@ -3681,7 +3982,7 @@ now rejects any other operand type by name.
 2. It checks that `double` is the library's only export (`export {
    $e_double as double };`) and `.d.ts` entry.
 3. It runs nine `main` results the same way: a message with control
-   bytes, no message, a non-`String` message, statuses 42 and 0, `null`, a
+   bytes, no message, a non-`str` message, statuses 42 and 0, `null`, a
    union, and a waiting `main` that returns an error or a status.
 4. A host that sets `process.exitCode = 3` and then runs `await import()`
    on a library whose `main` returns an error, `null`, `0` or `42` sees no
@@ -4437,7 +4738,7 @@ clean "not yet on the node target" error.
    a deadlock. `task fs.readText(p)` (and each other operation) runs the
    operation as the new task's one frame.
 7. Results. `FileInfo` is a frozen, `null`-prototype struct: `kind`
-   (`file`, `dir`, `link`, `socket`, `other`) and `mine` from `lstat`,
+   (`file`, `dir`, `link`, `socket`, `pipe`, `other`) and `mine` from `lstat`,
    `mode` as `mode & 0o7777`, `size` as a `bigint`, `modified` (task
    1973) as `mtimeNs` in whole seconds, rounded down, and `modifiedNs`
    (S2-01) as `mtimeNs` itself, held to `int`'s range. `DirEntry`
@@ -4896,7 +5197,8 @@ and match, plain and under the poisoned prelude: `capabilities` and
 **Scope.** Milestone J2 slice C1: the
 capabilities that need no membrane, in a program build. They are `clock`
 (`nowMs`, `monoNs`, `sleepMs`), `random` (`int`), `env` (`get`), `args` (`list`,
-`executable`), `log.err`, and `stdio` (`input` and `output` as `Stream`s,
+`executable`), `log.err` (now a compile error; `log.error` writes the same
+line), and `stdio` (`input` and `output` as `Stream`s,
 with `read`, `write` and `close`). `fs`, `net`, `listen`, `proc` and
 `signals` stay a clean "not yet on the node target" error, for a later
 slice.
@@ -5203,6 +5505,11 @@ of `src/jsgen-runtime-values.js`:
    native's task body adds the place after the call.
 5. A field write keeps the trace (`$traceKeep(rebuilt, old)`), `e.trace()`
    is `$traceList(v)`, and `$mainError`'s lines come from `$traceLines`.
+6a. All of 3 to 5 happen only when the program can read a trace
+   (`jsTraceWanted`, compiler/lsc/js_gen.lsc): it calls `e.trace()`, or
+   `main` returns a type that is or holds an error. Otherwise no value is
+   wrapped, no `$traceKeep` is written and the table has no kinds, so the
+   shaker drops the trace runtime.
 6. The function a place names (`codegen::trace_place`) is set per function
    instance and service method; a service's field initializers and the
    hidden built-in modules add none, as natively.
@@ -5322,7 +5629,7 @@ node as on native (`src/jsgen-runtime-caps.js`, "Terminals"):
    Stream that is open; a socket, a child's pipe (descriptor -1) and a
    closed Stream are not terminals.
 2. `log.debug(x)` writes `print`'s form of `x` through `$logErr`, after
-   standard output drains, as `log.err` writes.
+   standard output drains, as `log.error` (originally `log.err`) writes.
 3. `$readSecret` has no termios call to make: a `tty.ReadStream` on
    descriptor 0, never read from, turns raw mode on, and back off before
    the read ends, where libuv restores the settings it saved. The line is
@@ -6020,7 +6327,7 @@ LightScript generator, driven as a frame of the consumer's task).
    generator read in `main` and then drained in a task, `collect`, a
    struct iterator whose `next` waits on a channel (direct and as
    `Iterator<int>`), a `Seq<int>` generator that does not wait itself
-   (`fixed`), and a `Seq<String>` generator with a plain reader
+   (`fixed`), and a `Seq<str>` generator with a plain reader
    (`joined`) in the same program.
 3. `tests/golden_node.rs`:
    1. `an_exception_inside_a_generator_takes_the_abort_path`: a deep
@@ -6028,7 +6335,7 @@ LightScript generator, driven as a frame of the consumer's task).
       stdout `1`, the stack-overflow abort line, signal 9;
    2. `generator_protocols_follow_the_item_type`: in the waiting program,
       the `Seq<int>` readers and generators are `function*`, the
-      `Seq<String>` reader `joined` is a plain function that calls
+      `Seq<str>` reader `joined` is a plain function that calls
       `$seqNextPure`, and `fixed`, which does not wait, is a `function*`
       with no `$INNER`.
 4. `tests/node_boundary.rs::generators_cannot_cross_an_export`: a pure
@@ -6166,7 +6473,7 @@ runs of each.
    names it (`same_int_repr`; unit test
    `a_then_continuation_refuses_only_an_integer_representation_change`).
    The checker does not widen an integer's width here today (a `uint8`
-   result to an `int | String` closure is its error), so no program reaches
+   result to an `int | str` closure is its error), so no program reaches
    it.
 
 **Security decisions.**
@@ -6944,9 +7251,9 @@ through the same method machinery:
 | 4 | float conversions | 3 | 95 | m24-float-conversions, m24-floats, m26-json |
 | 5 | struct map keys and `Hasher` | 3 | 98 | m22-key-custom, m22-key-storage, m26-equality |
 | 6 | `sortBy` | 3 | 101 | m22-key-order, m24-float-order, m24-integers |
-| 7 | Unicode `String` methods | 1 | 102 | m23-unicode |
-| 8 | `String.to` | 1 | 103 | m23-string-ranges |
-| 9 | `String` methods | 1 | 104 | m23-string-methods |
+| 7 | Unicode `str` methods | 1 | 102 | m23-unicode |
+| 8 | `str.to` | 1 | 103 | m23-string-ranges |
+| 9 | `str` methods | 1 | 104 | m23-string-methods |
 | 10 | `math.*` functions | 1 | 105 | m24-float-methods-math |
 
 Steps 1 to 5, 8 and 9 are done. Of step 4, `.bits()` stayed out until
@@ -6963,7 +7270,7 @@ so m24-float-order still skips. Steps 7 and 10 are deviations (below).
    a rename through a second interface box reaches the shared value as
    native does. An interface value boxed again as another interface gets a
    vtable that forwards each call to the inner value's vtable. Built-in `Text`, `Key` and `Order` impls on `int`,
-   `float`, `String`, `bool` and `Bytes`, and derived `Key`/`Order` on a
+   `float`, `str`, `bool` and `Bytes`, and derived `Key`/`Order` on a
    struct or a tuple, are generated functions. Derived `equals` and
    `compare` visit every field, or every tuple part by index (`a[0]`), with
    no short-circuit, like native's and/select chains.
@@ -7001,8 +7308,10 @@ so m24-float-order still skips. Steps 7 and 10 are deviations (below).
    type walks lists and maps on an explicit frame stack (`$eqRun`), never
    recursion, and memoizes each container pair already opened, like
    native's `eq_seen`. A hand-written `equals` is a leaf. A union with two
-   int members, or an int and a float member, is a compile error, since
-   untagged JS values cannot tell them apart.
+   int members, or an int and a float member, is a compile error unless its
+   members are tagged as a colliding internal union (non-`"null"` shared JS
+   classes), since untagged JS
+   values cannot tell them apart.
 7. Numeric conversions (`src/jsgen/numbers.rs`). Int to float rounds once,
    to nearest even (a bigint past 2^53 rounds to float32 directly). Float
    to int rounds by the chosen mode and returns `NotFinite`/`OutOfRange`,
@@ -7010,9 +7319,9 @@ so m24-float-order still skips. Steps 7 and 10 are deviations (below).
    `DataView`. `float.parse` checks native's literal grammar, and
    `float32.parse` resolves a double that lands exactly on a float32
    midpoint against the exact decimal, so it matches `strtof`.
-8. `String` methods (`src/jsgen-runtime-strings.js`): `slice`, `contains`,
+8. `str` methods (`src/jsgen-runtime-strings.js`): `slice`, `contains`,
    `startsWith`, `endsWith`, `indexOf`, `split`, `replace`, `trim`,
-   `trimStart`, `trimEnd`, `chars` and `String.to` count UTF-8 bytes as
+   `trimStart`, `trimEnd`, `chars` and `str.to` count UTF-8 bytes as
    native does. `trim` uses Unicode `White_Space` (U+0085 is trimmed,
    U+FEFF is not), not JS's set.
 
@@ -7060,9 +7369,9 @@ so m24-float-order still skips. Steps 7 and 10 are deviations (below).
    (`.bits()` until slice 5), as in slice 2: JS's `Math` functions do not promise
    native's results bit for bit. (S1-10 adds both, without V8's `Math`:
    see "Floats".)
-2. `String.graphemes`, `upper`, `lower`, `nfc` and `nfd` stayed
+2. `str.graphemes`, `upper`, `lower`, `nfc` and `nfd` stayed
    unsupported in this slice: native pins its own Unicode tables, and
-   JS's may differ by version. "Unicode `String` methods" above adds them
+   JS's may differ by version. "Unicode `str` methods" above adds them
    with native's tables.
 3. `Bytes.text` is implemented after this slice; see "`Bytes.text`" below.
 4. Capabilities and I/O are out of this slice.
@@ -7111,7 +7420,7 @@ that block two or more (19 more constructs are the first blocker of one program 
 | method `Bytes.fromHex` | 3 | n3-codec-bounds, n3-codecs, n3-hex |
 | method `Bytes.withCapacity` | 3 | n3-copy-on-write, n3-edits, n3-varint |
 | method `Hasher.add` | 3 | m22-key-custom, m22-key-storage, m26-equality |
-| method `String.bytes` | 3 | bytes-equality, process-environment, unix-sockets |
+| method `str.bytes` | 3 | bytes-equality, process-environment, unix-sockets |
 | `Channel<T>(n)` literal | 2 | m17-wait-bind-heads, wait-after-inline-branch |
 | `as` interface cast | 2 | m22-as-error-value, m22-value-copy |
 | `tasks` block | 2 | m17-then-owned-errors, m17-then-task-scope |
@@ -7166,7 +7475,7 @@ programs (22 more constructs are the first blocker of one program each):
 | method `Bytes.fromHex` | 3 | n3-codec-bounds, n3-codecs, n3-hex |
 | method `Bytes.withCapacity` | 3 | n3-copy-on-write, n3-edits, n3-varint |
 | method `Hasher.add` | 3 | m22-key-custom, m22-key-storage, m26-equality |
-| method `String.bytes` | 3 | bytes-equality, process-environment, unix-sockets |
+| method `str.bytes` | 3 | bytes-equality, process-environment, unix-sockets |
 | `.await` | 2 | m17-await-bubble, m17-then-does-not-wait |
 | `==` on `JsonBool \| JsonFields \| JsonItems \| JsonNull \| JsonNumber \| JsonText` values | 2 | json-tree, m26-json |
 | `Channel<T>(n)` literal | 2 | m17-wait-bind-heads, wait-after-inline-branch |
@@ -7183,10 +7492,14 @@ The next greedy steps are all tasks, channels or interfaces: `as` (+2),
    `x is T` can depend on `T`'s range. A generic struct shares one factory.
 2. **`mut` parameters** are passed in a box, `{ __proto__: null, v: x }`.
    The callee reads the box into its local on entry and writes the local
-   back in a `finally`; the call site then stores the box's value back into
-   `x` in the same comma expression. A `now x.m()` on a `mut self` method
-   is the same call.
-3. **Unions** are untagged: a union value is its member's own value. A type
+   back in a `finally`; the call site emits the call and stores each box's
+   value back into `x` as statements before returning the result temporary.
+   A `now x.m()` on a `mut self` method is the same call.
+3. **Unions** are untagged, except a member whose non-`"null"` JS class
+   another member of the same internal union shares: that member is wrapped
+   in a frozen `$Union` with a private tag (`jsMemberTagged`); `unit | null`
+   stays untagged and refused on type tests. Otherwise a union value
+   is its member's own value. A type
    test tells members apart by runtime class (`Class` in `src/jsgen.rs`):
    `typeof` for `number`, `bigint`, `boolean`, `string` and functions,
    `=== null` for `null` and `unit`, `$isStruct(v, "Name")` for a struct,
@@ -7518,7 +7831,7 @@ struct's float list field. Before review round 1 the list-field case fell
 through a pass-through arm in `emit_struct_check` unchecked, and the
 `.d.ts` typed the field `unknown` (review round 1 item 4). Every boundary
 check now handles each type by an explicit arm or fails the build: a
-struct that an export reaches may hold only `int`, `bool`, `String`,
+struct that an export reaches may hold only `int`, `bool`, `str`,
 float, struct, or a list of one of those. Any other field type (a nested
 list, a nullable value, a map, an enum) is a compile error. A nested list
 is rejected rather than copied, because its inner arrays are
@@ -7863,11 +8176,11 @@ representation its storage site needs.
   back a copy that mutating with `now` cannot trace back to the original.
 - **String order** is section 3.9's UTF-8 byte order (equally, code-point
   order), matching native. `.compare()` (the built-in `Order` interface;
-  `Method::OrderCompare`) on a `String` receiver calls `$strCmp`
+  `Method::OrderCompare`) on a `str` receiver calls `$strCmp`
   (`src/jsgen-runtime.js`), which walks both strings by Unicode code point
   via `String.prototype.codePointAt` captured at load time (section 5.2),
   advancing past a surrogate pair for any code point above `0xFFFF`. Plain
-  infix `<`/`<=`/`>`/`>=` on a `String` is rejected by the checker on both
+  infix `<`/`<=`/`>`/`>=` on a `str` is rejected by the checker on both
   targets (`check.rs` requires `Type::Int` for these operators), so
   `.compare()` is the only reachable path for string ordering on either
   target. `tests/programs/string-order-codepoint.lsc` proves this at a
@@ -7881,7 +8194,7 @@ representation its storage site needs.
   difference, not a jsgen bug: the program is marked `// targets: native`
   (see below) and is skipped by the node golden test, while remaining a
   native-only regression test.
-- **String interpolation rejects anything but `Int`/`Bool`/`String`.**
+- **String interpolation rejects anything but `int`/`bool`/`str`.**
   `f'...${expr}...'` (`$interpolate` in `jsgen.rs`) matches what `print` and
   `.text()` (`Method::Text`) already accept on node: a struct receiver
   (even one with a native `Text` impl) is not yet supported at all on this
@@ -7980,7 +8293,7 @@ array that may be the host's (`$listElem`) throws rather than invoking a
 getter installed at an index. A list the runtime made has no hole and no
 accessor, so a plain read of one of its indexes finds an own data
 property and consults no prototype. That holds because the host never
-holds one of these arrays: each list that goes out while the Rust lsc may still
+holds one of these arrays: each list that goes out while the runtime may still
 hold it goes as a copy. Since Nov 9 that includes a plain export's
 result: a struct's freeze is shallow, so a plain export that returned a
 struct which a handle still held used to give the host the handle's own

@@ -52,29 +52,29 @@ what it constructs (`{...}`, `[...]`, arithmetic, strings).
    `0.2.0`, no capabilities, depending on `lsc/json` and `lsc/regex`. Code
    imports it as `jsonpath`.
 2. Errors. `QueryError` is an error struct with `at: int` (a byte offset in
-   the query or program) and `message: String`, as `RegexError` is;
+   the query or program) and `message: str`, as `RegexError` is;
    `JsonError` has those two and, since S1-21, a `path`. A query that does not parse, or is not well-typed, is a
    `QueryError` from `compile` or `jq`. A jq runtime error is a
    `QueryError` at the offset of the failing expression.
 3. JSONPath.
-   1. `jsonpath.compile(query: String) -> Path | QueryError`.
+   1. `jsonpath.compile(query: str) -> Path | QueryError`.
    2. `path.select(doc: json.Doc) -> List<int>`: the nodelist, as node
       indices of `doc`, in RFC order. A node can appear more than once
       (`$[0,0]`).
-   3. `path.locate(doc) -> List<String>`: the Normalized Path of each
+   3. `path.locate(doc) -> List<str>`: the Normalized Path of each
       selected node, in the same order, such as `$['store']['book'][0]`.
    4. `jsonpath.query(doc, query) -> List<int> | QueryError`: compile and
       select in one call.
    5. One `Path` serves any number of documents.
 4. jq programs.
-   1. `jsonpath.jq(program: String) -> Jq | QueryError`. An empty program
+   1. `jsonpath.jq(program: str) -> Jq | QueryError`. An empty program
       is `.`, as in jq.
    2. `program.run(doc) -> List<Value> | QueryError`: the outputs, with the
       document's root as input.
    3. `program.runAt(doc, node: int)`: the same with any node as input.
    4. `program.runWith(doc, input: Value, options: JqOptions)`: any input
       value, with the globals, clock and step budget of `options`.
-5. jq command lines. `jsonpath.jqRun(input: String, program: String,
+5. jq command lines. `jsonpath.jqRun(input: str, program: str,
    options: JqOptions) -> JqResult | QueryError` runs `program` as `jq`
    with those flags would, on `input` as standard input.
    1. `jsonpath.jqOptions()` gives jq's defaults; set fields or call the
@@ -133,9 +133,9 @@ what it constructs (`{...}`, `[...]`, arithmetic, strings).
       does.
    2. `jsonpath.ref(node: int) -> Value` wraps a node index, such as a
       JSONPath result.
-   3. `v.kind(doc) -> String`: `"null"`, `"bool"`, `"number"`, `"string"`,
+   3. `v.kind(doc) -> str`: `"null"`, `"bool"`, `"number"`, `"string"`,
       `"list"` or `"object"`, as `json.Doc.kind` names them.
-   4. `jsonpath.jqText(doc, v) -> String`: the value as `jq -c` prints it.
+   4. `jsonpath.jqText(doc, v) -> str`: the value as `jq -c` prints it.
       1. Strings use jq's escapes: `\"`, `\\`, `\b \f \n \r \t`, other
          control characters and DEL as `\u00xx` in lower-case hex.
       2. A number jq has not changed keeps its text in decNumber's form, as
@@ -146,11 +146,11 @@ what it constructs (`{...}`, `[...]`, arithmetic, strings).
          NaN prints `null`; the infinities print the largest double.
       3. An object prints one member per distinct key, in the order of the
          key's first appearance, with the last value, as jq parses it.
-   5. `jsonpath.toJson(doc, v) -> String | json.JsonError`: compact JSON
+   5. `jsonpath.toJson(doc, v) -> str | json.JsonError`: compact JSON
       for JSONPath results. Strings are quoted by `json.quote`, numbers from
       the document keep their source text, and object nodes keep document
       order with repeated keys, as before.
-   6. `jsonpath.rawText(doc, v) -> String | json.JsonError`: a string's
+   6. `jsonpath.rawText(doc, v) -> str | json.JsonError`: a string's
       decoded text, unquoted, as `jq -r` prints it; any other value as
       `toJson` gives it.
 
@@ -647,7 +647,7 @@ it, since the scripts handle finance, AWS and other private data.
       splitter and `jqLines`.
    9. `package.lsc`.
 2. M26 (recursive types through `List` and `Map`) carries the values: a
-   built list holds `List<Value>`, a built object `Map<String, Value>`,
+   built list holds `List<Value>`, a built object `Map<str, Value>`,
    whose insertion order is jq's member order.
 3. A stream of inputs is parsed as one document (`[a,b,...]`) when it has
    more than one value, so every input is a node of one tape; `--argjson`
@@ -667,11 +667,13 @@ Already filed, met again here:
    and checked with `lsc fmt --check`.
 4. #330: a keyword as a name. `now` cannot be a field name (the clock field
    is `clock`), and `fits` cannot be a local name; nor can `fn` and `error`
-   be field names (`JqClosure.func`, `JqPending.failure`).
+   be field names (`JqClosure.func`, `JqPending.failure`). That held then;
+   a field now takes every keyword but `fn`, `in` and `End`
+   (docs/reference.md, "Keywords and reserved names", item 2).
 5. #253: no tuple destructuring in `for`; the bounds table uses a struct.
 6. #324: no code-point type: `explode`, `implode` and `ascii_downcase`
    decode and encode UTF-8 by hand.
-7. #336: `String.indexOf` has no start offset; `indices` slices the string
+7. #336: `str.indexOf` has no start offset; `indices` slices the string
    for each search.
 8. #328: strings have no `<`; ordering uses `compare`.
 9. #283: integer facts from conditions. `x.abs()` on an `int` cannot be
@@ -681,8 +683,8 @@ Already filed, met again here:
 
 New:
 
-1. A `mut` parameter must be a struct, not a `String`: the output writer
-   appends to a `List<String>` and joins it at the end.
+1. A `mut` parameter must be a struct, not a `str`: the output writer
+   appends to a `List<str>` and joins it at the end.
 2. A line that starts with `(` after a statement is ambiguous ("this line
    could continue the item above"), so a final parenthesized expression or
    tuple is written `return (...)`.
@@ -692,19 +694,21 @@ New:
    frame holds the locals of all its arms, so while `jqEvalNode`, `jqCall`
    and `jqPathsNode` were one long `if` chain each, every level of a deep
    recursion carried the largest arm's frame: on arm64 macOS, whose main
-   thread has the OS's 8 MiB stack, 8 MiB held only 528 to 1,215
-   levels, under the 2,048-level cap, so `600 | down` crashed with SIGSEGV
-   there. Since Nov 24 2026 each dispatches to one small function per node
-   kind or builtin (`jqEvalPipe`, `jqBuiltinSelect`, `jqPathsIndex`, ...),
-   and the recursion carries only the arms it runs. On a macOS CI host (lsc
-   43c7eb8f, `ulimit -s` 8176 KiB), with both caps raised by hand, the
-   deepest call each shape of "Limits and errors" item 1.5 reached before
-   the stack ran out, before and after: a plain recursion 287 and 997
-   calls (3 levels a call), ten nested `map(...)` 22 and 109 (24 levels),
-   ten nested `(. | ...)` 74 and 268, `path(f)` through `.a` 268 and 1,173,
-   `first(select(...))` 116 and 475, `.[0] |= f` 162 and 498, `sort_by`
-   175 and 614. Every shape now reaches the 2,048-level cap error before
-   that stack runs out (the nearest, `|=`, at about 2,490 levels).
+   thread has the OS's 8 MiB stack, 8 MiB held only 528 (ten nested
+   `map(...)`, 22 calls of 24 levels) to 1,215 (`$name` parameters, 405
+   calls of 3 levels), under the 2,048-level cap, so `600 | down` crashed
+   with SIGSEGV there. Since Nov 24 2026 each dispatches to one small
+   function per node kind or builtin (`jqEvalPipe`, `jqBuiltinSelect`,
+   `jqPathsIndex`, ...), and the recursion carries only the arms it
+   runs. On a macOS CI host (lsc 43c7eb8f, `ulimit -s` 8176 KiB), with
+   both caps raised by hand, the deepest call each shape of "Limits and
+   errors" item 1.5 reached before the stack ran out, before and after:
+   a plain recursion 287 and 997 calls (3 levels a call), ten nested
+   `map(...)` 22 and 109 (24 levels), ten nested `(. | ...)` 74 and 268,
+   `path(f)` through `.a` 268 and 1,173, `first(select(...))` 116 and
+   475, `.[0] |= f` 162 and 498, `sort_by` 175 and 614. Every shape now
+   reaches the 2,048-level cap error before that stack runs out (the
+   nearest, `|=`, at about 2,490 levels).
 
 ## Measurements
 

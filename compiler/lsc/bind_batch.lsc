@@ -13,11 +13,18 @@
 // Binding one function reads what another wrote only through the `Env`
 // (a type it adds, or one of its caches it fills) and `copied_closures`
 // (bind.lsc, `bindClosure`), and one function's maps are keyed by its own
-// nodes. So the result is `bind`'s wherever no batch changed its `Env`,
-// wrote `copied_closures` or a region's `outer_closings` another batch
-// wrote, keyed a node another batch keyed, or failed. Where any did,
-// `bindInTasks` binds the whole program again with `bind`, which gives
-// the result, or the error at its node, as before (`BindOutcome.why`).
+// nodes. `copied_closures` is merged across batches in function order by
+// `bindClosure`'s rule (`sameCallFrame` and `holdsEnvironment`), which is
+// associative and preserves insertion order. `Env.field_cache` is a pure
+// memo of each struct type's substituted fields (`Env.fields`) and is
+// merged in batch order when no other `Env` field changed. So the result
+// is `bind`'s wherever no batch changed any other field of its `Env` or
+// shrank or rewrote its field cache, disagreed with an earlier batch on
+// a copied closure's call frame, wrote a region's `outer_closings`
+// another batch wrote, keyed a node another batch keyed, or failed. Where
+// any did, `bindInTasks` binds the whole program again with `bind`, which
+// gives the result, or the error at its node, as before
+// (`BindOutcome.why`).
 
 import codegen
 
@@ -38,7 +45,7 @@ fn bindBatchLeast() -> int:
 
 // `bind(program, typed)`, its ordinary functions bound in batches of
 // tasks: the same result (`BindOutcome`).
-fn bindInTasks[task](program: Program, typed: Typed) -> BindOutcome:
+fn bindInTasks[task](program: Program, typed: Typed) waits -> BindOutcome:
   mut b = binderOf(program, typed)
   mut env = typed.env
   mut bound: List<FunctionBound> = []
@@ -95,14 +102,17 @@ fn bindInTasks[task](program: Program, typed: Typed) -> BindOutcome:
     for batch in funcBatches(run, bindBatches()):
       now handles.push(task bindBatch(fresh, env, program, typed, batch, narrowed, splits))
     batches <= handles
+    env_start = env
+    field_cache_start = env_start.field_cache.length()
     for one in batches:
       if one is codegen.CodegenError or one is Diagnostic:
         return BindOutcome(result: bind(program, typed), batched: false, why: "a function failed")
       if one is BatchBound:
-        why = batchApart(one, b, env)
+        why = batchApart(one, b, env_start)
         if why != "": return BindOutcome(result: bind(program, typed), batched: false, why: why)
         met = joinBatch(mut b, one)
         if met != "": return BindOutcome(result: bind(program, typed), batched: false, why: met)
+        joinFieldCache(mut env, one.env, field_cache_start)
         for each in one.bound:
           now bound.push(each)
     now joined = true
@@ -164,12 +174,48 @@ fn bindBatch(
 
 // Why batch `one` cannot be joined to `b`, bound on `env`, as the serial
 // walk would have bound it, before the join: "" where it can. Two batches
-// that keyed one node are found by the join itself (`joinBatch`).
+// that keyed one node, or wrote `copied_closures` with differing call
+// frames, are found by the join itself (`joinBatch`). Entries appended to
+// `Env.field_cache` alone are joined in batch order (`joinFieldCache`);
+// shrinking or rewriting any existing `field_cache` entry falls back.
 fn batchApart(one: BatchBound, b: Binder, env: Env) -> str:
-  changed = envChanged(one.env, env)
+  changed = envChanged(Env(...one.env, field_cache: env.field_cache), env)
   if changed != "": return f'a batch changed the env\'s ${changed}'
-  if one.binder.copied_closures.length() > 0: return "a batch wrote copied_closures"
+  if not fieldCacheExtends(env.field_cache, one.env.field_cache):
+    return "a batch changed the env's field_cache"
   ""
+
+// Whether `after` begins with every key and value of `before`, in
+// `before`'s order (so `after` only appended new entries, or is unchanged).
+fn fieldCacheExtends(before: Map<int, List<FieldInfo>>, after: Map<int, List<FieldInfo>>) -> bool:
+  if after.length() < before.length(): return false
+  if before.length() == 0: return true
+  if after.length() == before.length():
+    if after != before: return false
+    return before.keys() == after.keys()
+  after_keys = after.keys()
+  let i = 0
+  for ty, fields in before:
+    after_key = after_keys.get(i) ?: return false
+    if after_key != ty: return false
+    got = after.get(ty) ?: return false
+    if got != fields: return false
+    now i = i.add(1, saturate)
+  true
+
+// New entries `from.field_cache` appended past `start` (`env_start`'s
+// length when the batch began), written to `env.field_cache` where it has
+// no entry for the type yet, in batch order (as `startCachesMerged` in
+// start_tasks.lsc).
+fn joinFieldCache(mut env: Env, from: Env, start: int):
+  if from.field_cache.length() <= start: return
+  keys = from.field_cache.keys()
+  mut cache = env.field_cache
+  now env.field_cache = Map<int, List<FieldInfo>>()
+  for ty in keys.slice(start, keys.length()) ?: []:
+    if not cache.has(ty):
+      if fields := from.field_cache.get(ty): now cache[ty] = fields
+  now env.field_cache = cache
 
 // Why the join of `one` to `b` is not the serial walk's, from the maps'
 // sizes before and after it (`joinBatch`): a map that grew by less than
@@ -209,10 +255,35 @@ fn joinSizes(b: Binder) -> List<int>:
     b.outer_closings.length()
   ]
 
+// `c.copied_closures` merged into `b.copied_closures`, in batch order, by
+// `bindClosure`'s rule (bind.lsc): each closure type keeps the first
+// copy's frame that holds an environment, or the first copy's frame where
+// none does. Copies of one type whose call frames disagree cannot be
+// joined, so `bindInTasks` binds serially to report the error at the
+// first such copy.
+fn joinCopiedClosures(mut b: Binder, c: Binder) -> str:
+  if c.copied_closures.length() == 0: return ""
+  if b.copied_closures.length() == 0:
+    now b.copied_closures = c.copied_closures
+    return ""
+  mut copied = b.copied_closures
+  now b.copied_closures = Map<int, ClosureFrame>()
+  for ty, frame in c.copied_closures:
+    seen = copied.get(ty)
+    if seen is ClosureFrame and not sameCallFrame(seen, frame):
+      now b.copied_closures = copied
+      return "two batches wrote copied_closures with different call frames"
+    if seen is null or (holdsEnvironment(frame) and not holdsEnvironment(seen)):
+      now copied[ty] = frame
+  now b.copied_closures = copied
+  ""
+
 // `one`'s maps added to `b`'s, in its order, after `b`'s own; and why the
-// join is not the serial walk's, or "" (`joinMet`): where it is not,
-// `bindInTasks` drops `b` and binds serially.
+// join is not the serial walk's, or "" (`joinCopiedClosures`, `joinMet`):
+// where it is not, `bindInTasks` drops `b` and binds serially.
 fn joinBatch(mut b: Binder, one: BatchBound) -> str:
+  copied_why = joinCopiedClosures(mut b, one.binder)
+  if copied_why != "": return copied_why
   before = joinSizes(b)
   c = one.binder
   mut slots = b.slots
@@ -276,7 +347,6 @@ fn envChanged(a: Env, b: Env) -> str:
   if a.implementations != b.implementations: return "implementations"
   if a.implemented != b.implemented: return "implemented"
   if a.struct_bounds != b.struct_bounds: return "struct_bounds"
-  if a.generic_interfaces != b.generic_interfaces: return "generic_interfaces"
   if a.invariant_params != b.invariant_params: return "invariant_params"
   if a.iterator_items != b.iterator_items: return "iterator_items"
   if a.derived != b.derived: return "derived"
@@ -293,8 +363,11 @@ fn envChanged(a: Env, b: Env) -> str:
   if a.plain_types != b.plain_types: return "plain_types"
   if a.measures != b.measures: return "measures"
   if a.cases != b.cases: return "cases"
-  if a.casts != b.casts: return "casts"
   if a.notes != b.notes: return "notes"
+  if a.resident_from != b.resident_from: return "resident_from"
+  if a.resident_next != b.resident_next: return "resident_next"
+  if a.resident_bad != b.resident_bad: return "resident_bad"
+  if a.waits_mode != b.waits_mode: return "waits_mode"
   ""
 
 // The fields `envChanged` compares, in its order.
@@ -313,7 +386,6 @@ fn envFieldNames() -> List<str>:
     "implementations"
     "implemented"
     "struct_bounds"
-    "generic_interfaces"
     "invariant_params"
     "iterator_items"
     "derived"
@@ -330,6 +402,9 @@ fn envFieldNames() -> List<str>:
     "plain_types"
     "measures"
     "cases"
-    "casts"
     "notes"
+    "resident_from"
+    "resident_next"
+    "resident_bad"
+    "waits_mode"
   ]

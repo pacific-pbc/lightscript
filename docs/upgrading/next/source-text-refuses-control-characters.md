@@ -36,5 +36,7 @@ pr: 2189
    escaped. In a comment the escape is text. A lone `\r` between tokens,
    which read as a space, becomes a space. By hand, rewrite one in a `#!`
    line, and any other one between tokens (an escape byte, a form feed,
-   U+2028 and so on outside a string or comment), which `lsc fix` leaves;
-   their errors carry no `lsc fix` help.
+   U+2028 and so on outside a string or comment): `lsc fix` leaves those,
+   and in a file that holds one between tokens it rewrites none of the
+   file's others either, so rewrite that one by hand and run `lsc fix`
+   again. Errors it would not fix carry no `lsc fix` help.

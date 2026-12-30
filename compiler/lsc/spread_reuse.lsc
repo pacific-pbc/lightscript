@@ -1,0 +1,844 @@
+// Per-module `expandSpreads` and `withoutMeta` reuse (`LSC_SPREAD_REUSE`):
+// keeps each untouched module's leading-meta node ids, in-place spread edits,
+// appended spread-section nodes, helper functions and expression-id watermark
+// between builds, so a warm edit build scans and expands only the modules
+// whose key changed (plus non-module tail ranges such as generated codecs).
+//
+// Soundness inputs keyed per module (`spreadModuleKeys`):
+// 1. `Program.link_keys[m]` and `Program.link_after`: module `m`'s own nodes
+//    and cross-slot link writes;
+// 2. `Program.module_ids[m]` (requiring unique non-empty module tags so
+//    `$spread<tag>_<hex>` helper names are module-isolated);
+// 3. `strip_meta: bool` (whether `withoutMetaIds` runs before `expandSpreads`,
+//    true on the check path and false on the native build path);
+// 4. `spreadAllInputsDigest`: every struct's name, type parameters, field
+//    names, field type shapes, field default presence and default shapes,
+//    struct bound nodes (including relative `RestId`s of `bound.kids`), and
+//    every type alias's name and target text.
+//
+// Every stored node id is either local to module `m`'s own spread section or a
+// region-relative `RestId` (rest_reuse.lsc), and every appended node's line is
+// stored relative to its owning module's `module_lines` entry (or exact when
+// <= 0, such as `-1` for struct bounds), so earlier-module slot shifts and
+// line-count changes preserve cache hits without breaking bit-exact parity.
+
+struct SpreadKid:
+  // >= 0: offset inside this module's spread appended section;
+  // -1: existing node referenced by `rest`.
+  local: int
+  rest: RestId = RestId(module: -1, pass: 0, index: 0, offset: -1)
+
+struct SpreadCachedNode:
+  kind: str
+  // < 0: exact `line_offset` (e.g. -1 for struct bounds, or 0);
+  // >= 0: `program.module_lines[line_module] + line_offset`.
+  line_module: int
+  line_offset: int
+  col: int
+  text: str
+  value: int
+  data: Bytes
+  kids: List<SpreadKid>
+
+struct SpreadEdit:
+  at: RestId
+  kind: str
+  text: str
+  value: int
+  kids: List<SpreadKid>
+
+struct SpreadAddedName:
+  local: int
+  names: List<str>
+
+struct SpreadCachedHelper:
+  helper: SpreadHelper
+  local_fid: int
+
+struct SpreadModuleRecord:
+  meta_ids: List<RestId>
+  end_next_expr: int
+  edits: List<SpreadEdit>
+  appended: List<SpreadCachedNode>
+  added_names: List<SpreadAddedName>
+  helpers: List<SpreadCachedHelper>
+
+struct SpreadReuse:
+  mode: str
+  keys: List<str>
+  prior: Map<str, Bytes>
+  strip_meta: bool = true
+
+fn noSpreadReuse(strip_meta: bool = true) -> SpreadReuse:
+  SpreadReuse(mode: "off", keys: [], prior: Map<str, Bytes>(), strip_meta: strip_meta)
+
+struct SpreadReused:
+  program: Program
+  fresh: Map<str, Bytes>
+  kept: int
+
+fn spreadReuseMode[env]() -> str:
+  spreadReuseModeOf(lscSwitchMode("LSC_SPREAD_REUSE"), fixInCi())
+
+fn spreadReuseModeOf(mode: str, in_ci: bool) -> str:
+  if mode != "": return mode
+  if in_ci: "verify" else: "on"
+
+fn spreadReuseVerifyPrefix() -> str:
+  "LSC_SPREAD_REUSE=verify: the reused spread expansion differs from expanding afresh: "
+
+fn spreadReuseVerifyAfter() -> str:
+  ". This check dropped the kept spreads, so the next check expands them afresh. `LSC_SPREAD_REUSE=off` turns the reuse off; report this as a bug in spread_reuse.lsc"
+
+fn spreadPackKind() -> str:
+  "check-spread-pack"
+
+fn spreadPackKey(cache: CheckCache, strip_meta: bool) -> Bytes:
+  mut key = Bytes.withCapacity(256)
+  keyText(mut key, "lsc2 spread pack 1")
+  putBool(mut key, strip_meta)
+  keyText(mut key, cache.own)
+  keyTexts(mut key, cache.names)
+  hash.sha256(key).finish()
+
+// Whole-program inputs read by `expandSpreadAt`, `spreadHelperCall` and
+// `spreadFunction` that no module's `link_key` captures alone.
+// Uses structural shapes (`restShape`) — never raw node ids or offsets — so a
+// body edit in one file of a multi-file module never invalidates other modules'
+// spread keys.
+fn spreadAllInputsDigest(program: Program) -> Bytes:
+  mut out = Bytes.withCapacity(8192)
+  digText(mut out, "lsc2 spread all inputs 2")
+  nodes = program.nodes
+  node_count = nodes.length()
+  putInt(mut out, program.structs.length())
+  for sid in program.structs:
+    if sid < 0 or sid >= node_count: continue
+    s = nodes[sid]
+    digText(mut out, s.text)
+    digTexts(mut out, program.names.get(sid) ?: [])
+    putInt(mut out, s.kids.length())
+    for k in s.kids:
+      if k < 0 or k >= node_count: continue
+      n = nodes[k]
+      if n.kind == "field-decl":
+        digText(mut out, "f")
+        digText(mut out, n.text)
+        restShape(mut out, program, lastKid(nodes, k))
+        if def := program.defaults.get(k):
+          putBool(mut out, true)
+          restShape(mut out, program, def)
+        else:
+          putBool(mut out, false)
+      elif n.kind == "bound":
+        digText(mut out, "b")
+        digText(mut out, n.text)
+        putInt(mut out, n.value)
+        putInt(mut out, n.kids.length())
+        for bkid in n.kids:
+          restShape(mut out, program, bkid)
+  putInt(mut out, program.aliases.length())
+  for aid in program.aliases:
+    if aid < 0 or aid >= node_count: continue
+    a = nodes[aid]
+    digText(mut out, a.text)
+    tk = lastKid(nodes, aid)
+    digText(mut out, if tk >= 0 and tk < node_count: nodes[tk].text else: "")
+  hash.sha256(out).finish()
+
+// Each module's spread-reuse key in module order, or empty where the link did
+// not key modules or `module_lines`/`module_ids` are absent. Modules with an
+// empty or duplicate tag get `""` so helper names remain module-isolated.
+fn spreadModuleKeys(program: Program, strip_meta: bool) -> List<str>:
+  modules = program.module_bases.length()
+  keys = program.link_keys
+  if (
+    program.link_after == ""
+    or modules == 0
+    or keys.length() != modules
+    or program.module_lines.length() != modules
+    or program.module_ids.length() != modules
+  ):
+    return []
+  mut tag_counts = Map<str, int>()
+  for tag in program.module_ids:
+    if tag != "": now tag_counts[tag] = (tag_counts.get(tag) ?: 0).add(1, saturate)
+  inputs = spreadAllInputsDigest(program)
+  mut out: List<str> = []
+  let m = 0
+  for k in keys:
+    tag = program.module_ids.get(m) ?: ""
+    now m = m.add(1, saturate)
+    if k == "" or tag == "" or (tag_counts.get(tag) ?: 0) != 1:
+      now out.push("")
+    else:
+      mut key = Bytes.withCapacity(256)
+      keyText(mut key, "lsc2 spread module 1")
+      keyText(mut key, k)
+      keyText(mut key, program.link_after)
+      keyText(mut key, tag)
+      putBool(mut key, strip_meta)
+      putBytes(mut key, inputs)
+      now out.push(hash.sha256(key).finish().hex())
+  out
+
+fn spreadEncodeLine(program: Program, module: int, line: int) -> (int, int):
+  lines = program.module_lines
+  if line <= 0 or lines.length() == 0: return (-1, line)
+  if module >= 0 and module < lines.length():
+    base = lines[module]
+    next = lines.get(module.add(1, saturate)) ?: -1
+    if base > 0 and line >= base and (next < 0 or line < next):
+      return (module, line.sub(base, saturate))
+  lm = csModuleAt(lines, line)
+  if lm >= 0 and lm < lines.length():
+    base = lines[lm]
+    next = lines.get(lm.add(1, saturate)) ?: -1
+    if base > 0 and line >= base and (next < 0 or line < next):
+      return (lm, line.sub(base, saturate))
+  (-1, line)
+
+fn spreadDecodeLine(program: Program, line_module: int, line_offset: int) -> int | null:
+  if line_module < 0: return line_offset
+  base = program.module_lines.get(line_module) ?: return null
+  if base <= 0: return null
+  base.add(line_offset, saturate)
+
+fn spreadEncodeKid(program: Program, regions: RestRegions, sec_start: int, kid: int) -> SpreadKid:
+  if sec_start >= 0 and kid >= sec_start: return SpreadKid(local: kid.sub(sec_start, saturate))
+  SpreadKid(local: -1, rest: restIdOf(program, regions, kid))
+
+fn spreadDecodeKid(regions: RestRegions, base_new: int, ck: SpreadKid) -> int | null:
+  if ck.local >= 0:
+    if base_new < 0: return null
+    return base_new.add(ck.local, saturate)
+  restIdIn(regions, ck.rest)
+
+fn spreadKidPut(mut out: Bytes, ck: SpreadKid):
+  putInt(mut out, ck.local)
+  if ck.local < 0: restIdPut(mut out, ck.rest)
+
+fn spreadKidTake(mut r: UnitReader) -> SpreadKid:
+  local = takeInt(mut r)
+  if local >= 0: return SpreadKid(local: local)
+  SpreadKid(local: -1, rest: restIdTake(mut r))
+
+fn spreadRecordPut(rec: SpreadModuleRecord) -> Bytes:
+  mut out = Bytes.withCapacity(256)
+  putInt(mut out, rec.meta_ids.length())
+  for mid in rec.meta_ids:
+    restIdPut(mut out, mid)
+  putInt(mut out, rec.end_next_expr)
+  putInt(mut out, rec.edits.length())
+  for e in rec.edits:
+    restIdPut(mut out, e.at)
+    putBytes(mut out, e.kind.bytes())
+    putBytes(mut out, e.text.bytes())
+    putInt(mut out, e.value)
+    putInt(mut out, e.kids.length())
+    for ck in e.kids:
+      spreadKidPut(mut out, ck)
+  putInt(mut out, rec.appended.length())
+  for cn in rec.appended:
+    putBytes(mut out, cn.kind.bytes())
+    putInt(mut out, cn.line_module)
+    putInt(mut out, cn.line_offset)
+    putInt(mut out, cn.col)
+    putBytes(mut out, cn.text.bytes())
+    putInt(mut out, cn.value)
+    putBytes(mut out, cn.data)
+    putInt(mut out, cn.kids.length())
+    for ck in cn.kids:
+      spreadKidPut(mut out, ck)
+  putInt(mut out, rec.added_names.length())
+  for an in rec.added_names:
+    putInt(mut out, an.local)
+    putInt(mut out, an.names.length())
+    for name in an.names:
+      putBytes(mut out, name.bytes())
+  putInt(mut out, rec.helpers.length())
+  for h in rec.helpers:
+    putBytes(mut out, h.helper.target.bytes())
+    putBytes(mut out, h.helper.named.bytes())
+    putBytes(mut out, h.helper.name.bytes())
+    putBytes(mut out, h.helper.module.bytes())
+    putInt(mut out, h.local_fid)
+  out
+
+fn spreadRecordRead(data: Bytes) -> SpreadModuleRecord | null:
+  mut r = restReader(data)
+  meta_n = takeCount(mut r)
+  mut meta_ids: List<RestId> = []
+  let i = 0
+  while i < meta_n and not r.bad:
+    now meta_ids.push(restIdTake(mut r))
+    now i = i.add(1, saturate)
+  end_next_expr = takeInt(mut r)
+  edits_n = takeCount(mut r)
+  mut edits: List<SpreadEdit> = []
+  now i = 0
+  while i < edits_n and not r.bad:
+    at = restIdTake(mut r)
+    kind = takeBytes(mut r).textLossy()
+    text = takeBytes(mut r).textLossy()
+    value = takeInt(mut r)
+    kn = takeCount(mut r)
+    mut kids: List<SpreadKid> = []
+    let j = 0
+    while j < kn and not r.bad:
+      now kids.push(spreadKidTake(mut r))
+      now j = j.add(1, saturate)
+    now edits.push(SpreadEdit(at: at, kind: kind, text: text, value: value, kids: kids))
+    now i = i.add(1, saturate)
+  app_n = takeCount(mut r)
+  mut appended: List<SpreadCachedNode> = []
+  now i = 0
+  while i < app_n and not r.bad:
+    kind = takeBytes(mut r).textLossy()
+    line_module = takeInt(mut r)
+    line_offset = takeInt(mut r)
+    col = takeInt(mut r)
+    text = takeBytes(mut r).textLossy()
+    value = takeInt(mut r)
+    node_data = takeBytes(mut r)
+    kn = takeCount(mut r)
+    mut kids: List<SpreadKid> = []
+    let j = 0
+    while j < kn and not r.bad:
+      now kids.push(spreadKidTake(mut r))
+      now j = j.add(1, saturate)
+    now appended.push(
+      SpreadCachedNode(
+        kind: kind
+        line_module: line_module
+        line_offset: line_offset
+        col: col
+        text: text
+        value: value
+        data: node_data
+        kids: kids
+      )
+    )
+    now i = i.add(1, saturate)
+  names_n = takeCount(mut r)
+  mut added_names: List<SpreadAddedName> = []
+  now i = 0
+  while i < names_n and not r.bad:
+    local = takeInt(mut r)
+    nn = takeCount(mut r)
+    mut names: List<str> = []
+    let j = 0
+    while j < nn and not r.bad:
+      now names.push(takeBytes(mut r).textLossy())
+      now j = j.add(1, saturate)
+    now added_names.push(SpreadAddedName(local: local, names: names))
+    now i = i.add(1, saturate)
+  helpers_n = takeCount(mut r)
+  mut helpers: List<SpreadCachedHelper> = []
+  now i = 0
+  while i < helpers_n and not r.bad:
+    target = takeBytes(mut r).textLossy()
+    named = takeBytes(mut r).textLossy()
+    name = takeBytes(mut r).textLossy()
+    module = takeBytes(mut r).textLossy()
+    local_fid = takeInt(mut r)
+    now helpers.push(
+      SpreadCachedHelper(
+        helper: SpreadHelper(target: target, named: named, name: name, module: module)
+        local_fid: local_fid
+      )
+    )
+    now i = i.add(1, saturate)
+  if r.bad or r.at != data.length(): return null
+  SpreadModuleRecord(
+    meta_ids: meta_ids
+    end_next_expr: end_next_expr
+    edits: edits
+    appended: appended
+    added_names: added_names
+    helpers: helpers
+  )
+
+fn spreadKeptOf(reuse: SpreadReuse) -> Map<int, SpreadModuleRecord>:
+  mut out = Map<int, SpreadModuleRecord>()
+  let m = 0
+  for k in reuse.keys:
+    if k != "":
+      if data := reuse.prior.get(k):
+        if rec := spreadRecordRead(data): now out[m] = rec
+    now m = m.add(1, saturate)
+  out
+
+// Splits walked `(from, to)` ranges into chunks of at most `spreadScanChunkCap()`
+// nodes so a cold build or large edited module scans in parallel.
+fn spreadScanChunkCap() -> int:
+  32768
+
+fn spreadScanRanges[task](
+  view: Program
+  nodes: List<Node>
+  ranges: List<(int, int)>
+) waits -> List<SpreadScanChunk>:
+  let total = 0
+  for (from, to) in ranges:
+    if to > from: now total = total.add(to.sub(from, saturate), saturate)
+  if total == 0: return []
+  if total <= spreadScanChunkCap():
+    mut out: List<SpreadScanChunk> = []
+    for (from, to) in ranges:
+      if to > from: now out.push(spreadScanChunk(view, nodes, from, to))
+    return out
+  mut chunks: List<(int, int)> = []
+  step = spreadScanChunkCap()
+  for (from, to) in ranges:
+    let at = from
+    while at < to:
+      end = at.add(step, saturate).min(to)
+      now chunks.push((at, end))
+      now at = end
+  mut handles: List<Task<SpreadScanChunk>> = []
+  for (from, to) in chunks:
+    now handles.push(task spreadScanChunk(view, nodes, from, to))
+  parts <= handles
+  parts
+
+// Runs `withoutMeta` (when `reuse.strip_meta`) and `expandSpreads` on `linked`,
+// replaying kept modules from `reuse.prior` and scanning/expanding only walked
+// modules and non-module tail ranges. Returns `null` if any kept region or
+// line base is missing so the caller falls back to a full fresh pass.
+fn spreadsExpandedReusing[task](linked: Program, reuse: SpreadReuse) waits -> SpreadReused | null:
+  modules = linked.module_bases.length()
+  if modules == 0 or reuse.keys.length() != modules: return null
+  kept = spreadKeptOf(reuse)
+  regions = restRegionsOf(linked)
+  count = linked.nodes.length()
+  // Build walked ranges (slots of unkept modules, plus every non-kept section
+  // and gap past `linked_nodes`) in ascending id order.
+  mut walked_ranges: List<(int, int)> = []
+  first_base = linked.module_bases.get(0) ?: 0
+  if first_base > 0: now walked_ranges.push((0, first_base.min(count)))
+  let m = 0
+  while m < modules:
+    if not kept.has(m):
+      from = linked.module_bases.get(m) ?: 0
+      raw_to = linked.module_bases.get(m.add(1, saturate)) ?: linked.linked_nodes
+      to = raw_to.min(count)
+      if to > from: now walked_ranges.push((from, to))
+    now m = m.add(1, saturate)
+  let past = linked.linked_nodes.min(count)
+  if past < 0: now past = 0
+  for sec in linked.appended_sections:
+    s_start = if sec.start < past: past else: sec.start
+    s_end = sec.end.min(count)
+    if s_start > past and past < count:
+      gap_end = s_start.min(count)
+      if gap_end > past: now walked_ranges.push((past, gap_end))
+    if s_start < s_end and (sec.module < 0 or not kept.has(sec.module)):
+      now walked_ranges.push((s_start, s_end))
+    if s_end > past: now past = s_end
+  if count > past: now walked_ranges.push((past, count))
+
+  view = Program(...linked, nodes: [])
+  scanned <= spreadScanRanges(view, linked.nodes, walked_ranges)
+  mut walked_meta: List<int> = []
+  mut walked_meta_by_mod = Map<int, List<int>>()
+  mut walked_spreads_by_mod = Map<int, List<int>>()
+  mut tail_spreads: List<int> = []
+  let global_next_expr = 0
+  mut next_exprs = Map<int, int>()
+  for part in scanned:
+    if reuse.strip_meta:
+      for id in part.meta_ids:
+        now walked_meta.push(id)
+        owner = slotModuleOf(view, id)
+        if owner >= 0 and owner < modules:
+          mut held = walked_meta_by_mod.get(owner) ?: []
+          now walked_meta_by_mod[owner] = []
+          now held.push(id)
+          now walked_meta_by_mod[owner] = held
+    for id in part.spread_ids:
+      owner = slotModuleOf(view, id)
+      if owner >= 0 and owner < modules:
+        mut held = walked_spreads_by_mod.get(owner) ?: []
+        now walked_spreads_by_mod[owner] = []
+        now held.push(id)
+        now walked_spreads_by_mod[owner] = held
+      else:
+        now tail_spreads.push(id)
+    if part.next_expr > global_next_expr: now global_next_expr = part.next_expr
+    for mod_id, next in part.next_exprs:
+      had = next_exprs.get(mod_id) ?: 0
+      if next > had: now next_exprs[mod_id] = next
+  for _, rec in kept:
+    if rec.end_next_expr > global_next_expr: now global_next_expr = rec.end_next_expr
+
+  // Pre-resolve every kept module's meta_ids before mutating `nodes` so any
+  // missing region returns `null` without partial mutation.
+  mut kept_meta_ids: List<int> = []
+  if reuse.strip_meta:
+    let km = 0
+    while km < modules:
+      if rec := kept.get(km):
+        for rid in rec.meta_ids:
+          resolved = restIdIn(regions, rid) ?: return null
+          if resolved < 0 or resolved >= count: return null
+          now kept_meta_ids.push(resolved)
+      now km = km.add(1, saturate)
+
+  mut nodes = linked.nodes
+  if reuse.strip_meta:
+    if kept_meta_ids.length() > 0: withoutMetaIds(mut nodes, kept_meta_ids)
+    if walked_meta.length() > 0: withoutMetaIds(mut nodes, walked_meta)
+
+  has_walked_spreads = walked_spreads_by_mod.length() > 0 or tail_spreads.length() > 0
+  tables = if has_walked_spreads:
+    spreadExpandTablesOf(view, nodes)
+  else:
+    SpreadExpandTables(
+      struct_fields: Map<str, List<str>>()
+      struct_ids: Map<str, int>()
+      defaulted: Map<str, List<int>>()
+      alias_targets: Map<str, str>()
+    )
+  mut added = SpreadAdded(
+    names: view.names
+    more: view.more
+    functions: view.functions
+    funcs: view.funcs
+    helpers: []
+    next_expr: global_next_expr
+    record_names: true
+  )
+  mut sections = noNodeSections(section_pass: sectionPassSpreads())
+  mut fresh = Map<str, Bytes>()
+
+  mut struct_ids_cache = tables.struct_ids
+  let struct_ids_built = has_walked_spreads
+  let cur_m = 0
+  while cur_m < modules:
+    if rec := kept.get(cur_m):
+      now added.record_names = false
+      let base_new = -1
+      if rec.appended.length() > 0:
+        enterNodesSection(mut nodes, mut sections, cur_m)
+        now base_new = nodes.length()
+        for cn in rec.appended:
+          line = spreadDecodeLine(view, cn.line_module, cn.line_offset) ?: return null
+          mut kids: List<int> = []
+          for ck in cn.kids:
+            kid = spreadDecodeKid(regions, base_new, ck) ?: return null
+            now kids.push(kid)
+          now nodes.push(
+            Node(
+              kind: cn.kind
+              line: line
+              col: cn.col
+              text: cn.text
+              value: cn.value
+              data: cn.data
+              kids: kids
+            )
+          )
+        for an in rec.added_names:
+          spreadNames(mut added, base_new.add(an.local, saturate), an.names)
+        for h in rec.helpers:
+          fid = base_new.add(h.local_fid, saturate)
+          // Refresh any `"bound"` kids of a replayed helper directly from the
+          // current build's target struct declaration so an offset shift inside
+          // the struct's declaring module never leaves stale bound-kid ids.
+          if fid >= 0 and fid < nodes.length():
+            let has_bound = false
+            for fk in nodes[fid].kids:
+              if fk >= 0 and fk < nodes.length() and nodes[fk].kind == "bound":
+                now has_bound = true
+                break
+            if has_bound:
+              if not struct_ids_built:
+                for sid in view.structs:
+                  if sid >= 0 and sid < nodes.length(): now struct_ids_cache[nodes[sid].text] = sid
+                now struct_ids_built = true
+              sid = struct_ids_cache.get(h.helper.target) ?: -1
+              if sid < 0 or sid >= nodes.length(): return null
+              mut live_bounds: List<List<int>> = []
+              for sk in nodes[sid].kids:
+                if sk >= 0 and sk < nodes.length() and nodes[sk].kind == "bound":
+                  now live_bounds.push(nodes[sk].kids)
+              let bi = 0
+              for fk in nodes[fid].kids:
+                if fk >= 0 and fk < nodes.length() and nodes[fk].kind == "bound":
+                  lb = live_bounds.get(bi) ?: return null
+                  bn = nodes[fk]
+                  now nodes[fk] = Node(...bn, kids: lb)
+                  now bi = bi.add(1, saturate)
+              if bi != live_bounds.length(): return null
+          mut more = added.more
+          now added.more = Map<int, List<str>>()
+          now more[fid] = []
+          now added.more = more
+          now added.functions.push(fid)
+          now added.funcs.push(funcOf(nodes, added.more, fid))
+          now added.helpers.push(h.helper)
+      for edit in rec.edits:
+        at = restIdIn(regions, edit.at) ?: return null
+        if at < 0 or at >= nodes.length(): return null
+        mut kids: List<int> = []
+        for ck in edit.kids:
+          kid = spreadDecodeKid(regions, base_new, ck) ?: return null
+          now kids.push(kid)
+        old = nodes[at]
+        now nodes[at] = Node(
+          ...old
+          kind: edit.kind
+          text: edit.text
+          value: edit.value
+          kids: kids
+        )
+    else:
+      now added.record_names = true
+      now added.recorded_names = []
+      helpers_before = added.helpers.length()
+      funcs_before = added.functions.length()
+      mut mod_edits: List<int> = []
+      for at in walked_spreads_by_mod.get(cur_m) ?: []:
+        (
+          updated_next,
+          edited,
+        ) = expandSpreadAt(
+          view
+          tables
+          mut nodes
+          mut sections
+          mut added
+          global_next_expr
+          mut next_exprs
+          at
+        )
+        now global_next_expr = updated_next
+        if edited: now mod_edits.push(at)
+      mod_key = reuse.keys.get(cur_m) ?: ""
+      if mod_key != "":
+        sec_start = if sections.module == cur_m: sections.start else: -1
+        mut cached_appended: List<SpreadCachedNode> = []
+        if sec_start >= 0:
+          let nid = sec_start
+          while nid < nodes.length():
+            n = nodes[nid]
+            (lm, lo) = spreadEncodeLine(view, cur_m, n.line)
+            mut ckids: List<SpreadKid> = []
+            for k in n.kids:
+              now ckids.push(spreadEncodeKid(view, regions, sec_start, k))
+            now cached_appended.push(
+              SpreadCachedNode(
+                kind: n.kind
+                line_module: lm
+                line_offset: lo
+                col: n.col
+                text: n.text
+                value: n.value
+                data: n.data
+                kids: ckids
+              )
+            )
+            now nid = nid.add(1, saturate)
+        mut cached_edits: List<SpreadEdit> = []
+        for at in mod_edits:
+          if at < 0 or at >= nodes.length(): continue
+          n = nodes[at]
+          mut ckids: List<SpreadKid> = []
+          for k in n.kids:
+            now ckids.push(spreadEncodeKid(view, regions, sec_start, k))
+          now cached_edits.push(
+            SpreadEdit(
+              at: restIdOf(view, regions, at)
+              kind: n.kind
+              text: n.text
+              value: n.value
+              kids: ckids
+            )
+          )
+        mut cached_names: List<SpreadAddedName> = []
+        if sec_start >= 0:
+          for (nid, nlist) in added.recorded_names:
+            if nid >= sec_start:
+              now cached_names.push(
+                SpreadAddedName(local: nid.sub(sec_start, saturate), names: nlist)
+              )
+        mut cached_helpers: List<SpreadCachedHelper> = []
+        if sec_start >= 0:
+          let hi = helpers_before
+          let fi = funcs_before
+          while hi < added.helpers.length():
+            h = added.helpers[hi]
+            fid = added.functions.get(fi) ?: -1
+            now cached_helpers.push(
+              SpreadCachedHelper(helper: h, local_fid: fid.sub(sec_start, saturate))
+            )
+            now hi = hi.add(1, saturate)
+            now fi = fi.add(1, saturate)
+        mut cached_meta: List<RestId> = []
+        if reuse.strip_meta:
+          for mid in walked_meta_by_mod.get(cur_m) ?: []:
+            now cached_meta.push(restIdOf(view, regions, mid))
+        end_next = next_exprs.get(cur_m) ?: 0
+        made_rec = SpreadModuleRecord(
+          meta_ids: cached_meta
+          end_next_expr: end_next
+          edits: cached_edits
+          appended: cached_appended
+          added_names: cached_names
+          helpers: cached_helpers
+        )
+        now fresh[mod_key] = spreadRecordPut(made_rec)
+    now cur_m = cur_m.add(1, saturate)
+
+  // Non-module tail spreads (such as generated codecs or unsectioned nodes).
+  for at in tail_spreads:
+    (
+      updated_next,
+      _,
+    ) = expandSpreadAt(
+      view
+      tables
+      mut nodes
+      mut sections
+      mut added
+      global_next_expr
+      mut next_exprs
+      at
+    )
+    now global_next_expr = updated_next
+
+  closeNodesSection(mut nodes, mut sections)
+  appended = sectionsAfter(view, sections)
+  placed = if added.helpers.length() == 0:
+    SpreadPlaced(functions: added.functions, funcs: added.funcs)
+  else:
+    spreadHelpersPlaced(view, nodes, added)
+  mut out = view
+  now out.nodes = nodes
+  spreadsInto(mut out, SpreadsMade(appended: appended, added: added, placed: placed))
+  SpreadReused(program: out, fresh: fresh, kept: kept.length())
+
+// "" where `fresh` and `reused` match node for node, section for section,
+// and in every table `expandSpreads` updates; else the first difference.
+fn spreadProgramDiffers(fresh: Program, reused: Program) -> str:
+  if fresh.nodes.length() != reused.nodes.length():
+    return f'${fresh.nodes.length()} nodes fresh, ${reused.nodes.length()} reused'
+  let i = 0
+  while i < fresh.nodes.length() and i < reused.nodes.length():
+    a = fresh.nodes[i]
+    b = reused.nodes[i]
+    if (
+      a.kind != b.kind
+      or a.line != b.line
+      or a.col != b.col
+      or a.text != b.text
+      or a.value != b.value
+      or a.data != b.data
+      or a.kids != b.kids
+    ):
+      return f'node ${i} differs: ${a.kind} "${a.text}" at ${a.line}:${a.col} (${a.kids.length()} kids) fresh, ${b.kind} "${b.text}" at ${b.line}:${b.col} (${b.kids.length()} kids) reused'
+    now i = i.add(1, saturate)
+  if fresh.appended_sections.length() != reused.appended_sections.length():
+    return f'${fresh.appended_sections.length()} appended sections fresh, ${reused.appended_sections.length()} reused'
+  let s = 0
+  while s < fresh.appended_sections.length() and s < reused.appended_sections.length():
+    a = fresh.appended_sections[s]
+    b = reused.appended_sections[s]
+    if a.start != b.start or a.end != b.end or a.module != b.module or a.pass != b.pass:
+      return f'appended section ${s} differs: module ${a.module} pass ${a.pass} ${a.start}..${a.end} fresh, module ${b.module} pass ${b.pass} ${b.start}..${b.end} reused'
+    now s = s.add(1, saturate)
+  if fresh.names.length() != reused.names.length():
+    return f'${fresh.names.length()} names entries fresh, ${reused.names.length()} reused'
+  for nid, vals in fresh.names:
+    got = reused.names.get(nid)
+    if got != vals: return f'names[${nid}] differs'
+  if fresh.more.length() != reused.more.length():
+    return f'${fresh.more.length()} more entries fresh, ${reused.more.length()} reused'
+  for nid, vals in fresh.more:
+    got = reused.more.get(nid)
+    if got != vals: return f'more[${nid}] differs'
+  if fresh.functions != reused.functions:
+    return f'functions list differs (${fresh.functions.length()} fresh, ${reused.functions.length()} reused)'
+  if fresh.funcs.length() != reused.funcs.length():
+    return f'${fresh.funcs.length()} funcs fresh, ${reused.funcs.length()} reused'
+  let fi = 0
+  while fi < fresh.funcs.length() and fi < reused.funcs.length():
+    if fresh.funcs[fi] != reused.funcs[fi]: return f'funcs[${fi}] differs'
+    now fi = fi.add(1, saturate)
+  ""
+
+// Loads the program's spread pack from `cache` for `linked` under `mode`,
+// returning the reuse input and the `ModuleFacts` record whose keys the caller
+// merges synchronously via `moduleFactsKeep`.
+fn spreadReuseOf[fs.read, fs.write, clock, env](
+  cache: CheckCache
+  linked: Program
+  mode: str
+  strip_meta: bool = true
+) waits -> (SpreadReuse, ModuleFacts):
+  mut facts = moduleFactsOf(cache)
+  if mode == "off" or cache.dir == "": return (noSpreadReuse(strip_meta), facts)
+  keys = spreadModuleKeys(linked, strip_meta)
+  if keys.length() == 0:
+    empty = SpreadReuse(mode: mode, keys: [], prior: Map<str, Bytes>(), strip_meta: strip_meta)
+    return (empty, facts)
+  data <= now facts.get(spreadPackKind(), spreadPackKey(cache, strip_meta))
+  let prior = restPackRead(data ?: Bytes.withCapacity(0)) ?: Map<str, Bytes>()
+  // Test hook (`LSC_TEST_CHECK_VERIFY=spread-tamper`): shifts every kept
+  // record's `end_next_expr` or first edit value so a test reaches `verify`'s
+  // failure and pack drop.
+  if cache.test_verify == "spread-tamper":
+    mut tampered = Map<str, Bytes>()
+    for k, raw in prior:
+      if rec := spreadRecordRead(raw):
+        mut edits = rec.edits
+        if edits.length() > 0:
+          first = edits[0]
+          now edits[0] = SpreadEdit(...first, value: first.value.add(1, saturate))
+        now tampered[k] = spreadRecordPut(
+          SpreadModuleRecord(
+            ...rec
+            end_next_expr: rec.end_next_expr.add(1, saturate)
+            edits: edits
+          )
+        )
+    now prior = tampered
+  (SpreadReuse(mode: mode, keys: keys, prior: prior, strip_meta: strip_meta), facts)
+
+// Drops the program's spread pack after `verify` found a difference so the
+// next build expands afresh.
+fn spreadReuseDrop[clock, fs.read, fs.write](
+  cache: CheckCache
+  strip_meta: bool = true
+) waits -> ModuleFacts:
+  mut facts = moduleFactsOf(cache)
+  _ <= now facts.put(
+    spreadPackKind()
+    spreadPackKey(cache, strip_meta)
+    restPackPut([], Map<str, Bytes>())
+  )
+  facts
+
+// Persists newly expanded modules (`fresh`, by key) beside still-live kept
+// modules as the program's next spread pack.
+fn spreadReuseStore[clock, fs.read, fs.write](
+  cache: CheckCache
+  reuse: SpreadReuse
+  fresh: Map<str, Bytes>
+) waits -> ModuleFacts:
+  mut facts = moduleFactsOf(cache)
+  if reuse.keys.length() == 0 or fresh.length() == 0: return facts
+  mut entries = Map<str, Bytes>()
+  for k in reuse.keys:
+    if k == "": continue
+    if got := fresh.get(k):
+      now entries[k] = got
+    elif kept := reuse.prior.get(k):
+      now entries[k] = kept
+  _ <= now facts.put(
+    spreadPackKind()
+    spreadPackKey(cache, reuse.strip_meta)
+    restPackPut(reuse.keys, entries)
+  )
+  facts

@@ -33,6 +33,8 @@
 //!    states, and each arm64 random program prints the same with the
 //!    allocator as without it, and as its seed's x86_64 program.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
@@ -1281,19 +1283,15 @@ const WASM_PROGRAMS: [&str; 42] = [
     "inline-recursive",
 ];
 
-/// Whether `node` runs here: a `node` that isn't there skips the wasm32
-/// tests off CI and fails them with `CI` set; any other failure to start it
-/// fails them.
+/// Whether `node` runs here: a missing `node` skips the wasm32 tests off CI
+/// and fails them on CI (`CI` or `LSC_CI_HOME` set and non-empty); any other
+/// failure to start it fails them even off CI.
 fn node_available() -> bool {
-    match Command::new("node").arg("--version").output() {
-        Ok(_) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            assert!(std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-            eprintln!("compiler_codegen: `node` is not on PATH, so the wasm32 modules are skipped");
-            false
-        }
-        Err(error) => panic!("`node --version` did not start: {error}"),
+    let found = ci::node_available_strict_spawn();
+    if !found {
+        eprintln!("compiler_codegen: `node` does not run here, so the wasm32 modules are skipped");
     }
+    found
 }
 
 /// `node <host> <module>`'s output, under tests/cpu_limit's limit on CPU
@@ -1461,7 +1459,7 @@ fn wasm32_exit_calls_trap() {
 #[test]
 fn every_frame_keeps_rsp_16_byte_aligned() {
     let found = Command::new("objdump").arg("--version").output().is_ok_and(|o| o.status.success());
-    assert!(found || std::env::var_os("CI").is_none(), "`objdump` is not on PATH, and `CI` is set");
+    assert!(found || !ci::on_ci(), "`objdump` is not on PATH, and `CI` or `LSC_CI_HOME` is set");
     if !found {
         eprintln!("skipping the frame check: `objdump` is not on PATH");
         return;
@@ -1494,7 +1492,7 @@ fn every_frame_keeps_rsp_16_byte_aligned() {
 #[test]
 fn x86_64_divides_by_a_constant_without_a_divide() {
     let found = Command::new("objdump").arg("--version").output().is_ok_and(|o| o.status.success());
-    assert!(found || std::env::var_os("CI").is_none(), "`objdump` is not on PATH, and `CI` is set");
+    assert!(found || !ci::on_ci(), "`objdump` is not on PATH, and `CI` or `LSC_CI_HOME` is set");
     if !found {
         eprintln!("skipping the divide check: `objdump` is not on PATH");
         return;
@@ -1554,7 +1552,7 @@ fn arm64_divides_by_a_constant_without_a_divide() {
 #[test]
 fn x86_64_short_forms_show_in_the_code() {
     let found = Command::new("objdump").arg("--version").output().is_ok_and(|o| o.status.success());
-    assert!(found || std::env::var_os("CI").is_none(), "`objdump` is not on PATH, and `CI` is set");
+    assert!(found || !ci::on_ci(), "`objdump` is not on PATH, and `CI` or `LSC_CI_HOME` is set");
     if !found {
         eprintln!("skipping the short-form check: `objdump` is not on PATH");
         return;
@@ -1728,7 +1726,7 @@ fn a_cold_next_region_goes_out_of_line() {
 /// multiple of 32, and each small loop's top (`smallLoopOps`) at a multiple
 /// of 64, inline or out of line: `two backs`' loop, whose last
 /// back edge is long, is not small though a `continue` is short
-/// (`smallTops`), so its function starts no part of its own; and `checked
+/// (`smallLoopTops`), so its function starts no part of its own; and `checked
 /// small`'s checked entry pads its body, which its test falls into and
 /// which has no site marker of its own, to 32 only: its test ends 5 bytes
 /// past a 64-byte line, so at most 31 NOP bytes come before the body,
@@ -1821,7 +1819,8 @@ fn x86_64_cold_bodies_follow_their_function() {
 /// first op and its loop depth; each def-use web, with its value, its
 /// interval (op k reads at position 2k and writes at 2k + 1), its spill
 /// weight (its block's weight, 10^depth or 1 in a cold region, for each
-/// read and write) and the call-like ops it spans; and the web of each read and of each write, in op order.
+/// read and write) and the call-like ops it spans; and the web of each
+/// read and of each write, in op order.
 #[test]
 fn live_ranges_of_hand_written_ops() {
     let (directory, _) = written();

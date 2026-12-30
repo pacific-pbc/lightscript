@@ -1,0 +1,242 @@
+// Compiler-under-test coverage is separate from `lsc test --coverage`.
+// These five ordinary bodies are replaced only in an explicitly instrumented
+// compiler build. They confer no ambient runtime access in ordinary programs.
+import json
+
+fn selfCoverageEnabled() -> bool:
+  false
+
+fn selfCoverageIdentity() -> str:
+  ""
+
+fn selfCoverageArm(path: str, envelope: str) -> bool:
+  false
+
+fn selfCoverageDiagnostic(text: str) -> bool:
+  false
+
+fn selfCoverageTerminal(status: int) -> bool:
+  false
+
+fn selfCoverageSocket[env]() -> str:
+  env.getRaw("LSC_SELF_COVERAGE_SOCKET")?.textLossy() ?: ""
+
+fn selfCoverageParticipant[env]() -> str:
+  env.getRaw("LSC_SELF_COVERAGE_PARTICIPANT")?.textLossy() ?: ""
+
+// Lexical validation complements the native writer's no-symlink ancestor
+// resolution. Reject rather than normalize: normalization could hide a path
+// the coordinator did not issue. Bounds match the process-lifetime block.
+fn selfCoverageDestinationValid(path: str) -> bool:
+  if not path.startsWith("/") or path.bytes().length() > 3072: return false
+  for byte in path.bytes():
+    if byte < 32 or byte == 127: return false
+  parts = path.split("/")
+  if parts.length() < 3: return false
+  for part in parts.slice(1, parts.length()) ?: []:
+    if part == "" or part == "." or part == "..": return false
+  true
+
+// This classification is made while the Diagnostic is still typed, before
+// CompileError flattens it. The exact place and message remain in the receipt;
+// the campaign additionally pins the source bytes and rendered streams.
+fn selfCoverageDiagnosticText(place: str, message: str, aside: bool) -> str:
+  kind = if not aside and message == "unknown name `coverage_missing_name`":
+    "selected-unknown-name-fixture"
+  else:
+    "other-diagnostic"
+  f'${kind}\t${place}\t${message}'
+
+// A collector-specific fixture label, not a general compiler diagnostic code.
+// There is one capture boundary: checkTool, before notedError flattens it.
+fn selfCoverageCaptureDiagnostic(checked: CompileError, enabled: bool) -> null | IoError:
+  if not enabled or checked.self_coverage_diagnostic == "": return null
+  if not selfCoverageDiagnostic(checked.self_coverage_diagnostic):
+    return OtherIoError(message: "compiler-selfcoverage diagnostic rejected")
+  null
+
+// Runtime opt-out for the experimental collector and measured startup. It does
+// not make an instrumented compiler usable without enrollment: refusal leaves
+// the post-join block unarmed, so no successful coverage can be published.
+fn selfCoverageAllowed[env]() -> bool:
+  onOffSwitchWanted("LSC_COMPILER_SELF_COVERAGE")
+
+// One newline-delimited UTF-8 JSON object. 16 KiB bounds a corrupt local
+// sender's allocation; 10 seconds bounds a lost ACK. Either yields an explicit
+// failure, leaves the participant unarmed/incomplete and forbids run freeze.
+fn selfCoverageReadFrame(stream: Stream) waits -> str | IoError:
+  let mut got = Bytes()
+  while got.length() <= 16384:
+    piece <= stream.read(max: 16385.sub(got.length(), saturate), timeout_ms: 10000)
+    if piece is IoError: return piece
+    if piece is null: break
+    now got = got + piece
+  if got.length() > 16384:
+    return OtherIoError(message: "selfcoverage: protocol frame exceeds 16 KiB")
+  text = got.text()
+  if text is Utf8Error: return OtherIoError(message: "selfcoverage: non-UTF-8 frame")
+  body = (
+    text.stripSuffix("\n")
+    ?: return OtherIoError(message: "selfcoverage: truncated protocol frame")
+  )
+  if body.contains("\n") or body.contains("\r"):
+    return OtherIoError(message: "selfcoverage: multiple protocol frames")
+  body
+
+fn selfCoverageRpc[net, proc](
+  socket: str
+  request: SelfCoverageRequest
+) waits -> SelfCoverageReply | IoError:
+  connected <= net.unix(socket, timeout_ms: 10000)!
+  peer = connected.peer()
+  if peer is IoError or peer.uid != proc.selfIds().uid:
+    now connected.close()
+    return OtherIoError(message: "selfcoverage: coordinator socket is not this user's")
+  sent <= connected.write((json.encode<SelfCoverageRequest>(request) + "\n").bytes())
+  if sent is IoError:
+    now connected.close()
+    return sent
+  closed = now connected.closeWrite()
+  if closed is IoError:
+    now connected.close()
+    return closed
+  frame <= selfCoverageReadFrame(connected)
+  now connected.close()
+  if frame is IoError: return frame
+  reply = json.decode<SelfCoverageReply>(frame)
+  if reply is json.DecodeError:
+    return OtherIoError(message: "selfcoverage: malformed coordinator reply")
+  if not reply.ok: return OtherIoError(message: "selfcoverage: " + reply.error)
+  reply
+
+// Called by high-level main after scheduler startup, before compileRoot or any
+// command dispatch. A selected binary has no ordinary-run fallback.
+fn selfCoverageStart[env, fs.read, net, proc]() waits -> null | IoError:
+  if not selfCoverageEnabled(): return null
+  await selfCoverageActivate(selfCoverageAllowed(), selfCoverageSocket(), selfCoverageParticipant())
+
+// Startup's real activation path is factored so malformed activation and the
+// opt-out are tested without building an instrumented compiler in every unit.
+fn selfCoverageActivate[fs.read, net, proc](
+  allowed: bool
+  socket: str
+  id: str
+) waits -> null | IoError:
+  if not allowed:
+    return OtherIoError(message: "selfcoverage: disabled by LSC_COMPILER_SELF_COVERAGE=off")
+  if not selfCoverageDestinationValid(socket) or not selfCoverageName(id):
+    return OtherIoError(message: "selfcoverage: missing or malformed explicit activation")
+  executable <= fs.readBytes("/proc/self/exe")!
+  binary = hash.sha256(executable).finish().hex()
+  sites = selfCoverageIdentity()
+  reply <= selfCoverageRpc(
+    socket
+    SelfCoverageRequest(
+      op: "CLAIM"
+      id: id
+      binary: binary
+      sites: sites
+      pid: proc.selfPid()
+      ppid: proc.parentPid()
+    )
+  )!
+  if (
+    reply.id != id
+    or reply.binary != binary
+    or reply.sites != sites
+    or reply.run == ""
+    or reply.counters < 0
+    or not selfCoverageDestinationValid(reply.destination)
+  ):
+    return OtherIoError(message: "selfcoverage: startup ACK identity mismatch")
+  envelope = json.encode<SelfCoverageReply>(reply)
+  if not selfCoverageArm(reply.destination, envelope):
+    return OtherIoError(message: "selfcoverage: cannot arm owned post-join control state")
+  null
+
+// The two audited seams are wrappedRun (<id>.front) and testBuildIn
+// (tester.test-build). Reusing either ID is an error, not implicit enrollment.
+fn selfCoverageEnrollFront[env, net, proc]() waits -> SelfCoverageReply | IoError:
+  if not selfCoverageEnabled(): return SelfCoverageReply(ok: true)
+  id = selfCoverageParticipant()
+  await selfCoverageRpc(
+    selfCoverageSocket()
+    SelfCoverageRequest(
+      op: "ENROLL_CHILD"
+      id: id
+      child: id + ".front"
+      role: "compiler-front-child"
+      expected_status: 0
+    )
+  )
+
+fn selfCoverageEnrolledEnv(reply: SelfCoverageReply) -> List<str>:
+  if not selfCoverageEnabled(): return []
+  ["LSC_SELF_COVERAGE_PARTICIPANT=" + reply.id]
+
+fn selfCoverageRecordChildWait[env, net, proc](
+  id: str
+  pid: int
+  status: int
+) waits -> null | IoError:
+  if not selfCoverageEnabled(): return null
+  _ <= selfCoverageRpc(
+    selfCoverageSocket()
+    SelfCoverageRequest(
+      op: "WAIT"
+      id: selfCoverageParticipant()
+      child: id
+      pid: pid
+      status: status
+    )
+  )!
+  null
+
+// Audited tester build seam only. Ordinary binaries return before reading
+// activation or opening a socket; no ambient child enrollment is permitted.
+fn selfCoverageTestBuildAllowed(parent: str) -> bool:
+  parent == "tester"
+
+fn selfCoverageEnrollTestBuild[env, net, proc]() waits -> SelfCoverageReply | IoError:
+  if not selfCoverageEnabled(): return SelfCoverageReply(ok: true)
+  parent = selfCoverageParticipant()
+  if not selfCoverageTestBuildAllowed(parent):
+    return OtherIoError(message: "selfcoverage: test build outside selected tester root")
+  reply <= selfCoverageRpc(
+    selfCoverageSocket()
+    SelfCoverageRequest(
+      op: "ENROLL_CHILD"
+      id: parent
+      child: "tester.test-build"
+      role: "compiler-test-build-child"
+      expected_status: 0
+    )
+  )!
+  if reply.id != "tester.test-build":
+    return OtherIoError(message: "selfcoverage: test build enrollment identity mismatch")
+  reply
+
+struct SelfCoverageChildWait:
+  pid: int
+  status: int
+
+// Emitted at the actual Process.wait boundary, before identity ACK handling.
+// A full slot is an error rather than lost custody of an additional child.
+fn selfCoverageObserveWait(
+  to: Channel<SelfCoverageChildWait> | null
+  pid: int
+  status: int
+) waits -> null | DriverError:
+  if channel := to:
+    sent <= channel.trySend(SelfCoverageChildWait(pid: pid, status: status))
+    if sent is ChannelClosed:
+      return DriverError(message: "selfcoverage: closed child wait observation")
+    if not sent: return DriverError(message: "selfcoverage: duplicate child wait observation")
+  null
+
+fn selfCoverageTakeWait(
+  from: Channel<SelfCoverageChildWait>
+) waits -> SelfCoverageChildWait | IoError:
+  got <= from.tryReceive()
+  if got is ChannelClosed: return OtherIoError(message: "selfcoverage: closed compiler build wait")
+  got ?: OtherIoError(message: "selfcoverage: missing actual compiler build wait")

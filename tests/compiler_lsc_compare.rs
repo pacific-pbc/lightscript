@@ -30,7 +30,7 @@
 //!    programs that differ.
 //! 5. Every program in tests/programs that lsc builds, built again with
 //!    `LSC_REUSE_VALUES=off`, which turns off lsc's value reuse
-//!    (compiler/lsc/lower.lsc, `reuseValuesWanted`),
+//!    (compiler/lsc/lsc_switches.lsc, `withLoweringSwitchesFromEnv`),
 //!    behaves as it does with reuse on, as lsc builds by default: the same
 //!    stdout, stderr and exit status, and lsc builds it either way. This
 //!    part runs in `REUSE_SHARDS` tests, on x86_64 code alone, with no list
@@ -1056,11 +1056,13 @@ fn main[log]():
     /// the same and ends the same, run natively or through QEMU where
     /// binfmt_misc hands it arm64 code. Where the kernel refuses arm64
     /// code (ENOEXEC) the test says it skips, unless `LSC_ARM64_RUNS` is
-    /// set, as on a build host; it asks once, with the first program lsc builds.
-    #[test]
-    fn lsc_arm64_programs_behave_the_same_with_the_register_allocator_off() {
+    /// set, as on a build host; each shard asks once, with its first program
+    /// lsc builds. Like the arm64 inliner comparison, each shard takes
+    /// every `REGALLOC_SHARDS`th program from the `shard`th on and builds
+    /// in its own scratch directory, so nextest can run the shares at once.
+    fn arm64_programs_of_shard_behave_the_same_with_the_register_allocator_off(shard: usize) {
         pin_umask();
-        let directory = scratch("regalloc-arm64");
+        let directory = scratch(&format!("regalloc-arm64-{shard}"));
         let build = |path: &str, off: bool, out: &Path| {
             let mut command = Command::new(lsc());
             if off {
@@ -1070,10 +1072,11 @@ fn main[log]():
             command.args(build_flags(path)).args(["--target", "arm64-linux"]).arg(path).arg("-o").arg(out);
             within_limit(&mut command, &format!("lsc --target arm64-linux {path}"))
         };
-        let programs = sources("programs");
+        let programs = programs_of_shard(REGALLOC_SHARDS, shard);
+        assert!(!programs.is_empty(), "arm64 shard {shard} of {REGALLOC_SHARDS} holds no programs");
         let probe = directory.join("probe");
         let Some(first) = programs.iter().find(|path| build(path, false, &probe).status.success()) else {
-            panic!("lsc builds no program in tests/programs for arm64 Linux");
+            panic!("lsc builds no program of arm64 shard {shard} for arm64 Linux");
         };
         if let Some(error) = refused_by_the_kernel(&probe)
             && std::env::var_os("LSC_ARM64_RUNS").is_none()
@@ -1126,6 +1129,39 @@ fn main[log]():
             })
         });
         assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+    }
+
+    macro_rules! arm64_regalloc_shards {
+        ($($test:ident: $shard:literal),* $(,)?) => {
+            /// The shards that a
+            /// `lsc_arm64_programs_behave_the_same_with_the_register_allocator_off_shard_*`
+            /// test compares.
+            const ARM64_REGALLOC_SHARD_TESTS: &[usize] = &[$($shard),*];
+            $(
+                #[test]
+                fn $test() {
+                    arm64_programs_of_shard_behave_the_same_with_the_register_allocator_off($shard);
+                }
+            )*
+        };
+    }
+
+    arm64_regalloc_shards!(
+        lsc_arm64_programs_behave_the_same_with_the_register_allocator_off_shard_0: 0,
+        lsc_arm64_programs_behave_the_same_with_the_register_allocator_off_shard_1: 1,
+        lsc_arm64_programs_behave_the_same_with_the_register_allocator_off_shard_2: 2,
+        lsc_arm64_programs_behave_the_same_with_the_register_allocator_off_shard_3: 3,
+        lsc_arm64_programs_behave_the_same_with_the_register_allocator_off_shard_4: 4,
+        lsc_arm64_programs_behave_the_same_with_the_register_allocator_off_shard_5: 5,
+        lsc_arm64_programs_behave_the_same_with_the_register_allocator_off_shard_6: 6,
+        lsc_arm64_programs_behave_the_same_with_the_register_allocator_off_shard_7: 7,
+    );
+
+    /// The arm64 regalloc shards take each program in tests/programs
+    /// once, and no shard is empty.
+    #[test]
+    fn the_arm64_regalloc_shards_take_each_program_once() {
+        shards_take_each_program_once(ARM64_REGALLOC_SHARD_TESTS, REGALLOC_SHARDS);
     }
 
     /// Part 4 for arm64 Linux: every program in tests/programs that lsc

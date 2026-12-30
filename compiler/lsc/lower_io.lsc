@@ -14,6 +14,9 @@ import codegen
 fn capabilityExport(op: str, count: int) -> str | null:
   if op == "ProcStart": return processStartExport(count)
   if op == "ProcExec": return "lsc_process_exec"
+  // runtime/processes.lsc's `forkStart`.
+  if op == "ProcFork":
+    return "lsc_process_fork"
   if op == "ArgsExecutable": return "lsc_args_executable"
   if op == "ArgsExecutableIdentity": return "lsc_args_executable_identity"
   if op == "ArgsScript": return "lsc_args_script"
@@ -23,10 +26,10 @@ fn capabilityExport(op: str, count: int) -> str | null:
   if op == "EnvList": return "lsc_env_list"
   if op == "EnvUserName": return "lsc_env_user_name"
   if envFact(op) >= 0: return "lsc_env_fact"
-  // L3.2: `log.out(x)` and
-  // `log.err(x)` write their line through runtime/print.lsc's
-  // `lsc.log_line`, and `log.outBytes(b)` and `log.errBytes(b)` their bytes
-  // through `lsc.log_bytes`; each gives the write's error. lsc's own unit
+  // L3.2: a log line (`LogOut`, `LogErr`) writes its line through
+  // runtime/print.lsc's `lsc.log_line`, and a byte write (`LogOutBytes`,
+  // `LogErrBytes`) its bytes through `lsc.log_bytes`; each gives the
+  // write's error, which a log line drops. lsc's own unit
   // has both for a program that is not scheduled. S1-15: `log.debug(x)`
   // writes the line `print(x)` writes, to standard error, through
   // `lsc.log_line` too, as the Rust lsc's capabilities codegen writes it.
@@ -78,6 +81,12 @@ fn capabilityExport(op: str, count: int) -> str | null:
   if op == "ListenUnix" and count == 2:
     return "lsc_listen_unix_backlog"
   if op == "ListenTcp" and count == 2: return "lsc_listen_tcp_backlog"
+  // `listen.tcp(port, reusePort: r)`, with or without `backlog:`: the
+  // parser gives three operands, a left-out backlog its `null`
+  // (parser.lsc, `listenReusePort`), which `lowerSocketOperation` passes
+  // as 0, the default (runtime/streams.lsc, `listenTcpReuse`).
+  if op == "ListenTcp" and count == 3:
+    return "lsc_listen_tcp_reuse"
   // `signals.next()`, `signals.next(timeout_ms: t)`, `signals.stop()` and
   // `signals.capture("quit")`:
   // the core unit's signals (runtime/signals.lsc), as
@@ -137,6 +146,10 @@ fn socketExport(op: str) -> str | null:
   // `listen.inherited(name)` (`lowerListenInherited`).
   if op == "ListenInherited":
     return "lsc_listen_inherited"
+  // `stdio.inherited(fd: n)` (`lowerStdioInherited`), a Stream on the
+  // same event loop.
+  if op == "StdioInherited":
+    return "lsc_stdio_inherited"
   null
 
 // The core unit's export that `proc.start` with `count` operands calls,
@@ -148,8 +161,10 @@ fn socketExport(op: str) -> str | null:
 // (runtime/sandbox.lsc); all sixteen with `contain:`;
 // or all twenty-three, with one of the S4
 // labels, `nice:`, `tied:` or `stop_grace_ms:`, with
-// `pty:`, with `secret:` and `secret_fd:`, or with `image:`
+// `pty:`, with `secret:` and `secret_fd:`, or with `image:`; all
+// twenty-four with `pipes:`.
 fn processStartExport(count: int) -> str | null:
+  if count == 24: return "lsc_process_start_pipes"
   if count == 23: return "lsc_process_start_settings"
   if count == 2 or count == 3: return "lsc_process_start"
   if count == 4: return "lsc_process_start_options"
@@ -214,6 +229,7 @@ fn fileExport(op: str) -> str | null:
     return "lsc_proc_self_ids"
   if op == "ProcUmask": return "lsc_proc_umask"
   if op == "ProcAlive": return "lsc_proc_alive"
+  if op == "ProcContainSlots": return "lsc_proc_contain_slots"
   if op == "ProcSessionOf": return "lsc_proc_session_of"
   if op == "ProcDisableCoreDumps": return "lsc_proc_disable_core_dumps"
   // The core unit's (runtime/processes.lsc), under the reaper lock.
@@ -261,6 +277,12 @@ fn capturesInt(nodes: List<Node>, node: Node, op: str) -> bool:
   named = nodes.get(node.kids.get(1) ?: -1) ?: return false
   bytesText(named.data) == "int"
 
+// Whether `listen.tcp`'s operand `arg` is the parser's `null` for a
+// `backlog:` left out before `reusePort:` (parser.lsc, `listenReusePort`).
+fn backlogLeftOut(nodes: List<Node>, arg: int) -> bool:
+  given = nodes.get(arg) ?: return false
+  given.kind == "null"
+
 // Whether `node` is a `fs.makeTempDir` or `fs.makeTempFile` call, of
 // operation `op`, with a `dir:` other than the parser's `null`.
 fn madeIn(nodes: List<Node>, node: Node, op: str) -> bool:
@@ -284,7 +306,9 @@ fn capabilityOpAt(program: Program, checked: Checked, id: int) -> CapabilityOper
 
 // The exports that `program`'s capability operations call, each once, in
 // the order of the tree; first `lsc_startup_init` when `main` takes `args`
-// or `env`, as the Rust lsc's codegen calls it then.
+// or `env`, else `lsc_proc_startup_init` for process launch metadata alone.
+// The latter snapshots only on Darwin; Linux process-only programs must
+// not allocate a full environment snapshot they never asked to read.
 fn capabilityExports(program: Program, checked: Checked, facts: TypeFacts) -> List<str>:
   capabilityExportsOf(
     program
@@ -297,8 +321,19 @@ fn capabilityExports(program: Program, checked: Checked, facts: TypeFacts) -> Li
 // tasks and joins).
 fn capabilityExportsOf(program: Program, ops: List<str>) -> List<str>:
   mut out: List<str> = []
-  if takesCapability(program, "args") or takesCapability(program, "env"):
+  full_startup = takesCapability(program, "args") or takesCapability(program, "env")
+  // Darwin's reserved containment token must cross a `main[proc]`
+  // intermediary even with `env: []`. Use actual start/exec exports, not the
+  // capability's spelling: a narrowed or forwarded `proc` starts/execs too.
+  // Full startup wins, so a program never initializes its snapshot twice.
+  let proc_startup = false
+  for symbol in ops:
+    if symbol.startsWith("lsc_process_start") or symbol == "lsc_process_exec":
+      now proc_startup = true
+  if full_startup:
     now out.push("lsc_startup_init")
+  elif proc_startup:
+    now out.push("lsc_proc_startup_init")
   // A `main` that holds `signals` captures them from the start, before
   // the heap's and the stacks' reservations, as the Rust lsc's `main`
   // calls `lsc_signals_init` (the Rust lsc's codegen; heap.lsc, `startOps`).
@@ -324,8 +359,8 @@ fn capabilityExportsOf(program: Program, ops: List<str>) -> List<str>:
 // call, each once, in the order of the tree. Only a `method` or an
 // `optional-method-call` node is one (`capabilityOpAt`), and a
 // `capability` node that is an `fs` narrowing calls the io unit's pin
-// (`fsNarrowing`), so `ids` may be those alone, ascending
-// (`StretchNodes.calls`), or every node (`allNodes`).
+// (`fsNarrowing`), so `ids` may be those alone, ascending (as
+// `programExportsChunk` collects them), or every node (`allNodes`).
 fn capabilityOpsIn(
   program: Program
   checked: Checked
@@ -402,11 +437,11 @@ fn takesCapability(program: Program, name: str) -> bool:
   false
 
 // The function `_start` calls in place of `main` (index `main`) when
-// `main` takes `args` or `env`, or a unit calls `getenv`. From the stack
-// the process started with, its parameter, it calls `lsc_startup_init`
-// (index `init`, or -1 for none) with argc, argv and envp, as the Rust
-// lsc's `main` does, with no arguments when `main` takes
-// only `env`; and it gives envp to lsc's own unit (index `keep`, or -1),
+// `main` takes `args` or `env`, a process starts/execs, or a unit calls
+// `getenv`. From the process's initial stack it calls `lsc_startup_init`
+// or the process-only `lsc_proc_startup_init` (index `init`, or -1 for
+// none), with the same argc/argv/envp ABI, and no arguments when `main`
+// does not take `args`; and it gives envp to lsc's own unit (index `keep`, or -1),
 // whose `getenv` reads it. Then it calls `main` and returns what `main`
 // returns.
 fn startupOps(index: int, main: int, init: int, keep: int, args: bool) -> List<codegen.Op>:
@@ -509,11 +544,24 @@ fn lowerCapabilityMethod(
     if l.carried and passed.length() == 0:
       return codegen.missing("the capability an operation passes")
     return lowerRemoveOnExit(mut l, f, facts, ty, node, callee, passed.get(0) ?: lit(0))
+  // `proc.fork()` (runtime/processes.lsc, `forkStart`): the child's
+  // `Process` at the `IoResult`'s word 8 in the parent, tag 2 (null) in
+  // the child, or the refusal.
+  if info.op == "ProcFork":
+    passed = passedCapabilities(mut l, facts, id)!
+    if l.carried and passed.length() == 0:
+      return codegen.missing("the capability an operation passes")
+    out = now l.value()
+    area(mut l, out, 40)
+    scratch = now l.value()
+    now l.add(codegen.Call(dst: scratch, callee: callee, args: [out, passed.get(0) ?: lit(0)]))
+    return ioResult(mut l, facts, out, ty, -1, -1, ioResultLayout(8, true))
   if info.op == "ProcExec":
     passed = passedCapabilities(mut l, facts, id)!
     if l.carried and passed.length() == 0:
       return codegen.missing("the capability an operation passes")
     return lowerProcessExec(mut l, f, facts, ty, node, callee, passed)
+  if info.op == "StdioInherited": return lowerStdioInherited(mut l, f, facts, ty, node, callee)
   socket = socketExport(info.op) is str or info.op == "ProcStart"
   if socket or fileExport(info.op) is str:
     // The capability is a value the Rust lsc passes along: null for the
@@ -532,13 +580,12 @@ fn lowerCapabilityMethod(
     if info.op == "CopyFile" or info.op == "CloneFile":
       return lowerCopyFile(mut l, f, facts, ty, node, callee, passed, clone: info.op == "CloneFile")
     return lowerFileOperation(mut l, f, facts, ty, node, info.op, callee, cap)
-  // `log.out(x)` writes what `print(x)` writes, and `log.err(x)` and
-  // `log.debug(x)` that line to standard error, as
+  // A log line to standard output (`LogOut`: `log(x)`, `log.info(x)`)
+  // writes what `print(x)` writes, and one to standard error (`LogErr`:
+  // `log.warn(x)`, `log.error(x)`) and `log.debug(x)` that line there, as
   // the Rust lsc's capabilities codegen writes them.
   if info.op == "LogOut" or info.op == "LogErr" or info.op == "LogDebug":
-    let fd = if info.op == "LogOut": 1 else: 2
-    if info.op == "LogOut" and permittedWrite(l, facts, node.kids.get(1) ?: -1):
-      now fd = permittedOut()
+    fd = if info.op == "LogOut": 1 else: 2
     return logLine(mut l, f, facts, ty, node.kids.get(1) ?: -1, callee, fd, log_cap)
   if info.op == "ReadSecret": return lowerReadSecret(mut l, f, facts, ty, node, callee)
   if keychainEntry(info.op) is str: return lowerKeychain(mut l, f, facts, ty, node, info.op, callee)
@@ -602,8 +649,8 @@ fn lowerCapabilityMethod(
   // `random.bytes(n)`, `random.token(bytes: n)` and `random.hex(bytes: n)`
   // make a new `Bytes` or String (L3.2: each gives it or the failed draw's
   // `IoError`, `pairLayout`), as the Rust lsc's capabilities codegen calls them.
-  // `log.outBytes(b)` and `log.errBytes(b)` pass the descriptor and the 16
-  // bytes of `b` as a `Span`.
+  // A byte write (`LogOutBytes`, `LogErrBytes`) passes the descriptor and
+  // the 16 bytes of `b` as a `Span`.
   random = info.op == "RandomBytes" or info.op == "RandomToken" or info.op == "RandomHex"
   if random or info.op == "RandomInt" or info.op == "LogOutBytes" or info.op == "LogErrBytes":
     drawn = info.op == "RandomInt"
@@ -641,7 +688,7 @@ fn lowerCapabilityMethod(
       now l.add(codegen.Place(label: done))
     now l.release(mark)
     return ioResult(mut l, facts, out, ty, -1, -1, pairLayout(if drawn: 24 else: -1))
-  // `args.executableIdentity()`: the export fills a `FileInfo`'s 120 bytes
+  // `args.executableIdentity()`: the export fills a `FileInfo`'s 128 bytes
   // at `read`, as `fs.info`'s (`fileInfo`), and returns 1, or returns 0
   // for null (runtime/io.lsc, `argsExecutableIdentity`).
   if info.op == "ArgsExecutableIdentity":
@@ -654,7 +701,7 @@ fn lowerCapabilityMethod(
     now l.add(codegen.Call(dst: scratch, callee: callee, args: listed))
     // Under an `env.with` link the environment unit makes a
     // new list (runtime/environment.lsc, `mergedList`), with its drop
-    // callback, which the stopgap heap does not run: it becomes one of
+    // callback, which the program heap's release does not run: it becomes one of
     // lsc's own, as `fs.list`'s does. The snapshot's own list, which a
     // whole `env` shares, stays as it is.
     whole = if env_cap is codegen.Lit: env_cap.value == 0 else: false
@@ -719,7 +766,7 @@ fn lowerExecutableIdentity(
   for part in facts.env.parts(ty):
     if part.ty != tyNull(): now image = part.ty
   read = now l.value()
-  area(mut l, read, 120)
+  area(mut l, read, 128)
   found = now l.value()
   now l.add(codegen.Call(dst: found, callee: callee, args: [read]))
   v = now l.value()
@@ -797,18 +844,15 @@ fn lowerMemory(
     now l.add(codegen.Place(label: end))
   settle(mut l, mark, read)
 
-// `mem.kept()` (`op` "MemKept"), call `id`: the bytes of the freed blocks
-// of 1 MiB or more that the heap keeps for `alloc` to take again rather
-// than unmap (heap.lsc, `largeListOffset`, `largeBytesOffset`), which
-// `mem.taken()` counts. With the default heap and no `mem.split`,
-// `mem.taken()` less it is what the program's live blocks, and the heap's
-// smaller free blocks, hold: a program that drops a large map sees
-// `mem.taken()` stay where the block is kept, and this rise by it. Under
-// `--memory`, `mem.taken()` still counts unmapped large blocks
-// (`lowerMemory`), so the difference is higher. The heap's whole count under a `mem.split` too, whose value
-// it takes and leaves unused, as `mem.resident()` does. One load, with
-// no lock: the count is written under the heap's lock, and a read between
-// a release's two writes reads either.
+// `mem.kept()` (`op` "MemKept"), call `id`: the bytes of the freed blocks of 1 MiB or more that the
+// heap keeps for `alloc` to take again rather than unmap (heap.lsc, `largeListOffset`,
+// `largeBytesOffset`), which `mem.taken()` counts. With the default heap and no `mem.split`,
+// `mem.taken()` less it is what the program's live blocks, and the heap's smaller free blocks,
+// hold: a program that drops a large map sees `mem.taken()` stay where the block is kept, and this
+// rise by it. Under `--memory`, `mem.taken()` still counts unmapped large blocks (`lowerMemory`),
+// so the difference is higher. The heap's whole count under a `mem.split` too, whose value it takes
+// and leaves unused, as `mem.resident()` does. One load, with no lock: the count is written under
+// the heap's lock, and a read between a release's two writes reads either.
 fn lowerMemKept(
   mut l: Lowering
   facts: TypeFacts
@@ -1051,7 +1095,7 @@ fn fieldOffset(facts: TypeFacts, ty: int, name: str) -> int:
     now i = i.add(1, saturate)
   0
 
-// `log.out(x)` (`fd` 1) and `log.err(x)` (`fd` 2), of type `ty`: the line
+// A log line, `LogOut` (`fd` 1) or `LogErr` (`fd` 2), of type `ty`: the line
 // `print(x)` writes, as `lowerDebugText` makes it, through `lsc.log_line`
 // (`callee`), as the Rust lsc's capabilities codegen makes the text and calls it.
 // A String, a number or a bool is written from its piece; any other value,
@@ -1081,7 +1125,7 @@ fn logLine(
     return nothing()
   ioResult(mut l, facts, out, ty, -1, -1, pairLayout(-1))
 
-// `print(x)` in a scheduled program, the line `log.out(x)`
+// `print(x)` in a scheduled program, the line `log(x)`
 // writes, through lsc's own unit's `lsc.own.write_line` (`callee`,
 // `printExport`), which takes the print unit's mutex and parks the task,
 // not its worker, while it waits for a reader (`ownUnitSource`),
@@ -1098,11 +1142,11 @@ fn printLine(
   lineCallInto(mut l, f, facts, arg, callee, 1, [], lit(0))!
   nothing()
 
-// Whether `log.out(x)` or
-// `log.outBytes(x)` writes a secret to standard output on purpose: `x` is
-// a read of a `Secret`'s `value` field, which only the hidden `secret`
-// module's `outSecret` and `writeSecret` can write (carried/secret.lsc and
-// secret_write.lsc; typer_fields.lsc refuses it elsewhere). Such a write passes
+// Whether a byte write to standard output (`LogOutBytes`) writes a secret
+// there on purpose: `x` is a read of a
+// `Secret`'s `value` field, which only the hidden `secret` module's
+// `writeSecret` can write (carried/secret.lsc and secret_write.lsc;
+// typer_fields.lsc refuses it elsewhere). Such a write passes
 // `permittedOut()` for its descriptor, and the runtime writes it through
 // the scrub's permit (runtime/print.lsc, `scrubbed`; runtime/scrub.lsc,
 // `lsc.scrub_permit_write`), unscanned.
@@ -1194,7 +1238,8 @@ fn lineCallInto(
 // channels unit's `lsc.channel_log_into` sends the text of `length`
 // bytes at `data` to the link's channel for descriptor `fd` (1, 2, or
 // `permittedOut()` for a secret's write, with `bytesMark()` for
-// `log.outBytes` and `log.errBytes`, whose bytes it checks as UTF-8),
+// a byte write, `LogOutBytes` or `LogErrBytes`, whose bytes it checks as
+// UTF-8),
 // and gives 0 when sent, or the code of why not (`logIntoRefusals`).
 // The `(bool, Span)` at `out`, as `lsc.log_line` writes it, then holds
 // true, or false with the refusal's text, a literal.
@@ -1324,22 +1369,31 @@ fn lowerReadSecret(
   layout = IoLayout(flag: 1, failing: false, bytes: 8, word: -1, ended: false, code: 24, utf8: "")
   ioResult(mut l, facts, out, ty, -1, -1, layout)
 
+// Per-node predicate shared by `narrowsIn` and `startLowerScanChunk`:
+// whether node `id` (`node`) narrows a capability or takes a port.
+fn narrowsAt(node: Node, id: int, names: Map<int, List<str>>) -> bool:
+  node.kind == "capability" and (node.value != 0 or (names.get(id) ?: []).length() > 0)
+
 // Whether a capability anywhere in a program of nodes `nodes`, each with
 // its names in `names`, is narrowed, as `fs.read.under(p)` narrows
 // `fs.read`, or takes a port.
 fn narrowsIn(nodes: List<Node>, names: Map<int, List<str>>) -> bool:
   let id = 0
   for n in nodes:
-    if n.kind == "capability":
-      if n.value != 0 or (names.get(id) ?: []).length() > 0: return true
+    if narrowsAt(n, id, names): return true
     now id = id.add(1, saturate)
   false
+
+// Per-node predicate shared by `splitsMemory` and `startLowerScanChunk`:
+// whether `node` splits `mem`.
+fn splitsMemoryAt(node: Node) -> bool:
+  node.kind == "capability" and node.text == "mem" and node.value != 0
 
 // Whether a capability list anywhere in `program` splits `mem`, as
 // `f[mem.split(n)](x)` does.
 fn splitsMemory(program: Program) -> bool:
   for n in program.nodes:
-    if n.kind == "capability" and n.text == "mem" and n.value != 0: return true
+    if splitsMemoryAt(n): return true
   false
 
 // Whether capability `name` is a value at run time, as the Rust lsc's
@@ -1349,7 +1403,9 @@ fn splitsMemory(program: Program) -> bool:
 // (`env_values`, `envValues`), `env` is one too: null for the program's
 // snapshot, or an `env.with` link (`lowerUnderCapabilities`) whose
 // entries change it. In any other program it is none, so its functions
-// take the hidden parameters they took before `env.with`.
+// take the hidden parameters they took before `env.with`. `log`, `log.stdout` and
+// `log.stderr` are values the same way, only where the program makes a `log.into`
+// (`scanValue`).
 fn runtimeCapability(written: str, env_values: int) -> bool:
   name = plainCapability(written)
   (
@@ -1360,15 +1416,18 @@ fn runtimeCapability(written: str, env_values: int) -> bool:
     or ["proc", "net", "listen", "gpu", "camera", "mem"].contains(name)
   )
 
-// The scan of `program` for the narrowings that make a capability a
-// value at run time (`runtimeCapability`): bit 1 where it makes an
-// `env.with` (`env` is then a value), bit 2 where it makes a `log.into`
-// (`log`, `log.stdout` and `log.stderr` are then
-// values, null for the descriptors or a `log.into` link). The typer's
-// `requireCapabilities` and instances.lsc's `valueCapabilities` read the
-// same scan, through `scanValue`.
+// The bit encoding of `envValues`: bit 1 where the program makes an `env.with`
+// (`env` is then a value), bit 2 where it makes a `log.into` (`log`,
+// `log.stdout` and `log.stderr` are then values, null for the descriptors or a
+// `log.into` link). Shared by `envValues` and `startAfterExpansion` so the
+// capability-value bits have one source of truth; the typer's
+// `requireCapabilities` and instances.lsc's `valueCapabilities` read the same
+// scan through `scanValue`.
+fn envValuesOf(has_env_with: bool, has_log_into: bool) -> int:
+  (if has_env_with: 1 else: 0) + (if has_log_into: 2 else: 0)
+
 fn envValues(program: Program) -> int:
-  (if envWithIn(program.nodes): 1 else: 0) + (if logIntoIn(program.nodes): 2 else: 0)
+  envValuesOf(envWithIn(program.nodes), logIntoIn(program.nodes))
 
 // Whether capability `name` is a value by `envValues`' scan, `values`:
 // `env` where bit 1 is set (an `env.with`), and the
@@ -1382,13 +1441,23 @@ fn scanValue(name: str, values: int) -> bool:
 fn envWithFound(values: int) -> bool:
   values.bitAnd(1) != 0
 
+// Per-node predicate shared by `logIntoIn`, `startLowerScanChunk` and
+// `programExportsChunk`.
+fn logIntoAt(node: Node) -> bool:
+  node.kind == "capability" and node.text == "log" and node.value.bitAnd(1) != 0
+
+// `logIntoAt` of node `id` of `nodes`, or false where there is none.
+fn isLogIntoNode(nodes: List<Node>, id: int) -> bool:
+  node = nodes.get(id) ?: return false
+  logIntoAt(node)
+
 // Whether a capability list among `nodes` makes a `log.into`: a `log`
 // item with an argument (flag 1), not a declaration's optional `log?`,
 // whose name keeps its `?` and whose flag is 4 (parser.lsc,
 // `capabilityList`).
 fn logIntoIn(nodes: List<Node>) -> bool:
   for n in nodes:
-    if n.kind == "capability" and n.text == "log" and n.value.bitAnd(1) != 0: return true
+    if logIntoAt(n): return true
   false
 
 // The hidden parameters that function `func` of `program` takes for its
@@ -1578,10 +1647,19 @@ fn envCapability(
   (passedCapabilities(mut l, facts, id)!).get(0) ?:
   codegen.missing("the `env` value an operation reads")
 
+// Per-node predicate shared by `envWithIn` and `startLowerScanChunk`.
+fn envWithAt(node: Node) -> bool:
+  node.kind == "capability" and node.text == "env" and node.value != 0
+
+// `envWithAt` of node `id` of `nodes`, or false where there is none.
+fn isEnvWithNode(nodes: List<Node>, id: int) -> bool:
+  node = nodes.get(id) ?: return false
+  envWithAt(node)
+
 // Whether a capability list among `nodes` makes an `env.with`.
 fn envWithIn(nodes: List<Node>) -> bool:
   for n in nodes:
-    if n.kind == "capability" and n.text == "env" and n.value != 0: return true
+    if envWithAt(n): return true
   false
 
 // lsc's refusal of a call that passes capability values in a body that
@@ -1831,6 +1909,65 @@ fn grantLinks(
   now l.caps = values
   null
 
+// Single-source check whether unpassed node `id` sits inside an unlowered
+// block body (`unlowered`, or `inBlockBodyByParents` with lazy `blockBodies`
+// fallback when `program` is provided). Returns `(in_block_body, unlowered)`.
+fn isUnloweredBlockBodyNode(
+  l: Lowering
+  program: Program | null
+  id: int
+  unlowered: Map<int, bool> | null
+) -> (bool, Map<int, bool> | null):
+  if u := unlowered: return (u.has(id), u)
+  if p := program:
+    if inBlockBodyByParents(p, l.parents, id): return (true, null)
+    computed = blockBodies(p)
+    return (computed.has(id), computed)
+  (false, null)
+
+// Single-source capability-pass and optional-mask verification shared by
+// `unpassedCapabilityIn` and `unpassedCapability`.
+fn unpassedCapabilityScan(
+  l: Lowering
+  facts: TypeFacts
+  program: Program | null
+  given_unlowered: Map<int, bool> | null
+) -> codegen.CodegenError | null:
+  if not l.carried: return null
+  let unlowered = given_unlowered
+  for id, indices in facts.capability_passes:
+    if indices.length() > 0 and not l.passed.has(id):
+      (in_body, next_unlowered) = isUnloweredBlockBodyNode(l, program, id, unlowered)
+      now unlowered = next_unlowered
+      if not in_body:
+        node = l.nodes.get(id) ?: noNode()
+        return codegen.CodegenError(
+          message: gapText(f'lsc has no narrowed capability through `${node.text}` yet')
+        )
+  // A call that should pass a mask and passed none (lower_optional.lsc).
+  for id in facts.capability_masks.keys():
+    if not l.passed.has(id):
+      (in_body, next_unlowered) = isUnloweredBlockBodyNode(l, program, id, unlowered)
+      now unlowered = next_unlowered
+      if not in_body:
+        node = l.nodes.get(id) ?: noNode()
+        return codegen.CodegenError(
+          message: gapText(f'lsc has no optional capability through `${node.text}` yet')
+        )
+  null
+
+// `unpassedCapability` without unconditionally scanning every node of
+// `program` via `blockBodies(program)`: proves unlowered nodes in block
+// bodies by walking `l.parents` (`inBlockBodyByParents`), and only falls back
+// to computing `blockBodies(program)` once if an unpassed node is not proven
+// via `l.parents` (a real error or a shared-kid DAG edge).
+fn unpassedCapabilityIn(
+  l: Lowering
+  program: Program
+  facts: TypeFacts
+) -> codegen.CodegenError | null:
+  unpassedCapabilityScan(l, facts, program, null)
+
 // Where the program narrows a capability: the first call or operation
 // that should pass capability values, as `Typer.capability_passes` says,
 // and passed none, such as an interface's method call; null for none. The
@@ -1841,21 +1978,7 @@ fn unpassedCapability(
   facts: TypeFacts
   unlowered: Map<int, bool>
 ) -> codegen.CodegenError | null:
-  if not l.carried: return null
-  for id, indices in facts.capability_passes:
-    if indices.length() > 0 and not l.passed.has(id) and not unlowered.has(id):
-      node = l.nodes.get(id) ?: noNode()
-      return codegen.CodegenError(
-        message: gapText(f'lsc has no narrowed capability through `${node.text}` yet')
-      )
-  // A call that should pass a mask and passed none (lower_optional.lsc).
-  for id in facts.capability_masks.keys():
-    if not l.passed.has(id) and not unlowered.has(id):
-      node = l.nodes.get(id) ?: noNode()
-      return codegen.CodegenError(
-        message: gapText(f'lsc has no optional capability through `${node.text}` yet')
-      )
-  null
+  unpassedCapabilityScan(l, facts, null, unlowered)
 
 // Whether `wait` or `await` node `id` waits for a task or a list of
 // tasks, as the checker tells them apart:
@@ -1992,6 +2115,13 @@ fn lowerFileOperation(
     now l.add(codegen.Call(dst: v, callee: callee, args: [first]))
     now l.add(codegen.Compare(dst: v, op: "!=", a: v, b: lit(0)))
     return v
+  // Own-task dormant Mach slot occupancy, or a genuine I/O failure.
+  if op == "ProcContainSlots":
+    out = now l.value()
+    area(mut l, out, 40)
+    scratch = now l.value()
+    now l.add(codegen.Call(dst: scratch, callee: callee, args: [out]))
+    return ioResult(mut l, facts, out, ty, -1, -1, ioResultLayout(16, false))
   // getsid(2) (runtime/io.lsc, `processSessionOf`): the export writes an
   // `IoResult` at `out` whose number, at 16, is the session ID, or the
   // error, `notFound` for no such process.
@@ -2019,14 +2149,13 @@ fn lowerFileOperation(
   let failed = -1
   let passed: List<codegen.Operand> = [out, first, cap]
   if op == "FileInfo" or op == "FileExists":
-    // kind, then mode, mine, size, modified, device, inode, rootOwned
-    // and modifiedNs (S2-01), a word each, a word for `modifiedMs`, which
-    // the program computes, then uid, gid, links and changedNs
-    // (`fileInfo`); then whether to follow a link at the path, `fs.info`'s
-    // `follow:` (S2-01), which the parser fills with `false`, and 0 for
+    // kind, then mode, mine, size, modified, device, inode, rootOwned and modifiedNs (S2-01), a
+    // word each, a word for `modifiedMs`, which the program computes, then uid, gid, links,
+    // changedNs and allocatedBytes, -1 for none (`fileInfo`); then whether to follow a link at the
+    // path, `fs.info`'s `follow:` (S2-01), which the parser fills with `false`, and 0 for
     // `fs.exists`.
     now info = now l.value()
-    area(mut l, info, 120)
+    area(mut l, info, 128)
     follow = if op == "FileInfo" and args.length() > 1: second else: lit(0)
     now passed = [out, info, first, follow, cap]
   elif op == "RemoveTree":
@@ -2444,7 +2573,7 @@ fn unlessEmptyPath(
 // The names that `fs.list` wrote at `out`'s 24, where its tag at 0 is 0,
 // as a list of lsc's own (`adoptTextList`, lower_strings.lsc): the io
 // unit gives the list its drop callback (`dropNames`, runtime/io.lsc),
-// which the stopgap heap does not run, so the list and its names were
+// which the program heap's release does not run, so the list and its names were
 // never freed. Only the runtime's call reaches it: an empty path's
 // refusal (`unlessEmptyPath`) jumps past. Each name is an `item`: a
 // String, or `fs.listRaw`'s `Bytes` (L2.4).
@@ -2516,6 +2645,16 @@ fn lowerSocketOperation(
     arg_ty = facts.types.get(args.get(i) ?: -1) ?: tyNever()
     if isPort(facts, arg_ty):
       now passed.push(portNumber(mut l, facts, arg_ty, operand)!)
+    // `listen.tcp(port, reusePort: r)`'s left-out backlog, the parser's
+    // `null`: 0, which the runtime reads as the default
+    // (runtime/streams.lsc, `startBacklog`).
+    elif (
+      not process
+      and node.text == "tcp"
+      and i == 1
+      and backlogLeftOut(l.nodes, args.get(i) ?: -1)
+    ):
+      now passed.push(lit(0))
     elif not process or i < 3:
       now passed.push(operand)
     now i = i.add(1, saturate)
@@ -2572,6 +2711,27 @@ fn lowerListenInherited(
   )
   ioResultAt(mut l, facts, out, ty, -1, -1, ioResultLayout(8, false), null)
 
+// `stdio.inherited(fd: n)`, of type `ty` (`Stream | IoError`): the core
+// unit's `lsc_stdio_inherited` (`callee`, runtime/streams.lsc,
+// `stdioInherited`) with a 40-byte `IoResult` area and the descriptor, an
+// int. `stdio` is never narrowed, so no capability is passed. The
+// result's handle is the `Stream`; its error names no path.
+fn lowerStdioInherited(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  ty: int
+  node: Node
+  callee: int
+) -> codegen.Operand | codegen.CodegenError:
+  args = node.kids.slice(1, node.kids.length()) ?: []
+  operands = lowerOperands(mut l, f, args)!
+  out = now l.value()
+  area(mut l, out, 40)
+  scratch = now l.value()
+  now l.add(codegen.Call(dst: scratch, callee: callee, args: [out, operands.get(0) ?: nothing()]))
+  ioResultAt(mut l, facts, out, ty, -1, -1, ioResultLayout(8, false), null)
+
 // The operands of `args`, by slot. Those of `proc.start`, where
 // `written`, run as written (S1-11, `writtenOrder`), as
 // the Rust lsc's processes codegen evaluates them; any other operation's run in
@@ -2624,7 +2784,9 @@ fn lowerWrittenOperands(
 // is given and its value (`niceOperands`), then `tied:`, then
 // `stop_grace_ms:`, then `pty:`'s packed size, 0 without one, then
 // `secret:`'s Bytes and `secret_fd:` (`secretOperands`), 0 and 0
-// without them, then `image:`'s Bytes, 0 without it. Every
+// without them, then `image:`'s Bytes, 0 without it. With `pipes:`,
+// all 24 go to `lsc_process_start_pipes`, with the packed descriptor and
+// direction pairs after the image. Every
 // export from `lsc_process_start_full` on takes the `env` value last.
 fn lowerProcessStart(
   mut l: Lowering
@@ -2700,7 +2862,7 @@ fn lowerProcessStart(
       confine = l.nodes.get(args.get(14) ?: -1) ?: noNode()
       grants = operands.get(14) ?: lit(0)
       now call.push(if confine.kind == "null": lit(0) else: grants)
-      now call.push(operands.get(15) ?: lit(0))
+      now call.push(containOperand(mut l, facts, args.get(15) ?: -1, operands.get(15) ?: lit(0)))
     // `nice:`, an `int | null`, as whether it
     // holds an int and the int (`niceOperands`).
     if operands.length() >= 22:
@@ -2723,8 +2885,11 @@ fn lowerProcessStart(
       // parser left it out (its `null` of value 1).
       image = l.nodes.get(args.get(22) ?: -1) ?: noNode()
       now call.push(if image.kind == "null": lit(0) else: operands.get(22) ?: lit(0))
-  // Each of the five exports from `lsc_process_start_full` on takes the
-  // `env` value last, after `image:` in `lsc_process_start_settings`.
+  // Each of the six exports from `lsc_process_start_full` on takes the
+  // `env` value last, after `image:` in `lsc_process_start_settings`, or
+  // after the pipe pairs in `lsc_process_start_pipes`.
+  if args.length() >= 24:
+    now call.push(operands.get(23) ?: lit(0))
   now call.push(env_cap)
   // S1-11: an entry of an `inherit:` list or of `unset:` that is no
   // variable name fails first, then (S1-01) an empty program path, each
@@ -2841,6 +3006,31 @@ fn lowerProcessExec(
   now l.add(codegen.Copy(dst: v, src: coerce(mut l, facts, failed, ty, ty)!))
   v
 
+// `contain:` keeps its existing runtime slot: false -> 0, true -> 1,
+// `.tracked` -> 2. A widened value holds a bool payload at offset 8
+// only when its union tag is the bool's; the case payload is never read.
+fn containOperand(
+  mut l: Lowering
+  facts: TypeFacts
+  id: int
+  value: codegen.Operand
+) -> codegen.Operand:
+  ty = facts.types.get(id) ?: tyBool()
+  if ty == tyBool(): return value
+  if kindOf(facts, ty) != "union": return lit(2)
+  result = now l.value()
+  now l.add(codegen.Copy(dst: result, src: lit(2)))
+  tag = tagOf(mut l, value)
+  is_bool = now l.value()
+  now l.add(
+    codegen.Compare(dst: is_bool, op: "==", a: tag, b: lit(memberIndex(facts, ty, tyBool())))
+  )
+  done = now l.fresh()
+  now l.add(codegen.Branch(cond: is_bool, label: done, when: false))
+  now l.add(codegen.Load(dst: result, addr: value, offset: 8, width: 1, signed: false))
+  now l.add(codegen.Place(label: done))
+  result
+
 // `proc.start`'s `nice:` at node `id`, whose
 // value is `value`, as the runtime takes it: whether it holds an int (1)
 // or is `null` (0), then the int, 0 for `null`. An `int` is given; a
@@ -2892,6 +3082,11 @@ fn handleExport(facts: TypeFacts, receiver: int, node: Node) -> str | null:
     if m == "peer":
       return "lsc_stream_peer"
     if m == "peerAddress": return "lsc_stream_peer_address"
+    // The peer's held pidfd, by SO_PEERPIDFD, a new `Stream` at the
+    // `IoResult`'s word 8, as `osAttach`'s (runtime/io.lsc,
+    // `streamAttachPeer`); only the hidden `grants` module calls it.
+    if m == "osAttachPeer":
+      return "lsc_stream_attach_peer"
   if k == "Listener":
     if m == "accept":
       return (if node.kids.length() == 2: "lsc_listener_accept_timeout" else: "lsc_listener_accept")
@@ -2912,6 +3107,8 @@ fn handleExport(facts: TypeFacts, receiver: int, node: Node) -> str | null:
     // `processAttach`).
     if m == "osAttach":
       return "lsc_process_attach"
+    if m == "osPipeReader": return "lsc_process_pipe_reader"
+    if m == "osPipeWriter": return "lsc_process_pipe_writer"
     // The count, an `IoResult`'s number word.
     if m == "groupSize":
       return "lsc_process_group_size"
@@ -2940,7 +3137,18 @@ fn handleExport(facts: TypeFacts, receiver: int, node: Node) -> str | null:
   // `lowerFileMethod`).
   if k == "FileHandle":
     return fileMethodExport(m)
-  if k == "DirHandle": return dirMethodExport(m)
+  if k == "DirHandle":
+    if m == "rename":
+      if (
+        node.kids.length() == 5
+        or (
+          node.kids.length() == 4
+          and kindOf(facts, facts.types.get(node.kids.get(3) ?: -1) ?: tyNever()) == "DirHandle"
+        )
+      ):
+        return "lsc_dir_rename_to"
+      return "lsc_dir_rename"
+    return dirMethodExport(m)
   // A `Watch`'s, the watch unit's (runtime/watch.lsc).
   if k == "Watch":
     if m == "next":
@@ -2954,6 +3162,9 @@ fn handleExport(facts: TypeFacts, receiver: int, node: Node) -> str | null:
 // `Listener`'s `accept`'s result holds the handle that the export made, and a
 // `Process`' `stdin`, `stdout`, `stderr` and `pty` are `lsc_process_stream`'s,
 // which retains the `Stream`, through `?.` too (`optionalProcessField`).
+// `identity` likewise gives its own retained nullable String, not a borrowed
+// field. This classifier feeds newValue (lower_lists), so the owned string
+// must stay classified as new even though it is not a handle.
 // L3.5: so is the `Cleanup` that `fs.removeOnExit(path)` and
 // `p.stopOnExit()` give, a new reference beside the list's
 // (runtime/cleanups.lsc). An `accept` and a `stopOnExit` through `?.`
@@ -2974,6 +3185,9 @@ fn givesHandle(l: Lowering, facts: TypeFacts | null, id: int) -> bool:
     method_export.startsWith("lsc_listener_accept")
     or method_export == "lsc_cleanup_stop"
     or method_export == "lsc_process_attach"
+    or method_export == "lsc_stream_attach_peer"
+    or method_export == "lsc_process_pipe_reader"
+    or method_export == "lsc_process_pipe_writer"
   ):
     return true
   if givesDirResultHandle(method_export): return true
@@ -2992,6 +3206,7 @@ fn givesHandle(l: Lowering, facts: TypeFacts | null, id: int) -> bool:
   info = operationOf(legacyName(receiver.text + "." + node.text), count) ?: return false
   socketExport(info.op) is str or
   info.op == "ProcStart" or
+  info.op == "ProcFork" or
   info.op == "ProcOsAttach" or
   info.op == "FileTryLock" or
   info.op == "FileOpen" or
@@ -3033,7 +3248,13 @@ fn givesIoResult(l: Lowering, facts: TypeFacts | null, id: int) -> bool:
   receiver = methodReceiverType(facts, node) ?: return false
   symbol = handleExport(facts, receiver, node) ?: return false
   if symbol.startsWith("lsc_listener_accept") or symbol.startsWith("lsc_watch_next"): return false
-  if symbol == "lsc_process_attach": return false
+  if (
+    symbol == "lsc_process_attach"
+    or symbol == "lsc_stream_attach_peer"
+    or symbol == "lsc_process_pipe_reader"
+    or symbol == "lsc_process_pipe_writer"
+  ):
+    return false
   if fileHandleExports().contains(symbol): return fileGivesResult(facts, id, symbol)
   givesResult(symbol)
 
@@ -3057,6 +3278,9 @@ fn givesResult(symbol: str) -> bool:
     or symbol.startsWith("lsc_process_wait")
     or symbol == "lsc_process_try_wait"
     or symbol == "lsc_process_attach"
+    or symbol == "lsc_stream_attach_peer"
+    or symbol == "lsc_process_pipe_reader"
+    or symbol == "lsc_process_pipe_writer"
     or symbol == "lsc_process_group_size"
     or symbol.startsWith("lsc_process_tree")
     or symbol == "lsc_process_resize_pty"
@@ -3087,9 +3311,17 @@ fn buildsIoError(symbols: List<str>) -> bool:
       return true
     if symbol == "lsc_proc_disable_core_dumps": return true
     if symbol == "lsc_proc_session_of": return true
+    if symbol == "lsc_proc_contain_slots": return true
     if symbol == "lsc_proc_os_read": return true
     if symbol == "lsc_proc_os_inspect": return true
-    if symbol == "lsc_proc_attach" or symbol == "lsc_process_attach": return true
+    if (
+      symbol == "lsc_proc_attach"
+      or symbol == "lsc_process_attach"
+      or symbol == "lsc_stream_attach_peer"
+      or symbol == "lsc_process_pipe_reader"
+      or symbol == "lsc_process_pipe_writer"
+    ):
+      return true
     if symbol == "lsc_proc_os_held" or symbol == "lsc_proc_os_held_inspect": return true
     if symbol == "lsc_proc_signal_held" or symbol == "lsc_proc_signal_held_group": return true
     // `mem.resident()`.
@@ -3106,10 +3338,19 @@ fn buildsIoError(symbols: List<str>) -> bool:
     if symbol == "lsc_keychain_call":
       return true
     if symbol.startsWith("lsc_process_") or givesResult(symbol): return true
-    for op in ["NetUnix", "NetConnect", "NetSendUdp", "ListenUnix", "ListenTcp", "ListenInherited"]:
+    for op in [
+      "NetUnix"
+      "NetConnect"
+      "NetSendUdp"
+      "ListenUnix"
+      "ListenTcp"
+      "ListenInherited"
+      "StdioInherited"
+    ]:
       if socketExport(op) == symbol: return true
     if symbol == "lsc_socket_connect_timeout" or symbol == "lsc_unix_connect_timeout": return true
     if symbol == "lsc_listen_unix_backlog" or symbol == "lsc_listen_tcp_backlog": return true
+    if symbol == "lsc_listen_tcp_reuse": return true
     if symbol == "lsc_signals_next_timeout": return true
     if symbol.startsWith("lsc.log_") or symbol.startsWith("lsc.random_"): return true
     // A close may be waited, which gives an `IoError` (`fileGivesResult`).
@@ -3119,19 +3360,19 @@ fn buildsIoError(symbols: List<str>) -> bool:
 
 // The exports of the core unit that `program`'s `Stream`, `Listener` and
 // `Process` methods call (`handleExport`; a `Stream`'s `isTerminal` is the
-// capabilities unit's), and `lsc_process_stream` or
-// `lsc_process_pid` where it reads a `Process`'s field, and
+// capabilities unit's), and `lsc_process_stream`, `lsc_process_pid` or
+// `lsc_process_identity` where it reads a `Process`'s field, and
 // `lsc_stdio_stream` where it reads `stdio.input`, `stdio.output` or
 // `stdio.error`, each once, in the order of the tree.
 fn handleExports(program: Program, facts: TypeFacts, checked: Checked) -> List<str>:
   handleExportsIn(program, facts, checked, allNodes(program.nodes.length()))
 
 // `handleExports` of `program`'s nodes `ids` alone, which units.lsc's
-// `programExports` runs over stretches of the nodes in tasks and joins, in
-// order, each export once (`firstOfEach`). Only a `method`,
-// `optional-method-call`, `field` or `optional-field` node gives one, so
-// `ids` may be the nodes of those kinds, ascending (`StretchNodes.marked`),
-// or every node (`allNodes`).
+// `programExports` runs per node chunk in tasks and joins, in order, each
+// export once (`firstOfEach`). Only a `method`, `optional-method-call`,
+// `field` or `optional-field` node gives one, so `ids` may be the nodes of
+// those kinds, ascending (as `programExportsChunk` collects them), or every
+// node (`allNodes`).
 fn handleExportsIn(
   program: Program
   facts: TypeFacts
@@ -3211,18 +3452,22 @@ fn stdioField(mut l: Lowering, name: str) -> codegen.Operand | codegen.CodegenEr
   v
 
 // The core unit's export that reads `Process` field `name`: the child's
-// process id for `pid`, a Stream for the others (a pipe, or `p.pty`'s
-// master).
+// process id for `pid`, a nullable String for `identity`, or a Stream
+// for a pipe or `p.pty`'s master.
 fn processFieldExport(name: str) -> str:
-  if name == "pid": "lsc_process_pid" else: "lsc_process_stream"
+  if name == "pid": return "lsc_process_pid"
+  if name == "identity": return "lsc_process_identity"
+  if name == "containKind": return "lsc_process_contain_kind"
+  "lsc_process_stream"
 
-// `p.stdin`, `p.stdout`, `p.stderr`, `p.pty` or `p.pid` of `Process` node
-// `base`, as the Rust lsc's codegen reads a `Process`'s field: the core unit's
-// `lsc_process_stream` gives the `Stream` at the field's index, 0 to 3,
-// and `lsc_process_pid` the child's process id.
+// A field of `Process` node `base`: the core unit's `lsc_process_stream`
+// gives the Stream at index 0 to 3, `lsc_process_pid` the child's process
+// id, and `lsc_process_identity` its retained nullable String.
 fn processField(
   mut l: Lowering
   f: Frame
+  facts: TypeFacts
+  ty: int
   base: int
   name: str
 ) -> codegen.Operand | codegen.CodegenError:
@@ -3230,6 +3475,9 @@ fn processField(
   callee = l.exports.get(symbol) ?: return codegen.missing(f'the export `${symbol}`')
   mark = l.values
   handle = lowerNode(mut l, f, base)!
+  if name == "identity" or name == "containKind":
+    value = textOrNull(mut l, facts, ty, callee, [handle])!
+    return settle(mut l, mark, value)
   v = now l.value()
   if name == "pid":
     now l.add(codegen.Call(dst: v, callee: callee, args: [handle]))
@@ -3278,12 +3526,26 @@ fn optionalProcessField(
     now l.add(codegen.Branch(cond: tag, label: absent, when: true))
     now handle = loadFrom(mut l, facts, base, 8, inner)
   v = now l.value()
-  if node.text == "pid":
+  if node.text == "identity" or node.text == "containKind":
+    value = textOrNull(mut l, facts, ty, callee, [handle])!
+    now l.add(codegen.Copy(dst: v, src: value))
+  elif node.text == "pid":
     now l.add(codegen.Call(dst: v, callee: callee, args: [handle]))
   else:
     index = processStreamIndex(node.text)
     now l.add(codegen.Call(dst: v, callee: callee, args: [handle, lit(index)]))
-  now l.add(codegen.Copy(dst: out, src: coerce(mut l, facts, v, field_ty, ty)!))
+  now l.add(
+    codegen.Copy(
+      dst: out
+      src: coerce(
+        mut l
+        facts
+        v,
+        (if node.text == "identity" or node.text == "containKind": ty else: field_ty)
+        ty
+      )!
+    )
+  )
   now l.release(out.add(1, saturate))
   now l.add(codegen.Jump(label: end))
   now l.add(codegen.Place(label: absent))
@@ -3400,7 +3662,14 @@ fn lowerHandleMethod(
   // a child still running, is null.
   try_wait = symbol == "lsc_process_try_wait"
   let word = -1
-  if symbol.startsWith("lsc_listener_accept") or symbol == "lsc_process_attach": now word = 8
+  if (
+    symbol.startsWith("lsc_listener_accept")
+    or symbol == "lsc_process_attach"
+    or symbol == "lsc_stream_attach_peer"
+    or symbol == "lsc_process_pipe_reader"
+    or symbol == "lsc_process_pipe_writer"
+  ):
+    now word = 8
   if symbol.startsWith("lsc_process_wait") or try_wait: now word = 16
   if symbol == "lsc_process_group_size": now word = 16
   // A read's tag 2, the stream's end, is null.
@@ -4005,10 +4274,13 @@ fn tcpPeer(
 
 // The `FileInfo`, of type `ty`, that `lsc_fs_info_ns` wrote at `info`:
 // the kind's 16 bytes, then a word for each other field, in the order of
-// the struct's fields; `mine` is 1 or 0. The last field, `modifiedMs`,
-// is no word of the runtime's: it is
+// the struct's fields; `mine` is 1 or 0. The field `modifiedMs` (the
+// tenth) is no word of the runtime's: it is
 // `modifiedNs`, the word before it, divided by 1,000,000 and rounded down,
-// as the Rust lsc's processes codegen computes it.
+// as the Rust lsc's processes codegen computes it. The last field,
+// `allocatedBytes`, an `int | null`, is its word at 120 where that is 0 or
+// more, and `none` where the runtime wrote -1 (runtime/io.lsc,
+// `allocatedOf`).
 fn fileInfo(
   mut l: Lowering
   facts: TypeFacts
@@ -4032,6 +4304,19 @@ fn fileInfo(
       now l.add(codegen.Arith(dst: ns, op: ">>", a: ns, b: lit(63)))
       now l.add(codegen.Arith(dst: ms, op: "+", a: ms, b: ns))
       storeInto(mut l, facts, s, offset, field, ms, field)!
+    elif i == 14:
+      raw = now l.value()
+      now l.add(codegen.Load(dst: raw, addr: info, offset: 120, width: 8, signed: true))
+      absent = now l.value()
+      now l.add(codegen.Compare(dst: absent, op: "<", a: raw, b: lit(0)))
+      none = now l.fresh()
+      end = now l.fresh()
+      now l.add(codegen.Branch(cond: absent, label: none, when: true))
+      storeInto(mut l, facts, s, offset, field, raw, tyInt())!
+      now l.add(codegen.Jump(label: end))
+      now l.add(codegen.Place(label: none))
+      storeInto(mut l, facts, s, offset, field, nothing(), tyNull())!
+      now l.add(codegen.Place(label: end))
     else:
       raw = now l.value()
       at = 16.add(i.sub(1, saturate).mul(8, saturate), saturate)
@@ -4083,7 +4368,7 @@ fn lowerAsm(
   // that holds each result at its place, as a tuple literal's parts.
   let tuple: int | null = null
   if node.value == 1:
-    facts = factsOf(l)!
+    facts = factsOf(f.facts)!
     now tuple = areaFor(mut l, facts, facts.types.get(id) ?: tyNever())
   mark = l.values
   mut values: List<int> = []
@@ -4119,7 +4404,7 @@ fn lowerAsm(
     )
   )
   if tuple is int:
-    facts = factsOf(l)!
+    facts = factsOf(f.facts)!
     ty = facts.types.get(id) ?: tyNever()
     shape = facts.shapes.get(ty) ?: return codegen.missing("the layout of a tuple")
     now i = 0
@@ -4253,10 +4538,9 @@ fn settingValue(name: str, target: str, budgets: Budgets) -> int | null:
   // The word before such a text: the canary, `<OFFSET>`.
   if name == "lsc.text_canary":
     return textCanary()
-  // 1 where the runtime's test hooks (the clock's,
-  // the stop's, `groupSize`'s and `proc.attach`'s) may run, a build's with
-  // the test-only `--test-clock-hook` (heap.lsc, `Budgets.clock_hook`),
-  // else 0.
+  // 1 where the runtime's test hooks (each `lsc.test_clock_hook` check in
+  // runtime/) may run, a build's with the test-only `--test-clock-hook`
+  // (heap.lsc, `Budgets.clock_hook`), else 0.
   if name == "lsc.test_clock_hook":
     return (if budgets.clock_hook: 1 else: 0)
   null
@@ -4524,6 +4808,9 @@ fn ioTexts() -> Bytes:
     // `fs.chmod`'s and fs.makeDir's, at 77 (runtime/io.lsc,
     // `noProcFileModeText`).
     "can't change the mode without fchmodat2 or /proc"
+    // `fs.info`'s kind of a pipe or FIFO, at 78 (runtime/io.lsc,
+    // `kindText`), beside "file" to "other" at 11 to 15.
+    "pipe"
   ]
   mut out = Bytes.withCapacity(texts.length().mul(104, saturate))
   for text in texts:
@@ -4565,12 +4852,6 @@ fn ioBytes() -> List<(str, Bytes)>:
     "\": confine: this kernel has no seccomp filter, so the grants cannot hold; "
     + grants_help
     + " layers this system has"
-  )
-  confine_system = (
-    "\": confine: the OS sandbox is off on this macOS host (`LSC_CONFINE_MACOS=refuse`), so "
-    + "the grants cannot hold here; "
-    + grants_help
-    + " language's checks alone"
   )
   // macOS's refusals of a confined
   // start (runtime/processes.lsc, `seatbeltFailure`), each of kind
@@ -4624,8 +4905,7 @@ fn ioBytes() -> List<(str, Bytes)>:
     "\": contain: macOS gives an unprivileged program no kernel containment (no cgroups, and "
     + "kqueue cannot follow forks since 10.5)"
     + held
-    + "; start it with `group: true`, whose `now p.killGroup(force: true)` reaches its "
-    + "process group only"
+    + "; use `contain: .tracked` to opt into tracked macOS containment with its documented limits"
   )
   contain_unwritable = (
     " is not writable by this user, so the child cannot get a cgroup of its own; run under a "
@@ -4649,7 +4929,7 @@ fn ioBytes() -> List<(str, Bytes)>:
     + "(/proc/self/cgroup names it with `/..`)"
     + held
   )
-  [
+  mut rows: List<(str, Bytes)> = [
     ("stdio_message", stdio.bytes()),
     ("deleted", " (deleted)".bytes()),
     ("tmp", nulEnded("/tmp")),
@@ -4749,6 +5029,22 @@ fn ioBytes() -> List<(str, Bytes)>:
       "proc_secret_size",
       "\": secret: more than 4096 bytes, which is all a pipe is sure to hold whole".bytes(),
     ),
+    (
+      "proc_pipes_failed",
+      "\": pipes: the pipe ends could not be prepared or placed; errno ".bytes(),
+    ),
+    ("pipe_declaration", "pipes: descriptor ".bytes()),
+    ("pipe_reader", "p.reader(".bytes()),
+    ("pipe_writer", "p.writer(".bytes()),
+    ("pipe_accessor", "): descriptor ".bytes()),
+    ("pipe_rule_0", " is outside 3..255".bytes()),
+    ("pipe_rule_1", " is declared twice".bytes()),
+    ("pipe_rule_2", " is also secret_fd:".bytes()),
+    ("pipe_rule_3", " is the child's .read end; use p.writer(".bytes()),
+    ("pipe_rule_4", " is the child's .write end; use p.reader(".bytes()),
+    ("pipe_missing", "): no pipe is declared on descriptor ".bytes()),
+    ("pipe_rule_6", " has an invalid direction".bytes()),
+    ("pipe_rule_7", " has a malformed declaration".bytes()),
     ("proc_secret_pipe", "\": secret: the pipe for the secret could not be made or filled".bytes()),
     (
       "proc_secret_failed",
@@ -4783,7 +5079,7 @@ fn ioBytes() -> List<(str, Bytes)>:
     ),
     (
       "proc_image_noexec",
-      "\": image: this system refuses to execute a memory file (its vm.memfd_noexec setting); start the program by its path here".bytes(),
+      "\": image: this system refuses to execute a memory file (its vm.memfd_noexec setting or a sandbox policy); start the program by its path here".bytes(),
     ),
     (
       "proc_image_script",
@@ -4817,13 +5113,12 @@ fn ioBytes() -> List<(str, Bytes)>:
     ),
     (
       "proc_grace_contain",
-      "\": stop_grace_ms: a grace beside `contain: true` is unsupported: a stop kills the tree at once; leave `stop_grace_ms:` out".bytes(),
+      "\": stop_grace_ms: a grace beside `contain: true` or `contain: .tracked` is unsupported: a stop kills the tree at once; leave `stop_grace_ms:` out".bytes(),
     ),
     // `proc.start(confine:)`'s failures.
     ("proc_confine_env", confine_env.bytes()),
     ("proc_confine_landlock", confine_landlock.bytes()),
     ("proc_confine_seccomp", confine_seccomp.bytes()),
-    ("proc_confine_system", confine_system.bytes()),
     ("proc_confine_rule", "\": confine: a Landlock rule could not be made ready".bytes()),
     (
       "proc_confine_keep_out",
@@ -4853,6 +5148,47 @@ fn ioBytes() -> List<(str, Bytes)>:
     ("proc_confine_seatbelt_self", confine_seatbelt_self.bytes()),
     ("proc_confine_seatbelt_folders", confine_seatbelt_folders.bytes()),
     ("proc_confine_seatbelt_memory", confine_seatbelt_memory.bytes()),
+    (
+      "proc_contain_depth",
+      "\": contain: .tracked: both dormant Mach exception slots (mask 0x210) are occupied; macOS tracking supports at most two active nested levels".bytes(),
+    ),
+    (
+      "proc_contain_probe",
+      "\": contain: .tracked: macOS process visibility or Mach ABI capability probe failed; the child is not started".bytes(),
+    ),
+    (
+      "proc_contain_probe_list",
+      "\": contain: .tracked: macOS proc_listpids cross-UID visibility probe failed; the child is not started".bytes(),
+    ),
+    (
+      "proc_contain_probe_state",
+      "\": contain: .tracked: macOS KERN_PROC_PID cross-UID visibility/ABI probe failed; the child is not started".bytes(),
+    ),
+    (
+      "proc_contain_probe_unique",
+      "\": contain: .tracked: macOS PROC_PIDUNIQIDENTIFIERINFO cross-UID visibility/ABI probe failed; the child is not started".bytes(),
+    ),
+    (
+      "proc_contain_probe_args",
+      "\": contain: .tracked: macOS KERN_PROCARGS2 self-visibility probe failed; the child is not started".bytes(),
+    ),
+    (
+      "proc_contain_start",
+      "\": contain: .tracked: macOS tracking could not be initialized; the child is not started".bytes(),
+    ),
+    (
+      "proc_contain_slots_probe",
+      "proc.containSlots: macOS process visibility or Mach ABI capability probe failed".bytes(),
+    ),
+    (
+      "proc_contain_slots_read",
+      "proc.containSlots: could not read the current macOS task's dormant Mach exception slots".bytes(),
+    ),
+    ("proc_contain_probe_stage", " [Mach ABI probe stage ".bytes()),
+    ("proc_contain_probe_stage_end", "]".bytes()),
+    ("proc_contain_kind_cgroup", "cgroup".bytes()),
+    ("proc_contain_kind_mac", "macos-tracked".bytes()),
+    ("proc_contain_token", "__LSC_CONTAIN=".bytes()),
     ("proc_contain_mac", contain_mac.bytes()),
     (
       "proc_contain_v2",
@@ -4894,16 +5230,32 @@ fn ioBytes() -> List<(str, Bytes)>:
     ),
     (
       "proc_contain_none",
-      "the child was started without `contain: true`, so it has no tree".bytes(),
+      "the child was started without `contain: true` or `contain: .tracked`, so it has no tree".bytes(),
     ),
     // `proc.attach`'s refusals (runtime/io.lsc,
     // `heldRefused`).
     ("proc_attach_namespace", "/proc belongs to another PID namespace".bytes()),
     ("proc_attach_kernel", "this Linux gives no process identity: 6.9 or later".bytes()),
     ("proc_attach_reaped", "not found: the child has been reaped".bytes()),
-    ("proc_attach_macos", "proc.attach is not built for macOS yet".bytes()),
+    (
+      "proc_attach_macos",
+      "proc.attach(s) is not supported on macOS: it gives no handle that pins the peer".bytes(),
+    ),
+    ("proc_attach_churn", "proc.attach: the pid kept naming a new process at each try".bytes()),
     ("proc_signal_macos", "macOS can't signal a process bound to its identity yet".bytes()),
     ("proc_attach_missing", "a /proc file that proc.attach reads is missing".bytes()),
+    // `proc.attach(s)`'s own (runtime/io.lsc,
+    // `heldRefused`, 7 and 8), and a group send through its handle on a
+    // Linux before 6.9 (9).
+    (
+      "proc_attach_peer_kernel",
+      "this Linux gives no peer pidfd (SO_PEERPIDFD): 6.5 or later".bytes(),
+    ),
+    ("proc_attach_peer_namespace", "the peer process has no pid in this PID namespace".bytes()),
+    (
+      "proc_signal_group_kernel",
+      "this Linux sends no signal to a process group through a pidfd: 6.9 or later".bytes(),
+    ),
     // `group: true` on a handle whose process does
     // not lead its group (runtime/io.lsc, `heldRefused`, 6).
     (
@@ -4940,52 +5292,10 @@ fn ioBytes() -> List<(str, Bytes)>:
     // as "I/O failed: invalid argument (EINVAL)", words first, as
     // io_kinds.lsc's `ioMessageKinds` spells it, so an errno that table has
     // a row for gets that row's kind (compiler/lsc/io_errno_rows.test.lsc).
+    // The per-errno `errno_*` rows come from `io_kinds.lsc`'s `ioErrnoWords`,
+    // appended below and shared with the JS backend's `$errnoWords`.
     ("errno_failed", "I/O failed: ".bytes()),
     ("errno_number", "errno ".bytes()),
-    ("errno_esrch", "no such process (ESRCH)".bytes()),
-    ("errno_eintr", "interrupted system call (EINTR)".bytes()),
-    ("errno_eio", "input/output error (EIO)".bytes()),
-    ("errno_enxio", "no such device or address (ENXIO)".bytes()),
-    ("errno_e2big", "argument list too long (E2BIG)".bytes()),
-    ("errno_enoexec", "exec format error (ENOEXEC)".bytes()),
-    ("errno_ebadf", "bad file descriptor (EBADF)".bytes()),
-    ("errno_echild", "no child processes (ECHILD)".bytes()),
-    ("errno_eagain", "resource temporarily unavailable (EAGAIN)".bytes()),
-    ("errno_edeadlk", "resource deadlock avoided (EDEADLK)".bytes()),
-    ("errno_enomem", "cannot allocate memory (ENOMEM)".bytes()),
-    ("errno_efault", "bad address (EFAULT)".bytes()),
-    ("errno_enotblk", "block device required (ENOTBLK)".bytes()),
-    ("errno_ebusy", "device or resource busy (EBUSY)".bytes()),
-    ("errno_exdev", "invalid cross-device link (EXDEV)".bytes()),
-    ("errno_enodev", "no such device (ENODEV)".bytes()),
-    ("errno_einval", "invalid argument (EINVAL)".bytes()),
-    ("errno_enfile", "too many open files in system (ENFILE)".bytes()),
-    ("errno_emfile", "too many open files (EMFILE)".bytes()),
-    ("errno_enotty", "inappropriate ioctl for device (ENOTTY)".bytes()),
-    ("errno_etxtbsy", "text file busy (ETXTBSY)".bytes()),
-    ("errno_efbig", "file too large (EFBIG)".bytes()),
-    ("errno_enospc", "no space left on device (ENOSPC)".bytes()),
-    ("errno_espipe", "illegal seek (ESPIPE)".bytes()),
-    ("errno_erofs", "read-only file system (EROFS)".bytes()),
-    ("errno_emlink", "too many links (EMLINK)".bytes()),
-    ("errno_epipe", "broken pipe (EPIPE)".bytes()),
-    ("errno_edom", "numerical argument out of domain (EDOM)".bytes()),
-    ("errno_erange", "numerical result out of range (ERANGE)".bytes()),
-    ("errno_enametoolong", "file name too long (ENAMETOOLONG)".bytes()),
-    ("errno_enolck", "no locks available (ENOLCK)".bytes()),
-    ("errno_enosys", "function not implemented (ENOSYS)".bytes()),
-    ("errno_enotempty", "directory not empty (ENOTEMPTY)".bytes()),
-    ("errno_eloop", "too many levels of symbolic links (ELOOP)".bytes()),
-    ("errno_eoverflow", "value too large for defined data type (EOVERFLOW)".bytes()),
-    ("errno_enotsup", "operation not supported (ENOTSUP)".bytes()),
-    ("errno_eopnotsupp_mac", "operation not supported on socket (EOPNOTSUPP)".bytes()),
-    ("errno_estale", "stale file handle (ESTALE)".bytes()),
-    ("errno_edquot", "disk quota exceeded (EDQUOT)".bytes()),
-    ("errno_ecanceled", "operation canceled (ECANCELED)".bytes()),
-    ("errno_etimedout", "connection timed out (ETIMEDOUT)".bytes()),
-    ("errno_econnreset", "connection reset by peer (ECONNRESET)".bytes()),
-    ("errno_econnrefused", "connection refused (ECONNREFUSED)".bytes()),
-    ("errno_eaddrinuse", "address already in use (EADDRINUSE)".bytes()),
     // runtime/file-locks.lsc's `failCall`: a lock call that failed with an
     // errno no kind names, as "I/O failed: open /x/lock: too many open
     // files (EMFILE)", or "...: errno <n>" for an errno with no shared words.
@@ -4997,14 +5307,21 @@ fn ioBytes() -> List<(str, Bytes)>:
     ("lock_proc_locks", "read /proc/locks for ".bytes()),
     ("lock_getlk", "fcntl F_GETLK ".bytes()),
     ("lock_errno", ": errno ".bytes()),
-    // runtime/streams.lsc's `unixPathTooLong`.
+    // runtime/streams.lsc's `unixPathTooLong` and `unixLongAddress`.
     ("unix_path_long", "unix socket path is ".bytes()),
     ("unix_path_limit", " bytes; the limit is ".bytes()),
+    ("unix_path_fd", "/proc/self/fd/".bytes()),
+    ("unix_path_hint", "; try a shorter TMPDIR".bytes()),
     // runtime/streams.lsc's `peerUnsupported`,
     // 93 bytes.
     (
       "stream_peer_unix",
       "`s.peer()` needs a Unix socket stream, from `net.unix` or a `listen.unix` listener's `accept`".bytes(),
+    ),
+    // runtime/streams.lsc's `streamAttachFailure`, 99 bytes.
+    (
+      "stream_attach_unix",
+      "`proc.attach(s)` needs a Unix socket stream, from `net.unix` or a `listen.unix` listener's `accept`".bytes(),
     ),
     // runtime/streams.lsc's `datagramTooLong`, which ends with
     // `unix_path_limit`'s words.
@@ -5072,6 +5389,15 @@ fn ioBytes() -> List<(str, Bytes)>:
       "inherited_not_listening",
       "listen.inherited: not a listening stream socket: the inherited fd named \"".bytes(),
     ),
+    // `listen.tcp(port, reusePort: true)` where SO_REUSEPORT is not
+    // offered (runtime/streams.lsc, `reusePortUnsupported`).
+    (
+      "reuse_port_unsupported",
+      (
+        "listen.tcp: reusePort is supported on Linux only, where SO_REUSEPORT lets listeners of "
+        + "one user share a port"
+      ).bytes(),
+    ),
     // The files the hidden `host` module's facts come from on
     // Linux (runtime/io.lsc, `hostReadCall`), which runtime/sandbox.lsc
     // also lets `env.host` read, and the sysctl names it reads on macOS
@@ -5086,16 +5412,65 @@ fn ioBytes() -> List<(str, Bytes)>:
     ("page_purgeable", "vm.page_purgeable_count".bytes()),
     ("page_external", "vm.page_pageable_external_count".bytes()),
     ("pressure_level", "kern.memorystatus_vm_pressure_level".bytes()),
+    // The boot session's UUID, the middle of a macOS process identity
+    // (runtime/io.lsc, `macIdentity`), without a NUL.
+    ("boot_session", "kern.bootsessionuuid".bytes()),
+    // `stdio.inherited(fd: n)`'s errors (runtime/streams.lsc,
+    // `stdioInheritedCall`).
+    (
+      "stdio_inherited_range",
+      "stdio.inherited: fd must be 3 to 9; 0, 1 and 2 are stdio.input, stdio.output and stdio.error".bytes(),
+    ),
+    (
+      "stdio_inherited_unrecorded",
+      "stdio.inherited: this program's start recorded no inherited descriptors".bytes(),
+    ),
+    (
+      "stdio_inherited_closed",
+      "stdio.inherited: that descriptor was not open when this program started".bytes(),
+    ),
+    (
+      "stdio_inherited_taken",
+      "stdio.inherited: already taken: each descriptor is taken once".bytes(),
+    ),
+    ("stdio_inherited_kind", "stdio.inherited: not a pipe, a socket or a regular file".bytes()),
     // runtime/sandbox.lsc's: the plan's paths, then the variables a
     // child without `env` keeps, each NUL-ended.
     ("sandbox", sandboxTexts()),
     // runtime/sandbox.lsc's macOS profile texts.
     ("seatbelt", seatbeltTexts()),
     // stream.peerAddress: keep native and Node kind/message parity.
-    ("tcp_peer_unsupported", "the stream has no TCP peer address".bytes())
+    ("tcp_peer_unsupported", "the stream has no TCP peer address".bytes()),
+    // `proc.fork()`'s refusals (runtime/processes.lsc, `forkStart`).
+    (
+      "fork_macos",
+      "proc.fork: supported on Linux only, where the runtime can park its threads for fork(2)".bytes(),
+    ),
+    (
+      "fork_tasks",
+      "proc.fork: another task is live; the forking task must be the program's only one".bytes(),
+    ),
+    (
+      "fork_children",
+      "proc.fork: a child process this program started has not been reaped; wait for it first".bytes(),
+    ),
+    ("fork_pending", "proc.fork: an I/O request outside a task is pending".bytes()),
+    ("fork_settle", "proc.fork: the runtime's threads did not settle within 5 s".bytes()),
+    (
+      "fork_library",
+      "proc.fork: not supported in a program that links the C library's threads".bytes(),
+    ),
+    ("fork_task", "proc.fork: not on a task".bytes()),
+    (
+      "fork_ranges",
+      "proc.fork: a file's byte range is locked (`FileHandle.lock`), which the child would not hold".bytes(),
+    )
   ]
+  for (row, name, words) in ioErrnoWords():
+    now rows.push((row, f'${words} (${name})'.bytes()))
+  rows
 
-// runtime/sandbox.lsc's macOS profile texts, each NUL-ended, 2745 bytes: the
+// runtime/sandbox.lsc's macOS profile texts, each NUL-ended, 2717 bytes: the
 // runtime finds the nth by counting NULs (`seatbeltText`).
 fn seatbeltTexts() -> Bytes:
   let out = "".bytes()
@@ -5142,23 +5517,17 @@ fn seatbeltTexts() -> Bytes:
     "-p"
     // 16: the stage's variable.
     "LSC_CONFINE_STAGE="
-    // 17: the switch's variable.
-    "LSC_CONFINE_MACOS"
-    // 18: its value on.
-    "on"
-    // 19: its value refuse.
-    "refuse"
-    // 20: a deny of one folder on the way to a kept one, its start.
+    // 17: a deny of one folder on the way to a kept one, its start.
     "(deny file-write* (literal "
-    // 21: `env`'s, the accounts file `env.userName()` reads first.
+    // 18: `env`'s, the accounts file `env.userName()` reads first.
     "(allow file-read* (literal \"/private/etc/passwd\")(literal \"/etc/passwd\"))"
-    // 22 and 23: a grant's read and write path, each rule's start.
+    // 19 and 20: a grant's read and write path, each rule's start.
     "(allow file-read* (subpath "
     "(allow file-write* (subpath "
-    // 24: macOS's /bin/sh, which reads /private/var/select/sh and
+    // 21: macOS's /bin/sh, which reads /private/var/select/sh and
     // executes the shell it names (bash, dash or zsh) in its place.
     "/bin/sh"
-    // 25: what that start needs: the link, and reading and executing each
+    // 22: what that start needs: the link, and reading and executing each
     // shell it may name. Without it a confined /bin/sh stops with "Failed
     // to exec /bin/bash as variant for /bin/sh" (a Mac CI host, Nov 26 2026).
     "(allow file-read* (literal \"/private/var/select/sh\")(literal \"/bin/bash\")(literal \"/bin/dash\")(literal \"/bin/zsh\"))(allow process-exec (literal \"/bin/bash\")(literal \"/bin/dash\")(literal \"/bin/zsh\"))"
@@ -5270,16 +5639,16 @@ fn nulEnded(text: str) -> Bytes:
 //     whose path the narrowing refused, the link's drop releases its text
 //     and its parent, as `lsc.cap.drop_data` does. Only its child holds a
 //     parent copy, so the drop drops the parent's own first, and takes its
-//     callback off before the release: the stopgap heap's release runs
+//     callback off before the release: the program heap's release runs
 //     none (heap.lsc, `releaseOps`).
 // 11. In a scheduled program, `print(x)` writes its line
-//     through `lsc.own.write_line`, `log.out(x)`, `log.err(x)` and
-//     `log.debug(x)` theirs through `lsc.own.log_line`, and `log.outBytes(b)`
-//     and `log.errBytes(b)` their bytes through `lsc.own.log_bytes`
+//     through `lsc.own.write_line`, a log line and `log.debug(x)` theirs
+//     through `lsc.own.log_line`, and a byte write (`LogOutBytes`,
+//     `LogErrBytes`) its bytes through `lsc.own.log_bytes`
 //    (`routedExport`; units.lsc, `routedSymbols`). Each runs the print
 //     unit's functions (runtime/print.lsc): first the line's one write
 //     that cannot block, `lsc.log_line_try`, in place on the task's
-//     segment, as lsc's `log.out` ran it before, within the caller's
+//     segment, as lsc's log line ran it before, within the caller's
 //     stack bound; and, when it gives `untried()`'s 2, `lsc.log_line_wait`
 //     on an I/O thread (`lsc_system_call`), as the Rust lsc's programs run
 //     it, as `lsc.log_bytes_wait`
@@ -5313,7 +5682,7 @@ fn ownUnitSource() -> str:
     "    now narrowing = rt.must(rt.alloc(length.to(uint64, wrap), rt.null()))"
     "    from = rt.data(link.offset(8).load(Addr)).offset(word.shiftRight(32).bitAnd(2147483647))"
     "    rt.copy(rt.data(narrowing), from, length.to(uint64, wrap))"
-    "  made = rt.data(rt.must(rt.alloc(32, rt.function(capDrop))))"
+    "  made = rt.data(rt.must(rt.alloc(32, rt.drop(capDrop))))"
     "  made.store(Addr, parent)"
     "  made.offset(8).store(Addr, narrowing)"
     "  made.offset(16).store(int, length)"
@@ -5551,6 +5920,7 @@ fn fileHandleExports() -> List<str>:
     "lsc_file_write_at"
     "lsc_file_sync"
     "lsc_file_truncate"
+    "lsc_file_set_modified"
     "lsc_file_size"
     "lsc_file_linked"
     "lsc_file_info"
@@ -5569,8 +5939,11 @@ fn fileHandleExports() -> List<str>:
     "lsc_dir_info_at"
     "lsc_dir_read_link"
     "lsc_dir_sync"
+    "lsc_dir_chmod"
     "lsc_dir_rename"
+    "lsc_dir_rename_to"
     "lsc_dir_remove"
+    "lsc_dir_remove_dir"
     "lsc_dir_list"
     "lsc_dir_list_raw"
     "lsc_dir_close"
@@ -5582,6 +5955,7 @@ fn fileMethodExport(m: str) -> str | null:
   if m == "writeAt": return "lsc_file_write_at"
   if m == "sync": return "lsc_file_sync"
   if m == "truncate": return "lsc_file_truncate"
+  if m == "setModifiedNs": return "lsc_file_set_modified"
   if m == "size": return "lsc_file_size"
   if m == "linked": return "lsc_file_linked"
   if m == "info": return "lsc_file_info"
@@ -5596,8 +5970,9 @@ fn fileMethodExport(m: str) -> str | null:
 // (docs/file-handle.md, "Directory handles", "Opening beneath a held
 // directory" and "Names in a held directory").
 fn dirMethodExport(m: str) -> str | null:
-  // `$open:createMode`: `d.open(..., createMode: m)`.
-  if m == "open" or m == "$open:createMode":
+  // `$open:createMode`: `d.open(..., createMode: m)`, and
+  // `$open:setTimes`: `d.open(name, write: false, setTimes: t)`.
+  if m == "open" or m == "$open:createMode" or m == "$open:setTimes":
     return "lsc_dir_open_file"
   if m == "openDir": return "lsc_dir_open_dir"
   if m == "openBeneath": return "lsc_dir_open_beneath"
@@ -5610,8 +5985,13 @@ fn dirMethodExport(m: str) -> str | null:
   if m == "infoAt": return "lsc_dir_info_at"
   if m == "readLink": return "lsc_dir_read_link"
   if m == "sync": return "lsc_dir_sync"
+  if m == "chmod": return "lsc_dir_chmod"
   if m == "rename": return "lsc_dir_rename"
   if m == "remove": return "lsc_dir_remove"
+  // `handleExport` gives the legacy spelling, and `fs.remove_dir` became
+  // `fs.removeDir` (typer_names.lsc, `legacyMethod`).
+  if m == "removeDir" or m == "remove_dir":
+    return "lsc_dir_remove_dir"
   if m == "list": return "lsc_dir_list"
   if m == "listRaw": return "lsc_dir_list_raw"
   if m == "close": return "lsc_dir_close"
@@ -5709,6 +6089,24 @@ fn fileMessages() -> List<str>:
     // filter that refuses openat2 with EPERM (runtime/files.lsc,
     // `seccompRefused`).
     "openat2 is refused by this process's seccomp filter"
+    // 44: `f.setModifiedNs` read back another modified time than it set:
+    // the file system holds a narrower range or a coarser grain
+    // (runtime/files.lsc, `modifiedNotKept`; docs/file-handle.md, "Times").
+    "the file system keeps another modified time"
+    // 45: `d.rename(..., noReplace: true)` needs a single kernel rename.
+    "not supported by the file system"
+    // 46: `d.removeDir(name, device: d, inode: i)` found another directory
+    // at `name` than the one `d` and `i` name (runtime/files.lsc,
+    // `dirIdentityDiffers`).
+    "not the expected directory: its device or inode differs"
+    // 47: `d.chmod(name, mode: m)` with `m` outside 0..0o7777 at run time
+    // (runtime/files.lsc, `invalidChmodMode`).
+    "mode must be in 0..0o7777"
+    // 48: `d.chmod(name, mode: m)` on Linux before 6.6 (no fchmodat2) when
+    // the entry is not a regular file or directory, or cannot be opened
+    // O_RDONLY, and /proc/self/fd is unreachable (runtime/files.lsc,
+    // `noProcChmod`).
+    "can't change the mode without fchmodat2 or /proc"
   ]
 
 // The kind code of the files unit's failure `code` (io_kinds.lsc), as
@@ -5729,10 +6127,11 @@ fn fileKindCode(code: int) -> int:
         break
   ioKindCode(kind) ?: 0
 
-// `fs.open(path, write: w, create: c, noFollow: n)` and `fs.syncDir(path)`
-// (`op` "FileOpen" or "SyncDir"), of type `ty`, as the Rust lsc's files codegen
-// `file_handle_operation` calls the files unit's export, `callee`: a
-// result area, the path's 16 bytes, and, for `fs.open`, its three flags
+// `fs.open(path, write: w, create: c, noFollow: n, setTimes: t)` and
+// `fs.syncDir(path)` (`op` "FileOpen" or "SyncDir"), of type `ty`, as the
+// Rust lsc's files codegen `file_handle_operation` calls the files unit's
+// export, `callee`: a result area, the path's 16 bytes, and, for
+// `fs.open`, its four flags
 // and `fs.read`'s capability and `fs.write`'s, null for a handle that
 // does not write; for `fs.syncDir`, `fs.write`'s (`passed`). An empty
 // path fails before the call with code 15 (S1-01). The error names the
@@ -5753,7 +6152,7 @@ fn lowerFileHandleOperation(
   area(mut l, out, 40)
   mut call: List<codegen.Operand> = [out, path]
   if op == "FileOpen":
-    for flag in operands.slice(1, 4) ?: []:
+    for flag in operands.slice(1, 5) ?: []:
       now call.push(flag)
     now call.push(passed.get(0) ?: lit(0))
     now call.push(passed.get(1) ?: lit(0))
@@ -5816,29 +6215,57 @@ fn lowerFileMethod(
     now target = l.exports.get(waited) ?: return codegen.missing(f'the export `${waited}`')
   out = now l.value()
   area(mut l, out, 40)
+  // `$open:setTimes`, `d.open(name, write: false, setTimes: t)`, whose
+  // operands are the handle, the name and its two flags: `t`, operand 3,
+  // goes in `setTimes:`'s place, after `false` for `create:` and
+  // `exclusive:` and -1 for each of `mode:`, `owner:`, `group:` and
+  // `createMode:`.
+  timed_open = symbol == "lsc_dir_open_file" and node.text == "$open:setTimes"
   mut passed: List<codegen.Operand> = [out]
+  let k = 0
   for operand in operands:
+    if timed_open and k == 3:
+      now passed.push(lit(0))
+      now passed.push(lit(0))
+      now passed.push(lit(-1))
+      now passed.push(lit(-1))
+      now passed.push(lit(-1))
+      now passed.push(lit(-1))
+    if symbol == "lsc_dir_remove_dir" and k == 2: now passed.push(lit(1))
     now passed.push(operand)
+    now k = k.add(1, saturate)
   if symbol == "lsc_file_sync" and operands.length() == 1: now passed.push(lit(0))
+  // `d.rename(from, to)`'s `noReplace:` left out: `false`.
+  if symbol == "lsc_dir_rename" and operands.length() == 3:
+    now passed.push(lit(0))
+  // `d.rename(from, to, toDir: dst)`'s `noReplace:` left out: `false`.
+  if symbol == "lsc_dir_rename_to" and operands.length() == 4:
+    now passed.push(lit(0))
+  // `d.removeDir(name)`'s `device:` and `inode:` left out: unpinned (0, 0, 0).
+  if symbol == "lsc_dir_remove_dir" and operands.length() == 2:
+    now passed.push(lit(0))
+    now passed.push(lit(0))
+    now passed.push(lit(0))
   // `d.openDir(name)`'s `search:` left out: `false`. The handle and the
   // name come first.
   if symbol == "lsc_dir_open_dir" and operands.length() == 2:
     now passed.push(lit(0))
   // `d.open(name, ...)`'s options left out: `false` for `write:`,
   // `create:` and `exclusive:`, and -1, none given, for `mode:`, `owner:`,
-  // `group:` and `createMode:`. The handle and the name come
-  // first.
-  if symbol == "lsc_dir_open_file":
+  // `group:` and `createMode:`, then 0 for `setTimes:`. The handle and the
+  // name come first.
+  if symbol == "lsc_dir_open_file" and not timed_open:
     let given = operands.length()
     while given < 9:
       now passed.push(if given < 5: lit(0) else: lit(-1))
       now given = given.add(1, saturate)
+    now passed.push(lit(0))
   // The `FileInfo` of `f.info()`, `d.info()` and `d.infoAt(name)`, in
-  // `fs.info`'s 120 bytes (`fileInfo`).
+  // `fs.info`'s 128 bytes (`fileInfo`).
   let info = -1
   if symbol == "lsc_file_info" or symbol == "lsc_dir_info" or symbol == "lsc_dir_info_at":
     now info = now l.value()
-    area(mut l, info, 120)
+    area(mut l, info, 128)
     now passed.push(info)
   now l.add(codegen.Call(dst: scratch, callee: target, args: passed))
   // `d.list()`'s names are the io unit's list, which the program adopts

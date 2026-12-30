@@ -11,8 +11,8 @@
 //! No carried file on main has an edit left, so the tests run an lsc that
 //! carries one (`fixture_lsc`): built from this checkout with
 //! lib/push/routes.lsc given a sure encode's always-true `String` test (a
-//! warning, and under `report` the error `dead-type-test` settles), and carried.lsc that file's sha256. A carried
-//! file is one lsc reads from its home and holds
+//! warning, and under `report` the error `dead-type-test` settles), and carried.lsc that file's sha256. A
+//! carried file is one lsc reads from its home and holds
 //! to the sha256 it was built with (compiler/lsc/sources.lsc,
 //! `readCarried`), so the fixture needs its own build, made once per run and
 //! shared by every test process (tests/support/shared_build.rs). An lsc
@@ -49,8 +49,9 @@ const MAIN: &str = "import lsc/jobs\nimport lsc/push\nimport lsc/store\n\nfn mai
 const FIXTURE_FILE: &str = "lib/push/routes.lsc";
 const FIXTURE_TEXT: &str = "\n// tests/fix_carried_report.rs's fixture: a sure encode's always-true `String` test.\npub struct CarriedFixture:\n  x: int\n\npub fn carriedFixture() -> str:\n  text = json.encode<CarriedFixture>(CarriedFixture(x: 1))\n  let out = \"\"\n  if text is str:\n    now out = text\n  out\n";
 const CARRIED: &str = "compiler/lsc/carried.lsc";
-/// The checkout's baseline file (compiler/lsc/baselines.lsc), which
-/// `fixture_tree` copies to its tree's top.
+const CARRIED_SHARD: &str = "compiler/lsc/carried_shards/lib_push.lsc";
+/// The checkout's baseline file (read by compiler/lsc/baselines.lsc),
+/// which `fixture_tree` copies to its tree's top.
 const BASELINES: &str = "lsc-baselines.txt";
 
 /// The fixture's one carried line under `report`.
@@ -111,9 +112,10 @@ fn root() -> PathBuf {
 }
 
 /// `tree`, this checkout's compiler/, lib/, runtime/ and docs/ (`mirror`),
-/// with FIXTURE_FILE given FIXTURE_TEXT and, where `carried`, carried.lsc
-/// holding that file's new sha256, and a copy of the checkout's
-/// BASELINES at its top.
+/// with FIXTURE_FILE given FIXTURE_TEXT and, where `carried`,
+/// compiler/lsc/carried_shards/lib_push.lsc holding that file's new sha256
+/// (carried.lsc stays in `edited` so compiler/lsc is copied, not linked), and
+/// a copy of the checkout's BASELINES at its top.
 ///
 /// A baseline check (hand-json and the rest, compiler/lsc/baselines.lsc)
 /// finds its file by walking up from a checked file's folder. With no copy,
@@ -139,14 +141,14 @@ fn fixture_tree(tree: &Path, carried: bool) {
     let new = old.clone() + FIXTURE_TEXT;
     std::fs::write(tree.join(FIXTURE_FILE), &new).unwrap();
     if carried {
-        let table = std::fs::read_to_string(root.join(CARRIED)).unwrap();
+        let table = std::fs::read_to_string(root.join(CARRIED_SHARD)).unwrap();
         let (old_sha, new_sha) = (sha256_hex(&old), sha256_hex(&new));
         assert_eq!(
             table.matches(&old_sha).count(),
             1,
-            "{CARRIED} holds {FIXTURE_FILE}'s sha256 {old_sha} once"
+            "{CARRIED_SHARD} holds {FIXTURE_FILE}'s sha256 {old_sha} once"
         );
-        std::fs::write(tree.join(CARRIED), table.replace(&old_sha, &new_sha)).unwrap();
+        std::fs::write(tree.join(CARRIED_SHARD), table.replace(&old_sha, &new_sha)).unwrap();
     }
 }
 

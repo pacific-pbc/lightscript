@@ -64,7 +64,7 @@ stop, and stops at its next wait. Native and node behave the same, but for
 the node differences in item 9.
 
 ```
-fn fetch[net](host: String) -> Bytes | IoError:
+fn fetch[net](host: str) -> Bytes | IoError:
   ...
 
 fn main[net, clock, task, log]() -> null | IoError:
@@ -409,9 +409,10 @@ fn main[net, clock, task, log]() -> null | IoError:
     the help of item 6.2.1 (compiler/lsc/typer.lsc, `taskExpr`,
     `taskCancel`, `within`, `taskBranchesHelp`; compiler/lsc/uses.lsc).
     tests/compiler_lsc_n7's probes hold it to the Rust lsc on each error. Its
-    node target writes the Rust lsc's module for each program of
-    tests/cancellation (tests/compiler_lsc_n13.rs), but for the three
-    whose streams it stands aside at (S2-06). Its native code is the Rust lsc's
+    node target wrote the Rust lsc's module for each program of
+    tests/cancellation while tests/compiler_lsc_n13.rs compared them (that
+    test is gone), but for the three whose streams it stands aside at
+    (S2-06). Its native code is the Rust lsc's
     (compiler/lsc/lower_cancel.lsc): the check after each wait and each
     call of code that can wait, with shared stop exits; the stop before a
     task runs; `lsc.task_failed`; grouped waits with `!`
@@ -545,12 +546,12 @@ fn main[net, clock, task, log]() -> null | IoError:
       1. A timed receive is not I/O, so its timeout is `TimedOut`, not
          `IoError("timed out")` as the I/O waits give (the maintainers'
          ruling, Nov 3 2026). A channel of results, such as
-         `Channel<String | IoError>`, keeps a received `IoError`, even one
+         `Channel<str | IoError>`, keeps a received `IoError`, even one
          of kind `"timedOut"`, apart from the timeout, in a generic
          function too. Only a channel whose values can themselves be a
          `TimedOut` gives the two alike; to tell them apart there, send a
          struct that holds the value, such as
-         `struct Done { result: String | TimedOut }`, on a
+         `struct Done { result: str | TimedOut }`, on a
          `Channel<Done>`.
    2. `ok <= ch.trySend(v)` yields `bool | ChannelClosed`: true when the
       value entered the queue, false when it was full. `v <=
@@ -889,9 +890,9 @@ select:
     `clock.tickerMs`, a `Ticker`, a `Semaphore` with the permit
     rules, a channel capacity set at run time and `parallelMap` with
     `limit:` as the Rust lsc's does (compiler/lsc/select.lsc and typer.lsc;
-    tests/compiler_lsc_n7.rs). Its node target writes the Rust lsc's
-    module for each tests/select program, byte for byte
-    (tests/compiler_lsc_n13.rs). Its native code generators build a
+    tests/compiler_lsc_n7.rs). Its node target wrote the Rust lsc's
+    module for each tests/select program, byte for byte, while
+    tests/compiler_lsc_n13.rs compared them (that test is gone). Its native code generators build a
     channel whose capacity is set at run time, `select:` with receive,
     send, task, sleep, Ticker, acquire, Watch and signals arms and `else:`,
     a `Ticker`, a `Semaphore` with the permit marks, and
@@ -907,15 +908,30 @@ select:
     closure may; `n` is an `int` proven in 1..1,000,000. `min(n,
     length)` worker tasks each take the next element's index from a
     shared counter and store `f`'s result at it, so the results keep the
-    list's order whatever order the calls end in. A worker checks for a
-    stop after each call, as `map` does; a stop of the caller asks the
-    workers to stop and waits for them, and the caller then stops, so
-    none of its code after the call runs. Natively the result list
-    starts zeroed and the workers fill it; on node each worker is a
-    `$Task` running `$pmapWorker`. A closure that never waits runs on
-    node in the caller, one worker taking each element in turn, which is
-    one of native's schedules (tests/select/pmap.lsc). Plain
-    `parallelMap(f)` keeps its rule: its closure may not wait.
+    list's order whatever order the calls end in. A worker of a closure
+    that can wait checks for a stop after each call, as `map` does; a
+    stop of the caller asks the workers to stop and waits for them, and
+    the caller then stops, so none of its code after the call runs. A
+    worker that stops by itself, as when `f` waits for a task another
+    task cancelled, asks the caller to stop in turn, with the other
+    workers, as a wait for a task that stopped asks its waiter (Cancellation, item 5): the list it leaves
+    holds no result where no call ran, so the caller never gets it
+    (before, natively, the caller went on with a zero there, which
+    a `List<int in 1..10>` or a `List<str>` can't hold, and on node with
+    a hole). A closure that never waits runs each call to its end, as a
+    `map` closure does: its workers take no stop, and a caller asked to
+    stop stops at its next wait after the call. Natively, workers that a
+    stopping caller starts start stopping, but since they take no stop
+    they still run and take elements until none is left, so the list is
+    always whole; before, they checked for a stop first, took none, and
+    the caller went on with zeros there. After the join the caller makes
+    any result no worker made, one call at a time, which finds none.
+    Natively the result list starts zeroed and the workers fill it; on
+    node each worker is a `$Task` running `$pmapWorker`. A closure that
+    never waits runs on node in the caller, one worker taking each
+    element in turn, which is one of native's schedules
+    (tests/select/pmap.lsc). Plain `parallelMap(f)` keeps its rule: its
+    closure may not wait.
 
 ## Services
 
@@ -967,7 +983,10 @@ service Counter:
    list and return a new list. Natively, `parallelMap` splits the list into
    up to 16 runs of neighbouring items, one task each; on node it calls the
    closure on each item in order, in the caller. It needs the `task`
-   capability; the closure must not wait.
+   capability; the closure must not wait. Natively a run's task maps its
+   whole run even when the caller was asked to stop before the call, since
+   it takes no stop, so the caller, which stops at its next wait, never
+   sees a place no call wrote.
 
 ## Tests
 

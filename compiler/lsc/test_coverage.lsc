@@ -1,0 +1,163 @@
+// Execution coverage's tester-side IO. Pure validation and LCOV live in
+// coverage_report.lsc; ordinary test runs never enter these paths.
+
+// Identify artifacts before options/environment validation can fail. This is
+// selection, not validation: the normal parser still reports every bad option.
+// Consume value arguments atomically, before splitting = forms, so a test name
+// or dependency whose value looks like a coverage flag never selects an output.
+// Duplicate output flags are invalid; invalidate all explicitly selected paths,
+// not an arbitrary first/last winner that could leave another stale success.
+fn testCoverageOutputs(given: List<str>) -> List<str>:
+  let coverage = false
+  let output_given = false
+  mut outputs: List<str> = []
+  let at = 0
+  while at < given.length():
+    word = given.get(at) ?: ""
+    now at = at.add(1, saturate)
+    if word == "--": break
+    let flag = word
+    let attached: str | null = null
+    if equal := word.indexOf("="):
+      before = word.slice(0, equal) ?: ""
+      if testValueFlag(before):
+        now flag = before
+        now attached = word.slice(equal.add(1, saturate), word.length()) ?: ""
+    if flag == "--coverage": now coverage = true
+    if not testValueFlag(flag): continue
+    let value = attached
+    if value is null:
+      now value = given.get(at)
+      now at = at.add(1, saturate)
+    if flag == "--coverage-root": now coverage = true
+    if flag != "--coverage-out": continue
+    now coverage = true
+    now output_given = true
+    if path := value:
+      if path != "" and not outputs.contains(path): now outputs.push(path)
+  if coverage and not output_given: now outputs.push("coverage/lcov.info")
+  outputs
+
+fn testCoverageRoot[fs.read](given: str) waits -> str | CompileError:
+  real <= fs.realPath(if given == "": "." else: given)
+  if real is IoError: return CompileError(message: f'coverage source root: ${real.message}')
+  if given != "":
+    info <= fs.info(real)
+    if info is IoError: return CompileError(message: f'coverage source root: ${info.message}')
+    if info.kind != "dir": return CompileError(message: "coverage source root must be a directory")
+    return real
+  let at = real
+  while true:
+    marker <= fs.exists(under(at, ".git"))
+    if marker == true: return at
+    if at == "/" or at == "": break
+    now at = parentDir(at)
+  CompileError(
+    message: "coverage needs a repository root (.git ancestor), or explicit --coverage-root <path>"
+  )
+
+// Remove only this invocation's selected artifact, before any discovery/build.
+// Missing is fine; other errors must not leave an old successful report visible.
+fn testCoverageInvalidate[fs.read, fs.write](path: str) waits -> str:
+  exists <= fs.exists(path)
+  if exists is IoError: return f'coverage cannot inspect old output ${path}: ${exists.message}'
+  if not exists: return ""
+  removed <= fs.remove(path)
+  if removed is IoError: return f'coverage cannot invalidate old output ${path}: ${removed.message}'
+  ""
+
+fn testCoverageRead[fs.read](prefix: str) waits -> CoverageData | str:
+  if prefix == "": return "coverage build supplied no receipt prefix"
+  sites <= fs.readTextStrict(prefix + ".sites")
+  if sites is IoError: return f'coverage missing/unreadable site manifest: ${sites.message}'
+  counts <= fs.readBytes(prefix + ".counts")
+  if counts is IoError: return f'coverage missing/unreadable execution counts: ${counts.message}'
+  coverageRead(sites, counts)
+
+struct CoverageTotals:
+  lines: int = 0
+  hit_lines: int = 0
+  branches: int = 0
+  hit_branches: int = 0
+
+// Package identification is IO, not a heuristic about the test's name. The
+// nearest package.lsc within the measured root owns the file; standalone source
+// falls back to its containing directory, explicitly labelled as such.
+fn testCoveragePackage[fs.read](root: str, path: str) waits -> str:
+  let folder = parentDir(path)
+  while true:
+    marker <= fs.exists(under(under(root, folder), "package.lsc"))
+    if marker == true: return (if folder == "" or folder == ".": "." else: folder)
+    if folder == "" or folder == "." or folder == "/": break
+    now folder = parentDir(folder)
+  f'${parentDir(path)} (standalone)'
+
+fn testCoveragePercent(hits: int, found: int) -> str:
+  if found <= 0: return "n/a"
+  // Round to nearest tenth (ties up) with integer arithmetic.
+  tenths = hits.mul(1000, saturate).add(found / 2, saturate) / found
+  f'${tenths / 10}.${tenths % 10}% (${hits}/${found})'
+
+fn testCoveragePackages[fs.read](root: str, data: CoverageData) waits -> str:
+  mut totals = Map<str, CoverageTotals>()
+  mut names: List<str> = []
+  for file in coverageFiles(data):
+    package <= testCoveragePackage(root, file.path)
+    if not totals.has(package): now names.push(package)
+    old = totals.get(package) ?: CoverageTotals()
+    let hits = 0
+    for (_, count) in file.lines.entries():
+      if count > 0: now hits = hits.add(1, saturate)
+    let edges = 0
+    for branch in file.branches:
+      if branch.hits > 0: now edges = edges.add(1, saturate)
+    now totals[package] = CoverageTotals(
+      lines: old.lines.add(file.lines.length(), saturate)
+      hit_lines: old.hit_lines.add(hits, saturate)
+      branches: old.branches.add(file.branches.length(), saturate)
+      hit_branches: old.hit_branches.add(edges, saturate)
+    )
+  sorted_names = names.sorted()
+  let text = "coverage: native Linux x86_64; selected test executables; loaded-source statements / if-while edges\n"
+  now text = (
+    text
+    + "coverage: includes selected runtime units (whole target-compatible source functions); excludes never-selected units, generated helpers, assembly instructions and compiler subprocess execution\n"
+  )
+  for name in sorted_names:
+    total = totals.get(name) ?: CoverageTotals()
+    now text = (
+      text
+      + f'  ${name}: lines ${testCoveragePercent(total.hit_lines, total.lines)}; if/while edges ${testCoveragePercent(total.hit_branches, total.branches)}\n'
+    )
+  text
+
+// Stage in the destination directory and rename only a completely written,
+// closed file. fs.writeText waits for write+close and returns their error.
+fn testCoveragePublish[fs.read, fs.write, log, random](
+  path: str
+  receipts: List<CoverageData>
+  root: str
+) waits -> str:
+  merged = coverageMerge(receipts)
+  if merged is str: return merged
+  if coverageFiles(merged).length() == 0:
+    return "coverage has no source denominator; no report published"
+  dir = parentDir(path)
+  if dir != "":
+    made <= fs.makeDirs(dir)
+    if made is IoError: return f'coverage cannot create output directory: ${made.message}'
+  drawn <= random.hex(bytes: 16)
+  if drawn is IoError: return f'coverage cannot name staging output: ${drawn.message}'
+  staging = path + "." + drawn + ".tmp"
+  scope = "TN:lsc_native_loaded_source_statements_and_if_while_edges_only\n"
+  written <= fs.writeText(staging, scope + coverageLcov(merged), createNew: true, mode: 0o600)
+  if written is IoError:
+    _ <= fs.remove(staging)
+    return f'coverage cannot write/close staging report: ${written.message}'
+  renamed <= fs.rename(staging, path)
+  if renamed is IoError:
+    _ <= fs.remove(staging)
+    return f'coverage cannot publish report: ${renamed.message}'
+  summary <= testCoveragePackages(root, merged)
+  log(summary + f'coverage: LCOV ${path}')
+  ""

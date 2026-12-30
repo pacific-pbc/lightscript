@@ -16,8 +16,10 @@ sleeping worker through a futex.
    worker always did. That happens for the wakes of a channel receive
    (the sender it served) and of a task's end (its joiner and its
    watcher), not for a send's, a close's, a Semaphore's or any other. A
-   woken task whose own worker is running, or was just woken, stays as
-   before, and the root task (main) never moves. A task whose last run
+   woken task whose own worker is running, or was just woken, or whose
+   waker's worker already has other ready tasks queued, stays as before,
+   and the root task (main) never moves; a program with one worker never
+   moves a task. A task whose last run
    took more than 2 µs stays on its own worker, and a moved task whose
    run on its new worker takes more than 2 µs goes back to its old one
    if that one still sleeps, so two CPU-bound tasks coupled by a channel

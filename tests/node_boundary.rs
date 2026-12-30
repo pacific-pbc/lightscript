@@ -6,20 +6,15 @@
 //! errors an export meets, which asked the Rust lsc's library for its
 //! diagnostic, went with the Rust lsc's sources.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 /// A node build of one source: the module, and a library's `.d.mts`
 /// declarations (empty for a program).
@@ -126,7 +121,7 @@ if (m.addSmall(1) !== 2) {
 
 // A struct boundary check's error names the STRUCT type expected ("Point"), not just the
 // function/parameter it failed in: naming only the function leaves the caller unable to tell what
-// shape was expected (the struct error names the function, not the struct).
+// shape was expected (it used to name the function, not the struct).
 try {
   m.sumPoint({});
   console.log("FAIL sumPoint({}) naming check: did not throw");
@@ -145,7 +140,7 @@ process.exit(failed === 0 ? 0 : 1);
 #[test]
 fn boundary_checks_throw_type_error() {
     if !node_available() {
-        eprintln!("skipping node boundary tests: `node` is not on PATH");
+        eprintln!("skipping node boundary tests: `node` does not run here");
         return;
     }
     let output = build_js(SOURCE);
@@ -188,7 +183,7 @@ fn main[log]():
 #[test]
 fn struct_list_field_is_revalidated_at_every_boundary_crossing() {
     if !node_available() {
-        eprintln!("skipping node boundary tests: `node` is not on PATH");
+        eprintln!("skipping node boundary tests: `node` does not run here");
         return;
     }
     let output = build_js(STRUCT_LIST_SOURCE);
@@ -226,7 +221,7 @@ fn main[log]():
 #[test]
 fn conversion_call_result_matches_its_declared_bigint_representation() {
     if !node_available() {
-        eprintln!("skipping node boundary tests: `node` is not on PATH");
+        eprintln!("skipping node boundary tests: `node` does not run here");
         return;
     }
     let output = build_js(TYPEOF_SOURCE);
@@ -268,7 +263,7 @@ process.exit(failed === 0 ? 0 : 1);
 // plain `0`, not leave the raw `-0` a bare `Math.trunc` would produce:
 // `-0` is `==`/`===` `0` and prints the same, but `1 / v` still picks up
 // its sign (`-Infinity` instead of `Infinity`), which a real division
-// later in the same program could observe: "half(-0) returns -0".
+// later in the same program could observe (half(-0) used to return -0).
 const NEG_ZERO_SOURCE: &str = "
 pub fn i8r(a: int8) -> int8:
   a
@@ -283,7 +278,7 @@ fn main[log]():
 #[test]
 fn integer_division_normalizes_negative_zero() {
     if !node_available() {
-        eprintln!("skipping node boundary tests: `node` is not on PATH");
+        eprintln!("skipping node boundary tests: `node` does not run here");
         return;
     }
     let output = build_js(NEG_ZERO_SOURCE);
@@ -471,7 +466,7 @@ process.exit(failed === 0 ? 0 : 1);
 // proves the narrower range where it can see every call site -- an
 // export's caller, driving the compiled `.mjs` directly, is exactly the
 // case it cannot see, so this bypasses `.lsc`'s own compile-time range
-// checking on purpose: "jsgen.rs ~360 and ~269 pass only bits/signedness to $checkInt".
+// checking on purpose (the checks once passed only the bit width and signedness to $checkInt).
 const DECLARED_RANGE_SOURCE: &str = "
 pub fn pick(i: int in 0..2) -> int:
   i
@@ -486,7 +481,7 @@ fn main[log]():
 #[test]
 fn export_checks_enforce_the_declared_range_not_just_the_full_width() {
     if !node_available() {
-        eprintln!("skipping node boundary tests: `node` is not on PATH");
+        eprintln!("skipping node boundary tests: `node` does not run here");
         return;
     }
     let output = build_js(DECLARED_RANGE_SOURCE);
@@ -712,7 +707,7 @@ fn float_values_are_checked_at_the_boundary() {
         assert!(output.dts.contains(decl), "`.d.ts` lacks `{decl}`:\n{}", output.dts);
     }
     if !node_available() {
-        eprintln!("skipping node boundary tests: `node` is not on PATH");
+        eprintln!("skipping node boundary tests: `node` does not run here");
         return;
     }
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("node_float_boundary");
@@ -780,7 +775,7 @@ process.exit(failed === 0 ? 0 : 1);
 #[test]
 fn struct_check_rejects_a_different_struct_type() {
     if !node_available() {
-        eprintln!("skipping node boundary tests: `node` is not on PATH");
+        eprintln!("skipping node boundary tests: `node` does not run here");
         return;
     }
     let output = build_js(STRUCT_KIND_SOURCE);
@@ -832,7 +827,7 @@ process.exit(failed === 0 ? 0 : 1);
 #[test]
 fn a_struct_leads_to_no_constructor_and_a_frozen_empty_prototype() {
     if !node_available() {
-        eprintln!("skipping node boundary tests: `node` is not on PATH");
+        eprintln!("skipping node boundary tests: `node` does not run here");
         return;
     }
     let output = build_js(STRUCT_KIND_SOURCE);
@@ -937,7 +932,7 @@ setTimeout(() => {
 #[test]
 fn an_imported_module_never_runs_main_or_kills_a_throwing_host() {
     if !node_available() {
-        eprintln!("skipping node boundary tests: `node` is not on PATH");
+        eprintln!("skipping node boundary tests: `node` does not run here");
         return;
     }
     let run = run_importing_host("node_import_throwing_host", LIBRARY_WITH_MAIN, THROWING_HOST);
@@ -970,7 +965,7 @@ m.plus(1.5, 3);
 #[test]
 fn a_bad_argument_from_an_importing_host_is_a_catchable_type_error() {
     if !node_available() {
-        eprintln!("skipping node boundary tests: `node` is not on PATH");
+        eprintln!("skipping node boundary tests: `node` does not run here");
         return;
     }
     let run = run_importing_host("node_import_bad_argument", LIBRARY_WITH_MAIN, BAD_ARGUMENT_HOST);
@@ -1009,7 +1004,7 @@ process.on("exit", (code) => writeSync(1, `exit ${code}\n`));
 #[test]
 fn importing_a_module_with_a_waiting_main_does_not_run_the_scheduler() {
     if !node_available() {
-        eprintln!("skipping node boundary tests: `node` is not on PATH");
+        eprintln!("skipping node boundary tests: `node` does not run here");
         return;
     }
     let output = build_js(LIBRARY_WITH_WAITING_MAIN);
@@ -1226,7 +1221,7 @@ worker.on("exit", (code) => writeSync(1, `worker exit ${code}\n`));
 #[test]
 fn a_program_build_in_a_worker_thread_refuses_without_killing_the_host() {
     if !node_available() {
-        eprintln!("skipping node boundary tests: `node` is not on PATH");
+        eprintln!("skipping node boundary tests: `node` does not run here");
         return;
     }
     let program = build_js_main(ABORT_SOURCE);
@@ -1253,7 +1248,7 @@ fn a_program_build_in_a_worker_thread_refuses_without_killing_the_host() {
 fn a_bundled_library_has_no_kill_path_and_an_imported_program_refuses() {
     use std::os::unix::process::ExitStatusExt;
     if !node_available() {
-        eprintln!("skipping node boundary tests: `node` is not on PATH");
+        eprintln!("skipping node boundary tests: `node` does not run here");
         return;
     }
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("node_bundles");
@@ -1395,7 +1390,7 @@ process.exit(failed === 0 ? 0 : 1);
 #[test]
 fn a_plain_export_never_hands_the_host_a_list_lsc_still_holds() {
     if !node_available() {
-        eprintln!("skipping node boundary tests: `node` is not on PATH");
+        eprintln!("skipping node boundary tests: `node` does not run here");
         return;
     }
     let output = build_js(HELD_LIST_SOURCE);

@@ -35,6 +35,8 @@
 
 #[path = "support/chrome.rs"]
 mod chrome;
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 #[path = "support/lsc.rs"]
@@ -42,6 +44,7 @@ mod shared_lsc;
 #[path = "support/tsc.rs"]
 mod tsc;
 
+use ci::node_available;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -158,14 +161,6 @@ fn refused(dir: &Path, args: &[&str]) -> String {
     text(&built.stderr)
 }
 
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
-
 /// Runs `script` as `host.mjs` in `dir` under node: its standard output,
 /// after a check that it wrote nothing to standard error and exited 0.
 fn node(dir: &Path, script: &str) -> String {
@@ -211,7 +206,7 @@ x!
 #[test]
 fn values_cross_between_two_libraries_of_one_page_under_node() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     for target in ["js", "node"] {
@@ -243,7 +238,7 @@ fn values_cross_between_two_libraries_of_one_page_under_node() {
 #[test]
 fn a_value_cannot_forge_another_librarys_type() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = shapes_workspace("forge");
@@ -277,7 +272,7 @@ for (const [what, v] of values) {
 #[test]
 fn a_second_page_builds_values_are_refused_with_the_hint() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = shapes_workspace("two_runtimes");
@@ -318,7 +313,7 @@ own took 3
 #[test]
 fn a_facade_beside_another_builds_page_module_throws_at_load() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = shapes_workspace("stale_facade");
@@ -354,7 +349,7 @@ fn a_facade_beside_another_builds_page_module_throws_at_load() {
 #[test]
 fn the_page_module_exports_no_runtime_internal() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = shapes_workspace("exports");
@@ -389,7 +384,7 @@ console.log(text.endsWith(line + "//# sourceMappingURL=lsc-page.mjs.map\n"));
 #[test]
 fn libraries_named_123_and_lsc_build_and_load() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = workspace(
@@ -499,7 +494,7 @@ fn a_function_named_as_a_reached_constructor_fails_the_build() {
         lsc(&dir, &["build", "--target", "js", "--dep", "shapes=shapes", "--page", "out", "ok/draw.lsc"]);
     assert!(built.status.success(), "{}", text(&built.stderr));
     if !node_available() {
-        eprintln!("skipping the load: `node` is not on PATH");
+        eprintln!("skipping the load: `node` does not run here");
         return;
     }
     let host = r#"import { point, Point } from "./out/draw.mjs";
@@ -985,7 +980,7 @@ fn a_page_leaves_out_each_librarys_main() {
         "b's main, which `run` calls, is not on the page:\n{page}"
     );
     if !node_available() {
-        eprintln!("skipping the load: `node` is not on PATH");
+        eprintln!("skipping the load: `node` does not run here");
         return;
     }
     let host = r#"import { one } from "./out/a.mjs";
@@ -1126,7 +1121,7 @@ fn a_page_checks_each_librarys_targets_and_dom() {
         ["lsc-page.d.mts", "lsc-page.mjs", "lsc-page.mjs.map", "pkg.d.mts", "pkg.mjs"]
     );
     if !node_available() {
-        eprintln!("skipping the load: `node` is not on PATH");
+        eprintln!("skipping the load: `node` does not run here");
         return;
     }
     assert_eq!(node(&dir, "import { two } from \"./out/pkg.mjs\";\nconsole.log(String(two()));\n"), "2\n");
@@ -1141,7 +1136,7 @@ fn a_page_checks_each_librarys_targets_and_dom() {
 #[test]
 fn a_page_librarys_dependency_never_given_an_optional_capability_holds_none() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let cases = [("withheld", "", "absent\n"), ("granted", ", grant: [log?]", "present\n")];

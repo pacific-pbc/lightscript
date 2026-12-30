@@ -29,14 +29,14 @@ backtracking matcher for Bash patterns such as
 1. The package: `lib/regex/package.lsc`, name `lsc/regex`, version
    `0.2.0`, no capabilities. Code imports it as `regex`.
 2. Compiling.
-   1. `regex.compile(pattern: String) -> Regex | RegexError`.
+   1. `regex.compile(pattern: str) -> Regex | RegexError`.
    2. `RegexError` is an error struct with `at: int` (the byte offset in
-      the pattern) and `message: String`, such as
+      the pattern) and `message: str`, such as
       ``missing `)` `` at the offset of the open parenthesis.
-   3. `regex.escape(s: String) -> String` escapes each of
+   3. `regex.escape(s: str) -> str` escapes each of
       `\ . + * ? ( ) | [ ] { } ^ $`, so `compile(escape(s))` matches `s`
       literally.
-   4. `regex.compileBacktracking(pattern: String) -> BacktrackRegex |
+   4. `regex.compileBacktracking(pattern: str) -> BacktrackRegex |
       RegexError`: see "The backtracking engine".
 3. Searching with a `Regex`. Every offset is a byte offset into the text.
    1. `r.matches(text) -> bool`: the pattern matches somewhere in `text`.
@@ -52,19 +52,19 @@ backtracking matcher for Bash patterns such as
       `lsc/search` reads one line at a time with it. It returns `null`
       as `findAt` does, and when `last` is before `start`.
    5. `r.findAll(text) -> List<Match>`: successive non-overlapping matches.
-   6. `r.replaceAll(text, replacement) -> String | RegexError`.
-   7. `r.split(text) -> List<String>`.
+   6. `r.replaceAll(text, replacement) -> str | RegexError`.
+   7. `r.split(text) -> List<str>`.
    8. `r.groupCount() -> int`: the capture groups, not counting group 0.
-   9. `r.captures(text) -> List<String | null> | null`: the text of each
+   9. `r.captures(text) -> List<str | null> | null`: the text of each
       group of the leftmost match, group 0 first, `null` for a group that
       took no part; `null` when nothing matches.
 4. A `Match`:
    1. `m.start()`, `m.end()`: the offsets of the whole match;
    2. `m.text()`: the matched text;
-   3. `m.group(i) -> String | null`: group `i`'s text; group 0 is the whole
+   3. `m.group(i) -> str | null`: group `i`'s text; group 0 is the whole
       match. `null` when the group took no part in the match, or does not
       exist;
-   4. `m.named(name) -> String | null`: the same, by group name;
+   4. `m.named(name) -> str | null`: the same, by group name;
    5. `m.span(i) -> (int, int) | null`: group `i`'s start and end.
 5. A `Regex` is a value. One `compile` serves any number of searches.
 
@@ -214,9 +214,9 @@ backtracking matcher for Bash patterns such as
    1. `matches(text) -> bool | RegexError`;
    2. `find(text)`, `findAt(text, start) -> Match | null | RegexError`;
    3. `findAll(text) -> List<Match> | RegexError`;
-   4. `replaceAll(text, replacement) -> String | RegexError`;
-   5. `split(text) -> List<String> | RegexError`;
-   6. `captures(text) -> List<String | null> | null | RegexError`;
+   4. `replaceAll(text, replacement) -> str | RegexError`;
+   5. `split(text) -> List<str> | RegexError`;
+   6. `captures(text) -> List<str | null> | null | RegexError`;
    7. `groupCount()`, `maxSteps()`, and `withMaxSteps(steps) ->
       BacktrackRegex`, a copy with another budget (at least 1).
 3. The budget.
@@ -529,9 +529,9 @@ backtracking matcher for Bash patterns such as
    and is written `pos.add(width, saturate)`.
 4. No code-point type and no character literals. The parser compares
    bytes with numbers (`c == 40` for `(`). Encoding a code point builds
-   UTF-8 with `Bytes.withCapacity(4)` and `push`, as `lib/json` does.
+   UTF-8 with the built-in `c.codePointText()`, as `lib/json` does.
 5. No per-code-point case mapping. Case variants come from
-   `reEncode(code).lower()` and `.upper()`, kept only when the result is
+   `code.codePointText()`'s `.lower()` and `.upper()`, kept only when the result is
    one code point. The match-time test allocates strings for non-ASCII
    text under `(?i)`; ASCII is answered from the class's table.
 6. No Unicode property lookup for a code point. The runtime holds the
@@ -573,7 +573,7 @@ backtracking matcher for Bash patterns such as
    `cargo test` ran on the machine. Timings here are reported, not
    asserted; the tests bound each run's CPU time ("Tests", item 3).
 4. The VM is linear but not yet fast. An rg-style search over large trees
-   will want a literal prefilter (`String.indexOf` on a required literal)
+   will want a literal prefilter (`str.indexOf` on a required literal)
    and a DFA, as RE2 has; both fit behind the same API.
 5. October 5 2026, the same Mac mini, with the 1-minute load average
    between 6 and 11, `lsc run` of the test package built by the debug

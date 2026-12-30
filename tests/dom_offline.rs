@@ -43,7 +43,9 @@
 //! database and stops the move; a page holding the database fails its
 //! root on another page's `Clear-Site-Data: "storage"`; the units cap,
 //! with the move's unit count at the exact boundary, and the 4,096-key
-//! cap, its keys moved in from `localStorage`; and a page holding the
+//! cap, its keys moved in from `localStorage`; a page that unmounts its
+//! island, or that signed itself out and then unmounts it, closes the
+//! database before another context deletes it; and a page holding the
 //! database closes it when another context opens version 2. A third test
 //! holds the worker's limits.
 //!
@@ -51,13 +53,17 @@
 
 #[path = "support/chrome.rs"]
 mod chrome;
+#[path = "support/ci.rs"]
+mod ci;
+#[path = "support/dom_server.rs"]
+mod dom_server;
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use dom_server::Reply;
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -198,6 +204,12 @@ const NO_LENGTH: &str = "X-Lsc-Test: no-length\r\n";
 /// of `lsc-storage` waited out a held answer).
 const AFTER: &str = "X-Lsc-Test: after ";
 
+/// A request carrying this header gets it back on its answer, with the
+/// same value. A copy the worker saves keeps the answer's headers, so the
+/// driver can tell its own answer's copy from an older one
+/// (driver.js, "frames").
+const MARK: &str = "X-Lsc-Mark";
+
 /// A body holding this is sent in two parts, 3 s apart, split here.
 const SPLIT: &str = "<!--lsc-split-->";
 
@@ -216,115 +228,109 @@ impl Server {
     }
 }
 
-/// Serves `routes` on a loopback port; while `down` holds, it closes each
-/// connection unanswered, as a network that is gone.
+/// Serves `routes` on a loopback port; while `down` holds, it closes every
+/// connection unanswered except `/pause`, as a network that is gone.
+/// `/pause` is the test harness's real-clock pacer (not an app route; the
+/// worker does not intercept it) and stays up while `down` holds so
+/// headless Chrome's `--virtual-time-budget` does not burn through all
+/// driver rounds before IndexedDB answers on the real clock.
 fn serve(routes: HashMap<&'static str, Answer>, down: Arc<AtomicBool>) -> Server {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
     let routes = Arc::new(Mutex::new(routes));
     let hits = Arc::new(Mutex::new(HashMap::new()));
     let log = Arc::new(Mutex::new(Vec::new()));
     let preloads = Arc::new(Mutex::new(HashMap::new()));
     let (r, h, l, p) = (Arc::clone(&routes), Arc::clone(&hits), Arc::clone(&log), Arc::clone(&preloads));
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { continue };
-            if down.load(Ordering::SeqCst) {
-                drop(stream);
-                continue;
-            }
-            let (r, h, l, p) = (Arc::clone(&r), Arc::clone(&h), Arc::clone(&l), Arc::clone(&p));
-            std::thread::spawn(move || respond(stream, &r, &h, &l, &p));
-        }
-    });
-    Server { port, routes, hits, log, preloads }
-}
-
-fn respond(
-    mut stream: TcpStream,
-    routes: &Mutex<HashMap<&'static str, Answer>>,
-    hits: &Mutex<HashMap<String, usize>>,
-    log: &Mutex<Vec<String>>,
-    preloads: &Mutex<HashMap<String, usize>>,
-) {
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    let mut head = Vec::new();
-    let mut chunk = [0u8; 4096];
-    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return,
-            Ok(n) => head.extend_from_slice(&chunk[..n]),
-        }
-        if head.len() > 1 << 16 {
+    let port = dom_server::listen(move |req, stream| {
+        if down.load(Ordering::SeqCst) && req.path != "/pause" {
             return;
         }
-    }
-    let head = String::from_utf8_lossy(&head);
-    let target = head.split(' ').nth(1).unwrap_or("");
-    let path = target.split('?').next().unwrap_or("");
-    *hits.lock().unwrap().entry(path.to_string()).or_insert(0) += 1;
-    log.lock().unwrap().push(path.to_string());
-    if head.to_ascii_lowercase().contains("\r\nservice-worker-navigation-preload:") {
-        *preloads.lock().unwrap().entry(path.to_string()).or_insert(0) += 1;
-    }
-    let Some(found) = routes.lock().unwrap().get(path).cloned() else {
-        let _ =
-            stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno");
-        return;
-    };
-    // No status: the connection closes unanswered, as one that resets.
-    if found.status.is_empty() {
-        return;
-    }
-    // An answer gated on another path says `no` until that path was asked
-    // for, so a page that polls it takes its step after the driver's own.
-    let mut found = found;
-    if let Some(rest) = found.headers.split(AFTER).nth(1) {
-        let gate = rest.split("\r\n").next().unwrap_or("");
-        if hits.lock().unwrap().get(gate).copied().unwrap_or(0) == 0 {
-            found.body = b"no".to_vec();
+        *h.lock().unwrap().entry(req.path.clone()).or_insert(0) += 1;
+        l.lock().unwrap().push(req.path.clone());
+        if req.header("service-worker-navigation-preload").is_some() {
+            *p.lock().unwrap().entry(req.path.clone()).or_insert(0) += 1;
         }
-    }
-    if found.delay > 0 {
-        std::thread::sleep(Duration::from_millis(found.delay));
-    }
-    let length = if found.headers.contains(NO_LENGTH) {
-        String::new()
-    } else {
-        format!("Content-Length: {}\r\n", found.body.len())
-    };
-    let mut out = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\n{length}X-Content-Type-Options: nosniff\r\nConnection: close\r\n{}",
-        found.status, found.content_type, found.headers
-    );
-    if found.content_type.starts_with("text/html") && !found.headers.contains("Content-Security-Policy") {
-        out.push_str(&format!("Content-Security-Policy: {CSP}\r\n"));
-    }
-    out.push_str("\r\n");
-    let mut bytes = out.into_bytes();
-    let split = found.body.windows(SPLIT.len()).position(|w| w == SPLIT.as_bytes());
-    let Some(at) = split else {
-        bytes.extend_from_slice(&found.body);
+        let Some(mut found) = r.lock().unwrap().get(req.path.as_str()).cloned() else {
+            let mut nf = Reply::not_found();
+            nf.cache_control = None;
+            nf.nosniff = false;
+            nf.content_type = None;
+            let _ = nf.write_to(stream, "");
+            return;
+        };
+        // No status: the connection closes unanswered, as one that resets.
+        if found.status.is_empty() {
+            return;
+        }
+        // An answer gated on another path says `no` until that path was asked
+        // for, so a page that polls it takes its step after the driver's own.
+        if let Some(rest) = found.headers.split(AFTER).nth(1) {
+            let gate = rest.split("\r\n").next().unwrap_or("");
+            if h.lock().unwrap().get(gate).copied().unwrap_or(0) == 0 {
+                found.body = b"no".to_vec();
+            }
+        }
+        if found.delay > 0 {
+            std::thread::sleep(Duration::from_millis(found.delay));
+        }
+        let mut reply =
+            Reply::status(found.status, found.content_type, found.body.clone()).raw_headers(found.headers);
+        reply.cache_control = None;
+        reply.send_length = !found.headers.contains(NO_LENGTH);
+        if let Some(mark) = req.header(MARK) {
+            reply = reply.header(MARK, mark);
+        }
+        let split = found.body.windows(SPLIT.len()).position(|w| w == SPLIT.as_bytes());
+        let Some(at) = split else {
+            let _ = reply.write_to(stream, CSP);
+            return;
+        };
+        let mut bytes = reply.head_bytes(CSP);
+        bytes.extend_from_slice(&found.body[..at]);
         let _ = stream.write_all(&bytes);
-        return;
-    };
-    bytes.extend_from_slice(&found.body[..at]);
-    let _ = stream.write_all(&bytes);
-    let _ = stream.flush();
-    std::thread::sleep(Duration::from_millis(3000));
-    log.lock().unwrap().push(format!("rest {path}"));
-    let _ = stream.write_all(&found.body[at..]);
+        let _ = stream.flush();
+        std::thread::sleep(Duration::from_millis(3000));
+        l.lock().unwrap().push(format!("rest {}", req.path));
+        let _ = stream.write_all(&found.body[at..]);
+    });
+    Server { port, routes, hits, log, preloads }
 }
 
 fn answer(content_type: &'static str, body: Vec<u8>) -> Answer {
     Answer { status: "200 OK", content_type, body, headers: "", delay: 0 }
 }
 
-/// The driver's report from the dumped DOM, one line per entry.
+/// The driver's report from the dumped DOM, one line per entry. Prints
+/// each `reasked` line: a `databases()` call Chrome left unanswered, which
+/// the driver asked again (driver.js, `databases`).
 fn report(dom: &str) -> String {
     let Some(at) = dom.find("<pre id=\"report\">") else { return String::new() };
     let rest = &dom[at + "<pre id=\"report\">".len()..];
-    rest[..rest.find("</pre>").unwrap_or(rest.len())].replace("&quot;", "\"").replace("&amp;", "&")
+    let r = rest[..rest.find("</pre>").unwrap_or(rest.len())].replace("&quot;", "\"").replace("&amp;", "&");
+    for l in r.lines().filter(|l| l.starts_with("reasked ")) {
+        eprintln!("dom_offline: the driver {l}: Chrome left a databases() call unanswered");
+    }
+    r
+}
+
+/// Extracts the driver's report from Chrome's output and logs Chrome's
+/// status, `data-lsc-at` step, and stderr tail whenever `done` is missing
+/// (covering both empty and mid-report cut-off dumps).
+fn report_output(path: &str, out: &std::process::Output) -> String {
+    let dom = String::from_utf8_lossy(&out.stdout);
+    let r = report(&dom);
+    if !r.lines().any(|l| l == "done") {
+        // Say how Chrome ended and where the driver was (driver.js, `at`),
+        // for the assertion that fails on the incomplete report next.
+        let step = dom.split("data-lsc-at=\"").nth(1).and_then(|s| s.split('"').next());
+        let err = String::from_utf8_lossy(&out.stderr);
+        let tail: String = err.chars().skip(err.chars().count().saturating_sub(2000)).collect();
+        eprintln!(
+            "{path}: incomplete report: Chrome {}, {} bytes on stdout, the driver at {step:?}; its stderr ends:\n{tail}",
+            out.status,
+            dom.len()
+        );
+    }
+    r
 }
 
 fn line<'a>(report: &'a str, key: &str) -> &'a str {
@@ -412,14 +418,13 @@ fn a_page_opens_offline_from_its_module_as_worker() {
     let srv = serve(routes, Arc::clone(&down));
     let port = srv.port;
     let profile = chrome::ShortFolder::new();
-    let run = |path: &str| -> String {
-        let out = chrome::run_url_in(&chrome, &dir, &format!("http://127.0.0.1:{port}{path}"), &profile);
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    };
+    let load =
+        |path: &str| chrome::run_url_in(&chrome, &dir, &format!("http://127.0.0.1:{port}{path}"), &profile);
+    let run = |path: &str| -> String { report_output(path, &load(path)) };
     let worker = format!("http://127.0.0.1:{port}/a.dom.mjs");
 
     // 1. Online, page a.
-    let r = report(&run("/a"));
+    let r = run("/a");
     assert_eq!(line(&r, "text"), "page a visits x saved read fresh", "{r}");
     assert_eq!(line(&r, "host"), "ended", "{r}");
     assert_eq!(line(&r, "controller"), worker, "{r}");
@@ -429,7 +434,7 @@ fn a_page_opens_offline_from_its_module_as_worker() {
     assert_eq!(line(&r, "violations"), "[]", "{r}");
 
     // 2. Online, page b: the same worker, registered once.
-    let r = report(&run("/b"));
+    let r = run("/b");
     assert_eq!(line(&r, "text"), "page b", "{r}");
     assert_eq!(line(&r, "controller"), worker, "{r}");
     assert_eq!(line(&r, "registrations"), "1", "{r}");
@@ -438,14 +443,14 @@ fn a_page_opens_offline_from_its_module_as_worker() {
     // Two modules with the same grant on one page: under a CSP that
     // names `lsc-offline` once, only the first makes the policy, and the
     // second leaves the registration to it.
-    let r = report(&run("/two"));
+    let r = run("/two");
     assert_eq!(line(&r, "text"), "page b", "{r}");
     assert_eq!(line(&r, "controller"), worker, "{r}");
     assert_eq!(line(&r, "registrations"), "1", "{r}");
     assert_eq!(line(&r, "console"), "[]", "{r}");
     assert_eq!(line(&r, "violations"), "[]", "{r}");
     // A second module with another grant registers none, and says so.
-    let r = report(&run("/twodiffer"));
+    let r = run("/twodiffer");
     assert_eq!(line(&r, "controller"), worker, "{r}");
     assert_eq!(line(&r, "registrations"), "1", "{r}");
     assert!(
@@ -456,16 +461,16 @@ fn a_page_opens_offline_from_its_module_as_worker() {
 
     // 3. Offline: both open from the worker's caches.
     down.store(true, Ordering::SeqCst);
-    let r = report(&run("/a"));
+    let r = run("/a");
     assert_eq!(line(&r, "text"), "page a visits xx saved read failed", "{r}");
     assert_eq!(line(&r, "violations"), "[]", "{r}");
     assert_eq!(line(&r, "controller"), worker, "{r}");
-    let r = report(&run("/b"));
+    let r = run("/b");
     assert_eq!(line(&r, "text"), "page b", "{r}");
 
     // 4. Online, page c signs out with a post; w in its frame stops.
     down.store(false, Ordering::SeqCst);
-    let r = report(&run("/c"));
+    let r = run("/c");
     assert_eq!(line(&r, "text"), "signed out bye then refused", "{r}");
     assert_eq!(line(&r, "frame"), "failed", "{r}");
     // Page w, writing every 50 ms in the frame, stopped before the clear,
@@ -476,18 +481,18 @@ fn a_page_opens_offline_from_its_module_as_worker() {
     // the key for that runtime is spent at once.
     assert_eq!(line(&r, "signedout"), "null", "{r}");
 
-    // 5. Offline, page a: no saved page any more.
+    // 5. Offline, page a: no saved page any more (no driver, so `load`).
     down.store(true, Ordering::SeqCst);
-    let dom = run("/a");
+    let dom = String::from_utf8_lossy(&load("/a").stdout).into_owned();
     assert!(!dom.contains("page a visits"), "page a drew offline after the sign-out:\n{dom}");
 
     // 6. Online, page a: `storage` was cleared.
     down.store(false, Ordering::SeqCst);
-    let r = report(&run("/a"));
+    let r = run("/a");
     assert_eq!(line(&r, "text"), "page a visits x saved read fresh", "{r}");
 
     // 7. A page with no grant leaves the worker alone.
-    let r = report(&run("/plain"));
+    let r = run("/plain");
     assert_eq!(line(&r, "text"), "page b", "{r}");
     assert_eq!(line(&r, "registrations"), "1", "{r}");
     // A navigation to no declared page takes the preload and reaches the
@@ -497,7 +502,7 @@ fn a_page_opens_offline_from_its_module_as_worker() {
     assert!(srv.preloads("/b") >= 1, "/b never came as a preload");
 
     // 8. `off` turns offline off.
-    let r = report(&run("/off"));
+    let r = run("/off");
     assert_eq!(line(&r, "registrations"), "0", "{r}");
     assert_eq!(line(&r, "caches"), "", "{r}");
     assert!(line(&r, "console").contains("is removed, with its saved pages"), "{r}");
@@ -628,7 +633,7 @@ fn storage_passes_one_mi_and_keeps_what_local_storage_held() {
     let profile = chrome::ShortFolder::new();
     let run = |path: &str| -> String {
         let out = chrome::run_url_in(&chrome, &dir, &format!("http://127.0.0.1:{port}{path}"), &profile);
-        report(&String::from_utf8_lossy(&out.stdout))
+        report_output(path, &out)
     };
     let r = run("/one");
     assert_eq!(line(&r, "text"), "old kept had no wrote ok huge refused", "{r}");
@@ -849,15 +854,56 @@ fn the_worker_keeps_its_limits_and_leaves_what_is_not_its_own() {
         answer(html, page("b", "drawn", r#"data-lsc-offline="/" data-lsc-offline-worker="/b.dom.mjs" data-lsc-offline-pages="/elsewhere""#, "")),
     );
     // Another app's worker on `/other/`, registered by a page of its own
-    // with no Trusted Types, and a LightScript page under it.
-    routes.insert("/other/sw.js", answer(js, b"self.addEventListener('fetch', () => {});".to_vec()));
+    // with no Trusted Types, and a LightScript page under it. Its script
+    // answers 1 s late, as on a loaded host: the worker installs on the
+    // real clock, so the page holds its dump (each round asks for
+    // `/pause`, as driver.js does) until the worker is active. A dump
+    // before that ends Chrome with the install unfinished, and the next
+    // run finds no worker on `/other/`.
+    routes.insert(
+        "/other/sw.js",
+        Answer {
+            status: "200 OK",
+            content_type: js,
+            body: b"self.addEventListener('fetch', () => {});".to_vec(),
+            headers: "",
+            delay: 1000,
+        },
+    );
     routes.insert(
         "/other/reg",
         Answer {
             status: "200 OK",
             content_type: html,
-            body: br#"<!doctype html><p id="r">waiting</p><script nonce="n0nce">navigator.serviceWorker.register("/other/sw.js", { scope: "/other/" }).then(() => navigator.serviceWorker.ready).then(() => { document.getElementById("r").textContent = "registered"; });</script>"#.to_vec(),
-            headers: "Content-Security-Policy: default-src 'none'; script-src 'nonce-n0nce'; worker-src 'self'\r\n",
+            body: br#"<!doctype html><p id="r">waiting</p><script nonce="n0nce">
+(async () => {
+  const p = document.getElementById("r");
+  let refused = null;
+  navigator.serviceWorker.register("/other/sw.js", { scope: "/other/" }).catch((e) => {
+    refused = e;
+  });
+  // A `/pause` asked for in every round, from before the register
+  // answers, keeps a load pending while the script loads and the worker
+  // installs; `getRegistration` alone would let the budget run out.
+  for (let i = 0; i < 2000; i++) {
+    const pause = fetch("/pause", { cache: "no-store" });
+    if (refused !== null) {
+      p.textContent = "refused " + refused;
+      return;
+    }
+    // `/`'s worker matches `/other/` too until this one is registered.
+    const reg = await navigator.serviceWorker.getRegistration("/other/");
+    const w = reg === undefined || new URL(reg.scope).pathname !== "/other/" ? null : reg.active;
+    if (w !== null && w.state === "activated") {
+      p.textContent = "active " + new URL(w.scriptURL).pathname;
+      return;
+    }
+    await (await pause).arrayBuffer();
+  }
+  p.textContent = "still installing";
+})();
+</script>"#.to_vec(),
+            headers: "Content-Security-Policy: default-src 'none'; script-src 'nonce-n0nce'; connect-src 'self'; worker-src 'self'\r\n",
             delay: 0,
         },
     );
@@ -870,22 +916,22 @@ fn the_worker_keeps_its_limits_and_leaves_what_is_not_its_own() {
     );
     let srv = serve(routes, Arc::new(AtomicBool::new(false)));
     let profile = chrome::ShortFolder::new();
-    let run = |path: &str| -> String {
-        let out =
-            chrome::run_url_in(&chrome, &dir, &format!("http://127.0.0.1:{}{path}", srv.port), &profile);
-        String::from_utf8_lossy(&out.stdout).into_owned()
+    let load = |path: &str| {
+        chrome::run_url_in(&chrome, &dir, &format!("http://127.0.0.1:{}{path}", srv.port), &profile)
     };
+    // A page that runs the driver: its report is read next.
+    let run = |path: &str| -> String { report_output(path, &load(path)) };
 
     // The worker installs from /p/0 and saves it.
-    let r = report(&run("/p/0"));
+    let r = run("/p/0");
     assert_eq!(line(&r, "saved"), "/p/0", "{r}");
     // Saved: three plain pages. Not saved: two over 4 MiB (one with no
     // Content-Length), one marked `no-store`. A path the grant does not name reaches the server once.
     for path in ["/slow", "/bad", "/big", "/biglen", "/nostore", "/undeclared", "/reset"] {
-        let r = report(&run(path));
+        let r = run(path);
         assert_eq!(line(&r, "text"), "page b", "{path}: {r}");
     }
-    let r = report(&run("/p/0"));
+    let r = run("/p/0");
     assert_eq!(line(&r, "saved"), "/bad,/p/0,/reset,/slow", "{r}");
 
     // A preload whose connection resets is not fetched again by the
@@ -896,7 +942,7 @@ fn the_worker_keeps_its_limits_and_leaves_what_is_not_its_own() {
     // connection that closed unanswered, which is the browser's, not ours.
     let (hits, preloads) = (srv.hits("/reset"), srv.preloads("/reset"));
     srv.set("/reset", Answer { status: "", content_type: html, body: Vec::new(), headers: "", delay: 0 });
-    let r = report(&run("/reset"));
+    let r = run("/reset");
     assert_eq!(line(&r, "text"), "page b", "{r}");
     let (hits, preloads) = (srv.hits("/reset") - hits, srv.preloads("/reset") - preloads);
     assert!(hits >= 1, "the server never saw /reset after the reset");
@@ -907,7 +953,7 @@ fn the_worker_keeps_its_limits_and_leaves_what_is_not_its_own() {
 
     // The slow page with no copy streams through the worker: the page
     // asks for its early script before the server sends the rest.
-    let r = report(&run("/stream"));
+    let r = run("/stream");
     assert_eq!(line(&r, "text"), "page b", "{r}");
     let (early, rest) = (srv.at("/early.js"), srv.at("rest /stream"));
     assert!(
@@ -937,38 +983,50 @@ fn the_worker_keeps_its_limits_and_leaves_what_is_not_its_own() {
         "/slow",
         Answer { status: "200 OK", content_type: html, body: b"too late".to_vec(), headers: "", delay: 6000 },
     );
-    let r = report(&run("/bad"));
+    let r = run("/bad");
     assert_eq!(line(&r, "text"), "page b", "{r}");
-    let r = report(&run("/slow"));
+    let r = run("/slow");
     assert_eq!(line(&r, "text"), "page b", "{r}");
 
-    // 33 more pages, in frames: at most 32 are kept.
-    let r = report(&run("/frames"));
-    assert_eq!(line(&r, "saved").split(',').count(), 32, "{r}");
+    // 33 more pages, in frames: at most 32 are kept, the oldest out, so
+    // the five saved before (/bad, /p/0, /reset, /slow, /stream) go
+    // first. The driver waits for that (driver.js, "frames"), since the
+    // saves land after the frames draw.
+    let r = run("/frames");
+    let saved = line(&r, "saved");
+    assert_eq!(saved.split(',').count(), 32, "{r}");
+    assert!(saved.split(',').all(|p| p.starts_with("/p/") && p != "/p/0"), "{r}");
+    // Who answered the driver's marked `/b.dom.mjs`: the server, or the
+    // worker's older copy once its 2 s wait for a shell file passed. The
+    // wait holds either way (driver.js, "frames"), so this is said, not
+    // asserted.
+    eprintln!("/frames: the driver's /b.dom.mjs was answered by {}", line(&r, "marked"));
 
     // A malformed grant fails the root and says why.
-    let r = report(&run("/badgrant"));
+    let r = run("/badgrant");
     assert_eq!(line(&r, "host"), "failed", "{r}");
     assert!(line(&r, "console").contains("which is not a same-origin path that ends in /"), "{r}");
 
     // Under Trusted Types with no `lsc-offline` in its CSP, the browser
     // refuses the plain URL: the line keeps the browser's error and the
     // two causes, and adds the policy's refusal.
-    let r = report(&run("/nopolicy"));
+    let r = run("/nopolicy");
     let console = line(&r, "console");
     assert!(console.contains("the browser refused the worker for /"), "{r}");
     assert!(console.contains("Service-Worker-Allowed"), "{r}");
     assert!(console.contains("and the page's Trusted Types refused the policy lsc-offline"), "{r}");
 
     // Another app's worker holds `/other/`: the LightScript page leaves it.
-    let dom = run("/other/reg");
-    assert!(dom.contains("registered"), "the other worker did not register:\n{dom}");
-    let r = report(&run("/other/page"));
+    // The element's whole text: the page's own script also holds the word.
+    // Its own script, no driver, so no report: `load`, not `run`.
+    let dom = String::from_utf8_lossy(&load("/other/reg").stdout).into_owned();
+    assert!(dom.contains(r#"<p id="r">active /other/sw.js</p>"#), "the other worker is not active:\n{dom}");
+    let r = run("/other/page");
     assert!(line(&r, "console").contains("another service worker"), "{r}");
     assert!(line(&r, "controller").ends_with("/other/sw.js"), "{r}");
 
     // Last, as it replaces the worker: a page whose grant differs says so.
-    let r = report(&run("/differs"));
+    let r = run("/differs");
     assert!(line(&r, "console").contains("pages under one scope must declare the same offline grant"), "{r}");
 }
 
@@ -981,11 +1039,8 @@ fn the_worker_keeps_its_limits_and_leaves_what_is_not_its_own() {
 /// over-cap path returns before it touches `caches`, so none is stubbed.
 #[test]
 fn the_worker_reads_a_copy_only_up_to_its_cap() {
-    let found = Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success());
-    // On CI the node run must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    if !found {
-        eprintln!("`node` is not on PATH: the bounded-read test is skipped");
+    if !ci::node_available() {
+        eprintln!("`node` does not run here: the bounded-read test is skipped");
         return;
     }
     let runtime = include_str!("../compiler/lsc/carried/jsgen-runtime-offline.js");
@@ -1032,4 +1087,214 @@ process.exit(0);
         .and_then(|n| n.parse().ok())
         .expect("pulls");
     assert!((65..=68).contains(&pulls), "{pulls} parts read: {text}");
+}
+
+/// The worker's saves (`$swSave` and `$swPut`), run in node on the
+/// runtime's own text against a stub cache whose every call yields
+/// first, as the browser's do: 33 pages saved at once, as 33 frames do,
+/// onto 5 saved before. The cache never holds more than 32, not even
+/// between one save's count and its put, and it ends with the 32 newest.
+/// A save that counted while another was mid-put kept up to 38 for a
+/// while (the limits test read 38 on CI, Dec 2026), and would keep them
+/// if the browser stopped the worker then. A shell file saved after
+/// them is put after every one of them, pages and shell sharing one
+/// line: the limits test's driver waits for its own shell save to know
+/// the frames' saves are done (driver.js, "frames").
+#[test]
+fn the_worker_never_keeps_more_than_32_pages_while_it_saves() {
+    if !ci::node_available() {
+        eprintln!("`node` does not run here: the save-order test is skipped");
+        return;
+    }
+    let runtime = include_str!("../compiler/lsc/carried/jsgen-runtime-offline.js");
+    let cut = |name: &str| -> &str {
+        let at = runtime
+            .find(&format!("async function {name}("))
+            .unwrap_or_else(|| panic!("{name} is in the offline runtime"));
+        let end = at + runtime[at..].find("\n}\n").unwrap_or_else(|| panic!("{name} ends")) + 2;
+        &runtime[at..end]
+    };
+    let saving = runtime
+        .lines()
+        .find(|l| l.starts_with("let $swSaving = "))
+        .expect("$swSaving is in the offline runtime");
+    let script = format!(
+        r#"const $offlineBodyMost = 4194304;
+const $offlinePagesMost = 32;
+const lines = [];
+function $swLine(line) {{ lines.push(line); }}
+function $swPagesCache() {{ return "pages"; }}
+function $swShellCache() {{ return "shell"; }}
+function $swKey(config, path) {{ return {{ url: config.origin + path }}; }}
+// The browser's cache: insertion order, every call answered a turn later.
+const turn = () => new Promise((ok) => setImmediate(ok));
+const puts = [];
+let most = 0;
+const stub = (name) => {{
+  const held = new Map();
+  return {{
+    held,
+    async delete(k) {{ await turn(); return held.delete(k.url); }},
+    async keys() {{ await turn(); return [...held.keys()].map((url) => ({{ url }})); }},
+    async put(k, r) {{
+      await turn();
+      held.set(k.url, r);
+      puts.push(name + " " + k.url);
+      if (name === "pages") most = Math.max(most, held.size);
+    }},
+  }};
+}};
+const opened = {{ pages: stub("pages"), shell: stub("shell") }};
+const held = opened.pages.held;
+globalThis.caches = {{ async open(name) {{ await turn(); return opened[name]; }} }};
+{saving}
+{read}
+{save}
+{put}
+const config = {{ origin: "o" }};
+const page = () => new Response("p", {{ status: 200 }});
+for (const p of ["/bad", "/p/0", "/reset", "/slow", "/stream"]) await $swSave(config, p, page(), true);
+const frames = [];
+for (let n = 1; n <= 33; n++) frames.push($swSave(config, "/p/" + n, page(), true));
+// The driver's own shell file, asked for once the frames drew.
+frames.push($swSave(config, "/b.dom.mjs", page(), false));
+await Promise.all(frames);
+const last = puts.indexOf("shell o/b.dom.mjs");
+const after = puts.filter((p, i) => p.startsWith("pages ") && i > last);
+console.log(JSON.stringify({{ most, kept: [...held.keys()], dropped: lines.length, pagesAfterShell: after.length, puts: puts.length }}));
+process.exit(0);
+"#,
+        read = cut("$swBodyUpTo"),
+        save = cut("$swSave"),
+        put = cut("$swPut"),
+    );
+    let dir = scratch("saveorder");
+    let file = dir.join("order.mjs");
+    std::fs::write(&file, script).unwrap();
+    let out = Command::new("node").arg(&file).output().expect("node runs");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "node failed: {text}{}", String::from_utf8_lossy(&out.stderr));
+    let kept: Vec<String> = (2..=33).map(|n| format!(r#""o/p/{n}""#)).collect();
+    assert!(text.contains(r#""most":32,"#), "{text}");
+    assert!(text.contains(&format!(r#""kept":[{}]"#, kept.join(","))), "{text}");
+    assert!(text.contains(r#""dropped":6"#), "{text}");
+    assert!(text.contains(r#""pagesAfterShell":0,"puts":39"#), "{text}");
+}
+
+/// A refreshed copy stays saved while the worker saves it again
+/// (`$swPut`), run in node on the runtime's own text against a
+/// stub cache whose every call yields first and whose put replaces a
+/// key's entry and puts it last, as the Cache API's does. With 32 pages
+/// and a shell file saved, the oldest page `/p/1` is refreshed twice,
+/// `/p/5` once, the shell file once, and a new `/p/33` is saved, all at
+/// once. After every cache call the stub records whether `/p/1`, `/p/5`
+/// and the shell file are each still there: they are at every step. A
+/// delete before the put left them out until the put; a count that held
+/// the refreshed page's own key would drop `/p/1`, the oldest. The cap
+/// and its line are as before: never more than 32, and `/p/33` drops
+/// `/p/2` alone, now the oldest.
+#[test]
+fn the_worker_keeps_a_refreshed_copy_while_it_saves_it_again() {
+    if !ci::node_available() {
+        eprintln!("`node` does not run here: the refresh test is skipped");
+        return;
+    }
+    let runtime = include_str!("../compiler/lsc/carried/jsgen-runtime-offline.js");
+    let cut = |name: &str| -> &str {
+        let at = runtime
+            .find(&format!("async function {name}("))
+            .unwrap_or_else(|| panic!("{name} is in the offline runtime"));
+        let end = at + runtime[at..].find("\n}\n").unwrap_or_else(|| panic!("{name} ends")) + 2;
+        &runtime[at..end]
+    };
+    let saving = runtime
+        .lines()
+        .find(|l| l.starts_with("let $swSaving = "))
+        .expect("$swSaving is in the offline runtime");
+    let script = format!(
+        r#"const $offlineBodyMost = 4194304;
+const $offlinePagesMost = 32;
+const lines = [];
+function $swLine(line) {{ lines.push(line); }}
+function $swPagesCache() {{ return "pages"; }}
+function $swShellCache() {{ return "shell"; }}
+function $swKey(config, path) {{ return {{ url: config.origin + path }}; }}
+// The browser's cache: insertion order, every call answered a turn later,
+// and a put that replaces a key's entry and puts it last.
+const turn = () => new Promise((ok) => setImmediate(ok));
+let watching = false;
+let steps = 0;
+const missing = [];
+let most = 0;
+const opened = {{}};
+const watched = [["pages", "o/p/1"], ["pages", "o/p/5"], ["shell", "o/b.dom.mjs"]];
+const check = (call) => {{
+  if (!watching) return;
+  steps++;
+  for (const [name, url] of watched) {{
+    if (!opened[name].held.has(url)) missing.push(call + ": " + url);
+  }}
+}};
+const stub = (name) => {{
+  const held = new Map();
+  return {{
+    held,
+    async delete(k) {{ await turn(); const was = held.delete(k.url); check(name + " delete " + k.url); return was; }},
+    async keys() {{ await turn(); const all = [...held.keys()].map((url) => ({{ url }})); check(name + " keys"); return all; }},
+    async put(k, r) {{
+      await turn();
+      held.delete(k.url);
+      held.set(k.url, r);
+      if (name === "pages") most = Math.max(most, held.size);
+      check(name + " put " + k.url);
+    }},
+  }};
+}};
+opened.pages = stub("pages");
+opened.shell = stub("shell");
+globalThis.caches = {{ async open(name) {{ await turn(); check("open " + name); return opened[name]; }} }};
+{saving}
+{read}
+{save}
+{put}
+const config = {{ origin: "o" }};
+const page = () => new Response("p", {{ status: 200 }});
+for (let n = 1; n <= 32; n++) await $swSave(config, "/p/" + n, page(), true);
+await $swSave(config, "/b.dom.mjs", page(), false);
+watching = true;
+await Promise.all([
+  $swSave(config, "/p/1", page(), true),
+  $swSave(config, "/p/33", page(), true),
+  $swSave(config, "/p/5", page(), true),
+  $swSave(config, "/b.dom.mjs", page(), false),
+  $swSave(config, "/p/1", page(), true),
+]);
+console.log(JSON.stringify({{ steps, missing, most, kept: [...opened.pages.held.keys()], lines }}));
+process.exit(0);
+"#,
+        read = cut("$swBodyUpTo"),
+        save = cut("$swSave"),
+        put = cut("$swPut"),
+    );
+    let dir = scratch("refresh");
+    let file = dir.join("refresh.mjs");
+    std::fs::write(&file, script).unwrap();
+    let out = Command::new("node").arg(&file).output().expect("node runs");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "node failed: {text}{}", String::from_utf8_lossy(&out.stderr));
+    // Each page save opens, counts and puts (`/p/33` also drops one); the
+    // shell save opens and puts: 15 calls, none without a watched copy.
+    assert!(text.contains(r#"{"steps":15,"missing":[],"most":32,"#), "{text}");
+    let kept: Vec<String> = (3..=33)
+        .filter(|n| *n != 5)
+        .map(|n| format!(r#""o/p/{n}""#))
+        .chain([r#""o/p/5""#.to_string(), r#""o/p/1""#.to_string()])
+        .collect();
+    assert!(text.contains(&format!(r#""kept":[{}]"#, kept.join(","))), "{text}");
+    assert!(
+        text.contains(
+            r#""lines":["lsc: offline: o/p/2 is dropped, the oldest of more than 32 saved pages"]"#
+        ),
+        "{text}"
+    );
 }

@@ -23,10 +23,10 @@ app, can be written in LightScript. The capability design is
 ## Bytes
 
 1. `Bytes` is an immutable byte sequence with copy on write, like
-   `String` (M4). `b.length()`, `b.get(i) -> uint8 | null`, `b[i]` with a
+   `str` (M4). `b.length()`, `b.get(i) -> uint8 | null`, `b[i]` with a
    proven index, `a + b`, `b.slice(from, to) -> Bytes | null` (`null` when
    the range does not fit),
-   `s.bytes()` for a `String`, and `b.text() -> String | Utf8Error`.
+   `s.bytes()` for a `str`, and `b.text() -> str | Utf8Error`.
 2. `bytes.u32Be(offset)` reads four bytes as `uint32 | null`, and
    `Bytes.fromU32Be(n)` writes them; app G frames its messages with
    them.
@@ -79,7 +79,7 @@ app, can be written in LightScript. The capability design is
 
 ## Processes
 
-1. `p <= proc.start(path, args: List<String>, env: List<String>)` yields `Process |
+1. `p <= proc.start(path, args: List<str>, env: List<str>)` yields `Process |
    IoError`. The process's standard input, output and error are `p.stdin`,
    `p.stdout` and `p.stderr`, each a `Stream`.
    `env:` is optional and defaults to `[]`, an empty environment. Each
@@ -250,11 +250,11 @@ until the timeout. Native and node behave the same.
    2. `env:`, `inherit:`, `unset:` and `cwd:` mean what they mean for
       `proc.start`, with the same defaults: the child gets only `env:`,
       unless `inherit:` (which needs `env`) is given. `inherit:` takes a
-      bool or a `List<String>` of names, an allowlist, with
+      bool or a `List<str>` of names, an allowlist, with
       `proc.start`'s rules: a literal entry must be a name, not
       `NAME=value`, and a list refuses `unset:`. A value that is not
-      exactly a `bool` or a `List<String>`, such as a
-      `bool | List<String>`, is refused with `proc.start`'s message:
+      exactly a `bool` or a `List<str>`, such as a
+      `bool | List<str>`, is refused with `proc.start`'s message:
       narrow it first and make the call in each branch, so `unset:`
       beside it is never dropped.
    3. `input: Bytes` is the child's whole standard input, written while
@@ -346,17 +346,15 @@ until the timeout. Native and node behave the same.
          default is one line (`parser::proc_output_default`), to be
          weighed then against that ^C.
       3. Node has no `proc.start(..., group:)` or `p.killGroup()` yet
-         (S2-03): `jsgen/capabilities.rs` refuses them even in a function
-         no call reaches. So the linker gives the hidden module as written
-         only to a program with a call whose `group:` is not the literal
-         `false` (`modules::proc_output_source`; every other program gets
-         `group: false` and `kill` in its place), and node refuses such a
-         call where it is written:
+         (S2-03). Node refuses any `proc.output` call whose `group:` is not
+         the literal `false` where it is written (compiler/lsc/js.lsc,
+         `jsFlaggedOutput`):
          ``` `proc.output` with `group:`: not yet on the node target ```.
          Node's `detached:` starts a child in a new session, which is not
-         a process group of this session. lsc, which links the module
-         since RC2, does both as the Rust lsc does (compiler/lsc/modules.lsc,
-         `hiddenSource`; compiler/lsc/js.lsc, `jsFlaggedOutput`).
+         a process group of this session. The hidden `proc` module links
+         unchanged across all programs; node codegen (`isHiddenProcOutput`
+         in compiler/lsc/js_gen.lsc) allows `group: call.group` and lowers
+         `killGroup` inside that module alone.
    7. `unset:` reaches `proc.start` with and without `cwd:`, so a name
       that `proc.start` refuses (`"A=B"`) fails the same way in both.
    8. `contain: bool`, default `false`, starts
@@ -385,11 +383,10 @@ until the timeout. Native and node behave the same.
          `--target node`, `contain:` other than the literal `false` is a
          compile error at the call:
          ``` `proc.output` with `contain:` is native only: node has no cgroups, so it cannot hold everything a child starts ```.
-         As for `group:`, the linker gives node, and every program none
-         of whose calls contains, the hidden module with `contain: false`
-         and with `kill` and `wait` for its one `killTree` and one
-         `waitTree`, in code that never runs (compiler/lsc/modules.lsc,
-         `hiddenSource`).
+         The hidden `proc` module links unchanged across all programs;
+         node codegen (`isHiddenProcOutput` in compiler/lsc/js_gen.lsc)
+         allows `contain: call.contain` and lowers its unreachable
+         `killTree` and `waitTree` calls inside that module alone.
       5. It stays opt-in: making it the default is a later step, once
          every CI host can hold it.
    9. `nice: int | null`, default `null`,
@@ -398,9 +395,8 @@ until the timeout. Native and node behave the same.
       runs, absolute, -20 to 19; a value below this program's needs
       privilege and is otherwise a `PermissionError` that starts
       nothing. On `--target node`, `nice:` other than the literal `null`
-      is a compile error at the call; the linker gives node, and every
-      program none of whose calls gives one, the hidden module with
-      `nice: null` (compiler/lsc/modules.lsc, `hiddenSource`).
+      is a compile error at the call; node codegen allows the hidden
+      `proc` module's forwarded `nice: call.nice`.
    10. `stop_grace_ms: int`, default `0`,
       makes each kill above SIGTERM first, then SIGKILL once `n` ms have
       passed while the child runs (with `group:`, after the whole
@@ -408,9 +404,8 @@ until the timeout. Native and node behave the same.
       processes`, item 1.10): 0 to 600000, and a positive grace beside
       `contain: true` is an `UnsupportedError` that starts nothing. On
       `--target node`, `stop_grace_ms:` other than the literal `0` is a
-      compile error at the call; the linker gives every program none of
-      whose calls gives one the hidden module with `stop_grace_ms: 0`
-      (compiler/lsc/modules.lsc, `hiddenSource`).
+      compile error at the call; node codegen allows the hidden `proc`
+      module's forwarded `stop_grace_ms: call.stop_grace_ms`.
 6. It needs `proc`, and `env` with an `inherit:` that is not the literal
    `false`. It waits, so it takes `<=` or `await`. It does not need
    `clock` or `task`, although it keeps a deadline and starts tasks: those
@@ -432,7 +427,7 @@ until the timeout. Native and node behave the same.
    in the order written (`check::written_order`), so they run in that
    order on every back end and in a `task` too. The checker holds an
    `inherit:` operand to `proc.start`'s rules (`check::output_inherit`):
-   exactly a `bool` or a `List<String>`, and a list without `unset:`. Only that module's functions may use `clock` and `task`
+   exactly a `bool` or a `List<str>`, and a list without `unset:`. Only that module's functions may use `clock` and `task`
    without their callers holding them (`check/capabilities.rs`); on node,
    the entry grants the `clock` root for it (`jsgen/entry.rs`).
    1. lsc, the self-hosted front end, carries src/proc_output.lsc
@@ -501,7 +496,7 @@ fn main[proc, log]() -> null | IoError:
   o = out!
   if o.status != 0: return IoError(message: "git failed")
   head = o.stdout.text()
-  if head is String: log(head.trim())
+  if head is str: log(head.trim())
   null
 ```
 
@@ -511,13 +506,13 @@ Each item closes part of
 #326. Native and
 node behave the same; tests/proc_env.rs runs each on both.
 
-1. `env.list() -> List<String>` returns every `NAME=value` entry of the
+1. `env.list() -> List<str>` returns every `NAME=value` entry of the
    program's environment, under `env`, in the environment's order. It
    does not wait. Native keeps a repeated name; node holds one value per
    name, the first.
    `for entry in env.list(): print(entry)`.
 2. `proc.start` takes three more optional labels: `inherit: bool`,
-   `unset: List<String>` and `cwd: String`. Each label may be left out, as
+   `unset: List<str>` and `cwd: str`. Each label may be left out, as
    `env:` and `detach:` may. Since S1-11 every `proc.start` label may come
    in any order after the path; `docs/reference.md`, "Capabilities", has
    the table of labels and their defaults.
@@ -533,7 +528,7 @@ node behave the same; tests/proc_env.rs runs each on both.
    before any other check of the call. Without `inherit:`, `unset:`
    changes nothing.
    `proc.start("/usr/bin/env", args: [], env: ["LANG=C"], inherit: true, unset: ["AWS_PROFILE"])`.
-   1. S1-11: `inherit:` also takes a `List<String>` of names, an
+   1. S1-11: `inherit:` also takes a `List<str>` of names, an
       allowlist: the child gets this program's value of each name listed
       that is set, then the `env:` entries, which replace one of the same
       name. `proc.start("make", args: [], inherit: ["HOME", "PATH"], env: ["LANG=C"])`.
@@ -574,11 +569,12 @@ node behave the same; tests/proc_env.rs runs each on both.
    5. Design choice: the lookup is not behind a separate flag. Before
       this, a bare name always yielded "I/O failed", so no working program
       changes meaning, and a path with a `/` is never looked up on `PATH`.
-6. `log.errBytes(b: Bytes)` writes the bytes to standard error unchanged,
-   with no newline, under `log` or `log.stderr`, as `log.err` writes a
+6. `stdio.error.write(b: Bytes)` writes the bytes to standard error
+   unchanged, with no newline, under `stdio.error`, as `log.error` writes a
    line: after standard output is flushed, and with no printed line inside
-   them. It does not wait. `log.errBytes(chunk)` passes a child's standard
-   error through.
+   them. `_ <= stdio.error.write(chunk)` passes a child's standard error
+   through (a byte write of `log` until step B of the
+   infallible-log-writes design).
 7. Node on macOS: CoreFoundation sets `__CF_USER_TEXT_ENCODING` in node's
    own environment when node starts, so `env.list()`, `env.get` and
    `inherit: true` there see the value it set, which native does not.
@@ -591,9 +587,9 @@ supervisor that kills a whole process tree on timeout), `verify/lsc.sh` and
 only: on `--target node`, each new label and `killGroup` is a compile
 error that names it.
 
-1. `proc.start` takes five more optional labels: `stdin: String` (or a
+1. `proc.start` takes five more optional labels: `stdin: str` (or a
    `Stream`: `lsc doc processes`, item 1.8),
-   `stdout: String`, `stderr: String`, `append: bool` and `group: bool`.
+   `stdout: str`, `stderr: str`, `append: bool` and `group: bool`.
    Each may be left out, as the earlier labels may. They were fixed in
    this order, after `cwd:`, by the maintainers' ruling of 11:40 UTC
    Oct 7; since S1-11 every label may come in any order. The parser still
@@ -980,7 +976,7 @@ error that names it.
          signaling a `proc.Handle` uses `proc.signal`, narrowed with
          `proc.signal.user(name)` ("A process held by its identity",
          below).
-      4. The name is a String literal, so the build knows the signal: a
+      4. The name is a string literal, so the build knows the signal: a
          name it has not got, or one only known at run time, is a
          compile error that says what to write.
       5. Node behaves the same. Its runtime checks that it has not
@@ -1213,14 +1209,34 @@ its PID was reused. A pidfd names one process and never a later one.
    PID reused between the check and the open; once `p.wait()` reaped it,
    attach is `NotFoundError("not found: the child has been reaped")`. It
    needs no capability: the program started the child.
+   1. The stream form: `proc.attach(s)`, with `s` a Unix socket `Stream`, holds the
+      process that made the connection by the pidfd the kernel gives of
+      it, getsockopt SO_PEERPIDFD (Linux 6.5), under the stream's lock and
+      after `s.peer()`'s checks, so a closed or given stream gives
+      `s.peer()`'s error and any other that is no connected Unix stream
+      the same kind, `UnsupportedError`, its message naming
+      `proc.attach(s)` (on macOS `proc.attach(s)` is `UnsupportedError`). It
+      is never SO_PEERCRED's pid opened again with pidfd_open,
+      which a later process at that pid would answer. `h.pid` is the
+      pidfd's fdinfo `Pid:`: -1, a peer reaped before the attach (a kernel
+      from about 6.16 gives a pidfd for one; before, getsockopt's EINVAL),
+      is `NotFoundError`, and 0, a peer in a PID namespace this one can't
+      see, `UnsupportedError`. ENOPROTOOPT, before 6.5, is
+      `UnsupportedError`. On 6.5 to 6.8 the pidfd is an anon inode, so
+      `h.identity` is null and nothing is made up from the anon inode,
+      which every pidfd shares; the handle still names that one process,
+      and item 3's checks match a null identity only to a pidfd with none.
+      It needs no capability: the stream is one, as for `s.peer()`.
 3. Reads. `proc.info(h)` (`proc.read`), and `proc.args(h)`,
    `proc.cwd(h)` and `proc.files(h)` (`proc.inspect`) read /proc/<pid> as
    their pid forms do, then check that the pidfd's process has not been
    reaped: one reaped during the read is `NotFoundError`, so the facts
    are never another process's; a process that ended but is not yet
-   reaped still reads, as a zombie. A handle whose `pid` or `identity`
-   a program changed is `InvalidError`: each read checks both against
-   the pidfd.
+   reaped still reads, as a zombie (`proc.info` gives state `"zombie"`).
+   A handle whose `pid` or `identity`
+   a program changed is `InvalidError` while its process is not reaped
+   (`NotFoundError` once it is): each read checks both against the
+   pidfd.
 4. `proc.sendSignal(h, name)` (`proc.signal`) is one
    pidfd_send_signal(2) through the pidfd. `name` is a string literal of
    `hup`, `int`, `quit`, `term`, `kill`, `usr1`, `usr2`, `stop` or `cont`;
@@ -1248,11 +1264,46 @@ its PID was reused. A pidfd names one process and never a later one.
    `proc.signal` is granted. A /proc file of the program's own that is
    missing (/proc mounted with `subset=pid` hides /proc/sys) is an
    `OtherIoError` that says so, never `NotFoundError`.
-7. macOS: `proc.attach(pid, identity: i)`, `proc.attach(p)` and
-   `proc.sendSignal(h, "term")` return `UnsupportedError` for now (the kqueue watch and audit-token
-   send are not built yet). Node: `--target node` refuses `proc.attach`
+7. macOS (Apple Silicon): the handle is a kqueue holding an EVFILT_PROC
+   NOTE_EXIT watch of the process, and the identity is
+   `macos:<kern.bootsessionuuid>:<p_uniqueid>:<start s.µs>`: sysctl
+   `kern.bootsessionuuid` as the kernel gives it, the decimal
+   `p_uniqueid` of proc_pidinfo's PROC_PIDUNIQIDENTIFIERINFO (flavor
+   17), which the kernel takes from a per-boot counter at each fork and
+   keeps across `exec`, and the start time of the public kern.proc
+   sysctl (`kp_proc.p_starttime`, seconds and six digits of
+   microseconds), which the kernel sets once at fork and keeps across
+   `exec`. runtime/io.lsc, `macIdentity`, gives the calls, their
+   numbers and the records' layouts.
+   1. `proc.attach(pid, identity: i)` registers the watch, then reads the
+      identity, then checks that no exit is pending on the queue, so the
+      identity read is the watched process's. ESRCH at the registration
+      (no such process, or one that has exited and is not reaped) is
+      `NotFoundError`; a read that finds no live process, or an exit
+      pending, closes the queue and tries again, up to 16 times, then is
+      `OtherIoError` ("the pid kept naming a new process at each try"),
+      which is no verdict on any identity. As on Linux, `identity: null`
+      holds whatever process is live at `pid` and gives its identity; an
+      ended process's identity is `NotFoundError` at a later process at
+      its pid, since a unique id is never given twice in a boot; and an
+      omitted `identity:` is a compile error.
+   2. `proc.attach(p)` runs under the reaper's lock, as on Linux. A child
+      that has exited and is not reaped yet (macOS refuses the watch and
+      reads the identity only by its zombie flavor) is held as an ended
+      handle, a queue whose user event has fired, so `h.wait` gives
+      `null` at once; a reaped one is `NotFoundError`. `p.identity`,
+      read under the same lock when `proc.start` lists the child, has
+      the same form, so `proc.attach(p.pid, identity: p.identity)`
+      matches it while the child runs.
+   3. Reads through a handle (`proc.info(h)` and the others) check the
+      queue after reading: a process that has exited, reaped or not, is
+      `NotFoundError`, never a zombie's facts.
+   4. `proc.attach(s)` is `UnsupportedError("proc.attach(s) is not
+      supported on macOS: it gives no handle that pins the peer")`, and
+      `proc.sendSignal(h, name)` is `UnsupportedError` (macOS has no
+      send bound to a held process yet). Node: `--target node` refuses `proc.attach`
    and a held process's `proc.sendSignal` at compile time: node has no
-   pidfd. Tests: tests/proc_attach.rs.
+   pidfd. Tests: tests/proc_attach.rs and tests/proc_attach_peer.rs.
 
 ## A child on a terminal of its own
 
@@ -1396,6 +1447,13 @@ Native Linux and macOS; on `--target node` a compile error.
       call with `defaultBacklog()`; node: `$listenOpUnix` and
       `$listenOpTcp`, which also hold at most 128 accepted connections
       (`$listenHeldMax`).
+   2. `listen.tcp(port, reusePort: true)`, with or without `backlog:`,
+      sets SO_REUSEPORT before the bind, so listeners of the same user
+      share the port (Dec 6 2026: a server's old and new process
+      overlap on one port while it restarts). Native: `lsc_listen_tcp_reuse`, a TCP
+      listen of mode 4 (runtime/streams.lsc, `tcpListenShared`); on
+      macOS and node an `UnsupportedError` (docs/reference.md,
+      "Capabilities", item 6.5).
 3. `c <= l.accept()` yields `Stream | IoError`.
    1. `c <= l.accept(timeout_ms: t)` yields `IoError("timed out")`, of kind
       `"timedOut"`, when no client connects within `t` milliseconds
@@ -1431,16 +1489,20 @@ Native Linux and macOS; on `--target node` a compile error.
    empty")`, of kind `"notFound"`, as an `fs` call does, under
    `net.onlyPath` and `listen.onlyPath` too: the call fails before the
    runtime sees it (S1-01).
-   A path longer than the system's `sun_path` takes, 103 bytes on macOS
-   and 107 on Linux (each holds 104 or 108 with the closing NUL), fails
+   A path longer than the system's `sun_path` takes fails on macOS
+   (103 bytes; 104 with the NUL) and on node (103 on macOS, 107 on Linux)
    before any socket opens, after the narrowings' check, with
-   `IoError("unix socket path is 136 bytes; the limit is 103")` (the
-   path's length in UTF-8 bytes, then the limit), of kind `"invalid"`,
-   on `net.unix` and `listen.unix` alike (Nov 4
-   2026; it was "I/O failed"). Native: `unixPathTooLong` in
-   runtime/streams.lsc (Linux) and `io_unix_too_long` in
-   src/runtime-io.c (macOS); node: `$netUnixTooLong`.
-5. `now l.close()` closes the listener and removes its socket file.
+   `IoError("unix socket path is 136 bytes; the limit is 103; try a shorter TMPDIR")`
+   (the hint on macOS only), of kind `"invalid"`. Native Linux instead
+   resolves a deep path through its parent's `/proc/self/fd/<fd>/` alias
+   and fails when the basename cannot fit that alias, or when opening
+   the parent or using the alias fails. See docs/reference.md, net.unix.
+   Native: `unixPathTooLong` in runtime/streams.lsc; node:
+   `$netUnixTooLong` in compiler/lsc/carried/jsgen-runtime-net.js.
+5. `now l.close()` closes the listener and removes its socket file,
+   where the file is still the socket it bound and the process closing
+   it is the one that bound it: a `proc.fork()` child's copy closes only
+   its own descriptor (runtime/streams.lsc, `unlinkClosed`).
 6. A call that the operating system refuses names the error (Oct 12 2026), as "I/O failed: " the error's text, then its name:
    `IoError("I/O failed: operation not permitted (EPERM)")`.
    1. It holds for `net.connect`, `net.unix`, `listen.tcp`, `listen.unix`,
@@ -1457,8 +1519,7 @@ Native Linux and macOS; on `--target node` a compile error.
       fit a message in 64 bytes. They are the same on Linux, macOS and
       node.
    3. Any other error stays "I/O failed", as do the failures that have no
-      error: a closed handle, a path too long for `sun_path`, a host name
-      that does not resolve.
+      error: a closed handle, a host name that does not resolve.
    4. A refusal by a narrowing (`net.only`, `net.onlyPath`,
       `listen.onlyPath`) stays "permission denied". The operating system's
       own refusal reads "I/O failed: permission denied (EACCES)" or "I/O

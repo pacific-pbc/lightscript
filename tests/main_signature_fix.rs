@@ -63,16 +63,16 @@ fn lsc_fix_writes_mains_declaration_as_its_help_names() {
         (
             // A module's type, written as this file names it by its import (case 3).
             "module-type",
-            "import lsc/regex\n\nfn main[log]():\n  r = regex.compile(\"a+\")!\n  _ <= log.out(r.matches(\"aa\"))\n",
-            "import lsc/regex\n\nfn main[log]() -> null | regex.RegexError:\n  r = regex.compile(\"a+\")!\n  _ <= log.out(r.matches(\"aa\"))\n",
+            "import lsc/regex\n\nfn main[log]():\n  r = regex.compile(\"a+\")!\n  log(r.matches(\"aa\"))\n",
+            "import lsc/regex\n\nfn main[log]() -> null | regex.RegexError:\n  r = regex.compile(\"a+\")!\n  log(r.matches(\"aa\"))\n",
             Some(0),
             "true\n",
         ),
         (
             // The same under an alias.
             "module-type-alias",
-            "import lsc/regex as re\n\nfn main[log]():\n  r = re.compile(\"a+\")!\n  _ <= log.out(r.matches(\"aa\"))\n",
-            "import lsc/regex as re\n\nfn main[log]() -> null | re.RegexError:\n  r = re.compile(\"a+\")!\n  _ <= log.out(r.matches(\"aa\"))\n",
+            "import lsc/regex as re\n\nfn main[log]():\n  r = re.compile(\"a+\")!\n  log(r.matches(\"aa\"))\n",
+            "import lsc/regex as re\n\nfn main[log]() -> null | re.RegexError:\n  r = re.compile(\"a+\")!\n  log(r.matches(\"aa\"))\n",
             Some(0),
             "true\n",
         ),

@@ -1,3 +1,6 @@
+#[path = "support/ci.rs"]
+mod ci;
+
 // `clock.monoNs()`, a monotonic clock in nanoseconds,
 // on native and on node; and (S2-13) `clock.monoMs()`, the same clock in
 // whole milliseconds. `clock.nowMs()` counts whole milliseconds of the
@@ -6,6 +9,7 @@
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -15,13 +19,6 @@ fn lsc(args: &[&str]) -> Output {
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
-}
-
-fn node_available() -> bool {
-    let found = Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success());
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 /// `tests/golden_node.rs`'s poisoned prelude, put after the runtime-ready

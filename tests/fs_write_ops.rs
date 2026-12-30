@@ -8,6 +8,8 @@
 //! byte, and each tree is checked after its run: contents, links, and modes
 //! from `stat`.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 #[path = "support/readable.rs"]
@@ -17,20 +19,13 @@ mod socket_link;
 #[path = "support/strace_tool.rs"]
 mod strace_tool;
 
+use ci::node_available;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 /// node's full path: each run clears the environment, `PATH` included.
 fn node() -> PathBuf {
@@ -258,8 +253,8 @@ fn a_failure_with_no_kind_names_its_errno_and_takes_its_rows_kind() {
 }
 
 /// A name longer than the file system allows: ENAMETOOLONG, which no kind
-/// names, so it is named, words first, on every backend. Its number differs (36 on Linux, 63 on macOS); its text does
-/// not.
+/// names, so it is named, words first, on every backend. Its number differs (36 on Linux, 63 on macOS); its
+/// text does not.
 #[test]
 fn a_name_too_long_is_named_on_every_backend() {
     same(
@@ -364,6 +359,137 @@ fn no_replace_refuses_an_existing_target() {
             assert!(is_socket(&root.join("moved.sock")), "{label}: a socket moves");
         },
     );
+}
+
+/// Darwin's RENAME_EXCL alone can accept a stable same-vnode alias.
+/// Both plain fs.rename and fs.under must reject it without changing even
+/// the stored spelling. Probe case/Unicode aliases in each fixture only:
+/// a case-sensitive volume is still supported, not a reason to gate rename.
+#[cfg(target_os = "macos")]
+#[test]
+fn no_replace_refuses_stable_aliases_on_darwin() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    let source = format!(
+        "{HELPERS}{}",
+        r#"fn said(r: null | IoError) -> str:
+  if r is ExistsError: return "ExistsError " + r.message
+  if r is NotFoundError: return "NotFoundError " + r.message
+  if r is IoError: return "unexpected: " + r.message
+  "ok"
+
+fn attempt[fs, log](root: str, from: str, to: str):
+  entries = root + "/entries/"
+  r <= fs.rename(entries + from, entries + to, noReplace: true)
+  print("alias: " + said(r))
+  missing <= fs.rename(entries + "missing", entries + to, noReplace: true)
+  print("missing source: " + said(missing))
+  both <= fs.rename(entries + "missing", entries + "absent", noReplace: true)
+  print("both missing: " + said(both))
+
+fn main[fs, args, log]():
+  root = rootOf()
+  from <= fs.readTextStrict(root + "/from-name")
+  to <= fs.readTextStrict(root + "/to-name")
+  if from is IoError: return
+  if to is IoError: return
+  print("plain")
+  await attempt(root, from, to)
+  print("narrowed")
+  await attempt[fs.under(root), log](root, from, to)
+  explicit <= fs.rename(root + "/controls/FalseCase", root + "/controls/falsecase", noReplace: false)
+  print("false: " + said(explicit))
+  defaulted <= fs.rename(root + "/controls/DefaultCase", root + "/controls/defaultcase")
+  print("default: " + said(defaulted))
+"#
+    );
+    // Native only: this regression exercises Darwin's runtime syscall path,
+    // not node's independent link/unlink implementation.
+    let build = fresh("no-replace-darwin-alias-build");
+    let src = build.join("aliases.lsc");
+    let binary = build.join("aliases");
+    std::fs::write(&src, source).unwrap();
+    let out = Command::new(lsc_test_compiler::path())
+        .args(["build", "--dev", src.to_str().unwrap(), "-o", binary.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "native build: {}", text(&out.stderr));
+    for (label, from, to) in [
+        ("exact", "source", "source"),
+        ("hardlink", "source", "target"),
+        ("case", "MixedCase", "mixedcase"),
+        ("unicode", "caf\u{e9}", "cafe\u{301}"),
+    ] {
+        let root = fresh(&format!("no-replace-darwin-{label}"));
+        std::fs::create_dir(root.join("tmp")).unwrap();
+        let entries = root.join("entries");
+        std::fs::create_dir(&entries).unwrap();
+        write(&entries.join(from), "original", 0o644);
+        if label == "hardlink" {
+            std::fs::hard_link(entries.join(from), entries.join(to)).unwrap();
+        }
+        let original = std::fs::symlink_metadata(entries.join(from)).unwrap();
+        let alias = std::fs::symlink_metadata(entries.join(to));
+        if !alias.is_ok_and(|m| (m.dev(), m.ino()) == (original.dev(), original.ino())) {
+            assert!(label == "case" || label == "unicode", "{label}: the fixture must alias");
+            eprintln!(
+                "{label}: this fixture's filesystem treats the spellings as distinct; alias case skipped"
+            );
+            continue;
+        }
+        std::fs::write(root.join("from-name"), from).unwrap();
+        std::fs::write(root.join("to-name"), to).unwrap();
+        let controls = root.join("controls");
+        std::fs::create_dir(&controls).unwrap();
+        for name in ["FalseCase", "DefaultCase"] {
+            write(&controls.join(name), name, 0o644);
+            std::fs::hard_link(controls.join(name), root.join(format!("saved-{name}"))).unwrap();
+        }
+        let snapshot = || {
+            let mut entries: Vec<_> = std::fs::read_dir(&entries)
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    let meta = std::fs::symlink_metadata(entry.path()).unwrap();
+                    (
+                        entry.file_name().as_bytes().to_vec(),
+                        meta.dev(),
+                        meta.ino(),
+                        meta.nlink(),
+                        std::fs::read(entry.path()).unwrap(),
+                    )
+                })
+                .collect();
+            entries.sort();
+            entries
+        };
+        let before = snapshot();
+        let out = run(std::slice::from_ref(&binary), &root, 0o022);
+        let refused = "alias: ExistsError already exists\n\
+missing source: NotFoundError not found\nboth missing: NotFoundError not found\n";
+        assert_eq!(
+            text(&out.stdout),
+            format!("plain\n{refused}narrowed\n{refused}false: ok\ndefault: ok\n"),
+            "{label}: stderr: {}",
+            text(&out.stderr)
+        );
+        assert_eq!(text(&out.stderr), "", "{label}");
+        assert_eq!(out.status.code(), Some(0), "{label}");
+        assert_eq!(snapshot(), before, "{label}: raw names, identity, links and content unchanged");
+        let mut names: Vec<_> = std::fs::read_dir(&controls)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().as_bytes().to_vec())
+            .collect();
+        names.sort();
+        assert_eq!(names, [b"defaultcase".to_vec(), b"falsecase".to_vec()], "{label}: controls");
+        for (name, original) in [("falsecase", "FalseCase"), ("defaultcase", "DefaultCase")] {
+            assert_eq!(read(&controls.join(name)), original, "{label}: {name}");
+            let got = std::fs::symlink_metadata(controls.join(name)).unwrap();
+            let saved = std::fs::symlink_metadata(root.join(format!("saved-{original}"))).unwrap();
+            assert_eq!((got.dev(), got.ino(), got.nlink()), (saved.dev(), saved.ino(), 2), "{label}: {name}");
+        }
+    }
 }
 
 #[test]
@@ -988,10 +1114,14 @@ fn no_replace_without_renameat2_flags_links_then_unlinks() {
     let out = Command::new(&exe).arg(&hooked).env("LSC_TEST_RENAME_EINVAL", "1").output().unwrap();
     assert!(out.status.success(), "{}", text(&out.stderr));
     let common = "existing: already exists\ndangling link: already exists\nabsent: ok\nlink: ok\nmissing: not found\ninto itself: I/O failed: invalid argument (EINVAL)\nits own hard link: already exists\n";
+    // Darwin refuses an existing destination during its read-only precheck,
+    // before the injected unsupported syscall can reach the directory fallback.
+    let existing_directory =
+        if cfg!(target_os = "macos") { "already exists" } else { "not supported by the file system" };
     assert_eq!(
         text(&out.stdout),
         format!(
-            "{common}directory over an empty one: not supported by the file system\ndirectory: not supported by the file system\n"
+            "{common}directory over an empty one: {existing_directory}\ndirectory: not supported by the file system\n"
         )
     );
     assert_eq!(read(&hooked.join("b")), "old", "the existing target is unchanged");

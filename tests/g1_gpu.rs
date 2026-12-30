@@ -10,12 +10,15 @@
 //! no kernel runs on a Metal device here. The subset's errors are cases in
 //! tests/errors/g1-*.lsc.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/comments.rs"]
 mod comments;
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -197,13 +200,6 @@ struct CpuRun {
     build: &'static str,
     fault: String,
     values: Vec<String>,
-}
-
-fn node_available() -> bool {
-    let found = Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success());
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 /// tests/gpu/e2e.lsc with its `main` replaced by `main`, built and run on

@@ -278,12 +278,14 @@ fn lsc_check_of_a_struct_test_on_another_modules_interface_passes_quietly() {
     assert!(!stderr.contains("::"), "{stderr}");
 }
 
-/// `s is Pipe<int>`, where `Pipe` holds a `Channel<T>`, would pass a `Pipe<int in 0..5>` inside the
-/// interface value, and `s.ch.send(100)` would put 100 on a `Channel<int in 0..5>`. The test is
-/// refused, so neither target builds the program. A struct whose channel holds no type argument,
-/// and a test with no channel, still build and run, on native and on node, with the same output.
+/// `s is Pipe<int>`, where `Pipe` holds a `Channel<T>`, is false for a `Pipe<int in 0..5>` inside
+/// the interface value, so `s.ch.send(100)` never puts 100 on a `Channel<int in 0..5>`: the
+/// marker keeps the range of an argument the struct holds exactly (`Env.downcastMarker`, the exact
+/// downcast markers design), where the test was a compile error before. Both targets build it and
+/// print the same output. A struct whose channel holds no type argument, and a test with no
+/// channel, still build and run, on native and on node, with the same output.
 #[test]
-fn a_downcast_that_would_widen_a_channel_is_refused_on_both_targets() {
+fn a_downcast_that_would_widen_a_channel_is_false_on_both_targets() {
     let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join("m21-naming")
         .join(format!("{}-shared-channel", std::process::id()));
@@ -292,12 +294,44 @@ fn a_downcast_that_would_widen_a_channel_is_refused_on_both_targets() {
         std::process::Command::new(lsc_test_compiler::path()).current_dir(&dir).args(args).output().unwrap()
     };
     let stderr = |o: &std::process::Output| String::from_utf8_lossy(&o.stderr).into_owned();
-    std::fs::write(dir.join("b7b.lsc"), include_str!("errors/downcast-shared-channel.lsc")).unwrap();
-    let error = "`s is Pipe<int>` cannot look inside the `Shape` value `s`";
-    let native = lsc(&["build", "b7b.lsc", "-o", "b7b"]);
-    assert!(!native.status.success() && stderr(&native).contains(error), "{}", stderr(&native));
-    let node = lsc(&["build", "--target", "node", "--main", "b7b.lsc", "-o", "b7b.mjs"]);
-    assert!(!node.status.success() && stderr(&node).contains(error), "{}", stderr(&node));
+    let has_node =
+        std::process::Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success());
+    let shared = r#"interface Shape:
+  fn area(self) -> int
+
+struct Pipe<T> impl Shape:
+  ch: Channel<T>
+  fn area(self) -> int: 1
+
+fn feed[task](s: Shape) -> int:
+  if s is Pipe<int>:
+    _ <= s.ch.send(100)
+    return 1
+  0
+
+fn main[log, task]():
+  small = Channel<int in 0..5>(capacity: 4)
+  p: Pipe<int in 0..5> = Pipe(ch: small)
+  sent <= feed(p as Shape)
+  log(sent)
+  wide = Channel<int>(capacity: 4)
+  q: Pipe<int> = Pipe(ch: wide)
+  took <= feed(q as Shape)
+  log(took)
+  if got <:= wide.receive():
+    log(got)
+"#;
+    std::fs::write(dir.join("b7b.lsc"), shared).unwrap();
+    let native = lsc(&["run", "--dev", "b7b.lsc"]);
+    assert!(native.status.success(), "{}", stderr(&native));
+    assert_eq!(String::from_utf8_lossy(&native.stdout), "0\n1\n100\n");
+    let build = lsc(&["build", "--dev", "--target", "node", "--main", "b7b.lsc", "-o", "b7b.mjs"]);
+    assert!(build.status.success(), "{}", stderr(&build));
+    if has_node {
+        let node = std::process::Command::new("node").current_dir(&dir).arg("b7b.mjs").output().unwrap();
+        assert!(node.status.success(), "{}", stderr(&node));
+        assert_eq!(String::from_utf8_lossy(&node.stdout), "0\n1\n100\n");
+    }
 
     let fine = r#"interface Shape:
   fn area(self) -> int
@@ -334,7 +368,7 @@ fn main[log, task]():
     assert_eq!(String::from_utf8_lossy(&run.stdout), "1\n100\n4\n");
     let build = lsc(&["build", "--dev", "--target", "node", "--main", "fine.lsc", "-o", "fine.mjs"]);
     assert!(build.status.success(), "{}", stderr(&build));
-    if std::process::Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+    if has_node {
         let node = std::process::Command::new("node").current_dir(&dir).arg("fine.mjs").output().unwrap();
         assert!(node.status.success(), "{}", stderr(&node));
         assert_eq!(String::from_utf8_lossy(&node.stdout), "1\n100\n4\n");

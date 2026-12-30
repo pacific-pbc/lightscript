@@ -157,8 +157,9 @@ function $netTimerUnref() {
   $clearTimeout(t);
   return $ObjectGetPrototypeOf(t).unref;
 }
-// `sizeof(sun_path)`: a Unix socket path must be shorter, as native's
-// `io_cstr` requires.
+// `sizeof(sun_path)`: on node a Unix socket path must be shorter; native
+// macOS has the same limit, while native Linux resolves longer paths
+// through a directory fd.
 const $sunPathMax = process.platform === "linux" ? 108 : 104;
 
 const $msgNetFailed = "I/O failed";
@@ -518,7 +519,8 @@ function $netForbidden(address, family) {
 function $netUnixTooLong(path) {
   const n = $byteLength($teEncode(path));
   if (n < $sunPathMax) return null;
-  return $ioErrorText("unix socket path is " + n + " bytes; the limit is " + ($sunPathMax - 1), "invalid");
+  const hint = $sunPathMax === 104 ? "; try a shorter TMPDIR" : "";
+  return $ioErrorText("unix socket path is " + n + " bytes; the limit is " + ($sunPathMax - 1) + hint, "invalid");
 }
 
 // Native's `io_cstr` for a host (4,096 bytes) or a Unix path (`sun_path`):
@@ -1272,9 +1274,10 @@ const $listenDefaultBacklog = 4096;
 const $listenHeldMax = 128;
 
 // The backlog of a `listen.unix` or `listen.tcp` call: its `backlog:`,
-// which the checker proves in 1..32767, or the default when it has none.
+// which the checker proves in 1..32767, or the default when it has none
+// (`undefined`, or the parser's `null` before a `reusePort:`).
 function $listenBacklogOf(backlog) {
-  return backlog === undefined ? $listenDefaultBacklog : $Number($big(backlog));
+  return backlog === undefined || backlog === null ? $listenDefaultBacklog : $Number($big(backlog));
 }
 
 // How many connections that no `accept` took a listener of `backlog`
@@ -1432,11 +1435,19 @@ function $listenerMake(box, server, path, dev, ino, backlog) {
   return $handle($ListenerStamp, l);
 }
 
-function* $listenTcpOp(op, c, port, backlog) {
+// Native's text for `reusePort: true` where SO_REUSEPORT is not offered
+// (runtime/streams.lsc, `reusePortUnsupported`).
+const $msgReusePortUnsupported =
+  "listen.tcp: reusePort is supported on Linux only, where SO_REUSEPORT lets listeners of one user share a port";
+
+function* $listenTcpOp(op, c, port, backlog, shared) {
   const chain = $netChain(c, "listen");
   const p = $big(port);
   if (!$netAllowed(chain, "", p)) return $ioSandbox();
   if (p < 0n || p > 65535n) return $ioErrorText($msgNetFailed);
+  // Native Linux only: node fails closed and never binds without the
+  // flag, as native does on macOS.
+  if (shared) return $ioErrorText($msgReusePortUnsupported, "unsupported");
   // Port 0 asks the system for a free port, which `l.port()` reads back
   // (`$listenerPort`).
   const box = new $ListenBox();
@@ -1967,11 +1978,12 @@ function $netOpUnixTimeout(c, path, ms) {
 }
 
 // `listen.tcp(port)` and `listen.unix(path)`, each with `backlog:` as a
-// third argument when the call gives one (js_gen.lsc, `fsOperands`).
-function $listenOpTcp(c, port, backlog) {
+// third argument when the call gives one, and `listen.tcp`'s `reusePort:`
+// a fourth (js_gen.lsc, `fsOperands`).
+function $listenOpTcp(c, port, backlog, reusePort) {
   const p = $portNumber(port);
   const b = $listenBacklogOf(backlog);
-  return $fsRun((op) => $listenTcpOp(op, c, p, b));
+  return $fsRun((op) => $listenTcpOp(op, c, p, b, reusePort === true));
 }
 
 function $listenOpUnix(c, path, backlog) {

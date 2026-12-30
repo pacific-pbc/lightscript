@@ -6,9 +6,12 @@
 //! status must match byte for byte, and the output must be the expected
 //! text.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,14 +22,6 @@ use programs::{
     EMPTY, EMPTY_PROGRAMS, EMPTY_PROGRAMS_EXPECTED, FILES, HANDLES, HANDLES_EXPECTED, PROCESSES,
     PROCESSES_EXPECTED, VALUES, VALUES_EXPECTED, WATCH, WATCH_EXPECTED, empty_expected, files_expected,
 };
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 /// node's own executable, as node names it: each run clears the
 /// environment, `PATH` included, and a version manager's `node` on `PATH`
@@ -137,6 +132,17 @@ fn compare(name: &str, source: &str, expected: impl Fn(bool) -> String, native: 
         script.to_str().unwrap(),
     ]);
     assert!(out.status.success(), "{name}: node build: {}", text(&out.stderr));
+    if name == "files" {
+        let emitted = std::fs::read_to_string(&script).unwrap();
+        for decl in [
+            "const $ioMemberOfKind = $ObjectFreeze({",
+            "const $ioKindTexts = $ObjectFreeze([",
+            "const $ioKindByText = (() => {",
+            "const $errnoWords = $ObjectFreeze({",
+        ] {
+            assert!(emitted.contains(decl), "{name}: emitted JS module missing compiler-generated `{decl}`");
+        }
+    }
     let poisoned = poisoned(&script);
     let native_dir = tree(&format!("{name}-native"));
     let want = expected(root(&native_dir));

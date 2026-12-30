@@ -34,9 +34,12 @@
 //! does a call that never settles (both report an unsettled top-level
 //! `await` and exit with an error).
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -312,14 +315,6 @@ delete globalThis.setImmediate;
 /// for the deferred band.
 const HOST_LIMIT: Duration = Duration::from_secs(120);
 
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
-
 /// Whether every CI runner of ours has Deno, so that a missing `deno` there
 /// fails the test rather than skipping it, as a missing Chrome does on
 /// CI (tests/support/chrome.rs). False: no runner has Deno yet, and true would
@@ -358,7 +353,7 @@ fn deno() -> Option<OsString> {
         return Some(found);
     }
     let required = std::env::var_os("LSC_REQUIRE_DENO").is_some_and(|v| v == "1");
-    let ci = std::env::var_os("LSC_CI_HOME").is_some() && RUNNERS_HAVE_DENO;
+    let ci = ci::ci_home().is_some() && RUNNERS_HAVE_DENO;
     assert!(
         !required && !ci,
         "no Deno runs here, and {} is set: install Deno 2 (https://docs.deno.com/runtime/getting_started/installation/) \
@@ -439,7 +434,7 @@ fn check(host: &str, run: Output, ended: bool) {
 #[test]
 fn a_throwing_post_stops_the_runtime_and_closes_its_channel_under_node() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = build("slice_channel_node", NODE_HOST);

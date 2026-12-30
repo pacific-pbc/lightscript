@@ -7,7 +7,8 @@
 //! - `runtime_home`: compiler_lsc_secrets, compiler_lsc_map_hash,
 //!   fs_watch, secret_scan (`probed_home`, `bench_home`), secret_registry,
 //!   compiler_lsc_signal_stacks, stack_pages, runtime_worker_close_guard,
-//!   runtime_read_bytes_limit, link_count, stream_peer_address_format.
+//!   runtime_read_bytes_limit, link_count, stream_peer_address_format,
+//!   patched_runtime_home, runtime_heap_release_check.
 //!
 //! lsc's stage 1 (tests/support/lsc.rs) carries no runtime. It reads the
 //! runtime/ of the nearest directory above its executable that has one

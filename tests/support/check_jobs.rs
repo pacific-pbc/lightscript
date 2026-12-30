@@ -169,7 +169,12 @@ pub fn check_env(tree: &Path, cache: &Path, way: &str, log: bool, mode: &str) ->
         env.push(("LSC_BUILD_CACHE_LOG".to_string(), "1".to_string()));
     }
     if way == "off" {
+        // A build without the build cache checks in jobs too
+        // (build_cache.lsc, `buildCheckWithoutStore`), so the cache-off
+        // build every comparison here takes as its reference is held to
+        // the serial loop.
         env.push(("LSC_BUILD_CACHE".to_string(), "off".to_string()));
+        env.push(("LSC_CHECK_JOBS".to_string(), "1".to_string()));
     } else {
         env.push(("LSC_CHECK_CACHE".to_string(), mode.to_string()));
         env.push(("LSC_CHECK_JOBS".to_string(), way.to_string()));

@@ -435,7 +435,7 @@ fn a_missing_account_lsc_folder_cant_be_made_by_the_child() {
     let planted2 = cache_home.join("lsc/run/planted");
     assert_eq!(probe_making(&dir2, &probe2, &planted2), "refused\n", "<folder>/lsc missing");
     assert!(!cache_home.join("lsc").exists());
-    // The same run's control: a folder beside it is made and written.
+    // This fixture's control: a folder beside the missing one is made and written.
     let beside2 = dir2.join("work/new/planted");
     assert_eq!(probe_making(&dir2, &probe2, &beside2), "wrote\n", "beside, the account-cache case");
 }

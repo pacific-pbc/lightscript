@@ -102,6 +102,44 @@ fn bump[fs, clock](dir: str) -> null | store.StoreError | store.Conflict:
    or uses `Typed<T>` (below), which does it through a `json.Codec<T>`.
 7. `makeStoreDir(dir)` makes the folder.
 
+### Guarded compare-and-swap
+
+`swapGuarded(s, key, version, text, guard, writer:, wait_ms:)` adds a
+read-only admission check to `swap`, returning
+`Wrote | Conflict | GuardRejected | StoreError`. `guard` is a `SwapGuard`
+interface value with `fn allow[fs.read, clock](self) -> bool | StoreError`.
+
+The order is normal store-lock acquisition, record read, expected-version
+check, then `allow` under that same lock immediately before `writeNext`.
+A version mismatch is still `Conflict` and does not evaluate the guard.
+False returns `GuardRejected(key:)`; a guard error returns its `StoreError`.
+Both leave the record bytes and version unchanged and release the lock.
+Existing `swap` keeps its public type and behavior through the same private
+CAS body with a null guard. Both paths use the same envelope, tombstone-version
+and `fs.writeAtomic` implementation, not a second writer.
+
+A guard can sample an injected file-backed clock (it may wait for that
+read). Its declared capabilities forbid direct file-write, network and
+process calls, but cannot prevent delegation through captured channel or
+service values: channel waits need no declared capability. Keep it bounded
+and read-only: no mutations, store reentry, action-producing effects, or
+waiting on work that needs the same lock. These are caller obligations, not
+complete static guarantees. Even a read can wait indefinitely; `wait_ms`
+bounds acquisition, not time spent evaluating the guard while holding the
+lock. Return a `StoreError` when inputs cannot be read or parsed; do not turn
+a failed clock read into permission to write. This is an admission-time
+check, not a guarantee that subsequent disk I/O finishes before a deadline.
+
+`guarded.test.lsc` exercises real files and real flock contention. A
+private helper's optional test channel signals only after a real
+nonblocking lock acquisition reports `Busy`, before normal timed
+acquisition and the same guarded mutation body. The holder leaves the
+record unchanged, advances a file-backed fake clock across its deadline,
+then releases. This proves a real failed acquisition with the operation
+outstanding across the deadline, not where it was inside the opaque
+`fs.lock` wait. The public path passes no channel and makes no extra
+lock attempt or I/O. No runtime or lock-layer hook is needed.
+
 ## Typed records (`typed.lsc`)
 
 `Typed<T>` holds a `Records` and a `json.Codec<T>` made where `T` is
@@ -120,6 +158,10 @@ w <= t.swapItem("state", got.version, next)   // Wrote | Conflict | StoreError
 decode as a `T` (a field out of range, or one `@wire(unknown: reject)`
 refuses) is a `StoreError` naming its file. The method names avoid
 built-in method names (`add`, `write`), whose defaults a call can't take.
+`swapItemGuarded(key, version, value, guard, writer:, wait_ms:)` encodes
+through the same codec, then uses `swapGuarded` with its distinct
+`GuardRejected` outcome. As with `swapItem`, a codec error is a `StoreError`
+before lock acquisition.
 
 ## The append log (`log.lsc`, `typedlog.lsc`)
 

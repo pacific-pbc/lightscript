@@ -21,6 +21,14 @@
 //! 7. `LSC_FUNC_ALIGN=off` (functions on 32, not 64) keys the build apart
 //!    and takes no unit kept with it on, and its bytes are a build's
 //!    without the cache; back on, the build gives the on bytes again.
+//! 8. `LSC_ENCODE_LEAN` on and off, each also with `LSC_FRONT_DROP_NODES=0`,
+//!    give the same bytes on a cold and an edit build, and each edit build
+//!    reads the stored pack; each build's `encode runs:` line says whether
+//!    the encode freed the runs.
+//! 9. An edit that adds a drop function before another moves the other's
+//!    word (its place in the program's table, compiler/lsc/drop_table.lsc)
+//!    in a function the edit left alone; the edit build still gives the
+//!    bytes of a build without the cache, and the program runs.
 
 #[path = "support/comments.rs"]
 mod comments;
@@ -331,7 +339,7 @@ fn an_edit_keeps_units_and_gives_the_bytes_of_a_build_without_the_cache() {
         // Only the units the edit changed are encoded again: the edited
         // function, one it adds, and `main`, which may inline them. Every
         // later function's marker site and location moved, which its kept
-        // entry takes (keep_x86.lsc, `KeySlots.lits`).
+        // entry takes (keep_x86.lsc, `KeyScratch.lits`).
         let encoded = units - hits - checked;
         assert!(encoded <= 3, "{name}: {encoded} of {units} units encoded again: {warm}");
         assert!(bytes == fresh(&directory), "{name}: the encode cache gave other bytes");
@@ -344,6 +352,53 @@ fn an_edit_keeps_units_and_gives_the_bytes_of_a_build_without_the_cache() {
         );
         assert!(verified(&verify) > 0, "{name}: verify compared no kept unit: {verify}");
         assert!(bytes == fresh(&directory), "{name}: verify gave other bytes");
+    }
+}
+
+/// One arm of the lean-encode test: its name, its environment and the end of
+/// the `encode runs:` line its build says.
+type LeanArm = (&'static str, &'static [(&'static str, &'static str)], &'static str);
+
+/// The lean encode (`LSC_ENCODE_LEAN`, the default) and `LSC_ENCODE_LEAN=off`
+/// give the same executable on a cold build and on an edit build; the pack
+/// each stores is whole and read by the edit build, which keeps the units
+/// it did not change. With `LSC_FRONT_DROP_NODES=0` this small program takes
+/// a large program's path, where the encode alone holds the entered runs and
+/// its tasks free them beside the join and the link (the `encode runs:` line
+/// says which way each build went).
+#[test]
+fn the_lean_encode_gives_the_same_bytes_and_a_pack_the_next_build_reads() {
+    let mut cold_bytes = vec![];
+    let mut warm_bytes = vec![];
+    let arms: [LeanArm; 4] = [
+        ("lean", &[], "kept to the end"),
+        ("off", &[("LSC_ENCODE_LEAN", "off")], "kept to the end"),
+        ("lean-large", &[("LSC_FRONT_DROP_NODES", "0")], "freed in tasks beside the join and the link"),
+        ("off-large", &[("LSC_FRONT_DROP_NODES", "0"), ("LSC_ENCODE_LEAN", "off")], "kept to the end"),
+    ];
+    for (name, vars, said) in arms {
+        let directory = scratch(&format!("lean-{name}"));
+        program(&directory);
+        let (cold, log) = outcome(&directory, vars);
+        assert!(
+            log.lines().any(|line| line.ends_with(&format!("encode runs: {said}"))),
+            "{name}: no `encode runs: {said}` line: {log}"
+        );
+        let (hits, units, _) = kept(&log);
+        assert_eq!(hits, 0, "{name}: a cold build kept units: {log}");
+        assert_eq!(pack_files(&directory).len(), 1, "{name}: no whole pack: {log}");
+        edit(&directory, "util/util.lsc", "\"hello\"", "\"hello, world\"");
+        let (warm, log) = outcome(&directory, vars);
+        let (hits, kept_units, checked) = kept(&log);
+        assert!(hits + checked > 0, "{name}: the edit build kept no unit: {log}");
+        assert_eq!(kept_units, units, "{name}: another count of units: {log}");
+        assert!(warm == fresh(&directory), "{name}: the edit build gave other bytes");
+        cold_bytes.push(cold);
+        warm_bytes.push(warm);
+    }
+    for k in 1..cold_bytes.len() {
+        assert!(cold_bytes[k] == cold_bytes[0], "arm {k} gave other bytes on a cold build");
+        assert!(warm_bytes[k] == warm_bytes[0], "arm {k} gave other bytes on an edit build");
     }
 }
 
@@ -564,4 +619,58 @@ fn a_flip_of_func_align_takes_nothing_kept_under_the_other() {
     let (again, _) = outcome(&directory, &[]);
     assert!(again == on, "back on gave other bytes");
     assert!(on == fresh(&directory), "on gave other bytes than a build without the cache");
+}
+
+const DROPS_MAIN: &str = "import util
+
+fn main[log]():
+  log(util.names(4).get(1) ?: \"\")
+  log(util.count(5))
+";
+
+const DROPS_UTIL: &str = "pub fn count(n: int in 0..100) -> int:
+  n + 1
+
+pub fn names(n: int in 0..100) -> List<str>:
+  [f'x${n}', f'y${n}']
+";
+
+/// `count`, made to build a list of lists, whose buffer takes a drops
+/// function of its own.
+const DROPS_COUNT: &str = "pub fn count(n: int in 0..100) -> int:
+  rows = [[n], [n, 1]]
+  let total = n
+  for row in rows:
+    now total = total.add(row.length(), saturate)
+  total
+";
+
+/// What the program the build wrote printed, once it ended well.
+fn ran(directory: &Path) -> String {
+    let output = output_of(&mut Command::new(directory.join("out")));
+    assert!(output.status.success(), "the program failed: {output:?}");
+    text(&output.stdout)
+}
+
+/// A drop word is a constant in the code, the drop function's place in the
+/// program's table plus 1 (compiler/lsc/drop_table.lsc), so an edit that
+/// adds a drop function moves the word of each one after it, in functions
+/// the edit did not touch: here `names`, whose list of strings has its
+/// drops function, while the edit to `count` adds a list of lists, whose
+/// drops function comes first. A kept unit must not carry the old word:
+/// the edit build gives a build-without-the-cache's bytes, and runs.
+#[test]
+fn a_drop_index_an_edit_moves_takes_no_stale_kept_unit() {
+    let directory = scratch("drop-index");
+    std::fs::write(directory.join("main.lsc"), DROPS_MAIN).unwrap();
+    std::fs::create_dir_all(directory.join("util")).unwrap();
+    std::fs::write(directory.join("util/util.lsc"), DROPS_UTIL).unwrap();
+    let (_, cold) = outcome(&directory, &[]);
+    assert_eq!(kept(&cold).0, 0, "a cold build kept units: {cold}");
+    assert_eq!(ran(&directory), "y4\n6\n");
+    edit(&directory, "util/util.lsc", "pub fn count(n: int in 0..100) -> int:\n  n + 1\n", DROPS_COUNT);
+    let (bytes, warm) = outcome(&directory, &[]);
+    assert!(kept(&warm).0 > 0, "the edit build kept no unit: {warm}");
+    assert_eq!(ran(&directory), "y4\n8\n");
+    assert!(bytes == fresh(&directory), "the encode cache gave other bytes than a build without it");
 }

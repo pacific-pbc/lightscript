@@ -134,7 +134,7 @@ fn cli() -> flags.Command:
 fn join(a: str, b: str, c: str) -> str:
   a + "|" + b + "|" + c
 
-fn settings(read: flags.Parsed) -> str:
+fn settings(read: flags.Parsed) -> str | flags.FlagError:
   port = read.getInt("port") catch 8787
   name = read.getString("name") catch "fallback"
   live = read.getBool("live") catch false
@@ -152,7 +152,7 @@ fn settings(read: flags.Parsed) -> str:
     return text + " resident " + more
   text + " " + more
 
-fn rootOf(read: flags.Parsed) -> str:
+fn rootOf(read: flags.Parsed) -> str | flags.FlagError:
   read.getString("repo") catch "."
 
 fn wrap(s: str) -> str:
@@ -161,7 +161,7 @@ fn wrap(s: str) -> str:
 fn plus(a: str, b: str, c: str, d: List<str>) -> str:
   a + b + c + d.join(",")
 
-fn shapes(p: flags.Parsed) -> str:
+fn shapes(p: flags.Parsed) -> str | flags.FlagError:
   plus(
     p.getString("account") catch "all",
     wrap(p.getString("repo") catch ""),
@@ -169,7 +169,7 @@ fn shapes(p: flags.Parsed) -> str:
     p.getList("peer") catch [],
   )
 
-fn kept(read: flags.Parsed) -> str:
+fn kept(read: flags.Parsed) -> str | flags.FlagError:
   size = read.getInt("size") catch 3
   most = read.getInt("max-messages") catch 9
   title = read.getString("title") catch fallback_title
@@ -183,10 +183,10 @@ fn main[args, log]() -> int in 0..255:
   if parsed is flags.FlagError:
     log.error(parsed.message)
     return 2
-  log(settings(parsed))
-  log(rootOf(parsed))
-  log(shapes(parsed))
-  log(kept(parsed))
+  log(settings(parsed) catch "misread")
+  log(rootOf(parsed) catch "misread")
+  log(shapes(parsed) catch "misread")
+  log(kept(parsed) catch "misread")
   0
 "#;
 
@@ -232,10 +232,7 @@ fn the_repair_reads_the_same_value_on_every_path() {
     );
     assert!(after.contains("  call_exit: int = -1\n  repo: str = \".\"\n"), "{after}");
     assert!(after.contains("struct RootOfGiven:\n  repo: str = \".\"\n"), "{after}");
-    assert!(
-        after.contains("// unreachable: every flag read here is declared as its field's kind\n  given = flags.values(read, json.codec<SettingsGiven>()) catch SettingsGiven()\n"),
-        "{after}"
-    );
+    assert!(after.contains("  given = flags.values(read, json.codec<SettingsGiven>())!\n"), "{after}");
     assert!(after.contains("import lsc/json\n"), "{after}");
     // Parentheses that only grouped a site go with it; a call's stay.
     assert!(after.contains("personal = given.account != \"personal\""), "{after}");
@@ -305,7 +302,7 @@ fn a_declaration_with_a_name_that_is_not_a_literal_stops_the_proof() {
 #[test]
 fn a_name_no_declaration_gives_and_a_second_receiver_are_left() {
     let dir = workspace("others");
-    let program = "import lsc/flags\n\nfn cli() -> flags.Command:\n  flags.command(\"t\", \"t\").flag(flags.intFlag(\"port\", 1, \"p\"))\n\nfn two(a: flags.Parsed, b: flags.Parsed) -> int:\n  x = a.getInt(\"port\") catch 1\n  y = b.getInt(\"port\") catch 2\n  z = a.getInt(\"ghost\") catch 3\n  x.add(y, saturate).add(z, saturate)\n\nfn main[args]() -> int in 0..255:\n  parsed = flags.parse(cli(), args.list())\n  if parsed is flags.Parsed:\n    return if two(parsed, parsed) == 5: 0 else: 1\n  2\n";
+    let program = "import lsc/flags\n\nfn cli() -> flags.Command:\n  flags.command(\"t\", \"t\").flag(flags.intFlag(\"port\", 1, \"p\"))\n\nfn two(a: flags.Parsed, b: flags.Parsed) -> int | flags.FlagError:\n  x = a.getInt(\"port\") catch 1\n  y = b.getInt(\"port\") catch 2\n  z = a.getInt(\"ghost\") catch 3\n  x.add(y, saturate).add(z, saturate)\n\nfn main[args]() -> int in 0..255:\n  parsed = flags.parse(cli(), args.list())\n  if parsed is flags.Parsed:\n    return if (two(parsed, parsed) catch 0) == 5: 0 else: 1\n  2\n";
     std::fs::write(dir.join("tool.lsc"), program).unwrap();
     // The program does not run (`ghost` is declared nowhere), but `lsc fix`
     // checks it as a library, whose reads another program may declare.
@@ -339,7 +336,7 @@ fn a_flag_built_by_hand_stops_every_rewrite() {
 #[test]
 fn a_name_read_with_two_defaults_is_left_and_the_others_are_written() {
     let dir = workspace("mixed");
-    let program = "import lsc/flags as fl\n\nfn cli() -> fl.Command:\n  fl.command(\"t\", \"t\").flag(fl.intFlag(\"port\", 7, \"p\")).flag(fl.intFlag(\"max-messages\", 8, \"m\"))\n\nfn mixed(read: fl.Parsed) -> int:\n  a = read.getInt(\"port\") catch 1\n  b = read.getInt(\"port\") catch 2\n  c = read.getInt(\"max-messages\") catch 3\n  a.add(b, saturate).add(c, saturate)\n\nfn main[args]() -> int in 0..255:\n  parsed = fl.parse(cli(), args.list())\n  if parsed is fl.Parsed:\n    return if mixed(parsed) == 22: 0 else: 1\n  2\n";
+    let program = "import lsc/flags as fl\n\nfn cli() -> fl.Command:\n  fl.command(\"t\", \"t\").flag(fl.intFlag(\"port\", 7, \"p\")).flag(fl.intFlag(\"max-messages\", 8, \"m\"))\n\nfn mixed(read: fl.Parsed) -> int | fl.FlagError:\n  a = read.getInt(\"port\") catch 1\n  b = read.getInt(\"port\") catch 2\n  c = read.getInt(\"max-messages\") catch 3\n  a.add(b, saturate).add(c, saturate)\n\nfn main[args]() -> int in 0..255:\n  parsed = fl.parse(cli(), args.list())\n  if parsed is fl.Parsed:\n    return if (mixed(parsed) catch 0) == 22: 0 else: 1\n  2\n";
     std::fs::write(dir.join("tool.lsc"), program).unwrap();
     let before = ran(&dir, &[]);
     assert_eq!(before.0, Some(0), "{}", before.1);
@@ -354,10 +351,7 @@ fn a_name_read_with_two_defaults_is_left_and_the_others_are_written() {
     assert!(text.contains("lsc fix --flag-catch: 1 rewritten, 2 left"), "{text}");
     let after = std::fs::read_to_string(dir.join("tool.lsc")).unwrap();
     // The file's own names for the libraries are used, and lsc/json is added.
-    assert!(
-        after.contains("given = fl.values(read, json.codec<MixedGiven>()) catch MixedGiven()"),
-        "{after}"
-    );
+    assert!(after.contains("given = fl.values(read, json.codec<MixedGiven>())!"), "{after}");
     assert!(after.contains("import lsc/json\n"), "{after}");
     assert!(after.contains("struct MixedGiven:\n  max_messages: int = 3\n"), "{after}");
     assert_eq!(ran(&dir, &[]), before, "{after}");
@@ -411,7 +405,7 @@ fn it_does_not_mix_with_the_other_fix_modes() {
 }
 
 /// The flags the leave cases read: `port` an int, the others strings.
-const LEAVE_FLAGS: &str = "fn cli() -> flags.Command:\n  flags.command(\"t\", \"t\").flag(flags.intFlag(\"port\", 7, \"p\")).flag(flags.stringFlag(\"type\", \"\", \"t\")).flag(flags.stringFlag(\"Big\", \"\", \"b\")).flag(flags.stringFlag(\"name\", \"\", \"n\"))\n\n";
+const LEAVE_FLAGS: &str = "fn cli() -> flags.Command:\n  flags.command(\"t\", \"t\").flag(flags.intFlag(\"port\", 7, \"p\")).flag(flags.stringFlag(\"type\", \"\", \"t\")).flag(flags.stringFlag(\"in\", \"\", \"i\")).flag(flags.stringFlag(\"Big\", \"\", \"b\")).flag(flags.stringFlag(\"name\", \"\", \"n\"))\n\n";
 
 /// A program whose function `f` holds the case, with `call` as what `main` runs.
 fn leave_program(imports: &str, before_f: &str, f: &str, call: &str) -> String {
@@ -436,8 +430,13 @@ fn left_whole(name: &str, program: &str, why: &str) {
 #[test]
 fn a_rewrite_that_does_not_check_is_left_and_says_so() {
     // A local named `json` meets the import the rewrite adds.
-    let f = "fn f(read: flags.Parsed) -> int:\n  json = 3\n  read.getInt(\"port\") catch 7\n";
-    left_whole("recheck", &leave_program("", "", f, "f(parsed)"), "left: does not check once rewritten");
+    let f =
+        "fn f(read: flags.Parsed) -> int | flags.FlagError:\n  json = 3\n  read.getInt(\"port\") catch 7\n";
+    left_whole(
+        "recheck",
+        &leave_program("", "", f, "(f(parsed) catch 0)"),
+        "left: does not check once rewritten",
+    );
 }
 
 #[test]
@@ -461,17 +460,85 @@ fn a_receiver_rebound_after_its_first_site_is_left() {
 
 #[test]
 fn a_reserved_word_and_a_name_that_is_not_snake_case_are_left() {
-    let word = "fn f(read: flags.Parsed) -> int:\n  (read.getString(\"type\") catch \"\").length()\n";
+    let word = "fn f(read: flags.Parsed) -> int:\n  (read.getString(\"in\") catch \"\").length()\n";
     left_whole(
         "reserved",
         &leave_program("", "", word, "f(parsed)"),
-        "`type` is a reserved word, so no field of a struct has its name",
+        "`in` is a reserved word, so no field of a struct has its name",
     );
     let big = "fn f(read: flags.Parsed) -> int:\n  (read.getString(\"Big\") catch \"\").length()\n";
     left_whole(
         "case",
         &leave_program("", "", big, "f(parsed)"),
         "`Big` does not make a snake_case field name",
+    );
+}
+
+#[test]
+fn a_keyword_a_field_takes_is_written_as_its_own_name() {
+    // `type` is a keyword, and a field may still be named `type`: no `_value`.
+    let dir = workspace("keyword");
+    let f = "fn f(read: flags.Parsed) -> int | flags.FlagError:\n  7.add((read.getString(\"type\") catch \"\").length(), saturate)\n";
+    std::fs::write(dir.join("tool.lsc"), leave_program("", "", f, "(f(parsed) catch 0)")).unwrap();
+    let before = [ran(&dir, &[]), ran(&dir, &["--type", "ab"])];
+    let out = lsc(&dir, &["fix", "--flag-catch", "tool.lsc"]);
+    let text = said(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("lsc fix --flag-catch: 1 rewritten, 0 left"), "{text}");
+    let after = std::fs::read_to_string(dir.join("tool.lsc")).unwrap();
+    assert!(after.contains("  type: str = \"\"\n"), "{after}");
+    assert!(after.contains("given.type"), "{after}");
+    assert!(!after.contains("type_value"), "{after}");
+    assert_eq!([ran(&dir, &[]), ran(&dir, &["--type", "ab"])], before, "{after}");
+}
+
+#[test]
+fn a_return_type_through_an_alias_or_a_nested_union_is_rewritten() {
+    // The FlagError may sit behind a type alias of the program's or inside a
+    // nested union: the function can still pass it up with `!`.
+    for (name, before_f, ret) in [
+        ("alias", "type R = int | flags.FlagError\n\n", "R"),
+        ("nested", "", "int | (flags.FlagError | IoError)"),
+    ] {
+        let dir = workspace(name);
+        let f = format!("fn f(read: flags.Parsed) -> {ret}:\n  read.getInt(\"port\") catch 7\n");
+        let program = leave_program("", before_f, &f, "(f(parsed) catch 0)");
+        std::fs::write(dir.join("tool.lsc"), &program).unwrap();
+        let before = [ran(&dir, &[]), ran(&dir, &["--port", "9"])];
+        let out = lsc(&dir, &["fix", "--flag-catch", "tool.lsc"]);
+        let text = said(&out);
+        assert_eq!(out.status.code(), Some(0), "{name}: {text}");
+        assert!(text.contains("lsc fix --flag-catch: 1 rewritten, 0 left"), "{name}: {text}");
+        let after = std::fs::read_to_string(dir.join("tool.lsc")).unwrap();
+        assert!(after.contains("given = flags.values(read, json.codec<FGiven>())!"), "{name}: {after}");
+        assert_eq!([ran(&dir, &[]), ran(&dir, &["--port", "9"])], before, "{name}: {after}");
+    }
+}
+
+#[test]
+fn a_function_that_cannot_return_a_flag_error_is_left_whole() {
+    // The binding the fix writes is `flags.values(...)!`, which passes a
+    // FlagError up: a function whose return type holds none keeps its sites,
+    // rather than a `catch` that gives every flag its default in silence.
+    let f = "fn f(read: flags.Parsed) -> int:\n  read.getInt(\"port\") catch 3\n";
+    left_whole(
+        "no-flag-error",
+        &leave_program("", "", f, "f(parsed)"),
+        "the function can't return a FlagError, which the `flags.values(...)!` it would write passes up",
+    );
+    // Nor does an alias or a nested union that holds none.
+    let alias = "fn f(read: flags.Parsed) -> R:\n  read.getInt(\"port\") catch 3\n";
+    left_whole(
+        "no-flag-error-alias",
+        &leave_program("", "type R = int | IoError\n\n", alias, "(f(parsed) catch 0)"),
+        "the function can't return a FlagError, which the `flags.values(...)!` it would write passes up",
+    );
+    let nested =
+        "fn f(read: flags.Parsed) -> int | (IoError | ParseError):\n  read.getInt(\"port\") catch 3\n";
+    left_whole(
+        "no-flag-error-nested",
+        &leave_program("", "", nested, "(f(parsed) catch 0)"),
+        "the function can't return a FlagError, which the `flags.values(...)!` it would write passes up",
     );
 }
 

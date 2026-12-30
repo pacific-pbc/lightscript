@@ -199,6 +199,29 @@ fn dump_v2_shapes_match_type_text() {
     }
 }
 
+/// An open range's shape has no `max` or `max_bytes` (docs/c0-catalog.md,
+/// "open range"), and a list's length range is in its type text alone.
+#[test]
+fn dump_v2_shapes_an_open_range_with_no_upper_bound() {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("catalog").join("open-ranges");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("main.lsc"),
+        "scopes:\n  Scope(\"notes:read\", class: read)\n\n/// Find notes.\n/// when: You search notes.\n@op(scope: \"notes:read\")\npub fn find(query: str in 1.., floor: int in 0.., tags: List<str> in 1..3) -> int:\n  floor\n",
+    )
+    .unwrap();
+    let out = lsc().args(["catalog", "--dump", "main.lsc"]).current_dir(&root).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = str_spelling_of_types(&String::from_utf8(out.stdout).unwrap());
+    for expected in [
+        "{\"name\": \"query\", \"type\": \"String in 1..\", \"shape\": {\"string\": {\"min_bytes\": 1}}}",
+        "{\"name\": \"floor\", \"type\": \"int in 0..\", \"shape\": {\"int\": {\"type\": \"int\", \"min\": 0}}}",
+        "{\"name\": \"tags\", \"type\": \"List<String> in 1..3\", \"shape\": {\"list\": {\"string\": {}}}}",
+    ] {
+        assert!(text.contains(&str_spelling_of_types(expected)), "missing {expected}\nin {text}");
+    }
+}
+
 /// A JSON value, for reading the dump in these tests.
 #[derive(Debug, Clone, PartialEq)]
 enum Json {

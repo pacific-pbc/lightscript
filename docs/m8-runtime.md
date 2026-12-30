@@ -70,6 +70,7 @@ error message there. Handle results carry one owned reference.
 | `lsc_listen_unix_backlog` | path sequence pointer, backlog, capability pointer |
 | `lsc_listen_tcp` | port, capability pointer |
 | `lsc_listen_tcp_backlog` | port, backlog, capability pointer |
+| `lsc_listen_tcp_reuse` | port, backlog (0 for the default), whether to set SO_REUSEPORT (0 or 1), capability pointer |
 
 `lsc_process_stream(process, index)` returns a retained stream; indices `0`,
 `1`, `2` and `3` select stdin, stdout, stderr and the `pty:` terminal's master

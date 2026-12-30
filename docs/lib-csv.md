@@ -165,7 +165,7 @@ its help lines are the Rust lsc's alone, as for every other package.
 
 ## Decisions
 
-1. Rows are `List<String>`, and a header row gives `Map<String, String>`.
+1. Rows are `List<str>`, and a header row gives `Map<str, str>`.
    Typed rows, read into a struct as `json.decode<T>` reads JSON, need
    the compiler to generate a decoder per type (src/json_codec.rs, and its
    lsc twin), which is not cheap; a field is read with `int.parse` and
@@ -221,5 +221,6 @@ when the loop kept each row; the Parser under it is as fast as `parse`.
 3. `tests/help/csv-*.lsc`: the help that a CSV name from another language
    gets (`parseCSV(text)`, `csv.reader`, `rows.toCsv()`, `s.parseCsv()`,
    `o.separator` on `csv.Options`), each with a fixed twin that runs.
-4. `tests/compiler_lsc_n13_tools.rs` checks that lsc gives the Rust lsc's
-   answers for `lib/csv` and its test package.
+4. `tests/compiler_lsc_n13_tools.rs` checked that lsc gave the Rust lsc's
+   answers for `lib/csv` and its test package; that test is gone, and no
+   test in compiler/lsc compares them today.

@@ -27,7 +27,12 @@
 //!    a call without `<=`.
 //! 4. Node: a compile error with help. macOS: it builds (cross-built here)
 //!    and is an `UnsupportedError` there.
-//! 5. Where the host has `systemd-socket-activate`, systemd's own tool
+//! 5. A socket whose open file description another holder made blocking
+//!    again never wedges the program: each accept makes it nonblocking
+//!    before it tries, so no accept blocks under the runtime's I/O lock;
+//!    where a seccomp filter refuses F_SETFL, that accept fails with EPERM
+//!    at once.
+//! 6. Where the host has `systemd-socket-activate`, systemd's own tool
 //!    hands the socket over for real: a Unix one, and a TCP one on
 //!    127.0.0.2, beyond the 127.0.0.1 `listen.tcp` binds.
 
@@ -122,10 +127,10 @@ fn main[listen, net, log, args]():
     name = word
     if action == "take":
       r <= take[listen, net](name)
-      _ <= shown[log](f'take ${name}', r)
+      shown[log](f'take ${name}', r)
     elif action == "serve":
       r <= take[listen, net](name)
-      got <= shown[log](f'take ${name}', r)
+      got = shown[log](f'take ${name}', r)
       if l := got:
         s <= serve(name, l)
         if s is IoError:
@@ -134,13 +139,13 @@ fn main[listen, net, log, args]():
           log(f'served ${name}')
     elif action == "narrowpath":
       r <= take[listen.onlyPath("/nowhere.sock"), net](name)
-      _ <= shown[log](f'narrowpath ${name}', r)
+      shown[log](f'narrowpath ${name}', r)
     elif action == "narrownet":
       r <= take[listen, net.only("localhost", Port(1))](name)
-      _ <= shown[log](f'narrownet ${name}', r)
+      shown[log](f'narrownet ${name}', r)
     elif action == "narrownetpath":
       r <= take[listen, net.onlyPath("/nowhere.sock")](name)
-      _ <= shown[log](f'narrownetpath ${name}', r)
+      shown[log](f'narrownetpath ${name}', r)
     now action = ""
 "#;
 
@@ -153,8 +158,14 @@ fn program() -> &'static Path {
 /// The program built in a fresh directory named for `name`, with the
 /// `--grant` of each of `grants`.
 fn built(name: &str, grants: &[&str]) -> PathBuf {
+    built_source(name, PROGRAM, grants)
+}
+
+/// `source` built in a fresh directory named for `name`, with the
+/// `--grant` of each of `grants`.
+fn built_source(name: &str, source: &str, grants: &[&str]) -> PathBuf {
     let dir = fresh(name);
-    std::fs::write(dir.join("main.lsc"), PROGRAM).unwrap();
+    std::fs::write(dir.join("main.lsc"), source).unwrap();
     let mut args = vec!["build"];
     for grant in grants {
         args.push("--grant");
@@ -389,6 +400,283 @@ fn a_taken_socket_is_close_on_exec_and_others_are_left_alone() {
     assert!(child.wait().unwrap().success(), "{rest}");
     assert_eq!(taken & 0o2004000, 0o2004000, "fd 3's flags {taken:o}");
     assert_eq!(untaken & 0o2004000, 0, "fd 4's flags {untaken:o}");
+}
+
+/// A program that takes `web`, says `ready`, serves one client, says
+/// `first served`, and, once a line comes on its standard input, sleeps
+/// 100 ms in one task (`tick`) while another waits in an untimed accept
+/// that `within` stops after 300 ms, then in an accept timed at 200 ms,
+/// then serves one more client within 20 s.
+const BLOCKED_PROGRAM: &str = r#"fn tick[clock, log]():
+  await clock.sleepMs(100)
+  log("tick")
+
+fn waitAccept(l: Listener) -> null | IoError:
+  c <= l.accept()
+  conn = c!
+  now conn.close()
+  null
+
+fn serveOne(l: Listener) -> null | IoError:
+  c <= l.accept(timeout_ms: 20000)
+  conn = c!
+  now conn.close()
+  null
+
+fn main[listen, net, clock, task, log, stdio]() -> int in 0..255:
+  r <= listen.inherited("web")
+  if r is IoError:
+    log(f'take error ${r.message}')
+    return 1
+  l = r
+  log("ready")
+  first <= serveOne(l)
+  if first is IoError:
+    log(f'first error ${first.message}')
+    return 1
+  log("first served")
+  go <= stdio.input.reader().readLine()
+  if go is str:
+    pass
+  else:
+    return 1
+  t = task tick()
+  late <= within(ms: 300, waitAccept(l))
+  if late is TimedOutError:
+    log("within timed out")
+  else:
+    log("within ended otherwise")
+  timed <= l.accept(timeout_ms: 200)
+  if timed is TimedOutError:
+    log("accept timed out")
+  else:
+    log("accept ended otherwise")
+  await t
+  served <= serveOne(l)
+  if served is IoError:
+    log(f'serve error ${served.message}')
+    return 1
+  log("served")
+  0
+"#;
+
+/// The child, killed when the test ends early, so a wedged program never
+/// outlives a failed test.
+struct Killed(std::process::Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The program's standard output, a line at a time, on a channel.
+fn output_lines(stdout: std::process::ChildStdout) -> std::sync::mpsc::Receiver<String> {
+    use std::io::BufRead;
+    let (send, lines) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if send.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    lines
+}
+
+/// Lines from `lines` into `seen` until one is `want`; a panic that says
+/// the program is wedged when none comes within 20 s.
+fn until(lines: &std::sync::mpsc::Receiver<String>, want: &str, seen: &mut Vec<String>) {
+    let limit = Duration::from_secs(20);
+    while !seen.iter().any(|l| l == want) {
+        match lines.recv_timeout(limit) {
+            Ok(line) => seen.push(line),
+            Err(_) => panic!("no `{want}` within {limit:?}: the program is wedged; it wrote {seen:?}"),
+        }
+    }
+}
+
+/// O_NONBLOCK on Linux.
+const NONBLOCK: i32 = 0o4000;
+
+/// O_NONBLOCK lives on the open file description, which every copy of a
+/// listener shares: here the test keeps its own copy, as systemd and a
+/// hand-over's other instance do, and clears it once the program has taken
+/// the socket (which set it) and served a client with it, as the
+/// production stall's flag was cleared after many good accepts. Each
+/// accept still never blocks the program:
+/// a sleep in another task ends, `within` stops an untimed accept, a timed
+/// accept times out, the description is nonblocking again, and the
+/// listener still serves. Before the fix, accept4 blocked under the I/O
+/// lock, and every wait in the program stalled behind it (a production
+/// stall of a proxy, Dec 2026), so this test failed after 20 s with no
+/// `within timed out` line.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_listener_another_holder_made_blocking_never_wedges_the_program() {
+    use std::io::Write;
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = tcp.local_addr().unwrap();
+    let fd = tcp.as_raw_fd();
+    let binary = built_source("blocked", BLOCKED_PROGRAM, &[]);
+    let launch = Launch::new(vec![fd], "web");
+    let mut child = Killed(
+        command_of(&binary, &launch, &[])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdin = child.0.stdin.take().unwrap();
+    let lines = output_lines(child.0.stdout.take().unwrap());
+    let mut seen = Vec::new();
+    until(&lines, "ready", &mut seen);
+    let first = std::net::TcpStream::connect(address).unwrap();
+    until(&lines, "first served", &mut seen);
+    drop(first);
+    // SAFETY: fcntl on the test's own copy of the listener, which it holds.
+    let flags = unsafe { fcntl(fd, 3) };
+    assert!(flags >= 0, "F_GETFL: {}", std::io::Error::last_os_error());
+    assert_eq!(flags & NONBLOCK, NONBLOCK, "the take made the description nonblocking: {flags:o}");
+    // SAFETY: as above.
+    assert_eq!(unsafe { fcntl(fd, 4, flags & !NONBLOCK) }, 0, "F_SETFL: {}", std::io::Error::last_os_error());
+    stdin.write_all(b"go\n").unwrap();
+    until(&lines, "tick", &mut seen);
+    until(&lines, "within timed out", &mut seen);
+    until(&lines, "accept timed out", &mut seen);
+    // SAFETY: as above.
+    let again = unsafe { fcntl(fd, 3) };
+    assert_eq!(again & NONBLOCK, NONBLOCK, "the accept made the description nonblocking again: {again:o}");
+    let client = std::net::TcpStream::connect(address).unwrap();
+    until(&lines, "served", &mut seen);
+    drop(client);
+    let status = child.0.wait().unwrap();
+    let mut stderr = String::new();
+    child.0.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+    seen.extend(lines.try_iter());
+    assert!(status.success(), "{status}: {seen:?} {stderr}");
+    // `tick` comes 100 ms into a 300 ms `within`, so its place is not
+    // asserted; the others come in the order the test waited for them.
+    seen.sort();
+    assert_eq!(
+        seen,
+        ["accept timed out", "first served", "ready", "served", "tick", "within timed out"],
+        "{stderr}"
+    );
+}
+
+/// A program that takes `web`, says `ready`, serves one client, says
+/// `first served`, waits until the file its argument names exists, then
+/// sleeps 100 ms in one task (`tick`) while another tries one untimed
+/// accept inside a 5 s `within`, and says how that accept ended and
+/// whether it ended within 2 s. It never reads standard input: a standard
+/// stream's first read or write sets O_NONBLOCK with F_SETFL
+/// (`stdioNonblocking`), which this test's filter refuses.
+const REFUSED_PROGRAM: &str = r#"fn tick[clock, log]():
+  await clock.sleepMs(100)
+  log("tick")
+
+fn acceptOnce(l: Listener) -> null | IoError:
+  c <= l.accept()
+  conn = c!
+  now conn.close()
+  null
+
+fn main[listen, net, clock, task, log, fs, args]() -> int in 0..255:
+  go = args.list().get(0) ?: ""
+  r <= listen.inherited("web")
+  if r is IoError:
+    log(f'take error ${r.message}')
+    return 1
+  l = r
+  log("ready")
+  first <= acceptOnce(l)
+  if first is IoError:
+    log(f'first error ${first.message}')
+    return 1
+  log("first served")
+  let waited = 0
+  while waited < 2000:
+    there <= fs.exists(go)
+    found = there catch false
+    if found: break
+    await clock.sleepMs(10)
+    now waited = waited + 1
+  t = task tick()
+  t0 = clock.monoMs()
+  refused <= within(ms: 5000, acceptOnce(l))
+  elapsed = clock.monoMs() - t0
+  await t
+  if refused is TimedOutError:
+    log("accept timed out")
+  elif refused is IoError:
+    log(f'accept error ${refused.message}')
+  else:
+    log("accept served")
+  log(f'ended within 2 s: ${elapsed < 2000}')
+  0
+"#;
+
+/// An inherited listener whose O_NONBLOCK another holder cleared, under a
+/// seccomp filter that refuses every fcntl(2) F_SETFL with EPERM: the next
+/// accept can't set the flag again, so it fails at once with that error,
+/// never a wait under the I/O lock, and a sleep in another task still
+/// ends. The test sets O_NONBLOCK on its own copy before the launch, so
+/// the take needs no F_SETFL (`nonblocking` sets it only where it is
+/// clear). The standard-stream form of this failure (`standardNonblocking`)
+/// can't be reached this way: a standard stream's first read or write
+/// always sets the flag with F_SETFL (`stdioNonblocking`), so under this
+/// filter that first call fails before any later clear could matter.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_listener_whose_flag_cannot_be_set_again_fails_its_accept() {
+    let dir = fresh("refused");
+    let go = dir.join("go");
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = tcp.local_addr().unwrap();
+    let fd = tcp.as_raw_fd();
+    // SAFETY: fcntl on the test's own copy of the listener, which it holds.
+    let flags = unsafe { fcntl(fd, 3) };
+    assert!(flags >= 0, "F_GETFL: {}", std::io::Error::last_os_error());
+    // SAFETY: as above.
+    assert_eq!(unsafe { fcntl(fd, 4, flags | NONBLOCK) }, 0, "F_SETFL: {}", std::io::Error::last_os_error());
+    let binary = built_source("refused", REFUSED_PROGRAM, &[]);
+    let launch = Launch::new(vec![fd], "web");
+    let mut filtered = seccomp_filter::under_filter(
+        command_of(&binary, &launch, &[go.to_str().unwrap()]),
+        vec![
+            (0x20, 0, 0, 0),
+            (0x15, 0, 3, syscall_numbers::fcntl()),
+            // fcntl's command, its second argument's low word: F_SETFL (4).
+            (0x20, 0, 0, 24),
+            (0x15, 0, 1, 4),
+            (0x06, 0, 0, 0x0005_0000 | 1),
+            (0x06, 0, 0, 0x7fff_0000),
+        ],
+    );
+    let mut child =
+        Killed(filtered.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap());
+    let lines = output_lines(child.0.stdout.take().unwrap());
+    let mut seen = Vec::new();
+    until(&lines, "ready", &mut seen);
+    let first = std::net::TcpStream::connect(address).unwrap();
+    until(&lines, "first served", &mut seen);
+    drop(first);
+    // SAFETY: as above.
+    assert_eq!(unsafe { fcntl(fd, 4, flags & !NONBLOCK) }, 0, "F_SETFL: {}", std::io::Error::last_os_error());
+    std::fs::write(&go, "").unwrap();
+    until(&lines, "ended within 2 s: true", &mut seen);
+    let status = child.0.wait().unwrap();
+    let mut stderr = String::new();
+    child.0.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+    seen.extend(lines.try_iter());
+    assert!(status.success(), "{status}: {seen:?} {stderr}");
+    assert!(seen.iter().any(|l| l == "tick"), "{seen:?} {stderr}");
+    let ended = seen.iter().find(|l| l.starts_with("accept ")).unwrap_or_else(|| panic!("{seen:?} {stderr}"));
+    assert!(ended.starts_with("accept error ") && ended.contains("EPERM"), "{ended}: {seen:?} {stderr}");
 }
 
 #[cfg(target_os = "linux")]

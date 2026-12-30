@@ -19,8 +19,8 @@ file or a directory, and `--write` and `--check` take several, each file
 on its own (friction log, toolchain 12): `lsc fmt` reads no import,
 compiles no program and takes no `--dep`. With neither flag, one file
 named alone prints to standard output; several paths, or a folder, are checked as
-`--check` checks them, and when one is not formatted a last line names
-the `--write` command. `lsc fix [--check]` (M21)
+`--check` checks them, and when one is not formatted and at least one
+can safely be rewritten, a last line names the `--write` command. `lsc fix [--check]` (M21)
 fixes deprecated syntax, changing only the text it rewrites; `lsc fix
 --fmt` also formats.
 
@@ -49,9 +49,13 @@ fixes deprecated syntax, changing only the text it rewrites; `lsc fix
    and prints `<file>: not formatted` to standard error, then an indented
    line with the first line that differs, as written and as `lsc fmt`
    writes it, and the command that fixes it, its path quoted for the
-   shell and with `./` before a name that starts with `-`. For nonempty
-   formatted output, when the texts match after removing their trailing
-   LF and CR characters, missing or multiple final line endings produce
+   shell and with `./` before a name that starts with `-`. When the
+   formatted text would have another syntax tree, it prints the refusal
+   `--write` gives instead, with no command to fix it. With neither flag,
+   the closing `lsc fmt --write` line (above) appears only when at least
+   one file can safely be rewritten. For nonempty formatted output, when the texts match after
+   removing their trailing LF and CR characters, missing or multiple final
+   line endings produce
    'the file must end in exactly one newline'; a single final LF changing
    to CRLF is shown as a line difference. A file of only
    white space gets `the file holds only white space, which lsc fmt
@@ -63,10 +67,25 @@ fixes deprecated syntax, changing only the text it rewrites; `lsc fix
      line 3 is `  print(x+1)` where lsc fmt writes `  print(x + 1)`; to format it in place: lsc fmt --write main.lsc
    ```
 
-   With several files, it prints both lines for each one that is not
+   When the file differs in more than one place, each other place has an
+   indented line of its own after that one, in the same style, so that one
+   push fixes them all: a place of several lines says so, as "line 7 is `x
+   = [1,` where lsc fmt writes `x = [1, 2]` (lines 7-8 become 1 line)". The
+   places are those of a shortest line diff, so a join of two lines into
+   one is one place, not one for each later line, and a file that does not
+   end in exactly one newline has it as its last place (past the diff's
+   bounds, just before the line saying there are more). After 20 places,
+   in all, a last line says `and N more places; lsc fmt --write <file>
+   fixes them all`. A file so far from formatted that the diff goes over
+   its bounds (500 lines inserted and removed, or 5 million line
+   comparisons) has the first place, a missing final newline if there is
+   one, then `and more places past this one; lsc fmt --write <file> fixes
+   them all`.
+
+   With several files, it prints these lines for each one that is not
    formatted. Tools that read the report match the first line
    (the repository's CI fmt step and fmt check; tests/fmt_repo.rs also
-   requires every later line to be indented), so the second is indented.
+   requires every later line to be indented), so the others are indented.
 4. A file that does not parse is an error, and the file is left alone.
 
 ## Guarantees
@@ -98,7 +117,7 @@ fixes deprecated syntax, changing only the text it rewrites; `lsc fix
    1. A `fn` signature breaks in its parameter list first. Its type
       parameter and capability lists break only if the signature still
       does not fit:
-      `fn open[net, log](` / `  host: String` / `  port: int` / `) -> int:`.
+      `fn open[net, log](` / `  host: str` / `  port: int` / `) -> int:`.
 3. One blank line between top-level items (functions, structs, aliases).
    Consecutive imports stay together. Inside a block, runs of blank
    lines collapse to one, and no blank line follows a block header or
@@ -151,10 +170,58 @@ fixes deprecated syntax, changing only the text it rewrites; `lsc fix
 8. An empty capability list goes from a declaration: `fn helper[]()`
    prints as `fn helper()` (Sep 27 2026). A call keeps it, because
    `f[]()` passes no capabilities while `f()` passes what `f` asks for.
-9. Limits: an identifier, literal, or comment longer than the width
-   stays on one line and can pass column 100. A comment after a closing
-   brace that the formatter removes becomes a whole-line comment at the
-   end of that block.
+9. Limits: an identifier or literal longer than the width stays on one
+   line and can pass column 100, and so can a comment the rewrap leaves as
+   written (item 10). A comment after a closing brace that the formatter
+   removes becomes a whole-line comment at the end of that block.
+10. Comment rewrap. A run of whole-line `//` comments is rewrapped. A run
+    is what is printed together: consecutive lines whatever their source
+    column (each is printed at the code's indent), and, where the printer
+    puts no blank line between comments (before a closing `}`, `]` or `)`,
+    at the end of a block, in a chain), lines a blank source line separates
+    too; a line of only `//` ends a paragraph and stays, and so does a
+    directive line: one whose text opens with `bazel reads:`,
+    `bazel-guard:`, `lsc runs:` or a generator's marker (`generated by`,
+    `Generated by`, `GENERATED BY`, `@generated`, `Code generated` or
+    `DO NOT EDIT`), which tools read a
+    line at a time. It is never joined to the prose before it or refilled,
+    even past the width. A file whose first line (after a `#!` line) is
+    such a generator's marker, as `// generated by tools/x.lsc ...`, is
+    its generator's bytes: none of its comments is refilled, though its
+    code is still formatted. A run is
+    rewrapped where a paragraph of it has a line past column 100, counting
+    the indent it is printed at and the `// `. The paragraph is refilled
+    greedily to the width; a paragraph whose lines all fit is never joined
+    or moved, and a word longer than the room stays on its own line, so a
+    second pass changes nothing. The result depends on the file's text
+    alone, so `lsc fmt --check` stays a pure function of it. A paragraph
+    is left as written when any of its lines:
+    1. has a word of more than 60 characters (a URL, a path);
+    2. starts a list item (`-`, `*`, `+`, `1.`, `1)`, `a.`, `a)`), which
+       takes its continuation lines with it;
+    3. is indented past the `// ` (code or alignment), holds a tab or a
+       double space inside its text, or is a table line (a `|` line); a
+       run that holds a fence (```) anywhere is left as written whole;
+    4. is a rule or bar (`// ----`, `// ====`, a line with no word in it);
+    5. opens with a mark that tools or readers key on: `allow:` (which
+       must stay at column 1), `expect:`, `error:`, `help:`, `lsc:`,
+       `TODO`, `FIXME`, `XXX`, `NOTE:`, `SAFETY`, `prevents:`, `harm:`,
+       `targets:`, `fuzz:`, `shared:`, `shape:`, `shake:`, `keeps:` or
+       `oss-export:`;
+    6. is a shorter line before the paragraph's last (hand-aligned text).
+    The refill also keeps a paragraph as written when it would start a
+    line with a list item, a rule, one of those marks or a directive, so a
+    mid-line `allow:` or `bazel reads:` never becomes a directive at the
+    start of a line.
+    `///` and `//!` comments, `#` and `###` comments, and a comment after
+    code are never touched. A comment before a closing bracket and one in a
+    method chain are rewrapped like any other run. Fixtures:
+    `tests/fmt/comment-rewrap.in.lsc`, `tests/fmt/comment-rewrap-keep.in.lsc`,
+    `tests/fmt/comment-rewrap-deep.in.lsc`,
+    `tests/fmt/comment-rewrap-directive.in.lsc`,
+    `tests/fmt/comment-rewrap-generated.in.lsc`,
+    `tests/fmt/comment-rewrap-generated-script.in.lsc` and
+    `tests/fmt/comment-rewrap-generator-marks.in.lsc`.
 
 ## Parser and comment placement limits
 
@@ -204,11 +271,10 @@ fixes deprecated syntax, changing only the text it rewrites; `lsc fix
 
 ## Formatting this repository
 
-Format a file before you commit it: `lsc fmt --write <file>...`.
-`lsc-pr push` formats what you changed with the newest lsc release on
-main, and names main's formatter changes since
-that release. While there are any, format with the stage 2 that `cargo
-test --test fmt_repo` builds from your checkout (it prints its path).
+Format changed files before you commit them: `lsc fmt --write <file>...`,
+using the newest lsc release on main. When main has formatter changes since
+that release, format with the stage 2 compiler that `cargo test --test fmt_repo`
+builds from your checkout (it prints its path).
 CI's fmt step checks with the release the bootstrap pin
 names when the formatter's sources match that release's, and with the
 merge's stage 2 otherwise; fmt_repo always checks with the merge's stage
@@ -241,10 +307,10 @@ of it (`git checkout forge/main -- <file>`) unless you meant to format
 it. Don't resolve a conflict by taking your whole file: that drops main's
 changes to it since your last merge. On Nov 6 the driver left 1 of 19, 0
 of 5 and 1 of 14 conflicting `.lsc` files in three open branches, with
-each branch's changes kept. compiler/lsc/carried.lsc, the sha256 of each
-file lsc carries, conflicts whenever both sides change lib/: take either
-side, then write it again with `LSC_WRITE_CARRIED=1 cargo test --test
-compiler_lsc_n7 the_carried_table`.
+each branch's changes kept. compiler/lsc/carried.lsc and its per-package
+shards under compiler/lsc/carried_shards/, holding the sha256 of each
+file lsc carries, can be regenerated after a conflict with
+`LSC_WRITE_CARRIED=1 cargo test --release --test compiler_lsc_n7 carried_table`.
 
 ## Changing the layout
 

@@ -1,3 +1,6 @@
+#[path = "support/ci.rs"]
+mod ci;
+
 // The node runtime read its map-hasher seed at module
 // load, with `crypto.getRandomValues`. Cloudflare Workers (workerd) refuse
 // random values in global scope, so a Worker built with `--target node`
@@ -7,6 +10,7 @@
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -16,13 +20,6 @@ fn lsc(args: &[&str]) -> Output {
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
-}
-
-fn node_available() -> bool {
-    let found = Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success());
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 fn fresh(name: &str) -> PathBuf {

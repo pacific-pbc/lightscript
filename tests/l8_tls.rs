@@ -12,6 +12,9 @@
 //! RSA and ECDSA run on Wycheproof's vectors,
 //! vendored in tests/l8_tls/, and on RFC 8448's CertificateVerify through
 //! test-only entries.
+
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/comments.rs"]
 mod comments;
 #[path = "support/js_control.rs"]
@@ -28,9 +31,10 @@ mod sha256;
 #[path = "support/lsc.rs"]
 mod shared_lsc;
 
+use ci::node_available;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
 fn invoke(directory: &Path, arguments: &[&str]) -> Output {
     Command::new(lsc_test_compiler::path()).current_dir(directory).args(arguments).output().unwrap()
@@ -45,14 +49,6 @@ fn succeeded(output: Output) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 /// A scratch directory for one test.
@@ -112,7 +108,7 @@ fn poisoned(script: &Path) -> PathBuf {
 fn same_on_native_and_node(directory: &Path) -> String {
     let native = succeeded(invoke(directory, &["run", "--dev", "."]));
     if !node_available() {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
         return native;
     }
     let script = directory.join("program.mjs");
@@ -343,12 +339,12 @@ fn check_node_no_select(js: &str, budgets: &[(&str, usize)], compiler: &str) -> 
     Ok(())
 }
 
-/// The key schedule as both compilers build it for node, through
+/// The key schedule as lsc and lsc-bound build it for node, through
 /// `KEY_SCHEDULE_NATIVE_ENTRY`, on lib/tls, lib/sha256 and the built-in
 /// SHA-256 and HMAC: every function of
 /// `KEY_SCHEDULE_FUNCTIONS` has code of its own, no select and no branch
 /// beyond `NODE_KEY_SCHEDULE_BRANCHES`. lsc-bound's module must also be lsc's,
-/// byte for byte, as tests/compiler_lsc_n13.rs holds for tests/programs.
+/// byte for byte.
 #[test]
 fn the_node_key_schedule_has_no_select() {
     let listed: Vec<&str> = NODE_KEY_SCHEDULE_BRANCHES.iter().map(|&(function, _)| function).collect();

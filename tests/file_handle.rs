@@ -6,6 +6,8 @@
 //! expected output is written out here, the same on every target but where
 //! the document says they differ.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 #[cfg(target_os = "linux")]
@@ -20,6 +22,8 @@ mod socket_link;
 
 #[path = "support/syscall_numbers.rs"]
 mod syscall_numbers;
+
+use ci::node_available;
 #[cfg(target_os = "linux")]
 use seccomp_filter::{closes_fail, under_filter};
 
@@ -29,14 +33,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 /// Where the native file handle builds: Linux and Apple Silicon macOS.
 /// Intel macOS refuses it at compile time (`check/files.rs`).
@@ -570,6 +566,7 @@ fn main[fs, args, log]():
   <= look[fs.under(jail), log](\"link from outside in, noFollow\", d + \"/toin\", false)
   <= look[fs.under(jail), log](\"link from outside in, followed\", d + \"/toin\", true)
   <= look[fs.under(jail), log](\"missing inside\", jail + \"/missing\", false)
+  <= look[fs.under(jail), log](\"dangling inside, followed\", jail + \"/dangling\", true)
   <= make[fs.under(jail), log](\"create inside\", jail + \"/new\")
   <= makeFollowed[fs.under(jail), log](\"create inside, followed\", jail + \"/new3\")
   <= makeFollowed[fs.under(jail), log](\"create through a directory link out, followed\", jail + \"/up/new4\")
@@ -614,7 +611,8 @@ link out, noFollow: is a symbolic link\nlink out, followed: permission denied\n\
 link in, noFollow: is a symbolic link\nlink in, followed: ok\nlink in, followed reads: 696e\n\
 through a directory link out: permission denied\n\
 link from outside in, noFollow: permission denied\nlink from outside in, followed: ok\n\
-link from outside in, followed reads: 696e\nmissing inside: not found\ncreate inside: ok\n\
+link from outside in, followed reads: 696e\nmissing inside: not found\n\
+dangling inside, followed: permission denied\ncreate inside: ok\n\
 create inside, followed: ok\ncreate through a directory link out, followed: permission denied\n\
 create outside: permission denied\ncreate through a directory link out: permission denied\n\
 create through a link at the path: is a symbolic link\n\
@@ -1089,8 +1087,8 @@ fn main[fs, args, log, task]():
 }
 
 /// Under a narrowing, a directory on the path swapped for a link between
-/// the check and the open never leads out ("Opening", item 3.3). A thread swaps `jail/d` between a directory and
-/// a link to `../outside`, while the program opens `jail/d/f` again and
+/// the check and the open never leads out ("Opening", item 3.3). A thread swaps `jail/d` between a directory
+/// and a link to `../outside`, while the program opens `jail/d/f` again and
 /// again. Each open reads the file inside, or is `permission denied` or
 /// `not found`; none reads the one outside. Node walks with lstat and
 /// chdir, native with openat ("Native", item 7).
@@ -1168,8 +1166,8 @@ fn main[fs, args, log]():
 }
 
 /// A write handle's path is checked under `fs.read`'s narrowing and under
-/// `fs.write`'s, and the two checks must name one file (a review finding). The narrowings here are disjoint, `r` and
-/// `w`, so no open may succeed. A thread swaps the link `l` between `r/d`
+/// `fs.write`'s, and the two checks must name one file (a review finding). The narrowings here are disjoint,
+/// `r` and `w`, so no open may succeed. A thread swaps the link `l` between `r/d`
 /// and `w/d`, so that the read check can resolve `l/f` into `r` and the
 /// write check into `w`. Each open is `permission denied`; neither file
 /// changes.
@@ -1785,12 +1783,14 @@ const NAME_HELPERS: &str = "fn member(r: null | IoError) -> str:
   if r is PermissionError: return \"PermissionError\"
   if r is IsDirError: return \"IsDirError\"
   if r is NotDirError: return \"NotDirError\"
+  if r is IsLinkError: return \"IsLinkError\"
   if r is NotEmptyError: return \"NotEmptyError\"
   if r is ExistsError: return \"ExistsError\"
   if r is CrossDeviceError: return \"CrossDeviceError\"
   if r is InvalidError: return \"InvalidError\"
   if r is ClosedError: return \"ClosedError\"
   if r is InvalidDataError: return \"InvalidDataError\"
+  if r is UnsupportedError: return \"UnsupportedError\"
   if r is OtherIoError: return \"OtherIoError\"
   if r is IoError: return \"IoError\"
   \"ok\"
@@ -1916,6 +1916,386 @@ remove read-only: InvalidError the directory handle is read-only\nlist read-only
             for gone in ["a", "a2", "b", "link"] {
                 assert!(std::fs::symlink_metadata(top.join(gone)).is_err(), "{gone} is gone");
             }
+        },
+    );
+}
+
+/// `noReplace: true` moves to an absent name, but every existing directory
+/// entry, including a dangling link, is an `ExistsError`. The bool may be
+/// computed and is evaluated once. Explicit false and the omitted option
+/// retain replacement, without following a link at the destination.
+#[test]
+fn a_dir_handle_rename_can_refuse_every_existing_entry() {
+    let source = format!(
+        "{NAME_HELPERS}{}",
+        r#"fn chosen[log](value: bool) -> bool:
+  print("choose " + value.text())
+  value
+
+fn main[fs, args, log]():
+  d <= fs.openDir(rootOf() + "/top", write: true)
+  if d is IoError:
+    print("openDir: " + d.message)
+    return
+  moved <= d.rename("move", "absent", noReplace: chosen(true))
+  print("absent: " + said(moved))
+  for name in ["file", "link", "dangling", "dir"]:
+    r <= d.rename("source", name, noReplace: true)
+    print(name + ": " + said(r))
+  replaced <= d.rename("replace", "false-target", noReplace: chosen(false))
+  print("false: " + said(replaced))
+  defaulted <= d.rename("default", "default-target")
+  print("default: " + said(defaulted))
+  _ <= now d.close()
+"#
+    );
+    same(
+        "dir-rename-no-replace",
+        &source,
+        &[Mode::Native],
+        0o022,
+        |root| {
+            let top = root.join("top");
+            std::fs::create_dir(&top).unwrap();
+            for name in ["move", "source", "replace", "default", "file", "referent"] {
+                std::fs::write(top.join(name), name).unwrap();
+                std::fs::hard_link(top.join(name), top.join(format!("saved-{name}"))).unwrap();
+            }
+            std::fs::write(top.join("false-target"), "old false target").unwrap();
+            std::os::unix::fs::symlink("referent", top.join("default-target")).unwrap();
+            std::os::unix::fs::symlink("referent", top.join("link")).unwrap();
+            std::os::unix::fs::symlink("missing", top.join("dangling")).unwrap();
+            std::fs::create_dir(top.join("dir")).unwrap();
+            std::fs::write(top.join("dir/inner"), "inner").unwrap();
+        },
+        |_| {
+            "choose true\nabsent: ok\nfile: ExistsError already exists\n\
+link: ExistsError already exists\ndangling: ExistsError already exists\n\
+dir: ExistsError already exists\nchoose false\nfalse: ok\ndefault: ok\n"
+                .to_string()
+        },
+        |root, _| {
+            use std::os::unix::fs::MetadataExt;
+            let top = root.join("top");
+            for (name, original) in [
+                ("absent", "move"),
+                ("source", "source"),
+                ("file", "file"),
+                ("false-target", "replace"),
+                ("default-target", "default"),
+                ("referent", "referent"),
+            ] {
+                assert_eq!(std::fs::read_to_string(top.join(name)).unwrap(), original, "{name}");
+                let got = std::fs::symlink_metadata(top.join(name)).unwrap();
+                let saved = std::fs::symlink_metadata(top.join(format!("saved-{original}"))).unwrap();
+                assert_eq!((got.dev(), got.ino()), (saved.dev(), saved.ino()), "{name}: identity");
+            }
+            assert_eq!(std::fs::read_link(top.join("link")).unwrap(), Path::new("referent"));
+            assert_eq!(std::fs::read_link(top.join("dangling")).unwrap(), Path::new("missing"));
+            assert!(!top.join("missing").exists(), "the dangling link was not followed");
+            assert_eq!(std::fs::read_to_string(top.join("dir/inner")).unwrap(), "inner");
+            for name in ["move", "replace", "default"] {
+                assert!(std::fs::symlink_metadata(top.join(name)).is_err(), "{name}: source is gone");
+            }
+        },
+    );
+}
+
+/// A no-replace refusal must preserve the *directory entries*, not just
+/// bytes reachable through an alias. Darwin's RENAME_EXCL alone can succeed
+/// on a same-vnode rename, including case and normalization aliases.
+#[cfg(target_os = "macos")]
+#[test]
+fn no_replace_refuses_same_inode_and_spelling_aliases_on_darwin() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    if !native_files() {
+        return;
+    }
+    let source = format!(
+        "{HELPERS}{NAME_HELPERS}{}",
+        r#"fn main[fs, args, log]():
+  for (label, from, to) in [
+    ("exact", "source", "source"),
+    ("hardlink", "source", "target"),
+    ("case", "MixedCase", "mixedcase"),
+    ("unicode", "caf\u{e9}", "cafe\u{301}")
+  ]:
+    d <= fs.openDir(rootOf() + "/" + label, write: true)
+    if d is IoError: return
+    r <= d.rename(from, to, noReplace: true)
+    print(label + ": " + said(r))
+    missing <= d.rename("missing", to, noReplace: true)
+    print(label + " missing source: " + said(missing))
+    _ <= now d.close()
+"#
+    );
+    let binary = build_native("dir-rename-no-replace-aliases", &source);
+    let root = fresh("dir-rename-no-replace-aliases");
+    let cases = [
+        ("exact", "source", "source"),
+        ("hardlink", "source", "target"),
+        ("case", "MixedCase", "mixedcase"),
+        ("unicode", "caf\u{e9}", "cafe\u{301}"),
+    ];
+    for (label, from, to) in cases {
+        let dir = root.join(label);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(from), "original").unwrap();
+        if label == "hardlink" {
+            std::fs::hard_link(dir.join(from), dir.join(to)).unwrap();
+        } else if !dir.join(to).exists() {
+            // On a sensitive filesystem these spellings may be distinct.
+            // Keep the target existing there too; the required result is
+            // ExistsError on either kind of filesystem.
+            std::fs::write(dir.join(to), "distinct target").unwrap();
+        }
+    }
+    let snapshot = || {
+        cases
+            .iter()
+            .map(|(label, _, _)| {
+                let mut entries: Vec<_> = std::fs::read_dir(root.join(label))
+                    .unwrap()
+                    .map(|entry| {
+                        let entry = entry.unwrap();
+                        let meta = std::fs::symlink_metadata(entry.path()).unwrap();
+                        (
+                            entry.file_name().as_bytes().to_vec(),
+                            meta.dev(),
+                            meta.ino(),
+                            meta.nlink(),
+                            std::fs::read(entry.path()).unwrap(),
+                        )
+                    })
+                    .collect();
+                entries.sort();
+                (*label, entries)
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = snapshot();
+    let out = run(std::slice::from_ref(&binary), &root, 0o022);
+    let expected: String = cases
+        .iter()
+        .map(|(label, _, _)| {
+            format!(
+                "{label}: ExistsError already exists\n\
+{label} missing source: NotFoundError not found\n"
+            )
+        })
+        .collect();
+    assert_eq!(text(&out.stdout), expected, "stderr: {}", text(&out.stderr));
+    assert_eq!(text(&out.stderr), "");
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(snapshot(), before, "content, identity, links and raw directory spellings are unchanged");
+}
+
+/// Darwin validates the source before inspecting an existing destination.
+/// Missing sources stay NotFoundError for ordinary entries, dangling links,
+/// directories and absent destinations, without changing any of those names.
+#[cfg(target_os = "macos")]
+#[test]
+fn no_replace_missing_source_is_not_found_on_darwin() {
+    let source = format!(
+        "{NAME_HELPERS}{}",
+        r#"fn main[fs, args, log]():
+  d <= fs.openDir(rootOf() + "/top", write: true)
+  if d is IoError: return
+  for name in ["file", "dangling", "dir", "absent"]:
+    r <= d.rename("missing", name, noReplace: true)
+    print(name + ": " + said(r))
+  _ <= now d.close()
+"#
+    );
+    same(
+        "dir-rename-no-replace-missing-source",
+        &source,
+        &[Mode::Native],
+        0o022,
+        |root| {
+            let top = root.join("top");
+            std::fs::create_dir(&top).unwrap();
+            std::fs::write(top.join("file"), "original").unwrap();
+            std::fs::hard_link(top.join("file"), root.join("saved-file")).unwrap();
+            std::os::unix::fs::symlink("missing-referent", top.join("dangling")).unwrap();
+            std::fs::create_dir(top.join("dir")).unwrap();
+            std::fs::write(top.join("dir/inner"), "inner").unwrap();
+        },
+        |_| {
+            "file: NotFoundError not found\ndangling: NotFoundError not found\n\
+dir: NotFoundError not found\nabsent: NotFoundError not found\n"
+                .to_string()
+        },
+        |root, _| {
+            use std::os::unix::fs::MetadataExt;
+            let top = root.join("top");
+            assert_eq!(std::fs::read_to_string(top.join("file")).unwrap(), "original");
+            let got = std::fs::symlink_metadata(top.join("file")).unwrap();
+            let saved = std::fs::symlink_metadata(root.join("saved-file")).unwrap();
+            assert_eq!((got.dev(), got.ino()), (saved.dev(), saved.ino()));
+            assert_eq!(std::fs::read_link(top.join("dangling")).unwrap(), Path::new("missing-referent"));
+            assert_eq!(std::fs::read_to_string(top.join("dir/inner")).unwrap(), "inner");
+            let mut names: Vec<_> =
+                std::fs::read_dir(top).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+            names.sort();
+            assert_eq!(names, ["dangling", "dir", "file"].map(std::ffi::OsString::from));
+        },
+    );
+}
+
+/// The extra Darwin safety checks belong only to true: explicit false and
+/// the omitted option must still perform a case-only rename, on both
+/// case-sensitive and case-insensitive filesystems.
+#[test]
+fn a_dir_handle_default_and_false_still_rename_case() {
+    let source = format!(
+        "{NAME_HELPERS}{}",
+        r#"fn main[fs, args, log]():
+  d <= fs.openDir(rootOf() + "/top", write: true)
+  if d is IoError: return
+  explicit <= d.rename("FalseCase", "falsecase", noReplace: false)
+  print("false: " + said(explicit))
+  defaulted <= d.rename("DefaultCase", "defaultcase")
+  print("default: " + said(defaulted))
+  _ <= now d.close()
+"#
+    );
+    same(
+        "dir-rename-case-default-false",
+        &source,
+        &[Mode::Native],
+        0o022,
+        |root| {
+            let top = root.join("top");
+            std::fs::create_dir(&top).unwrap();
+            for name in ["FalseCase", "DefaultCase"] {
+                std::fs::write(top.join(name), name).unwrap();
+                std::fs::hard_link(top.join(name), root.join(format!("saved-{name}"))).unwrap();
+            }
+        },
+        |_| "false: ok\ndefault: ok\n".to_string(),
+        |root, _| {
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::MetadataExt;
+            let top = root.join("top");
+            let mut names: Vec<_> = std::fs::read_dir(&top)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().as_bytes().to_vec())
+                .collect();
+            names.sort();
+            assert_eq!(names, vec![b"defaultcase".to_vec(), b"falsecase".to_vec()]);
+            for (name, original) in [("falsecase", "FalseCase"), ("defaultcase", "DefaultCase")] {
+                assert_eq!(std::fs::read_to_string(top.join(name)).unwrap(), original);
+                let got = std::fs::symlink_metadata(top.join(name)).unwrap();
+                let saved = std::fs::symlink_metadata(root.join(format!("saved-{original}"))).unwrap();
+                assert_eq!((got.dev(), got.ino()), (saved.dev(), saved.ino()), "{name}: identity");
+            }
+        },
+    );
+}
+
+/// No-replace keeps the single-name, writable and live-handle checks.
+/// Invalid input changes neither the source nor any destination.
+#[test]
+fn no_replace_keeps_the_directory_handle_checks() {
+    let source = format!(
+        "{NAME_HELPERS}{}",
+        r#"fn main[fs, args, log]():
+  root = rootOf()
+  d <= fs.openDir(root + "/top", write: true)
+  if d is IoError: return
+  for name in ["", ".", "..", "/", root + "/abs", "x/", "x/y"]:
+    from <= d.rename(name, "target", noReplace: true)
+    print("from: " + said(from))
+    to <= d.rename("source", name, noReplace: true)
+    print("to: " + said(to))
+  _ <= now d.close()
+  closed <= d.rename("source", "target", noReplace: true)
+  print("closed: " + said(closed))
+  ro <= fs.openDir(root + "/top")
+  if ro is IoError: return
+  readonly <= ro.rename("source", "target", noReplace: true)
+  print("read-only: " + said(readonly))
+  _ <= now ro.close()
+"#
+    );
+    same(
+        "dir-rename-no-replace-checks",
+        &source,
+        &[Mode::Native],
+        0o022,
+        |root| {
+            std::fs::create_dir(root.join("top")).unwrap();
+            std::fs::write(root.join("top/source"), "source").unwrap();
+        },
+        |_| {
+            format!(
+                "{}closed: ClosedError the directory handle is closed\n\
+read-only: InvalidError the directory handle is read-only\n",
+                "from: InvalidError not a single name\nto: InvalidError not a single name\n".repeat(7)
+            )
+        },
+        |root, _| {
+            assert_eq!(std::fs::read_to_string(root.join("top/source")).unwrap(), "source");
+            assert_eq!(std::fs::read_dir(root.join("top")).unwrap().count(), 1);
+            assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
+        },
+    );
+}
+
+/// Renaming the held parent and putting a fresh directory at its old
+/// path cannot redirect either form of rename to that replacement.
+#[test]
+fn no_replace_renames_in_the_held_parent_after_its_path_is_swapped() {
+    let source = format!(
+        "{NAME_HELPERS}{}",
+        r#"fn main[fs, args, log]():
+  root = rootOf()
+  d <= fs.openDir(root + "/top", write: true)
+  if d is IoError: return
+  _ <= fs.rename(root + "/top", root + "/moved")
+  _ <= fs.makeDir(root + "/top", mode: 0o755)
+  for name in ["source", "keep", "existing", "replace", "target"]:
+    _ <= fs.writeText(root + "/top/" + name, "replacement " + name)
+  moved <= d.rename("source", "absent", noReplace: true)
+  print("absent: " + said(moved))
+  refused <= d.rename("keep", "existing", noReplace: true)
+  print("existing: " + said(refused))
+  replaced <= d.rename("replace", "target", noReplace: false)
+  print("false: " + said(replaced))
+  _ <= now d.close()
+"#
+    );
+    same(
+        "dir-rename-no-replace-held",
+        &source,
+        &[Mode::Native],
+        0o022,
+        |root| {
+            std::fs::create_dir(root.join("top")).unwrap();
+            for name in ["source", "keep", "existing", "replace", "target"] {
+                std::fs::write(root.join("top").join(name), name).unwrap();
+            }
+        },
+        |_| "absent: ok\nexisting: ExistsError already exists\nfalse: ok\n".to_string(),
+        |root, _| {
+            for name in ["source", "keep", "existing", "replace", "target"] {
+                assert_eq!(
+                    std::fs::read_to_string(root.join("top").join(name)).unwrap(),
+                    format!("replacement {name}"),
+                    "the replacement parent is untouched: {name}"
+                );
+            }
+            assert!(!root.join("top/absent").exists());
+            for (name, contents) in
+                [("absent", "source"), ("keep", "keep"), ("existing", "existing"), ("target", "replace")]
+            {
+                assert_eq!(std::fs::read_to_string(root.join("moved").join(name)).unwrap(), contents);
+            }
+            assert!(!root.join("moved/source").exists());
+            assert!(!root.join("moved/replace").exists());
         },
     );
 }
@@ -2151,6 +2531,131 @@ fn rename_and_remove_are_uncertain_only_on_eio_and_eintr() {
         } else {
             assert!(top.join("a").exists(), "{name}: a not removed");
         }
+    }
+}
+
+/// Inject errors into RENAME_NOREPLACE itself. Any renameat2 with flags
+/// other than 1 kills the child, so an unsupported operation cannot fall
+/// back to the replacing flags-0 call and still pass. Repeated EIO/EINTR
+/// stay failures too: an unbounded retry loop reaches the harness's
+/// 30-second bound. This filter does not count a bounded number of retries.
+#[cfg(target_os = "linux")]
+#[test]
+fn no_replace_rename_maps_errors_without_a_replacing_fallback() {
+    let source = format!(
+        "{HELPERS}{}",
+        r#"fn result(r: null | IoError) -> str:
+  if r is UncertainError: return "UncertainError"
+  if r is UnsupportedError: return "UnsupportedError"
+  if r is ExistsError: return "ExistsError"
+  if r is IoError: return "unexpected: " + r.message
+  "ok"
+
+fn main[fs, args, log]():
+  d <= fs.openDir(rootOf(), write: true)
+  if d is IoError:
+    print("openDir: " + d.message)
+    return
+  r <= d.rename("source", "target", noReplace: true)
+  print(result(r))
+  _ <= now d.close()
+"#
+    );
+    let binary = build_native("dir-rename-no-replace-errno", &source);
+    for (name, errno, expected) in [
+        ("EIO", 5, "UncertainError"),
+        ("EINTR", 4, "UncertainError"),
+        ("ENOTSUP", 95, "UnsupportedError"),
+        ("ENOSYS", 38, "UnsupportedError"),
+        ("EINVAL", 22, "UnsupportedError"),
+        ("EEXIST", 17, "ExistsError"),
+    ] {
+        let root = fresh(&format!("dir-rename-no-replace-{name}"));
+        std::fs::write(root.join("source"), "source").unwrap();
+        // The target is absent, so a userspace existence precheck cannot
+        // return ExistsError without reaching the injected syscall.
+        let mut command = Command::new(&binary);
+        command.arg(&root).current_dir(&root).env_clear();
+        let filter = vec![
+            (0x20, 0, 0, 0), // seccomp_data.nr
+            (0x15, 0, 4, rename_call()),
+            (0x20, 0, 0, 16 + 4 * 8),  // args[4], renameat2's flags
+            (0x15, 1, 0, 1),           // RENAME_NOREPLACE only
+            (0x06, 0, 0, 0x8000_0000), // SECCOMP_RET_KILL_PROCESS
+            (0x06, 0, 0, 0x0005_0000 | errno),
+            (0x06, 0, 0, 0x7fff_0000),
+        ];
+        let out = run_command(under_filter(command, filter));
+        assert_eq!(out.status.code(), Some(0), "{name}: no fallback: {}", text(&out.stderr));
+        assert_eq!(text(&out.stdout), format!("{expected}\n"), "{name}");
+        assert_eq!(text(&out.stderr), "", "{name}");
+        assert_eq!(std::fs::read(root.join("source")).unwrap(), b"source", "{name}");
+        assert!(std::fs::symlink_metadata(root.join("target")).is_err(), "{name}: target stays absent");
+    }
+}
+
+/// The label is mandatory when the third argument is supplied, and its
+/// value is bool, not an integer or string. Directory handles remain
+/// native-only even in a function that receives one rather than opens it.
+#[test]
+fn no_replace_rename_checks_its_label_type_and_node_target() {
+    let dir = fresh("dir-rename-no-replace-check");
+    // The parser cannot reserve the third argument of every method named
+    // rename: only a DirHandle's third argument requires noReplace:.
+    let own = dir.join("own-rename.lsc");
+    std::fs::write(
+        &own,
+        "struct Renamer:\n  fn rename(self, a: int, b: int, c: int, d: int) -> int: c\n\
+         fn main():\n  r = Renamer()\n  _ = r.rename(1, 2, 3, 4)\n",
+    )
+    .unwrap();
+    let checked = lsc(&["check", "--dev", own.to_str().unwrap()]);
+    assert!(checked.status.success(), "own rename: {}", text(&checked.stderr));
+    for (name, call, expected) in [
+        ("unlabelled", "d.rename(\"a\", \"b\", true)", "noReplace"),
+        ("wrong-label", "d.rename(\"a\", \"b\", replace: true)", "unexpected argument label `replace`"),
+        ("int", "d.rename(\"a\", \"b\", noReplace: 1)", "bool"),
+        ("string", "d.rename(\"a\", \"b\", noReplace: \"true\")", "bool"),
+    ] {
+        let src = dir.join(format!("{name}.lsc"));
+        let source = format!("fn move(d: DirHandle):\n  _ <= {call}\nfn main(): pass\n");
+        std::fs::write(&src, &source).unwrap();
+        let out = lsc(&["check", "--dev", src.to_str().unwrap()]);
+        assert!(!out.status.success(), "{name}: checker accepted:\n{source}");
+        assert!(text(&out.stderr).contains(expected), "{name}: {}", text(&out.stderr));
+    }
+    for (name, call) in [
+        ("default", "_ <= d.rename(\"a\", \"b\")"),
+        ("true", "_ <= d.rename(\"a\", \"b\", noReplace: true)"),
+        ("false", "_ <= d.rename(\"a\", \"b\", noReplace: false)"),
+        ("dynamic", "_ <= d.rename(\"a\", \"b\", noReplace: flag)"),
+        ("task", "t = task d.rename(\"a\", \"b\", noReplace: flag)\n  _ <= t"),
+    ] {
+        let src = dir.join(format!("node-{name}.lsc"));
+        let caps = if name == "task" { "[task]" } else { "" };
+        let source = format!("fn move{caps}(d: DirHandle, flag: bool):\n  {call}\nfn main(): pass\n");
+        std::fs::write(&src, &source).unwrap();
+        let check = lsc(&["check", "--dev", src.to_str().unwrap()]);
+        assert!(check.status.success(), "{name}: native check: {}", text(&check.stderr));
+        let script = dir.join(format!("node-{name}.mjs"));
+        let out = lsc(&[
+            "build",
+            "--dev",
+            "--target",
+            "node",
+            "--main",
+            src.to_str().unwrap(),
+            "-o",
+            script.to_str().unwrap(),
+        ]);
+        assert!(!out.status.success(), "{name}: DirHandle.rename built for node");
+        let expected = if name == "task" {
+            "`task` on method `DirHandle.rename`: not yet on the node target"
+        } else {
+            "`d.rename` is native only: node has no openat call"
+        };
+        assert!(text(&out.stderr).contains(expected), "{name}: {}", text(&out.stderr));
+        assert!(!script.exists(), "{name}: node build wrote a script");
     }
 }
 
@@ -3805,7 +4310,7 @@ fn main[fs, args, log]():
     }
 }
 
-/// A `FileHandle`'s `flock`, `unflock` and `info` are new since lsc-89a37e35,
+/// A `FileHandle`'s `flock`, `unflock`, `info` and `setModifiedNs` are new since lsc-89a37e35,
 /// whose `FileHandle` had only its built-in-first methods: beside the root
 /// module's own function of the name that takes a `FileHandle`, a call of one
 /// is an error that names both and says no tool rewrites it, never a silent
@@ -3818,7 +4323,7 @@ fn an_own_flock_beside_the_handle_s_is_an_error_naming_both() {
             "fn {name}(f: FileHandle) -> int:\n  1\n\nfn main[fs]() -> null | IoError:\n  opened <= fs.open(\"/tmp/x\")\n  if opened is FileHandle:\n    n {wait} opened.{name}()\n    _ = n\n  null\n"
         )
     };
-    for name in ["flock", "unflock", "info"] {
+    for name in ["flock", "unflock", "info", "setModifiedNs"] {
         let dir = fresh("own-new-method");
         let src = dir.join("own.lsc");
         std::fs::write(&src, source(name, "<=")).unwrap();
@@ -3838,4 +4343,2167 @@ fn an_own_flock_beside_the_handle_s_is_an_error_naming_both() {
     let said = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(out.status.success(), "size: {said}");
     assert!(!said.contains("not your function"), "{said}");
+}
+
+// --- `f.setModifiedNs(ns)` and `setTimes: true` (docs/file-handle.md, "Times") ---
+
+/// A file's modified time in signed nanoseconds since the epoch, from its
+/// `struct stat`, as `FileInfo.modifiedNs` gives it.
+fn modified_ns(path: &Path) -> i128 {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path).unwrap();
+    i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec())
+}
+
+fn accessed_ns(path: &Path) -> i128 {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path).unwrap();
+    i128::from(m.atime()) * 1_000_000_000 + i128::from(m.atime_nsec())
+}
+
+fn inode(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).unwrap().ino()
+}
+
+/// Sets `path`'s access and modified times, each whole seconds and
+/// nanoseconds after the epoch, through the file itself.
+fn set_times(path: &Path, accessed: (u64, u32), modified: (u64, u32)) {
+    let at = |(s, n): (u64, u32)| std::time::UNIX_EPOCH + Duration::new(s, n);
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    file.set_times(std::fs::FileTimes::new().set_accessed(at(accessed)).set_modified(at(modified))).unwrap();
+}
+
+fn running_as_root() -> bool {
+    Command::new("id").arg("-u").output().is_ok_and(|o| text(&o.stdout).trim() == "0")
+}
+
+/// The message a time the file system can't hold gives (runtime/files.lsc,
+/// `modifiedNotKept`).
+const NOT_KEPT: &str = "OtherIoError the file system keeps another modified time";
+
+const TIMES_HELPERS: &str = "fn setShown[log](label: str, f: FileHandle, ns: int):
+  r <= f.setModifiedNs(ns)
+  if r is IoError:
+    print(label + \": \" + said(r))
+    return
+  i <= f.info()
+  if i is IoError:
+    print(label + \": info \" + said(i))
+    return
+  print(label + \": \" + i.modifiedNs.text())
+
+";
+
+/// Builds `source` natively, after `HELPERS`, `NAME_HELPERS` and
+/// `TIMES_HELPERS`, and runs it on `root`; its standard error must be
+/// empty and its exit 0. None where the native file handle does not build.
+fn run_times(name: &str, source: &str, root: &Path) -> Option<String> {
+    if !native_files() {
+        eprintln!("{name}: skipped: the native file handle does not build on this target");
+        return None;
+    }
+    let binary = build_native(name, &format!("{HELPERS}{NAME_HELPERS}{TIMES_HELPERS}{source}"));
+    let out = run(&[binary], root, 0o022);
+    assert_eq!(text(&out.stderr), "", "{name}: standard error");
+    assert_eq!(out.status.code(), Some(0), "{name}: exit status (signal {:?})", out.status.signal());
+    Some(text(&out.stdout))
+}
+
+/// `f.setModifiedNs(ns)` sets the held file's modified time to `ns`, any
+/// int: floor division gives the seconds and 0..999999999 nanoseconds, so
+/// -1 is second -1 and 999999999 ns, and the least int has no overflow.
+/// Each time round-trips through `f.info()` to the nanosecond, past
+/// fs.setModifiedMs's 0..8589934591999 ms too; the last one also through
+/// `fs.info()` and the file's own stat, after `f.sync()`, and the access
+/// time stays as it was. Where the file system can't hold a time
+/// (Linux clamps to its range: ext4 holds 1901 to 2446), the call is an
+/// error, never a time other than the one asked for. tmpfs holds every
+/// int, so on Linux the whole range runs there exactly; APFS was seen to
+/// hold every int too (an Apple Silicon Mac, Dec 6, 2026), so on macOS a test folder
+/// on APFS runs the whole range exactly. Any other file system (the build
+/// directory's ext4 or xfs) runs times in 1901..2038 exactly, and the rest
+/// is exact or the error. docs/file-handle.md, "Times", item 1.6, records
+/// what each was seen to keep.
+#[test]
+fn set_modified_ns_sets_the_held_file_s_time_exactly() {
+    let source = "fn main[fs, args, log]():
+  d = rootOf()
+  f <= fs.open(d + \"/a\", write: true)
+  if f is IoError:
+    print(\"open: \" + f.message)
+    return
+  <= setShown(\"sub-ms\", f, 1700000000123456789)
+  <= setShown(\"one ns\", f, 1)
+  <= setShown(\"epoch\", f, 0)
+  <= setShown(\"minus one ns\", f, -1)
+  <= setShown(\"minus a second and a ns\", f, -1000000001)
+  <= setShown(\"1960\", f, -315619199999999999)
+  <= setShown(\"past setModifiedMs\", f, 8589934592000000001)
+  <= setShown(\"2250\", f, 8836128000123456789)
+  <= setShown(\"largest\", f, int.max)
+  <= setShown(\"least\", f, int.min)
+  <= setShown(\"again\", f, 1700000000123456789)
+  s <= f.sync()
+  print(\"sync: \" + said(s))
+  p <= fs.info(d + \"/a\")
+  if p is FileInfo: print(\"fs.info: \" + p.modifiedNs.text())
+  now f.close()
+  c <= f.setModifiedNs(5)
+  print(\"after close: \" + said(c))
+";
+    let exact: [(&str, i128, bool); 11] = [
+        ("sub-ms", 1_700_000_000_123_456_789, true),
+        ("one ns", 1, true),
+        ("epoch", 0, true),
+        ("minus one ns", -1, true),
+        ("minus a second and a ns", -1_000_000_001, true),
+        ("1960", -315_619_199_999_999_999, true),
+        ("past setModifiedMs", 8_589_934_592_000_000_001, false),
+        ("2250", 8_836_128_000_123_456_789, false),
+        ("largest", i128::from(i64::MAX), false),
+        ("least", i128::from(i64::MIN), false),
+        ("again", 1_700_000_000_123_456_789, true),
+    ];
+    let mut roots = vec![(fresh("set-modified"), false)];
+    // tmpfs, which holds every int's time exactly, where there is one.
+    let shm = Path::new("/dev/shm");
+    let mut made_shm = None;
+    if cfg!(target_os = "linux") && shm.is_dir() {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = shm.join(format!(
+            "lsc-file-handle-set-modified-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        if std::fs::create_dir(&dir).is_ok() {
+            made_shm = Some(dir.clone());
+            roots.push((dir, true));
+        }
+    }
+    for (root, whole_range) in &roots {
+        let a = root.join("a");
+        std::fs::write(&a, "kept").unwrap();
+        set_times(&a, (1_000_000_000, 5), (1_100_000_000, 0));
+        let Some(out) = run_times("set-modified", source, root) else { return };
+        // What this file system kept, for the record (docs/file-handle.md,
+        // "Times", item 1.6, lists what each was seen to keep).
+        let kind = if cfg!(target_os = "linux") {
+            let o = Command::new("stat").args(["-f", "-c", "%T"]).arg(root).output();
+            o.map(|o| text(&o.stdout).trim().to_string()).unwrap_or_default()
+        } else {
+            mac_file_system(root)
+        };
+        let whole_range = *whole_range || (cfg!(target_os = "macos") && kind == "apfs");
+        eprintln!(
+            "set-modified: {} (file system {kind:?}, whole range {whole_range}):\n{out}",
+            root.display()
+        );
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), exact.len() + 3, "{}: {out}", root.display());
+        for (i, (label, ns, strict)) in exact.iter().enumerate() {
+            let line = lines[i];
+            let want = format!("{label}: {ns}");
+            if *strict || whole_range {
+                assert_eq!(line, want, "{}: {out}", root.display());
+            } else {
+                assert!(
+                    line == want || line == format!("{label}: {NOT_KEPT}"),
+                    "{}: {line}\n{out}",
+                    root.display()
+                );
+                if line != want {
+                    eprintln!("set-modified: {}: the file system keeps no {label}", root.display());
+                }
+            }
+        }
+        let rest = &lines[exact.len()..];
+        assert_eq!(
+            rest,
+            [
+                "sync: ok",
+                "fs.info: 1700000000123456789",
+                "after close: ClosedError the file handle is closed"
+            ],
+            "{}: {out}",
+            root.display()
+        );
+        assert_eq!(modified_ns(&a), 1_700_000_000_123_456_789, "{}", root.display());
+        assert_eq!(accessed_ns(&a), 1_000_000_000_000_000_005, "{}: the access time", root.display());
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "kept");
+    }
+    if let Some(dir) = made_shm {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// The type of the file system `root` is on, on macOS: the mount point
+/// `df` names for it, then that mount's type in `mount`'s list ("apfs"),
+/// or "" when either can't be read.
+fn mac_file_system(root: &Path) -> String {
+    let df = Command::new("df").arg(root).output().map(|o| text(&o.stdout)).unwrap_or_default();
+    let Some(mount) = df.lines().nth(1).and_then(|l| l.split_whitespace().last()) else {
+        return String::new();
+    };
+    let mounts = Command::new("/sbin/mount").output().map(|o| text(&o.stdout)).unwrap_or_default();
+    let on = format!(" on {mount} (");
+    mounts
+        .lines()
+        .find_map(|l| {
+            l.split_once(&on).map(|(_, rest)| rest.split([',', ')']).next().unwrap_or("").trim().to_string())
+        })
+        .unwrap_or_default()
+}
+
+/// The time goes to the held file, never to whatever is at its path now:
+/// after a rename and a new file at the name, after a rename and a symbolic
+/// link at the name, and after an unlink and a new file, only the held
+/// inode's time changes; the file now at the path, and a link's target,
+/// keep theirs. A `setTimes: true` handle holds its file the same way.
+#[test]
+fn set_modified_ns_sets_the_held_inode_after_a_rename_or_replace() {
+    let source = "fn main[fs, args, log]():
+  d = rootOf()
+  a <= fs.open(d + \"/a\", write: true)
+  if a is FileHandle:
+    m1 <= fs.rename(d + \"/a\", d + \"/a.old\")
+    w1 <= fs.writeText(d + \"/a\", \"B\")
+    print(\"rename a, write at a: \" + said(m1) + \" \" + said(w1))
+    <= setShown(\"a, renamed and replaced\", a, 1234567890123456789)
+    now a.close()
+  c <= fs.open(d + \"/c\", setTimes: true)
+  if c is FileHandle:
+    m2 <= fs.rename(d + \"/c\", d + \"/c.old\")
+    l2 <= fs.symlink(\"b2\", d + \"/c\")
+    print(\"rename c, link at c: \" + said(m2) + \" \" + said(l2))
+    <= setShown(\"c, renamed, a link at its name\", c, -1234567890123456789)
+    now c.close()
+  e <= fs.open(d + \"/e\", write: true)
+  if e is FileHandle:
+    r3 <= fs.remove(d + \"/e\")
+    w3 <= fs.writeText(d + \"/e\", \"E2\")
+    print(\"remove e, write at e: \" + said(r3) + \" \" + said(w3))
+    <= setShown(\"e, removed and replaced\", e, 999999999)
+    now e.close()
+";
+    let root = fresh("set-modified-held");
+    for name in ["a", "c", "e", "b2"] {
+        std::fs::write(root.join(name), name).unwrap();
+        set_times(&root.join(name), (1_500_000_000, 0), (1_500_000_000, 0));
+    }
+    let (a_ino, c_ino) = (inode(&root.join("a")), inode(&root.join("c")));
+    let Some(out) = run_times("set-modified-held", source, &root) else { return };
+    assert_eq!(
+        out,
+        "rename a, write at a: ok ok\na, renamed and replaced: 1234567890123456789\n\
+rename c, link at c: ok ok\nc, renamed, a link at its name: -1234567890123456789\n\
+remove e, write at e: ok ok\ne, removed and replaced: 999999999\n"
+    );
+    assert_eq!(inode(&root.join("a.old")), a_ino);
+    assert_eq!(modified_ns(&root.join("a.old")), 1_234_567_890_123_456_789);
+    assert_eq!(std::fs::read_to_string(root.join("a")).unwrap(), "B");
+    assert_ne!(modified_ns(&root.join("a")), 1_234_567_890_123_456_789);
+    assert_eq!(inode(&root.join("c.old")), c_ino);
+    assert_eq!(modified_ns(&root.join("c.old")), -1_234_567_890_123_456_789);
+    assert!(std::fs::symlink_metadata(root.join("c")).unwrap().file_type().is_symlink());
+    assert_ne!(modified_ns(&root.join("c")), -1_234_567_890_123_456_789);
+    assert_eq!(modified_ns(&root.join("b2")), 1_500_000_000_000_000_000, "the link's target");
+    assert_eq!(std::fs::read_to_string(root.join("e")).unwrap(), "E2");
+    assert_ne!(modified_ns(&root.join("e")), 999_999_999);
+}
+
+/// `setTimes: true` opens an owned file read-only (O_RDONLY), where
+/// `write: true` is `permission denied` on a file of mode 0o400, with
+/// leave to set its modified time: futimens with a time asks for the
+/// file's ownership, not a descriptor that writes. `writeAt` and
+/// `truncate` stay refused as read-only, a plain read-only handle may not
+/// set the time, and the time goes to the held file after a rename. On
+/// `d.open` it needs a `DirHandle` opened with `write: true`, and on
+/// `fs.open` `fs.write` too, checked at the open under each narrowing.
+#[test]
+fn set_times_opens_an_owned_read_only_file_to_set_its_time() {
+    let source = "fn setUnder[fs.read, fs.write, log](label: str, path: str, ns: int):
+  f <= fs.open(path, setTimes: true)
+  if f is IoError:
+    print(label + \": \" + f.message)
+    return
+  <= setShown(label, f, ns)
+  now f.close()
+
+fn main[fs, args, log]():
+  d = rootOf()
+  top = d + \"/top\"
+  w <= fs.open(top + \"/ro\", write: true)
+  print(\"fs.open, write: \" + opened(w))
+  if w is FileHandle: now w.close()
+  f <= fs.open(top + \"/ro\", setTimes: true)
+  if f is IoError:
+    print(\"fs.open, setTimes: \" + said(f))
+    return
+  print(\"fs.open, setTimes: ok\")
+  <= setShown(\"sub-ms\", f, 1700000000123456789)
+  <= setShown(\"negative\", f, -1000000001)
+  <= setShown(\"minus one ns\", f, -1)
+  x <= f.writeAt(0, \"x\".bytes())
+  print(\"writeAt: \" + said(x))
+  t <= f.truncate(0)
+  print(\"truncate: \" + said(t))
+  m <= fs.rename(top + \"/ro\", top + \"/ro.old\")
+  b <= fs.writeText(top + \"/ro\", \"B\")
+  print(\"rename, replace: \" + said(m) + \" \" + said(b))
+  <= setShown(\"after the rename\", f, 1600000000000000001)
+  now f.close()
+  plain <= fs.open(top + \"/ro.old\")
+  if plain is FileHandle:
+    p <= plain.setModifiedNs(1)
+    print(\"plain read-only handle: \" + said(p))
+    now plain.close()
+  dir <= fs.openDir(top, write: true)
+  if dir is IoError:
+    print(\"openDir: \" + said(dir))
+    return
+  dw <= dir.open(\"ro2\", write: true)
+  print(\"d.open, write: \" + opened(dw))
+  if dw is FileHandle: now dw.close()
+  g <= dir.open(\"ro2\", write: false, setTimes: true)
+  if g is IoError:
+    print(\"d.open, setTimes: \" + said(g))
+    return
+  print(\"d.open, setTimes: ok\")
+  <= setShown(\"by name\", g, -1)
+  <= setShown(\"by name, sub-ms\", g, 1700000000000000999)
+  gx <= g.writeAt(0, \"x\".bytes())
+  print(\"d.open, writeAt: \" + said(gx))
+  gt <= g.truncate(0)
+  print(\"d.open, truncate: \" + said(gt))
+  m2 <= dir.rename(\"ro2\", \"ro2.old\")
+  print(\"d.rename: \" + said(m2))
+  <= setShown(\"by name, renamed\", g, 1500000000000000007)
+  now g.close()
+  now dir.close()
+  rdir <= fs.openDir(top, write: false)
+  if rdir is DirHandle:
+    rg <= rdir.open(\"ro.old\", write: false, setTimes: true)
+    print(\"read-only directory, setTimes: \" + opened(rg))
+    if rg is FileHandle: now rg.close()
+    now rdir.close()
+  <= setUnder[fs.read.under(d), fs.write.under(d + \"/jail\"), log](\"outside fs.write's narrowing\", top + \"/ro.old\", 7)
+  <= setUnder[fs.under(top), log](\"inside both\", top + \"/ro.old\", 1700000000123456789)
+";
+    let root = fresh("set-times");
+    let top = root.join("top");
+    std::fs::create_dir(&top).unwrap();
+    std::fs::create_dir(root.join("jail")).unwrap();
+    for (name, body) in [("ro", "keep"), ("ro2", "keep2")] {
+        std::fs::write(top.join(name), body).unwrap();
+        std::fs::set_permissions(top.join(name), std::fs::Permissions::from_mode(0o400)).unwrap();
+    }
+    let Some(out) = run_times("set-times", source, &root) else { return };
+    // Root opens a file of mode 0o400 to write all the same.
+    let denied = if running_as_root() { "ok" } else { "permission denied" };
+    let read_only = "InvalidError the file handle is read-only";
+    assert_eq!(
+        out,
+        format!(
+            "fs.open, write: {denied}\nfs.open, setTimes: ok\nsub-ms: 1700000000123456789\n\
+negative: -1000000001\nminus one ns: -1\nwriteAt: {read_only}\ntruncate: {read_only}\n\
+rename, replace: ok ok\nafter the rename: 1600000000000000001\n\
+plain read-only handle: {read_only}\nd.open, write: {denied}\nd.open, setTimes: ok\n\
+by name: -1\nby name, sub-ms: 1700000000000000999\nd.open, writeAt: {read_only}\n\
+d.open, truncate: {read_only}\nd.rename: ok\nby name, renamed: 1500000000000000007\n\
+read-only directory, setTimes: the directory handle is read-only\n\
+outside fs.write's narrowing: permission denied\ninside both: 1700000000123456789\n"
+        )
+    );
+    assert_eq!(modified_ns(&top.join("ro.old")), 1_700_000_000_123_456_789);
+    assert_eq!(std::fs::read_to_string(top.join("ro.old")).unwrap(), "keep");
+    assert_eq!(mode_bits(&top.join("ro.old")), 0o400);
+    assert_eq!(std::fs::read_to_string(top.join("ro")).unwrap(), "B");
+    assert_eq!(modified_ns(&top.join("ro2.old")), 1_500_000_000_000_000_007);
+    assert_eq!(std::fs::read_to_string(top.join("ro2.old")).unwrap(), "keep2");
+    assert_eq!(mode_bits(&top.join("ro2.old")), 0o400);
+}
+
+/// The checker's rules: `setModifiedNs` takes one `int` and waits;
+/// `setTimes:` is written out, needs `write: false`, and on `fs.open`
+/// needs `fs.write` beside `fs.read`; on `d.open` it takes no
+/// `exclusive:`, `mode:`, `owner:` or `group:`.
+#[test]
+fn set_modified_ns_and_set_times_check_their_arguments() {
+    let dir = fresh("set-times-checks");
+    let cases: [(&str, &str, &str); 9] = [
+        (
+            "no-write-cap",
+            "fn touch[fs.read](p: str):\n  f <= fs.open(p, setTimes: true)\n  _ = f\nfn main(): pass\n",
+            "`fs.open` with `setTimes: true` needs `fs.write`",
+        ),
+        (
+            "with-write",
+            "fn main[fs]():\n  f <= fs.open(\"x\", write: true, setTimes: true)\n  _ = f\n",
+            "`fs.open` takes `setTimes: true` only with `write: false`",
+        ),
+        (
+            "not-literal",
+            "fn main[fs]():\n  t = true\n  f <= fs.open(\"x\", setTimes: t)\n  _ = f\n",
+            "`fs.open`'s `setTimes:` must be `true` or `false`, written out",
+        ),
+        (
+            "dir-with-write",
+            "fn main[fs]():\n  d <= fs.openDir(\"top\", write: true)\n  if d is DirHandle:\n    f <= d.open(\"x\", write: true, setTimes: true)\n    _ = f\n",
+            "`setTimes: true` needs `write: false`",
+        ),
+        (
+            "dir-not-literal",
+            "fn main[fs]():\n  t = true\n  d <= fs.openDir(\"top\", write: true)\n  if d is DirHandle:\n    f <= d.open(\"x\", write: false, setTimes: t)\n    _ = f\n",
+            "`open`'s `setTimes:` must be `true` or `false`, written out",
+        ),
+        (
+            "dir-exclusive",
+            "fn main[fs]():\n  d <= fs.openDir(\"top\", write: true)\n  if d is DirHandle:\n    f <= d.open(\"x\", write: false, setTimes: true, exclusive: false)\n    _ = f\n",
+            "`setTimes:` takes no `exclusive:`, `mode:`, `owner:` or `group:`",
+        ),
+        (
+            "no-argument",
+            "fn main[fs]():\n  f <= fs.open(\"x\", write: true)\n  if f is FileHandle:\n    r <= f.setModifiedNs()\n    _ = r\n",
+            "`setModifiedNs` takes 1 arguments, found 0",
+        ),
+        (
+            "not-int",
+            "fn main[fs]():\n  f <= fs.open(\"x\", write: true)\n  if f is FileHandle:\n    r <= f.setModifiedNs(\"1\")\n    _ = r\n",
+            "int",
+        ),
+        (
+            "no-wait",
+            "fn main[fs]():\n  f <= fs.open(\"x\", write: true)\n  if f is FileHandle:\n    r = f.setModifiedNs(1)\n    _ = r\n",
+            "`setModifiedNs` waits for I/O",
+        ),
+    ];
+    for (name, source, said) in cases {
+        let src = dir.join(format!("{name}.lsc"));
+        std::fs::write(&src, source).unwrap();
+        let out = lsc(&["check", "--dev", "--no-fix", src.to_str().unwrap()]);
+        let stderr = text(&out.stderr);
+        assert!(!out.status.success(), "{name}: lsc check passed:\n{source}");
+        assert!(stderr.contains(said), "{name}: wanted {said:?} in:\n{stderr}");
+    }
+    // `setTimes:` out of `create:`'s place on a `DirHandle`'s `open`, with
+    // `write:` left out or after `create:`, is the label error with a help
+    // that says where it goes (parser.lsc, `tableOrderHelp`).
+    let misplaced: [(&str, &str); 2] = [
+        ("dir-no-write", "d.open(\"x\", setTimes: true)"),
+        ("dir-after-create", "d.open(\"x\", write: false, create: false, setTimes: true)"),
+    ];
+    for (name, call) in misplaced {
+        let source = format!(
+            "fn main[fs]():\n  d <= fs.openDir(\"top\", write: true)\n  if d is DirHandle:\n    f <= {call}\n    _ = f\n"
+        );
+        let src = dir.join(format!("{name}.lsc"));
+        std::fs::write(&src, &source).unwrap();
+        let out = lsc(&["check", "--dev", "--no-fix", src.to_str().unwrap()]);
+        let stderr = text(&out.stderr);
+        assert!(!out.status.success(), "{name}: lsc check passed:\n{source}");
+        for said in [
+            "unexpected argument label `setTimes`",
+            "help: `d.open` takes `setTimes:` right after `write: false`, in `create:`'s place, with no other label: write `d.open(\"f\", write: false, setTimes: true)`",
+        ] {
+            assert!(stderr.contains(said), "{name}: wanted {said:?} in:\n{stderr}");
+        }
+    }
+    let fine = dir.join("fine.lsc");
+    std::fs::write(
+        &fine,
+        "fn touch[fs.read, fs.write](p: str, ns: int) -> null | IoError:\n  f <= fs.open(p, setTimes: true)\n  if f is IoError: return f\n  r <= f.setModifiedNs(ns)\n  now f.close()\n  r\nfn main[fs]():\n  d <= fs.openDir(\"top\", write: true)\n  if d is DirHandle:\n    g <= d.open(\"x\", write: false, setTimes: false)\n    _ = g\n  _ <= touch(\"x\", -1)\n",
+    )
+    .unwrap();
+    let out = lsc(&["check", "--dev", "--no-fix", fine.to_str().unwrap()]);
+    assert!(out.status.success(), "fine: {}", text(&out.stderr));
+}
+
+/// `setTimes:` as the third argument of any `open` but a `DirHandle`'s is
+/// the parser's `$open:setTimes`, and every route the checker takes for it
+/// says `unexpected argument label `setTimes``, never the internal name:
+/// an own type's, a `FileHandle`'s or an interface's `open`, with the help
+/// naming whose `open` it is (typer_methods.lsc, `typerMethodOf`); a
+/// program module's `open`, with its help (modules.lsc, the `opened`
+/// label check after the lookup); a built-in library namespace and the
+/// hidden `ed25519` one (modules.lsc, before the lookup); a capability or
+/// an unbound root (typer_methods.lsc, `resolveMethodCall`'s named root);
+/// and a map value under `now` that is not a `DirHandle`
+/// (`resolveMethodCall`'s `now m[k]` form).
+#[test]
+fn set_times_on_another_open_is_the_label_error() {
+    let dir = fresh("set-times-labels");
+    let label = "unexpected argument label `setTimes`";
+    let whose = |ty: &str| {
+        format!(
+            "`setTimes:` is a label of a `DirHandle`'s `open`, and this `open` is `{ty}`'s: write its arguments as its own `open` takes them"
+        )
+    };
+    let module_help = "`util.open` takes its arguments in order, with no labels".to_string();
+    let util = "pub fn open(name: str, w: bool, t: bool) -> int:\n  1\n";
+    let cases: Vec<(&str, String, Option<&str>, Option<String>)> = vec![
+        (
+            "own-type",
+            "struct R:\n  n: int\n\n  fn open(self, name: str, w: bool, t: bool) -> int:\n    1\n\nfn opened(r: R) -> int:\n  r.open(\"f\", false, setTimes: true)\n\nfn main():\n  pass\n".to_string(),
+            None,
+            Some(whose("R")),
+        ),
+        (
+            "file-handle",
+            "fn opened(f: FileHandle):\n  g = f.open(\"f\", write: false, setTimes: true)\n\nfn main():\n  pass\n".to_string(),
+            None,
+            Some(whose("FileHandle")),
+        ),
+        (
+            "interface",
+            "interface Opener:\n  fn open(self, name: str, w: bool, t: bool) -> int\n\nfn opened(o: Opener) -> int:\n  o.open(\"f\", false, setTimes: true)\n\nfn main():\n  pass\n".to_string(),
+            None,
+            Some(whose("Opener")),
+        ),
+        (
+            "program-module",
+            "import util\n\nfn opened() -> int:\n  util.open(\"f\", false, setTimes: true)\n\nfn main():\n  pass\n".to_string(),
+            Some(util),
+            Some(module_help),
+        ),
+        (
+            "library-namespace",
+            "fn opened() -> int:\n  math.open(\"f\", false, setTimes: true)\n\nfn main():\n  pass\n".to_string(),
+            None,
+            None,
+        ),
+        (
+            "hidden-ed25519",
+            "fn opened():\n  x = ed25519.open(\"f\", false, setTimes: true)\n\nfn main():\n  pass\n".to_string(),
+            None,
+            None,
+        ),
+        (
+            "capability",
+            "fn main[proc]():\n  x = proc.open(\"f\", false, setTimes: true)\n".to_string(),
+            None,
+            None,
+        ),
+        (
+            "unbound-root-field",
+            "fn opened():\n  x = storage.local.open(\"f\", false, setTimes: true)\n\nfn main():\n  pass\n".to_string(),
+            None,
+            None,
+        ),
+        (
+            "map-value",
+            "fn opened():\n  mut m = Map<str, int>()\n  now m[\"k\"].open(\"f\", write: false, setTimes: true)\n\nfn main():\n  pass\n".to_string(),
+            None,
+            None,
+        ),
+    ];
+    for (name, main, module, help) in cases {
+        let root = dir.join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("main.lsc"), &main).unwrap();
+        if let Some(body) = module {
+            std::fs::create_dir_all(root.join("util")).unwrap();
+            std::fs::write(root.join("util/util.lsc"), body).unwrap();
+        }
+        let out = lsc(&["check", "--dev", "--no-fix", root.join("main.lsc").to_str().unwrap()]);
+        let err = text(&out.stderr);
+        assert!(!out.status.success(), "{name}: lsc check passed:\n{main}");
+        assert!(err.contains(label), "{name}: wanted {label:?} in:\n{err}");
+        if let Some(help) = help {
+            assert!(err.contains(&format!("help: {help}")), "{name}: wanted the help {help:?} in:\n{err}");
+        }
+        assert!(!err.contains("$open"), "{name}: the internal name leaked:\n{err}");
+    }
+}
+
+/// Node's futimes takes seconds as a double and sets the access time too,
+/// so `f.setModifiedNs` and `fs.open(..., setTimes: true)` are compile
+/// errors on `--target node`, never a time other than the one asked for;
+/// `setTimes: false` builds as before.
+#[test]
+fn node_refuses_set_modified_ns_and_set_times() {
+    let dir = fresh("node-set-modified");
+    let node_build = |name: &str, source: &str| {
+        let src = dir.join(format!("{name}.lsc"));
+        std::fs::write(&src, source).unwrap();
+        let script = dir.join(format!("{name}.mjs"));
+        let out = lsc(&[
+            "build",
+            "--dev",
+            "--target",
+            "node",
+            "--main",
+            src.to_str().unwrap(),
+            "-o",
+            script.to_str().unwrap(),
+        ]);
+        (out, script)
+    };
+    let (out, script) = node_build(
+        "method",
+        "// targets: native, node\nfn main[fs]():\n  f <= fs.open(\"a\", write: true, create: true)\n  if f is IoError: return\n  r <= f.setModifiedNs(1)\n  _ = r\n  now f.close()\n",
+    );
+    let stderr = text(&out.stderr);
+    assert!(!out.status.success(), "method: node build passed");
+    assert!(!script.exists());
+    assert!(stderr.contains("method `FileHandle.setModifiedNs`: not yet on the node target"), "{stderr}");
+    assert!(stderr.contains("help: node's futimes takes seconds as a double"), "{stderr}");
+    let (out, script) = node_build(
+        "open",
+        "// targets: native, node\nfn main[fs]():\n  f <= fs.open(\"a\", setTimes: true)\n  if f is FileHandle: now f.close()\n",
+    );
+    let stderr = text(&out.stderr);
+    assert!(!out.status.success(), "open: node build passed");
+    assert!(!script.exists());
+    assert!(stderr.contains("`fs.open` with `setTimes: true` is native only"), "{stderr}");
+    let (out, script) = node_build(
+        "open-false",
+        "// targets: native, node\nfn main[fs]():\n  f <= fs.open(\"a\", setTimes: false)\n  if f is FileHandle: now f.close()\n",
+    );
+    assert!(out.status.success(), "open-false: {}", text(&out.stderr));
+    assert!(script.exists());
+}
+
+/// `d.removeDir(name)` removes one empty directory relative to a held
+/// `DirHandle` without following symlinks or recursing. It preserves the
+/// parent handle across both errors and success so `d.sync()` succeeds
+/// afterward, rejects non-empty directories, files, symlinks, invalid leaf
+/// names, read-only handles (including `search: true` without `write: true`),
+/// and closed handles. Native only.
+#[test]
+fn a_dir_handle_removes_empty_directories() {
+    let source = format!(
+        "{NAME_HELPERS}fn main[fs, args, log]():
+  root = rootOf()
+  d <= fs.openDir(root + \"/top\", write: true)
+  if d is IoError:
+    print(\"openDir: \" + d.message)
+    return
+  r1 <= d.removeDir(\"empty\")
+  print(\"empty: \" + said(r1))
+  s1 <= d.sync()
+  print(\"sync after ok: \" + said(s1))
+  r2 <= d.removeDir(\"nonempty\")
+  print(\"nonempty: \" + said(r2))
+  r3 <= d.removeDir(\"file\")
+  print(\"file: \" + said(r3))
+  r4 <= d.removeDir(\"link-to-dir\")
+  print(\"link to dir: \" + said(r4))
+  r5 <= d.removeDir(\"dangling\")
+  print(\"dangling: \" + said(r5))
+  r6 <= d.removeDir(\"missing\")
+  print(\"missing: \" + said(r6))
+  r7 <= d.removeDir(\"\")
+  print(\"empty name: \" + said(r7))
+  r8 <= d.removeDir(\".\")
+  print(\"dot: \" + said(r8))
+  r9 <= d.removeDir(\"..\")
+  print(\"dotdot: \" + said(r9))
+  r10 <= d.removeDir(\"a/b\")
+  print(\"slash: \" + said(r10))
+  r11 <= d.removeDir(\"a\\u{{0}}b\")
+  print(\"nul: \" + said(r11))
+  r12 <= d.removeDir(\"empty2\")
+  print(\"empty2 after errors: \" + said(r12))
+  s2 <= d.sync()
+  print(\"sync after empty2: \" + said(s2))
+  now d.close()
+  r13 <= d.removeDir(\"keep\")
+  print(\"closed: \" + said(r13))
+  ro <= fs.openDir(root + \"/top\", write: false)
+  if ro is IoError:
+    print(\"openDir ro: \" + ro.message)
+    return
+  q1 <= ro.removeDir(\"keep\")
+  print(\"read-only: \" + said(q1))
+  now ro.close()
+  sr <= fs.openDir(root + \"/top\", search: true)
+  if sr is IoError:
+    print(\"openDir search: \" + sr.message)
+    return
+  q2 <= sr.removeDir(\"keep\")
+  print(\"search read-only: \" + said(q2))
+  now sr.close()
+"
+    );
+    same(
+        "dir-remove-dir",
+        &source,
+        &[Mode::Native],
+        0o022,
+        |root| {
+            let top = root.join("top");
+            std::fs::create_dir(&top).unwrap();
+            std::fs::create_dir(top.join("empty")).unwrap();
+            std::fs::create_dir(top.join("empty2")).unwrap();
+            std::fs::create_dir(top.join("keep")).unwrap();
+            std::fs::create_dir(top.join("target")).unwrap();
+            std::fs::create_dir(top.join("nonempty")).unwrap();
+            std::fs::write(top.join("nonempty").join("child"), "keep").unwrap();
+            std::fs::write(top.join("file"), "data").unwrap();
+            std::os::unix::fs::symlink("target", top.join("link-to-dir")).unwrap();
+            std::os::unix::fs::symlink("nowhere", top.join("dangling")).unwrap();
+        },
+        |_| {
+            "empty: ok\nsync after ok: ok\n\
+nonempty: NotEmptyError not empty\n\
+file: NotDirError not a directory\n\
+link to dir: IsLinkError is a symbolic link\n\
+dangling: IsLinkError is a symbolic link\n\
+missing: NotFoundError not found\n\
+empty name: InvalidError not a single name\n\
+dot: InvalidError not a single name\n\
+dotdot: InvalidError not a single name\n\
+slash: InvalidError not a single name\n\
+nul: InvalidError not a single name\n\
+empty2 after errors: ok\nsync after empty2: ok\n\
+closed: ClosedError the directory handle is closed\n\
+read-only: InvalidError the directory handle is read-only\n\
+search read-only: InvalidError the directory handle is read-only\n"
+                .to_string()
+        },
+        |root, _| {
+            let top = root.join("top");
+            assert!(std::fs::symlink_metadata(top.join("empty")).is_err(), "empty removed");
+            assert!(std::fs::symlink_metadata(top.join("empty2")).is_err(), "empty2 removed");
+            assert!(top.join("keep").is_dir(), "keep untouched");
+            assert!(top.join("target").is_dir(), "symlink target untouched");
+            assert!(
+                std::fs::symlink_metadata(top.join("link-to-dir")).unwrap().file_type().is_symlink(),
+                "link-to-dir untouched"
+            );
+            assert!(
+                std::fs::symlink_metadata(top.join("dangling")).unwrap().file_type().is_symlink(),
+                "dangling untouched"
+            );
+            assert_eq!(std::fs::read_to_string(top.join("nonempty").join("child")).unwrap(), "keep");
+            assert_eq!(std::fs::read_to_string(top.join("file")).unwrap(), "data");
+        },
+    );
+}
+
+/// Renaming the parent directory after `fs.openDir` and creating a new
+/// directory at its original path does not redirect `d.removeDir`: it
+/// removes the child in the moved held directory, never at the old path.
+#[test]
+fn a_dir_handle_remove_dir_tracks_a_moved_parent() {
+    let source = format!(
+        "{NAME_HELPERS}fn main[fs, args, log]():
+  root = rootOf()
+  d <= fs.openDir(root + \"/held\", write: true)
+  if d is IoError:
+    print(\"openDir: \" + d.message)
+    return
+  moved <= fs.rename(root + \"/held\", root + \"/moved\")
+  print(\"rename parent: \" + said(moved))
+  made <= fs.makeDir(root + \"/held\", mode: 0o755)
+  print(\"recreate old path: \" + said(made))
+  decoy <= fs.makeDir(root + \"/held/sub\", mode: 0o755)
+  print(\"recreate decoy sub: \" + said(decoy))
+  r <= d.removeDir(\"sub\")
+  print(\"removeDir: \" + said(r))
+  s <= d.sync()
+  print(\"sync: \" + said(s))
+  now d.close()
+"
+    );
+    same(
+        "dir-remove-dir-moved-parent",
+        &source,
+        &[Mode::Native],
+        0o022,
+        |root| {
+            std::fs::create_dir_all(root.join("held").join("sub")).unwrap();
+        },
+        |_| {
+            "rename parent: ok\nrecreate old path: ok\nrecreate decoy sub: ok\nremoveDir: ok\nsync: ok\n"
+                .to_string()
+        },
+        |root, _| {
+            assert!(
+                std::fs::symlink_metadata(root.join("moved").join("sub")).is_err(),
+                "moved/sub was removed through held fd"
+            );
+            assert!(root.join("held").join("sub").is_dir(), "old path decoy sub stayed intact");
+        },
+    );
+}
+
+/// `d.removeDir(name, device: d, inode: i)` removes only when the leaf is a
+/// plain directory with matching `(st_dev, st_ino)`; mismatches and replaced
+/// directories fail cleanly without removing anything, and non-directories
+/// are still refused even when their own `(device, inode)` are passed.
+#[test]
+fn a_dir_handle_remove_dir_checks_expected_identity() {
+    let source = format!(
+        "{NAME_HELPERS}fn main[fs, args, log]():
+  root = rootOf()
+  d <= fs.openDir(root + \"/top\", write: true)
+  if d is IoError:
+    print(\"openDir: \" + d.message)
+    return
+  ti <= d.infoAt(\"target\")
+  if ti is IoError:
+    print(\"info target: \" + ti.message)
+    return
+  ok_r <= d.removeDir(\"target\", device: ti.device, inode: ti.inode)
+  print(\"match: \" + said(ok_r))
+  ki <= d.infoAt(\"keep\")
+  if ki is IoError:
+    print(\"info keep: \" + ki.message)
+    return
+  bad_dev <= d.removeDir(\"keep\", device: ki.device.add(1, wrap), inode: ki.inode)
+  print(\"bad dev: \" + said(bad_dev))
+  bad_ino <= d.removeDir(\"keep\", device: ki.device, inode: ki.inode.add(1, wrap))
+  print(\"bad ino: \" + said(bad_ino))
+  si <= d.infoAt(\"swap\")
+  if si is IoError:
+    print(\"info swap: \" + si.message)
+    return
+  _ <= d.rename(\"swap\", \"swap-old\")
+  _ <= d.rename(\"fresh\", \"swap\")
+  replaced <= d.removeDir(\"swap\", device: si.device, inode: si.inode)
+  print(\"replaced: \" + said(replaced))
+  li <= d.infoAt(\"link\")
+  if li is IoError:
+    print(\"info link: \" + li.message)
+    return
+  pinned_link <= d.removeDir(\"link\", device: li.device, inode: li.inode)
+  print(\"pinned link: \" + said(pinned_link))
+  fi <= d.infoAt(\"file\")
+  if fi is IoError:
+    print(\"info file: \" + fi.message)
+    return
+  pinned_file <= d.removeDir(\"file\", device: fi.device, inode: fi.inode)
+  print(\"pinned file: \" + said(pinned_file))
+  synced <= d.sync()
+  print(\"sync: \" + said(synced))
+  now d.close()
+"
+    );
+    same(
+        "dir-remove-dir-identity",
+        &source,
+        &[Mode::Native],
+        0o022,
+        |root| {
+            let top = root.join("top");
+            std::fs::create_dir(&top).unwrap();
+            std::fs::create_dir(top.join("target")).unwrap();
+            std::fs::create_dir(top.join("keep")).unwrap();
+            std::fs::create_dir(top.join("swap")).unwrap();
+            std::fs::create_dir(top.join("fresh")).unwrap();
+            std::fs::create_dir(top.join("real")).unwrap();
+            std::os::unix::fs::symlink("real", top.join("link")).unwrap();
+            std::fs::write(top.join("file"), "hi").unwrap();
+        },
+        |_| {
+            "match: ok\n\
+bad dev: OtherIoError not the expected directory: its device or inode differs\n\
+bad ino: OtherIoError not the expected directory: its device or inode differs\n\
+replaced: OtherIoError not the expected directory: its device or inode differs\n\
+pinned link: IsLinkError is a symbolic link\n\
+pinned file: NotDirError not a directory\n\
+sync: ok\n"
+                .to_string()
+        },
+        |root, _| {
+            let top = root.join("top");
+            assert!(std::fs::symlink_metadata(top.join("target")).is_err(), "target removed");
+            assert!(top.join("keep").is_dir(), "keep untouched");
+            assert!(top.join("swap").is_dir(), "replacement swap untouched");
+            assert!(top.join("swap-old").is_dir(), "swap-old untouched");
+            assert!(top.join("real").is_dir(), "real untouched");
+            assert!(std::fs::symlink_metadata(top.join("link")).unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read_to_string(top.join("file")).unwrap(), "hi");
+        },
+    );
+}
+
+/// On a directory with write+search but no read (0o311), a `write: true,
+/// search: true` handle removes an empty child with `removeDir` (matching
+/// `makeDir`, `rename` and `remove`), while on a 0o111 directory (no write)
+/// it fails with `PermissionError`. Skipped as root.
+#[test]
+fn a_dir_handle_remove_dir_respects_search_handle_mode() {
+    let uid = Command::new("id").arg("-u").output().unwrap();
+    if text(&uid.stdout).trim() == "0" {
+        eprintln!("removeDir search mode: skipped as root");
+        return;
+    }
+    let source = format!(
+        "{HELPERS}{NAME_HELPERS}fn main[fs, args, log]():
+  root = rootOf()
+  w <= fs.openDir(root + \"/w\", write: true, search: true)
+  if w is IoError:
+    print(\"open w: \" + w.message)
+    return
+  rw <= w.removeDir(\"c\")
+  print(\"w 0311: \" + said(rw))
+  now w.close()
+  s <= fs.openDir(root + \"/s\", write: true, search: true)
+  if s is IoError:
+    print(\"open s: \" + s.message)
+    return
+  rs <= s.removeDir(\"c\")
+  print(\"s 0111: \" + said(rs))
+  now s.close()
+"
+    );
+    let binary = build_native("dir-remove-dir-search", &source);
+    let root = fresh("dir-remove-dir-search");
+    let w = root.join("w");
+    let s = root.join("s");
+    std::fs::create_dir_all(w.join("c")).unwrap();
+    std::fs::create_dir_all(s.join("c")).unwrap();
+    std::fs::set_permissions(&w, std::fs::Permissions::from_mode(0o311)).unwrap();
+    std::fs::set_permissions(&s, std::fs::Permissions::from_mode(0o111)).unwrap();
+    let out = run(&[binary], &root, 0o022);
+    std::fs::set_permissions(&w, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&s, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "w 0311: ok\ns 0111: PermissionError permission denied\n");
+    assert!(std::fs::symlink_metadata(w.join("c")).is_err(), "w/c removed");
+    assert!(s.join("c").is_dir(), "s/c untouched");
+}
+
+/// `d.removeDir`'s uncertain contract on Linux: only EIO and EINTR from
+/// unlinkat(AT_REMOVEDIR) are `UncertainError` (and EINTR is never retried);
+/// both ENOTEMPTY and EEXIST map to `NotEmptyError`, and every other errno is
+/// definite.
+#[cfg(target_os = "linux")]
+#[test]
+fn remove_dir_is_uncertain_only_on_eio_and_eintr() {
+    let source = format!(
+        "{HELPERS}{NAME_HELPERS}fn main[fs, args, log]():
+  d <= fs.openDir(rootOf() + \"/top\", write: true)
+  if d is IoError:
+    print(\"openDir: \" + d.message)
+    return
+  r <= d.removeDir(\"e\")
+  print(\"removeDir: \" + said(r))
+  now d.close()
+"
+    );
+    let binary = build_native("remove-dir-uncertain", &source);
+    let cases: [(&str, u32, &str); 9] = [
+        ("EIO", 5, "removeDir: UncertainError uncertain: input/output error (EIO)\n"),
+        ("EINTR", 4, "removeDir: UncertainError uncertain: interrupted system call (EINTR)\n"),
+        ("ENOTEMPTY", 39, "removeDir: NotEmptyError not empty\n"),
+        ("EEXIST", 17, "removeDir: NotEmptyError not empty\n"),
+        ("ENOTDIR", 20, "removeDir: NotDirError not a directory\n"),
+        ("EACCES", 13, "removeDir: PermissionError permission denied\n"),
+        ("EPERM", 1, "removeDir: PermissionError permission denied\n"),
+        ("EROFS", 30, "removeDir: OtherIoError I/O failed: read-only file system (EROFS)\n"),
+        ("EBUSY", 16, "removeDir: OtherIoError I/O failed: device or resource busy (EBUSY)\n"),
+    ];
+    for (name, errno, expected) in cases {
+        let root = fresh("remove-dir-uncertain-case");
+        std::fs::create_dir_all(root.join("top").join("e")).unwrap();
+        let mut command = Command::new(&binary);
+        command.arg(&root).current_dir(&root).env_clear();
+        let out = run_command(refusing(command, unlink_call(), errno));
+        assert_eq!(text(&out.stdout), expected, "{name}: stderr: {}", text(&out.stderr));
+        assert_eq!(out.status.code(), Some(0), "{name}: exit status");
+        assert!(root.join("top").join("e").is_dir(), "{name}: e not removed");
+    }
+}
+
+/// The checker enforces `d.removeDir`'s wait, receiver, arity, labels, types,
+/// `fs.write` open requirement, `builtinWins`, user `removeDir` method
+/// preservation, node refusal, and cross-builds for macOS arm64 and Linux
+/// arm64.
+#[test]
+fn the_checker_and_node_hold_dir_remove_dir_rules() {
+    let dir = fresh("dir-remove-dir-rules");
+    for (name, body, said) in [
+        ("missing-wait", "d.removeDir(\"x\")", "`removeDir` waits for I/O"),
+        (
+            "now-receiver",
+            "_ <= now d.removeDir(\"x\")",
+            "this method does not change its receiver; remove `now`",
+        ),
+        ("zero-args", "_ <= d.removeDir()", "`removeDir` takes `name`, then optional `device:` and `inode:`"),
+        (
+            "device-only",
+            "_ <= d.removeDir(\"x\", device: 1)",
+            "`removeDir` takes `device:` and `inode:` together",
+        ),
+        (
+            "inode-only",
+            "_ <= d.removeDir(\"x\", inode: 2)",
+            "`removeDir` takes `device:` and `inode:` together",
+        ),
+        (
+            "unlabeled-pair",
+            "_ <= d.removeDir(\"x\", 1, 2)",
+            "`removeDir` requires the `device:` and `inode:` labels",
+        ),
+        (
+            "swapped-labels",
+            "_ <= d.removeDir(\"x\", inode: 2, device: 1)",
+            "`device:` must come before `inode:`",
+        ),
+        ("dup-device", "_ <= d.removeDir(\"x\", device: 1, device: 2)", "`device:` is given twice"),
+        ("dup-inode", "_ <= d.removeDir(\"x\", inode: 1, inode: 2)", "`inode:` is given twice"),
+        (
+            "null-device",
+            "_ <= d.removeDir(\"x\", device: null, inode: 2)",
+            "`device:` takes an `int` from `d.infoAt`, not `null`",
+        ),
+        (
+            "null-inode",
+            "_ <= d.removeDir(\"x\", device: 1, inode: null)",
+            "`inode:` takes an `int` from `d.infoAt`, not `null`",
+        ),
+        ("bad-label", "_ <= d.removeDir(\"x\", foo: 1)", "unexpected argument label `foo`"),
+        ("bad-device-type", "_ <= d.removeDir(\"x\", device: \"1\", inode: 2)", "expected `int`"),
+    ] {
+        let src = dir.join(format!("{name}.lsc"));
+        let source = format!(
+            "fn main[fs]():\n  o <= fs.openDir(\".\", write: true)\n  if o is IoError: return\n  d = o\n  {body}\n"
+        );
+        std::fs::write(&src, &source).unwrap();
+        let out = lsc(&["check", "--dev", src.to_str().unwrap()]);
+        assert!(!out.status.success(), "{name}: lsc check passed:\n{source}");
+        assert!(text(&out.stderr).contains(said), "{name}: {}", text(&out.stderr));
+    }
+    // Missing `fs.write` capability cannot open a writable `DirHandle`, while
+    // a helper taking a `DirHandle` needs no capability of its own.
+    let no_write = dir.join("no-write-cap.lsc");
+    std::fs::write(
+        &no_write,
+        "fn dropChild(d: DirHandle) -> null | IoError:\n  r <= d.removeDir(\"x\")\n  r\n\nfn main[fs.read]():\n  o <= fs.openDir(\".\", write: true)\n  if o is DirHandle: _ <= dropChild(o)\n",
+    )
+    .unwrap();
+    let out = lsc(&["check", "--dev", no_write.to_str().unwrap()]);
+    assert!(!out.status.success(), "fs.openDir(write: true) under fs.read alone passed");
+    assert!(text(&out.stderr).contains("fs.write"), "{}", text(&out.stderr));
+
+    // A helper taking `DirHandle` compiles with no capability list, and a
+    // user struct's own `removeDir` method keeps its parameters.
+    let user_method = dir.join("user-remove-dir.lsc");
+    std::fs::write(
+        &user_method,
+        "struct Store:\n  tag: str\n\n  fn removeDir(self, name: str, count: int) -> str:\n    self.tag + name + count.text()\n\nfn dropChild(d: DirHandle) -> null | IoError:\n  r <= d.removeDir(\"x\")\n  r\n\nfn main():\n  s = Store(tag: \"k\")\n  _ = s.removeDir(\"a\", 3)\n",
+    )
+    .unwrap();
+    let out = lsc(&["check", "--dev", user_method.to_str().unwrap()]);
+    assert!(out.status.success(), "user removeDir & capability-free helper: {}", text(&out.stderr));
+
+    // Root module's `fn removeDir(d: DirHandle)` gets `builtinWins`' error.
+    let own_fn = dir.join("own-fn-remove-dir.lsc");
+    std::fs::write(
+        &own_fn,
+        "fn removeDir(d: DirHandle, name: str) -> int:\n  0\n\nfn main[fs]():\n  d <= fs.openDir(\".\", write: true)\n  if d is DirHandle:\n    _ <= d.removeDir(\"x\")\n    now d.close()\n",
+    )
+    .unwrap();
+    let out = lsc(&["check", "--dev", own_fn.to_str().unwrap()]);
+    assert!(!out.status.success(), "own fn removeDir(d: DirHandle) passed");
+    assert!(
+        text(&out.stderr)
+            .contains("is `DirHandle`'s built-in method `removeDir`, not your function `removeDir`"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    // Node target refuses `d.removeDir` at compile time.
+    let node_src = dir.join("node-remove-dir.lsc");
+    std::fs::write(
+        &node_src,
+        "fn dropChild(d: DirHandle) -> null | IoError:\n  r <= d.removeDir(\"x\")\n  r\n\nfn main():\n  pass\n",
+    )
+    .unwrap();
+    let node_out = dir.join("node-remove-dir.mjs");
+    let out = lsc(&[
+        "build",
+        "--dev",
+        "--target",
+        "node",
+        "--main",
+        node_src.to_str().unwrap(),
+        "-o",
+        node_out.to_str().unwrap(),
+    ]);
+    assert!(!out.status.success(), "d.removeDir built for node");
+    assert!(
+        text(&out.stderr)
+            .contains("`d.removeDir` is native only: node has no openat call, so it has no `DirHandle`"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(!node_out.exists(), "node build wrote a script");
+
+    // Cross-build for Apple Silicon macOS and Linux arm64 so both platform
+    // `AT_REMOVEDIR` constants and `stat` layouts compile and link cleanly.
+    let cross_src = dir.join("cross-remove-dir.lsc");
+    std::fs::write(
+        &cross_src,
+        "fn main[fs]():\n  d <= fs.openDir(\".\", write: true)\n  if d is IoError: return\n  _ <= d.removeDir(\"a\")\n  _ <= d.removeDir(\"b\", device: 1, inode: 2)\n  _ <= d.sync()\n  now d.close()\n",
+    )
+    .unwrap();
+    for target in ["arm64-macos", "arm64-linux"] {
+        let bin = dir.join(format!("cross-{target}"));
+        let out = lsc(&[
+            "build",
+            "--dev",
+            "--target",
+            target,
+            cross_src.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ]);
+        assert!(out.status.success(), "cross-build {target}: {}", text(&out.stderr));
+    }
+}
+
+/// `d.chmod(name, mode: m)` sets permissions on files and directories
+/// (including recovering mode-000 files and directories) relative to the held
+/// descriptor, refuses symbolic links without modifying their targets, rejects
+/// invalid single names and out-of-range runtime modes, and enforces
+/// `write: true` and open-handle checks. Native only.
+#[test]
+fn a_dir_handle_chmods_entries_without_following_links() {
+    let source = format!(
+        "{NAME_HELPERS}fn dynamicMode(m: int) -> int:
+  m
+
+fn modeOf(d: DirHandle, name: str) -> str:
+  info <= d.infoAt(name)
+  if info is IoError: return \"err:\" + info.message
+  info.mode.text()
+
+fn main[fs, args, log]():
+  root = rootOf()
+  d <= fs.openDir(root + \"/top\", write: true)
+  if d is IoError:
+    print(\"openDir: \" + d.message)
+    return
+  r1 <= d.chmod(\"file\", mode: 0o600)
+  m1 <= modeOf(d, \"file\")
+  print(\"file 0600: \" + said(r1) + \" mode=\" + m1)
+  r2 <= d.chmod(\"file\", mode: 0o750)
+  m2 <= modeOf(d, \"file\")
+  print(\"file 0750: \" + said(r2) + \" mode=\" + m2)
+  r3 <= d.chmod(\"sealed\", mode: 0o700)
+  m3 <= modeOf(d, \"sealed\")
+  print(\"sealed 0700: \" + said(r3) + \" mode=\" + m3)
+  r4 <= d.chmod(\"zero-file\", mode: 0o600)
+  m4 <= modeOf(d, \"zero-file\")
+  print(\"zero-file 0600: \" + said(r4) + \" mode=\" + m4)
+  r5 <= d.chmod(\"zero-dir\", mode: 0o700)
+  m5 <= modeOf(d, \"zero-dir\")
+  print(\"zero-dir 0700: \" + said(r5) + \" mode=\" + m5)
+  r6 <= d.chmod(\"link\", mode: 0o777)
+  m6 <= modeOf(d, \"target\")
+  print(\"link: \" + said(r6) + \" target=\" + m6)
+  r7 <= d.chmod(\"dangling\", mode: 0o600)
+  print(\"dangling: \" + said(r7))
+  r8 <= d.chmod(\"missing\", mode: 0o600)
+  print(\"missing: \" + said(r8))
+  r9 <= d.chmod(\"\", mode: 0o600)
+  print(\"empty: \" + said(r9))
+  r10 <= d.chmod(\".\", mode: 0o600)
+  print(\"dot: \" + said(r10))
+  r11 <= d.chmod(\"..\", mode: 0o600)
+  print(\"dotdot: \" + said(r11))
+  r12 <= d.chmod(\"a/b\", mode: 0o600)
+  print(\"slash: \" + said(r12))
+  r13 <= d.chmod(\"a\\u{{0}}b\", mode: 0o600)
+  print(\"nul: \" + said(r13))
+  r14 <= d.chmod(\"file\", mode: dynamicMode(-1))
+  print(\"neg mode: \" + said(r14))
+  r15 <= d.chmod(\"file\", mode: dynamicMode(4096))
+  print(\"big mode: \" + said(r15))
+  now d.close()
+  r16 <= d.chmod(\"file\", mode: 0o644)
+  print(\"closed: \" + said(r16))
+  ro <= fs.openDir(root + \"/top\", write: false)
+  if ro is IoError:
+    print(\"openDir ro: \" + ro.message)
+    return
+  q1 <= ro.chmod(\"file\", mode: 0o644)
+  print(\"read-only: \" + said(q1))
+  now ro.close()
+  sr <= fs.openDir(root + \"/top\", search: true)
+  if sr is IoError:
+    print(\"openDir sr: \" + sr.message)
+    return
+  q2 <= sr.chmod(\"file\", mode: 0o644)
+  print(\"search read-only: \" + said(q2))
+  now sr.close()
+"
+    );
+    same(
+        "dir-chmod",
+        &source,
+        &[Mode::Native],
+        0o022,
+        |root| {
+            let top = root.join("top");
+            std::fs::create_dir(&top).unwrap();
+            std::fs::write(top.join("file"), "data").unwrap();
+            std::fs::set_permissions(top.join("file"), std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::create_dir(top.join("sealed")).unwrap();
+            std::fs::set_permissions(top.join("sealed"), std::fs::Permissions::from_mode(0o500)).unwrap();
+            std::fs::write(top.join("zero-file"), "secret").unwrap();
+            std::fs::set_permissions(top.join("zero-file"), std::fs::Permissions::from_mode(0o000)).unwrap();
+            std::fs::create_dir(top.join("zero-dir")).unwrap();
+            std::fs::set_permissions(top.join("zero-dir"), std::fs::Permissions::from_mode(0o000)).unwrap();
+            std::fs::write(top.join("target"), "keep").unwrap();
+            std::fs::set_permissions(top.join("target"), std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::os::unix::fs::symlink("target", top.join("link")).unwrap();
+            std::os::unix::fs::symlink("nowhere", top.join("dangling")).unwrap();
+        },
+        |_| {
+            "file 0600: ok mode=384\n\
+file 0750: ok mode=488\n\
+sealed 0700: ok mode=448\n\
+zero-file 0600: ok mode=384\n\
+zero-dir 0700: ok mode=448\n\
+link: IsLinkError is a symbolic link target=384\n\
+dangling: IsLinkError is a symbolic link\n\
+missing: NotFoundError not found\n\
+empty: InvalidError not a single name\n\
+dot: InvalidError not a single name\n\
+dotdot: InvalidError not a single name\n\
+slash: InvalidError not a single name\n\
+nul: InvalidError not a single name\n\
+neg mode: InvalidError mode must be in 0..0o7777\n\
+big mode: InvalidError mode must be in 0..0o7777\n\
+closed: ClosedError the directory handle is closed\n\
+read-only: InvalidError the directory handle is read-only\n\
+search read-only: InvalidError the directory handle is read-only\n"
+                .to_string()
+        },
+        |root, _| {
+            let top = root.join("top");
+            assert_eq!(std::fs::metadata(top.join("file")).unwrap().permissions().mode() & 0o7777, 0o750);
+            assert_eq!(std::fs::metadata(top.join("sealed")).unwrap().permissions().mode() & 0o7777, 0o700);
+            assert_eq!(
+                std::fs::metadata(top.join("zero-file")).unwrap().permissions().mode() & 0o7777,
+                0o600
+            );
+            assert_eq!(std::fs::metadata(top.join("zero-dir")).unwrap().permissions().mode() & 0o7777, 0o700);
+            assert_eq!(std::fs::metadata(top.join("target")).unwrap().permissions().mode() & 0o7777, 0o600);
+        },
+    );
+}
+
+/// Renaming the held parent directory after `fs.openDir` and recreating a
+/// decoy directory at its original path never redirects `d.chmod`: the entries
+/// inside the moved held directory change mode, and the decoys stay untouched.
+#[test]
+fn a_dir_handle_chmod_tracks_a_moved_parent() {
+    let source = format!(
+        "{NAME_HELPERS}fn main[fs, args, log]():
+  root = rootOf()
+  d <= fs.openDir(root + \"/held\", write: true)
+  if d is IoError:
+    print(\"openDir: \" + d.message)
+    return
+  _ <= fs.rename(root + \"/held\", root + \"/moved\")
+  _ <= fs.makeDir(root + \"/held\", mode: 0o755)
+  _ <= fs.writeText(root + \"/held/target\", \"decoy\")
+  _ <= fs.chmod(root + \"/held/target\", mode: 0o644)
+  _ <= fs.makeDir(root + \"/held/sealed\", mode: 0o500)
+  r1 <= d.chmod(\"target\", mode: 0o600)
+  print(\"chmod target: \" + said(r1))
+  r2 <= d.chmod(\"sealed\", mode: 0o700)
+  print(\"chmod sealed: \" + said(r2))
+  now d.close()
+"
+    );
+    same(
+        "dir-chmod-moved-parent",
+        &source,
+        &[Mode::Native],
+        0o022,
+        |root| {
+            let held = root.join("held");
+            std::fs::create_dir(&held).unwrap();
+            std::fs::write(held.join("target"), "real").unwrap();
+            std::fs::set_permissions(held.join("target"), std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::create_dir(held.join("sealed")).unwrap();
+            std::fs::set_permissions(held.join("sealed"), std::fs::Permissions::from_mode(0o500)).unwrap();
+        },
+        |_| "chmod target: ok\nchmod sealed: ok\n".to_string(),
+        |root, _| {
+            assert_eq!(
+                std::fs::metadata(root.join("moved").join("target")).unwrap().permissions().mode() & 0o7777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(root.join("moved").join("sealed")).unwrap().permissions().mode() & 0o7777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(root.join("held").join("target")).unwrap().permissions().mode() & 0o7777,
+                0o644
+            );
+            assert_eq!(
+                std::fs::metadata(root.join("held").join("sealed")).unwrap().permissions().mode() & 0o7777,
+                0o500
+            );
+            // Restore decoy sealed dir mode so tempdir cleanup succeeds.
+            let _ = std::fs::set_permissions(
+                root.join("held").join("sealed"),
+                std::fs::Permissions::from_mode(0o700),
+            );
+        },
+    );
+}
+
+/// `d.chmod`'s uncertain contract and pre-6.6 Linux fallback: EIO and EINTR
+/// from `fchmodat2` are `UncertainError` (never retried), other errnos are
+/// definite, `EOPNOTSUPP` on a non-link is `UnsupportedError`, and `ENOSYS`
+/// falls back cleanly to `openat`+`fchmod` / `O_PATH`+`/proc/self/fd` (still
+/// handling mode-000 entries and refusing symlinks).
+#[cfg(target_os = "linux")]
+#[test]
+fn dir_chmod_is_uncertain_only_on_eio_and_eintr() {
+    let source = format!(
+        "{HELPERS}{NAME_HELPERS}fn main[fs, args, log]():
+  d <= fs.openDir(rootOf() + \"/top\", write: true)
+  if d is IoError:
+    print(\"openDir: \" + d.message)
+    return
+  r <= d.chmod(\"f\", mode: 0o600)
+  print(\"chmod: \" + said(r))
+  now d.close()
+"
+    );
+    let binary = build_native("dir-chmod-uncertain", &source);
+    let cases: [(&str, u32, &str); 7] = [
+        ("EIO", 5, "chmod: UncertainError uncertain: input/output error (EIO)\n"),
+        ("EINTR", 4, "chmod: UncertainError uncertain: interrupted system call (EINTR)\n"),
+        ("EPERM", 1, "chmod: PermissionError permission denied\n"),
+        ("EACCES", 13, "chmod: PermissionError permission denied\n"),
+        ("EROFS", 30, "chmod: OtherIoError I/O failed: read-only file system (EROFS)\n"),
+        ("EOPNOTSUPP", 95, "chmod: UnsupportedError not supported by the file system\n"),
+        ("ENOMEM", 12, "chmod: OtherIoError I/O failed: cannot allocate memory (ENOMEM)\n"),
+    ];
+    for (name, errno, expected) in cases {
+        let root = fresh("dir-chmod-uncertain-case");
+        let top = root.join("top");
+        std::fs::create_dir(&top).unwrap();
+        std::fs::write(top.join("f"), "hi").unwrap();
+        std::fs::set_permissions(top.join("f"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut command = Command::new(&binary);
+        command.arg(&root).current_dir(&root).env_clear();
+        let out = run_command(refusing(command, syscall_numbers::fchmodat2(), errno));
+        assert_eq!(text(&out.stdout), expected, "{name}: stderr: {}", text(&out.stderr));
+        assert_eq!(out.status.code(), Some(0), "{name}: exit status");
+        assert_eq!(
+            std::fs::metadata(top.join("f")).unwrap().permissions().mode() & 0o7777,
+            0o644,
+            "{name}: mode unchanged"
+        );
+    }
+
+    // With fchmodat2 returning ENOSYS (pre-6.6 Linux), regular files, mode-000
+    // files, and mode-000 directories still chmod cleanly without following links.
+    let fb_source = format!(
+        "{HELPERS}{NAME_HELPERS}fn main[fs, args, log]():
+  d <= fs.openDir(rootOf() + \"/top\", write: true)
+  if d is IoError:
+    print(\"openDir: \" + d.message)
+    return
+  r1 <= d.chmod(\"f\", mode: 0o600)
+  print(\"f: \" + said(r1))
+  r2 <= d.chmod(\"zfile\", mode: 0o600)
+  print(\"zfile: \" + said(r2))
+  r3 <= d.chmod(\"zdir\", mode: 0o700)
+  print(\"zdir: \" + said(r3))
+  r4 <= d.chmod(\"link\", mode: 0o777)
+  print(\"link: \" + said(r4))
+  now d.close()
+"
+    );
+    let fb_bin = build_native("dir-chmod-enosys-fallback", &fb_source);
+    let root = fresh("dir-chmod-enosys");
+    let top = root.join("top");
+    std::fs::create_dir(&top).unwrap();
+    std::fs::write(top.join("f"), "hi").unwrap();
+    std::fs::set_permissions(top.join("f"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(top.join("zfile"), "zero").unwrap();
+    std::fs::set_permissions(top.join("zfile"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::create_dir(top.join("zdir")).unwrap();
+    std::fs::set_permissions(top.join("zdir"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::write(top.join("target"), "keep").unwrap();
+    std::fs::set_permissions(top.join("target"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::symlink("target", top.join("link")).unwrap();
+    let mut command = Command::new(&fb_bin);
+    command.arg(&root).current_dir(&root).env_clear();
+    let out = run_command(refusing(command, syscall_numbers::fchmodat2(), 38));
+    assert_eq!(out.status.code(), Some(0), "ENOSYS fallback stderr: {}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "f: ok\nzfile: ok\nzdir: ok\nlink: IsLinkError is a symbolic link\n");
+    assert_eq!(std::fs::metadata(top.join("f")).unwrap().permissions().mode() & 0o7777, 0o600);
+    assert_eq!(std::fs::metadata(top.join("zfile")).unwrap().permissions().mode() & 0o7777, 0o600);
+    assert_eq!(std::fs::metadata(top.join("zdir")).unwrap().permissions().mode() & 0o7777, 0o700);
+    assert_eq!(std::fs::metadata(top.join("target")).unwrap().permissions().mode() & 0o7777, 0o600);
+}
+
+/// Tests the shared `lsc.io.chmod_at` hook paths through `d.chmod`:
+/// 1. `LSC_TEST_NO_FCHMODAT2` + `LSC_TEST_NO_PROC`: mode-000 entries fail with
+///    `OtherIoError` ("can't change the mode without fchmodat2 or /proc") and
+///    their modes stay unchanged.
+/// 2. `LSC_TEST_SLOW_CHMOD` (default `fchmodat2` path): a symlink swapped in
+///    after the `fstatat` precheck hits `fchmodat2`'s `EOPNOTSUPP` ->
+///    `refusedMode` -> `IsLinkError`, leaving the link target untouched.
+/// 3. `LSC_TEST_NO_FCHMODAT2` + `LSC_TEST_SLOW_CHMOD` (pre-6.6 fallback):
+///    (a) a symlink swapped in after the precheck hits the `O_PATH` `fstat`
+///    link check (`IsLinkError`, link target untouched);
+///    (b) a symlink swapped in after `O_PATH` `fstat` on a mode-000 file
+///    chmods only the held inode via `/proc/self/fd`, leaving the link target
+///    untouched.
+#[cfg(target_os = "linux")]
+#[test]
+fn dir_chmod_no_proc_and_raced_symlink_paths() {
+    let build_hooked = |name: &str, source: &str| -> PathBuf {
+        let dir = fresh(&format!("{name}-build"));
+        let src = dir.join(format!("{name}.lsc"));
+        std::fs::write(&src, source).unwrap();
+        let out_bin = dir.join(name);
+        let built = lsc(&[
+            "build",
+            "--dev",
+            "--test-clock-hook",
+            src.to_str().unwrap(),
+            "-o",
+            out_bin.to_str().unwrap(),
+        ]);
+        assert!(built.status.success(), "{name}: build: {}", text(&built.stderr));
+        out_bin
+    };
+
+    // 1. No-/proc branch (code 48) on mode-000 file and directory.
+    let no_proc_source = format!(
+        "{HELPERS}{NAME_HELPERS}fn main[fs, args, log]():
+  d <= fs.openDir(rootOf() + \"/top\", write: true)
+  if d is IoError:
+    print(\"openDir: \" + d.message)
+    return
+  r1 <= d.chmod(\"shut-file\", mode: 0o600)
+  print(\"shut-file: \" + said(r1))
+  r2 <= d.chmod(\"shut-dir\", mode: 0o700)
+  print(\"shut-dir: \" + said(r2))
+  r3 <= d.chmod(\"link\", mode: 0o777)
+  print(\"link: \" + said(r3))
+  now d.close()
+"
+    );
+    let no_proc_bin = build_hooked("dir-chmod-no-proc", &no_proc_source);
+    let root = fresh("dir-chmod-no-proc-run");
+    let top = root.join("top");
+    std::fs::create_dir(&top).unwrap();
+    std::fs::write(top.join("shut-file"), "zero").unwrap();
+    std::fs::set_permissions(top.join("shut-file"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::create_dir(top.join("shut-dir")).unwrap();
+    std::fs::set_permissions(top.join("shut-dir"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::write(top.join("target"), "keep").unwrap();
+    std::fs::set_permissions(top.join("target"), std::fs::Permissions::from_mode(0o400)).unwrap();
+    std::os::unix::fs::symlink("target", top.join("link")).unwrap();
+    let mut cmd = Command::new(&no_proc_bin);
+    cmd.arg(&root)
+        .current_dir(&root)
+        .env_clear()
+        .env("LSC_TEST_NO_FCHMODAT2", "1")
+        .env("LSC_TEST_NO_PROC", "1");
+    let out = run_command(cmd);
+    assert_eq!(out.status.code(), Some(0), "no-proc stderr: {}", text(&out.stderr));
+    let expected_no_proc = "OtherIoError can't change the mode without fchmodat2 or /proc";
+    assert_eq!(
+        text(&out.stdout),
+        format!(
+            "shut-file: {expected_no_proc}\nshut-dir: {expected_no_proc}\nlink: IsLinkError is a symbolic link\n"
+        )
+    );
+    assert_eq!(std::fs::metadata(top.join("shut-file")).unwrap().permissions().mode() & 0o7777, 0o000);
+    assert_eq!(std::fs::metadata(top.join("shut-dir")).unwrap().permissions().mode() & 0o7777, 0o000);
+    assert_eq!(std::fs::metadata(top.join("target")).unwrap().permissions().mode() & 0o7777, 0o400);
+    // Restore mode so tempdir cleanup can remove the directory.
+    let _ = std::fs::set_permissions(top.join("shut-dir"), std::fs::Permissions::from_mode(0o700));
+
+    // 1b. Non-regular, non-directory entries (FIFO) skip O_RDONLY open and go
+    // straight to O_PATH on pre-6.6 kernels for both `d.chmod` and `fs.chmod`:
+    // succeeds under LSC_TEST_NO_FCHMODAT2 alone, and fails with code 48 under
+    // LSC_TEST_NO_FCHMODAT2 + LSC_TEST_NO_PROC (which only fires if the FIFO
+    // was never opened O_RDONLY).
+    let fifo_source = format!(
+        "{HELPERS}{NAME_HELPERS}fn main[fs, args, log]():
+  root = rootOf()
+  d <= fs.openDir(root + \"/top\", write: true)
+  if d is IoError:
+    print(\"openDir: \" + d.message)
+    return
+  r1 <= d.chmod(\"p1\", mode: 0o600)
+  print(\"dir-fifo: \" + said(r1))
+  r2 <= fs.chmod(root + \"/top/p2\", mode: 0o600)
+  print(\"fs-fifo: \" + said(r2))
+  now d.close()
+"
+    );
+    let fifo_bin = build_hooked("dir-chmod-fifo", &fifo_source);
+    let make_fifos = |tag: &str| {
+        let root = fresh(tag);
+        let top = root.join("top");
+        std::fs::create_dir(&top).unwrap();
+        for name in ["p1", "p2"] {
+            let path = top.join(name);
+            let status = Command::new("mkfifo").arg(&path).status().unwrap();
+            assert!(status.success(), "mkfifo {name}");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        (root, top)
+    };
+    let (root, top) = make_fifos("dir-chmod-fifo-ok");
+    let mut cmd = Command::new(&fifo_bin);
+    cmd.arg(&root).current_dir(&root).env_clear().env("LSC_TEST_NO_FCHMODAT2", "1");
+    let out = run_command(cmd);
+    assert_eq!(out.status.code(), Some(0), "fifo ok stderr: {}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "dir-fifo: ok\nfs-fifo: ok\n");
+    assert_eq!(std::fs::metadata(top.join("p1")).unwrap().permissions().mode() & 0o7777, 0o600);
+    assert_eq!(std::fs::metadata(top.join("p2")).unwrap().permissions().mode() & 0o7777, 0o600);
+
+    let (root, top) = make_fifos("dir-chmod-fifo-no-proc");
+    let mut cmd = Command::new(&fifo_bin);
+    cmd.arg(&root)
+        .current_dir(&root)
+        .env_clear()
+        .env("LSC_TEST_NO_FCHMODAT2", "1")
+        .env("LSC_TEST_NO_PROC", "1");
+    let out = run_command(cmd);
+    assert_eq!(out.status.code(), Some(0), "fifo no-proc stderr: {}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), format!("dir-fifo: {expected_no_proc}\nfs-fifo: {expected_no_proc}\n"));
+    assert_eq!(std::fs::metadata(top.join("p1")).unwrap().permissions().mode() & 0o7777, 0o644);
+    assert_eq!(std::fs::metadata(top.join("p2")).unwrap().permissions().mode() & 0o7777, 0o644);
+
+    // 2 & 3. Raced-symlink swaps using LSC_TEST_SLOW_CHMOD:
+    // args: the delay in ms first, then the root (4 = between precheck fstatat
+    // and fchmodat2 / O_PATH open; 14 = between O_PATH fstat and /proc/self/fd).
+    let race_source = format!(
+        "{HELPERS}{NAME_HELPERS}fn main[fs, args, log, clock, task]():
+  d <= fs.openDir(rootOf() + \"/top\", write: true)
+  if d is IoError:
+    print(\"openDir: \" + d.message)
+    return
+  delay_text = args.list().get(0) ?: \"4\"
+  delay = if delay_text == \"14\": 14 else: 4
+  let i = 0
+  while i < 8:
+    sw = \"sw_\" + i.text()
+    lk = \"link_\" + i.text()
+    c = task d.chmod(sw, mode: 0o600)
+    <= clock.sleepMs(delay)
+    _ <= d.rename(lk, sw)
+    r <= c
+    print(said(r))
+    now i = i + 1
+  now d.close()
+"
+    );
+    let race_bin = build_hooked("dir-chmod-race", &race_source);
+
+    // 2. Default fchmodat2 path: symlink swapped in after precheck -> EOPNOTSUPP -> refusedMode -> IsLinkError.
+    let root = fresh("dir-chmod-race-fchmodat2");
+    let top = root.join("top");
+    let outside = root.join("outside");
+    std::fs::create_dir(&top).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let target = outside.join("target");
+    std::fs::write(&target, "keep").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o400)).unwrap();
+    for i in 0..8 {
+        std::fs::write(top.join(format!("sw_{i}")), "f").unwrap();
+        std::fs::set_permissions(top.join(format!("sw_{i}")), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        std::os::unix::fs::symlink(&target, top.join(format!("link_{i}"))).unwrap();
+    }
+    let mut cmd = Command::new(&race_bin);
+    cmd.arg("4").arg(&root).current_dir(&root).env_clear().env("LSC_TEST_SLOW_CHMOD", "1");
+    let out = run_command(cmd);
+    assert_eq!(out.status.code(), Some(0), "race fchmodat2 stderr: {}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 8, "race fchmodat2 lines: {lines:?}");
+    let link_errors = lines.iter().filter(|l| **l == "IsLinkError is a symbolic link").count();
+    for line in &lines {
+        assert!(
+            *line == "IsLinkError is a symbolic link" || *line == "ok",
+            "unexpected race fchmodat2 outcome: {line}"
+        );
+    }
+    assert!(link_errors > 0, "expected raced symlink EOPNOTSUPP -> IsLinkError, got {lines:?}");
+    assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777, 0o400);
+
+    // 3a. Pre-6.6 fallback (LSC_TEST_NO_FCHMODAT2): symlink swapped in after precheck -> O_PATH fstat -> IsLinkError.
+    let root = fresh("dir-chmod-race-opath-link");
+    let top = root.join("top");
+    let outside = root.join("outside");
+    std::fs::create_dir(&top).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let target = outside.join("target");
+    std::fs::write(&target, "keep").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o400)).unwrap();
+    for i in 0..8 {
+        std::fs::write(top.join(format!("sw_{i}")), "z").unwrap();
+        std::fs::set_permissions(top.join(format!("sw_{i}")), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        std::os::unix::fs::symlink(&target, top.join(format!("link_{i}"))).unwrap();
+    }
+    let mut cmd = Command::new(&race_bin);
+    cmd.arg("4")
+        .arg(&root)
+        .current_dir(&root)
+        .env_clear()
+        .env("LSC_TEST_NO_FCHMODAT2", "1")
+        .env("LSC_TEST_SLOW_CHMOD", "1");
+    let out = run_command(cmd);
+    assert_eq!(out.status.code(), Some(0), "race opath-link stderr: {}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 8, "race opath-link lines: {lines:?}");
+    let link_errors = lines.iter().filter(|l| **l == "IsLinkError is a symbolic link").count();
+    for line in &lines {
+        assert!(
+            *line == "IsLinkError is a symbolic link" || *line == "ok",
+            "unexpected race opath-link outcome: {line}"
+        );
+    }
+    assert!(link_errors > 0, "expected O_PATH fstat -> IsLinkError, got {lines:?}");
+    assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777, 0o400);
+
+    // 3b. Pre-6.6 fallback (LSC_TEST_NO_FCHMODAT2): symlink swapped in after O_PATH fstat
+    // -> /proc/self/fd chmods only the held mode-000 inode, never the symlink target.
+    let root = fresh("dir-chmod-race-opath-held");
+    let top = root.join("top");
+    let outside = root.join("outside");
+    std::fs::create_dir(&top).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let target = outside.join("target");
+    std::fs::write(&target, "keep").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o400)).unwrap();
+    for i in 0..8 {
+        let orig = top.join(format!("orig_{i}"));
+        std::fs::write(&orig, "z").unwrap();
+        std::fs::hard_link(&orig, top.join(format!("sw_{i}"))).unwrap();
+        std::fs::set_permissions(&orig, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::os::unix::fs::symlink(&target, top.join(format!("link_{i}"))).unwrap();
+    }
+    let mut cmd = Command::new(&race_bin);
+    cmd.arg("14")
+        .arg(&root)
+        .current_dir(&root)
+        .env_clear()
+        .env("LSC_TEST_NO_FCHMODAT2", "1")
+        .env("LSC_TEST_SLOW_CHMOD", "1");
+    let out = run_command(cmd);
+    assert_eq!(out.status.code(), Some(0), "race opath-held stderr: {}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 8, "race opath-held lines: {lines:?}");
+    let oks = lines.iter().filter(|l| **l == "ok").count();
+    for line in &lines {
+        assert!(
+            *line == "ok" || *line == "IsLinkError is a symbolic link",
+            "unexpected race opath-held outcome: {line}"
+        );
+    }
+    assert!(oks > 0, "expected held O_PATH /proc/self/fd chmod to succeed, got {lines:?}");
+    let orig_changed = (0..8)
+        .filter(|i| {
+            std::fs::metadata(top.join(format!("orig_{i}"))).unwrap().permissions().mode() & 0o7777 == 0o600
+        })
+        .count();
+    assert!(orig_changed > 0, "expected original held inode to reach 0o600");
+    assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777, 0o400);
+}
+
+/// The checker enforces `d.chmod`'s wait, receiver, arity, `mode:` label,
+/// literal range, type, `fs.write` requirement, `builtinWins`, user `chmod`
+/// method preservation, node refusal, and cross-builds for macOS arm64 and
+/// Linux arm64.
+#[test]
+fn the_checker_and_node_hold_dir_chmod_rules() {
+    let dir = fresh("dir-chmod-rules");
+    for (name, body, said) in [
+        ("missing-wait", "d.chmod(\"x\", mode: 0o600)", "`chmod` waits for I/O"),
+        (
+            "now-receiver",
+            "_ <= now d.chmod(\"x\", mode: 0o600)",
+            "this method does not change its receiver; remove `now`",
+        ),
+        ("zero-args", "_ <= d.chmod()", "`chmod` takes `name` and `mode:`"),
+        ("one-arg", "_ <= d.chmod(\"x\")", "`chmod` takes `name` and `mode:`"),
+        ("three-args", "_ <= d.chmod(\"x\", mode: 0o600, 1)", "`chmod` takes `name` and `mode:`"),
+        ("unlabeled", "_ <= d.chmod(\"x\", 0o600)", "`chmod` requires the `mode:` label"),
+        ("bad-label", "_ <= d.chmod(\"x\", perm: 0o600)", "unexpected argument label `perm`"),
+        ("neg-lit", "_ <= d.chmod(\"x\", mode: -1)", "`mode:` must be in 0..4095 (0o7777)"),
+        ("big-lit", "_ <= d.chmod(\"x\", mode: 0o10000)", "`mode:` must be in 0..4095 (0o7777)"),
+        ("bad-type", "_ <= d.chmod(\"x\", mode: \"600\")", "expected `int`"),
+    ] {
+        let src = dir.join(format!("{name}.lsc"));
+        let source = format!(
+            "fn main[fs]():\n  o <= fs.openDir(\".\", write: true)\n  if o is IoError: return\n  d = o\n  {body}\n"
+        );
+        std::fs::write(&src, &source).unwrap();
+        let out = lsc(&["check", "--dev", src.to_str().unwrap()]);
+        assert!(!out.status.success(), "{name}: lsc check passed:\n{source}");
+        assert!(text(&out.stderr).contains(said), "{name}: {}", text(&out.stderr));
+    }
+
+    // User struct's own `chmod` method keeps its parameters, and a helper
+    // taking `DirHandle` needs no capability list.
+    let user_method = dir.join("user-chmod.lsc");
+    std::fs::write(
+        &user_method,
+        "struct Policy:\n  tag: str\n\n  fn chmod(self, a: str, b: int, c: bool) -> str:\n    self.tag + a + b.text()\n\nfn setMode(d: DirHandle, m: int) -> null | IoError:\n  r <= d.chmod(\"x\", mode: m)\n  r\n\nfn main():\n  p = Policy(tag: \"k\")\n  _ = p.chmod(\"a\", 1, true)\n",
+    )
+    .unwrap();
+    let out = lsc(&["check", "--dev", user_method.to_str().unwrap()]);
+    assert!(out.status.success(), "user chmod & helper: {}", text(&out.stderr));
+
+    // Root module's `fn chmod(d: DirHandle)` gets `builtinWins`' error.
+    let own_fn = dir.join("own-fn-chmod.lsc");
+    std::fs::write(
+        &own_fn,
+        "fn chmod(d: DirHandle, name: str) -> int:\n  0\n\nfn main[fs]():\n  d <= fs.openDir(\".\", write: true)\n  if d is DirHandle:\n    _ <= d.chmod(\"x\", mode: 0o600)\n    now d.close()\n",
+    )
+    .unwrap();
+    let out = lsc(&["check", "--dev", own_fn.to_str().unwrap()]);
+    assert!(!out.status.success(), "own fn chmod(d: DirHandle) passed");
+    assert!(
+        text(&out.stderr).contains("is `DirHandle`'s built-in method `chmod`, not your function `chmod`"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    // Node target refuses `d.chmod` at compile time.
+    let node_src = dir.join("node-chmod.lsc");
+    std::fs::write(
+        &node_src,
+        "fn setMode(d: DirHandle) -> null | IoError:\n  r <= d.chmod(\"x\", mode: 0o600)\n  r\n\nfn main():\n  pass\n",
+    )
+    .unwrap();
+    let node_out = dir.join("node-chmod.mjs");
+    let out = lsc(&[
+        "build",
+        "--dev",
+        "--target",
+        "node",
+        "--main",
+        node_src.to_str().unwrap(),
+        "-o",
+        node_out.to_str().unwrap(),
+    ]);
+    assert!(!out.status.success(), "d.chmod built for node");
+    assert!(
+        text(&out.stderr)
+            .contains("`d.chmod` is native only: node has no openat call, so it has no `DirHandle`"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(!node_out.exists(), "node build wrote a script");
+
+    // Cross-build for Apple Silicon macOS and Linux arm64.
+    let cross_src = dir.join("cross-chmod.lsc");
+    std::fs::write(
+        &cross_src,
+        "fn main[fs]():\n  d <= fs.openDir(\".\", write: true)\n  if d is IoError: return\n  _ <= d.chmod(\"a\", mode: 0o700)\n  now d.close()\n",
+    )
+    .unwrap();
+    for target in ["arm64-macos", "arm64-linux"] {
+        let bin = dir.join(format!("cross-{target}"));
+        let out = lsc(&[
+            "build",
+            "--dev",
+            "--target",
+            target,
+            cross_src.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ]);
+        assert!(out.status.success(), "cross-build {target}: {}", text(&out.stderr));
+    }
+}
+
+/// `d.rename(from, to, toDir: dst[, noReplace: b])` renames entries between
+/// two distinct held `DirHandle`s (and when `toDir: d` is the same handle),
+/// supporting both replacing and atomic `noReplace: true`, enforcing open and
+/// writable checks on BOTH handles, validating single names on both sides, and
+/// preserving source-missing precedence on macOS. Native only.
+#[test]
+fn a_dir_handle_renames_across_held_directories() {
+    let source = format!(
+        "{NAME_HELPERS}fn main[fs, args, log]():
+  root = rootOf()
+  src <= fs.openDir(root + \"/src\", write: true)
+  if src is IoError:
+    print(\"open src: \" + src.message)
+    return
+  dst <= fs.openDir(root + \"/dst\", write: true)
+  if dst is IoError:
+    print(\"open dst: \" + dst.message)
+    return
+  r1 <= src.rename(\"f1\", \"moved1\", toDir: dst)
+  print(\"move absent: \" + said(r1))
+  r2 <= src.rename(\"f2\", \"existing\", toDir: dst)
+  print(\"replace default: \" + said(r2))
+  r3 <= src.rename(\"f3\", \"existing-false\", toDir: dst, noReplace: false)
+  print(\"replace false: \" + said(r3))
+  r4 <= src.rename(\"f4\", \"fresh-nr\", toDir: dst, noReplace: true)
+  print(\"noReplace absent: \" + said(r4))
+  r5 <= src.rename(\"keep\", \"occupied-file\", toDir: dst, noReplace: true)
+  print(\"noReplace file: \" + said(r5))
+  r6 <= src.rename(\"keep\", \"occupied-dir\", toDir: dst, noReplace: true)
+  print(\"noReplace dir: \" + said(r6))
+  r7 <= src.rename(\"keep\", \"occupied-link\", toDir: dst, noReplace: true)
+  print(\"noReplace link: \" + said(r7))
+  r8 <= src.rename(\"keep\", \"occupied-dangling\", toDir: dst, noReplace: true)
+  print(\"noReplace dangling: \" + said(r8))
+  r9 <= src.rename(\"missing\", \"occupied-file\", toDir: dst, noReplace: true)
+  print(\"noReplace missing src: \" + said(r9))
+  r10 <= src.rename(\"subdir\", \"moved-dir\", toDir: dst, noReplace: true)
+  print(\"move dir: \" + said(r10))
+  r11 <= src.rename(\"slink\", \"moved-link\", toDir: dst, noReplace: true)
+  print(\"move symlink: \" + said(r11))
+  r12 <= src.rename(\"same-a\", \"same-b\", toDir: src, noReplace: true)
+  print(\"same handle: \" + said(r12))
+  r13 <= src.rename(\"a/b\", \"ok\", toDir: dst)
+  print(\"bad from: \" + said(r13))
+  r14 <= src.rename(\"keep\", \"a/b\", toDir: dst)
+  print(\"bad to: \" + said(r14))
+  ro_src <= fs.openDir(root + \"/src\", write: false)
+  ro_dst <= fs.openDir(root + \"/dst\", write: false)
+  if ro_src is DirHandle and ro_dst is DirHandle:
+    q1 <= ro_src.rename(\"keep\", \"x\", toDir: dst)
+    print(\"ro src: \" + said(q1))
+    q2 <= src.rename(\"keep\", \"x\", toDir: ro_dst)
+    print(\"ro dst: \" + said(q2))
+    now ro_src.close()
+    now ro_dst.close()
+  c_src <= fs.openDir(root + \"/src\", write: true)
+  c_dst <= fs.openDir(root + \"/dst\", write: true)
+  if c_src is DirHandle and c_dst is DirHandle:
+    now c_src.close()
+    q3 <= c_src.rename(\"keep\", \"x\", toDir: dst)
+    print(\"closed src: \" + said(q3))
+    now c_dst.close()
+    q4 <= src.rename(\"keep\", \"x\", toDir: c_dst)
+    print(\"closed dst: \" + said(q4))
+  now src.close()
+  now dst.close()
+"
+    );
+    same(
+        "dir-rename-cross-dir",
+        &source,
+        &[Mode::Native],
+        0o022,
+        |root| {
+            let src = root.join("src");
+            let dst = root.join("dst");
+            std::fs::create_dir(&src).unwrap();
+            std::fs::create_dir(&dst).unwrap();
+            std::fs::write(src.join("f1"), "one").unwrap();
+            std::fs::write(src.join("f2"), "two-new").unwrap();
+            std::fs::write(src.join("f3"), "three-new").unwrap();
+            std::fs::write(src.join("f4"), "four").unwrap();
+            std::fs::write(src.join("keep"), "keep-src").unwrap();
+            std::fs::write(src.join("same-a"), "same").unwrap();
+            std::fs::create_dir(src.join("subdir")).unwrap();
+            std::fs::write(src.join("subdir").join("inner"), "inside").unwrap();
+            std::os::unix::fs::symlink("keep", src.join("slink")).unwrap();
+
+            std::fs::write(dst.join("existing"), "two-old").unwrap();
+            std::fs::write(dst.join("existing-false"), "three-old").unwrap();
+            std::fs::write(dst.join("occupied-file"), "stay-file").unwrap();
+            std::fs::create_dir(dst.join("occupied-dir")).unwrap();
+            std::os::unix::fs::symlink("occupied-file", dst.join("occupied-link")).unwrap();
+            std::os::unix::fs::symlink("nowhere", dst.join("occupied-dangling")).unwrap();
+        },
+        |_| {
+            "move absent: ok\n\
+replace default: ok\n\
+replace false: ok\n\
+noReplace absent: ok\n\
+noReplace file: ExistsError already exists\n\
+noReplace dir: ExistsError already exists\n\
+noReplace link: ExistsError already exists\n\
+noReplace dangling: ExistsError already exists\n\
+noReplace missing src: NotFoundError not found\n\
+move dir: ok\n\
+move symlink: ok\n\
+same handle: ok\n\
+bad from: InvalidError not a single name\n\
+bad to: InvalidError not a single name\n\
+ro src: InvalidError the directory handle is read-only\n\
+ro dst: InvalidError the directory handle is read-only\n\
+closed src: ClosedError the directory handle is closed\n\
+closed dst: ClosedError the directory handle is closed\n"
+                .to_string()
+        },
+        |root, _| {
+            let src = root.join("src");
+            let dst = root.join("dst");
+            assert!(!src.join("f1").exists());
+            assert_eq!(std::fs::read_to_string(dst.join("moved1")).unwrap(), "one");
+            assert_eq!(std::fs::read_to_string(dst.join("existing")).unwrap(), "two-new");
+            assert_eq!(std::fs::read_to_string(dst.join("existing-false")).unwrap(), "three-new");
+            assert_eq!(std::fs::read_to_string(dst.join("fresh-nr")).unwrap(), "four");
+            assert_eq!(std::fs::read_to_string(src.join("keep")).unwrap(), "keep-src");
+            assert_eq!(std::fs::read_to_string(dst.join("occupied-file")).unwrap(), "stay-file");
+            assert!(dst.join("occupied-dir").is_dir());
+            assert!(std::fs::symlink_metadata(dst.join("occupied-link")).unwrap().file_type().is_symlink());
+            assert!(
+                std::fs::symlink_metadata(dst.join("occupied-dangling")).unwrap().file_type().is_symlink()
+            );
+            assert_eq!(std::fs::read_to_string(dst.join("moved-dir").join("inner")).unwrap(), "inside");
+            assert!(std::fs::symlink_metadata(dst.join("moved-link")).unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read_link(dst.join("moved-link")).unwrap(), std::path::Path::new("keep"));
+            assert!(!src.join("same-a").exists());
+            assert_eq!(std::fs::read_to_string(src.join("same-b")).unwrap(), "same");
+        },
+    );
+}
+
+/// Renaming BOTH the source and destination directories after `fs.openDir` and
+/// placing decoys at both original paths never redirects cross-dir `d.rename`.
+#[test]
+fn a_dir_handle_cross_dir_rename_tracks_moved_parents() {
+    let source = format!(
+        "{NAME_HELPERS}fn main[fs, args, log]():
+  root = rootOf()
+  src <= fs.openDir(root + \"/src\", write: true)
+  dst <= fs.openDir(root + \"/dst\", write: true)
+  if src is IoError or dst is IoError:
+    print(\"open failed\")
+    return
+  _ <= fs.rename(root + \"/src\", root + \"/src-moved\")
+  _ <= fs.rename(root + \"/dst\", root + \"/dst-moved\")
+  _ <= fs.makeDir(root + \"/src\", mode: 0o755)
+  _ <= fs.makeDir(root + \"/dst\", mode: 0o755)
+  _ <= fs.writeText(root + \"/src/item\", \"decoy-src\")
+  _ <= fs.writeText(root + \"/dst/moved\", \"decoy-dst\")
+  r <= src.rename(\"item\", \"moved\", toDir: dst, noReplace: true)
+  print(\"cross rename: \" + said(r))
+  now src.close()
+  now dst.close()
+"
+    );
+    same(
+        "dir-rename-cross-moved",
+        &source,
+        &[Mode::Native],
+        0o022,
+        |root| {
+            std::fs::create_dir(root.join("src")).unwrap();
+            std::fs::create_dir(root.join("dst")).unwrap();
+            std::fs::write(root.join("src").join("item"), "real-src").unwrap();
+        },
+        |_| "cross rename: ok\n".to_string(),
+        |root, _| {
+            assert!(!root.join("src-moved").join("item").exists());
+            assert_eq!(std::fs::read_to_string(root.join("dst-moved").join("moved")).unwrap(), "real-src");
+            assert_eq!(std::fs::read_to_string(root.join("src").join("item")).unwrap(), "decoy-src");
+            assert_eq!(std::fs::read_to_string(root.join("dst").join("moved")).unwrap(), "decoy-dst");
+        },
+    );
+}
+
+/// Cross-held-directory `d.rename(..., toDir: dst)` uncertain contract on
+/// Linux: EIO and EINTR from `renameat2` are `UncertainError` (never retried),
+/// EXDEV is `CrossDeviceError`, `noReplace: true` maps ENOTSUP/ENOSYS/EINVAL
+/// to `UnsupportedError`, and other errnos are definite.
+#[cfg(target_os = "linux")]
+#[test]
+fn cross_dir_rename_is_uncertain_only_on_eio_and_eintr() {
+    let source = format!(
+        "{HELPERS}{NAME_HELPERS}fn main[fs, args, log]():
+  src <= fs.openDir(rootOf() + \"/src\", write: true)
+  dst <= fs.openDir(rootOf() + \"/dst\", write: true)
+  if src is IoError or dst is IoError:
+    print(\"open failed\")
+    return
+  r <= src.rename(\"a\", \"b\", toDir: dst)
+  print(\"rename: \" + said(r))
+  now src.close()
+  now dst.close()
+"
+    );
+    let binary = build_native("cross-rename-uncertain", &source);
+    let cases: [(&str, u32, &str); 7] = [
+        ("EIO", 5, "rename: UncertainError uncertain: input/output error (EIO)\n"),
+        ("EINTR", 4, "rename: UncertainError uncertain: interrupted system call (EINTR)\n"),
+        ("EXDEV", 18, "rename: CrossDeviceError on another file system\n"),
+        ("EACCES", 13, "rename: PermissionError permission denied\n"),
+        ("EPERM", 1, "rename: PermissionError permission denied\n"),
+        ("EROFS", 30, "rename: OtherIoError I/O failed: read-only file system (EROFS)\n"),
+        ("ENOSPC", 28, "rename: OtherIoError I/O failed: no space left on device (ENOSPC)\n"),
+    ];
+    for (name, errno, expected) in cases {
+        let root = fresh("cross-rename-uncertain-case");
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::create_dir(root.join("dst")).unwrap();
+        std::fs::write(root.join("src").join("a"), "payload").unwrap();
+        let mut command = Command::new(&binary);
+        command.arg(&root).current_dir(&root).env_clear();
+        let out = run_command(refusing(command, rename_call(), errno));
+        assert_eq!(text(&out.stdout), expected, "{name}: stderr: {}", text(&out.stderr));
+        assert_eq!(out.status.code(), Some(0), "{name}: exit status");
+        assert!(root.join("src").join("a").exists(), "{name}: src/a untouched");
+        assert!(!root.join("dst").join("b").exists(), "{name}: dst/b absent");
+    }
+
+    let nr_source = format!(
+        "{HELPERS}{NAME_HELPERS}fn main[fs, args, log]():
+  src <= fs.openDir(rootOf() + \"/src\", write: true)
+  dst <= fs.openDir(rootOf() + \"/dst\", write: true)
+  if src is IoError or dst is IoError:
+    print(\"open failed\")
+    return
+  r <= src.rename(\"a\", \"b\", toDir: dst, noReplace: true)
+  print(\"nr: \" + said(r))
+  now src.close()
+  now dst.close()
+"
+    );
+    let nr_binary = build_native("cross-rename-nr-unsupported", &nr_source);
+    for (name, errno) in [("EOPNOTSUPP", 95), ("ENOSYS", 38), ("EINVAL", 22)] {
+        let root = fresh("cross-rename-nr-case");
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::create_dir(root.join("dst")).unwrap();
+        std::fs::write(root.join("src").join("a"), "payload").unwrap();
+        let mut command = Command::new(&nr_binary);
+        command.arg(&root).current_dir(&root).env_clear();
+        let out = run_command(refusing(command, rename_call(), errno));
+        assert_eq!(
+            text(&out.stdout),
+            "nr: UnsupportedError not supported by the file system\n",
+            "{name}: stderr: {}",
+            text(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(0), "{name}: exit status");
+        assert!(root.join("src").join("a").exists());
+        assert!(!root.join("dst").join("b").exists());
+    }
+}
+
+/// The checker enforces `d.rename(..., toDir: dst[, noReplace: b])` arity,
+/// label order, duplicate/null checks, types, `--target node` compile-time
+/// refusal, and cross-builds for macOS arm64 and Linux arm64.
+#[test]
+fn the_checker_and_node_hold_cross_dir_rename_rules() {
+    let dir = fresh("dir-cross-rename-rules");
+    for (name, body, said) in [
+        ("missing-wait", "src.rename(\"a\", \"b\", toDir: dst)", "`rename` waits for I/O"),
+        (
+            "now-receiver",
+            "_ <= now src.rename(\"a\", \"b\", toDir: dst)",
+            "this method does not change its receiver; remove `now`",
+        ),
+        (
+            "too-many",
+            "_ <= src.rename(\"a\", \"b\", toDir: dst, noReplace: true, 1)",
+            "`rename` takes `from`, `to`, then optional `toDir:` and `noReplace:`",
+        ),
+        (
+            "swapped-order",
+            "_ <= src.rename(\"a\", \"b\", noReplace: true, toDir: dst)",
+            "`toDir:` must come before `noReplace:`",
+        ),
+        ("dup-todir", "_ <= src.rename(\"a\", \"b\", toDir: dst, toDir: dst)", "`toDir:` is given twice"),
+        (
+            "dup-noreplace",
+            "_ <= src.rename(\"a\", \"b\", noReplace: true, noReplace: false)",
+            "`noReplace:` is given twice",
+        ),
+        (
+            "unlabeled-4",
+            "_ <= src.rename(\"a\", \"b\", dst, true)",
+            "`rename` requires the `toDir:` and `noReplace:` labels",
+        ),
+        (
+            "null-todir-3",
+            "_ <= src.rename(\"a\", \"b\", toDir: null)",
+            "`toDir:` takes a `DirHandle`, not `null`",
+        ),
+        (
+            "null-todir-4",
+            "_ <= src.rename(\"a\", \"b\", toDir: null, noReplace: true)",
+            "`toDir:` takes a `DirHandle`, not `null`",
+        ),
+        ("bad-todir-type", "_ <= src.rename(\"a\", \"b\", toDir: \"dst\")", "expected `DirHandle`"),
+        ("bad-nr-type", "_ <= src.rename(\"a\", \"b\", toDir: dst, noReplace: 1)", "expected `bool`"),
+        (
+            "bad-label",
+            "_ <= src.rename(\"a\", \"b\", targetDir: dst)",
+            "unexpected argument label `targetDir`",
+        ),
+    ] {
+        let src = dir.join(format!("{name}.lsc"));
+        let source = format!("fn move(src: DirHandle, dst: DirHandle):\n  {body}\nfn main(): pass\n");
+        std::fs::write(&src, &source).unwrap();
+        let out = lsc(&["check", "--dev", src.to_str().unwrap()]);
+        assert!(!out.status.success(), "{name}: lsc check passed:\n{source}");
+        assert!(text(&out.stderr).contains(said), "{name}: {}", text(&out.stderr));
+    }
+
+    // Valid forms check cleanly natively and are refused on `--target node`.
+    for (name, call) in [
+        ("todir", "_ <= src.rename(\"a\", \"b\", toDir: dst)"),
+        ("todir-nr", "_ <= src.rename(\"a\", \"b\", toDir: dst, noReplace: true)"),
+        ("todir-dyn", "_ <= src.rename(\"a\", \"b\", toDir: dst, noReplace: flag)"),
+        ("todir-task", "t = task src.rename(\"a\", \"b\", toDir: dst, noReplace: flag)\n  _ <= t"),
+    ] {
+        let src = dir.join(format!("node-{name}.lsc"));
+        let caps = if name == "todir-task" { "[task]" } else { "" };
+        let source = format!(
+            "fn move{caps}(src: DirHandle, dst: DirHandle, flag: bool):\n  {call}\nfn main(): pass\n"
+        );
+        std::fs::write(&src, &source).unwrap();
+        let check = lsc(&["check", "--dev", src.to_str().unwrap()]);
+        assert!(check.status.success(), "{name}: native check: {}", text(&check.stderr));
+        let script = dir.join(format!("node-{name}.mjs"));
+        let out = lsc(&[
+            "build",
+            "--dev",
+            "--target",
+            "node",
+            "--main",
+            src.to_str().unwrap(),
+            "-o",
+            script.to_str().unwrap(),
+        ]);
+        assert!(!out.status.success(), "{name}: cross-dir rename built for node");
+        let expected = if name == "todir-task" {
+            "`task` on method `DirHandle.rename`: not yet on the node target"
+        } else {
+            "`d.rename` is native only: node has no openat call"
+        };
+        assert!(text(&out.stderr).contains(expected), "{name}: {}", text(&out.stderr));
+        assert!(!script.exists(), "{name}: node build wrote a script");
+    }
+
+    // Cross-build for Apple Silicon macOS and Linux arm64.
+    let cross_src = dir.join("cross-rename-todir.lsc");
+    std::fs::write(
+        &cross_src,
+        "fn main[fs]():\n  a <= fs.openDir(\".\", write: true)\n  b <= fs.openDir(\".\", write: true)\n  if a is DirHandle and b is DirHandle:\n    _ <= a.rename(\"x\", \"y\", toDir: b)\n    _ <= a.rename(\"x\", \"y\", toDir: b, noReplace: true)\n    now a.close()\n    now b.close()\n",
+    )
+    .unwrap();
+    for target in ["arm64-macos", "arm64-linux"] {
+        let bin = dir.join(format!("cross-{target}"));
+        let out = lsc(&[
+            "build",
+            "--dev",
+            "--target",
+            target,
+            cross_src.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ]);
+        assert!(out.status.success(), "cross-build {target}: {}", text(&out.stderr));
+    }
 }

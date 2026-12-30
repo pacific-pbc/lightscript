@@ -6,6 +6,10 @@
 //! in `lsc test tools`, as this file once ran it. These test
 //! tests/support/chrome.rs, the Rust that finds that Chrome for the Rust browser tests: how it
 //! reads install.lsc's pin, picks a folder and judges a cache.
+
+#[path = "support/ci.rs"]
+mod ci;
+
 use std::path::PathBuf;
 
 #[path = "support/chrome.rs"]
@@ -124,4 +128,95 @@ fn a_cache_under_a_folder_others_can_write_is_not_used() {
     let link = base.join("link");
     std::os::unix::fs::symlink(&cache, &link).unwrap();
     assert!(!chrome::ours(&link), "a link to a cache");
+}
+
+#[test]
+fn retry_without_sandbox_retries_only_on_no_usable_sandbox() {
+    // Succeeds sandboxed: never calls the unsandboxed attempt.
+    let mut seen = Vec::new();
+    let ok = chrome::retry_without_sandbox(|sandbox| {
+        seen.push(sandbox);
+        (Ok("done"), "ok-stderr".to_string())
+    });
+    assert_eq!(ok, Ok(("done", "ok-stderr".to_string())));
+    assert_eq!(seen, vec![true]);
+
+    // Fails sandboxed with "No usable sandbox": retries once unsandboxed and succeeds.
+    let mut seen = Vec::new();
+    let retried = chrome::retry_without_sandbox(|sandbox| {
+        seen.push(sandbox);
+        if sandbox {
+            (Err("closed".to_string()), "FATAL: No usable sandbox!".to_string())
+        } else {
+            (Ok(42), "unsandboxed-stderr".to_string())
+        }
+    });
+    assert_eq!(retried, Ok((42, "unsandboxed-stderr".to_string())));
+    assert_eq!(seen, vec![true, false]);
+
+    // Fails sandboxed with another error: does not retry unsandboxed.
+    let mut seen = Vec::new();
+    let failed: Result<((), String), String> = chrome::retry_without_sandbox(|sandbox| {
+        seen.push(sandbox);
+        (Err("boom".to_string()), "some other stderr".to_string())
+    });
+    assert_eq!(failed, Err("boom\nstderr:\nsome other stderr".to_string()));
+    assert_eq!(seen, vec![true]);
+
+    // Fails both sandboxed (no usable sandbox) and unsandboxed: returns the second error.
+    let mut seen = Vec::new();
+    let both_failed: Result<((), String), String> = chrome::retry_without_sandbox(|sandbox| {
+        seen.push(sandbox);
+        if sandbox {
+            (Err("first".to_string()), "No usable sandbox!".to_string())
+        } else {
+            (Err("second".to_string()), "No usable sandbox (still)".to_string())
+        }
+    });
+    assert_eq!(both_failed, Err("second\nstderr:\nNo usable sandbox (still)".to_string()));
+    assert_eq!(seen, vec![true, false]);
+}
+
+#[test]
+fn retry_output_without_sandbox_retries_only_on_no_usable_sandbox() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{ExitStatus, Output};
+
+    let output = |code: i32, stdout: &[u8], stderr: &[u8]| Output {
+        status: ExitStatus::from_raw(code << 8),
+        stdout: stdout.to_vec(),
+        stderr: stderr.to_vec(),
+    };
+
+    // Sandboxed succeeds: does not retry.
+    let mut seen = Vec::new();
+    let run = chrome::retry_output_without_sandbox(|sandbox| {
+        seen.push(sandbox);
+        output(0, b"<html></html>", b"")
+    });
+    assert_eq!(run.stdout, b"<html></html>");
+    assert_eq!(seen, vec![true]);
+
+    // Sandboxed fails with "No usable sandbox": retries once unsandboxed.
+    let mut seen = Vec::new();
+    let run = chrome::retry_output_without_sandbox(|sandbox| {
+        seen.push(sandbox);
+        if sandbox {
+            output(1, b"", b"FATAL: No usable sandbox!")
+        } else {
+            output(0, b"<html>retried</html>", b"warn")
+        }
+    });
+    assert_eq!(run.stdout, b"<html>retried</html>");
+    assert_eq!(run.stderr, b"warn");
+    assert_eq!(seen, vec![true, false]);
+
+    // Sandboxed fails with other stderr: does not retry.
+    let mut seen = Vec::new();
+    let run = chrome::retry_output_without_sandbox(|sandbox| {
+        seen.push(sandbox);
+        output(1, b"", b"other failure")
+    });
+    assert_eq!(run.stderr, b"other failure");
+    assert_eq!(seen, vec![true]);
 }

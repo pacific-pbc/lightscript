@@ -11,6 +11,9 @@
 //!    at each change of offset from 1850 to 2060, and against GNU `date`
 //!    (`TZ=zone date -f`) between the changes. Where the system has no
 //!    `zdump`, or no GNU `date`, that part is skipped, and says so.
+
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/code_mask.rs"]
 mod code_mask;
 #[path = "support/lsc_test_compiler.rs"]
@@ -18,6 +21,7 @@ mod lsc_test_compiler;
 #[path = "support/str_spelling.rs"]
 mod str_spelling;
 
+use ci::node_available;
 use str_spelling::find_head;
 
 use std::collections::BTreeMap;
@@ -41,14 +45,6 @@ fn succeeded(output: Output) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -80,7 +76,7 @@ fn poisoned(script: &Path) -> PathBuf {
 fn same_on_native_and_node(directory: &Path, poison: bool) -> String {
     let native = succeeded(invoke(directory, &["run", "--dev", "main.lsc"]));
     if !node_available() {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
         return native;
     }
     let script = directory.join("program.mjs");

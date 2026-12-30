@@ -17,7 +17,7 @@ pr: 21461
    build that passes never runs it.
    `lsc test` never runs it, and
    a build or check that passed only after it edited the source exits 3
-   (a-build-that-passed-only-after-its-fix-exits-3.md).
+   (docs/upgrading/next/a-build-that-passed-only-after-its-fix-exits-3.md).
    1. `--errors-only` makes only the edits an error of the build asks
       for. It leaves a snake_case function's name and a capability held
       and never used, which only warnings name, and an old `Map([...])`

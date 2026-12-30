@@ -728,6 +728,24 @@ fn lsc_built_by_lsc_serves_as_lsc_does() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
 
+/// An open integer range, `int in 0..`, is served up to `int`'s largest
+/// value: the dispatch decodes it as a range of 0 to 2^63 - 1.
+#[test]
+fn serve_takes_an_open_integer_range_up_to_the_largest_int() {
+    let directory = scratch("serve-open-range");
+    std::fs::create_dir_all(directory.join("m")).unwrap();
+    std::fs::write(directory.join("main.lsc"), SERVE_ROOT).unwrap();
+    std::fs::write(
+        directory.join("m/m.lsc"),
+        format!("{SERVE_ECHO_DOC}@op(scope: \"m:run\", idempotent: true)\npub fn echo(n: int in 0..) -> int:\n  n\n"),
+    )
+    .unwrap();
+    let (said, module) = served(lsc(), &directory, &directory.join("out"), ".");
+    let module = module.unwrap_or_else(|| panic!("no module was written: {said:?}"));
+    assert!(module.contains(", true, 0, 9223372036854775807, "), "{module}");
+    assert!(module.contains("an integer from 0 to 9223372036854775807"), "{module}");
+}
+
 /// An out directory inside a directory that cannot be written: lsc printed
 /// the OS's words for EACCES, and lsc2, whose runtime gives one kind for
 /// EPERM and EACCES, stands aside rather than guess which it was.

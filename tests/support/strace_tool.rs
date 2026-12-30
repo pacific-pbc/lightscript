@@ -1,21 +1,10 @@
-//! strace for a test that traces its programs' system calls: the probe
-//! that tests/print_atomic.rs, tests/proc_send_signal.rs,
-//! tests/fs_make_atomic.rs, tests/fs_write_ops.rs and tests/node_fs.rs
-//! each kept a copy of. Where there is none, each caller decides
-//! what is left, and for some it is nothing:
+//! Shared `strace` probe for tests that trace their programs' system calls.
+//! Where no usable `strace` is on `PATH`, each caller decides what remains:
+//! some keep non-strace checks in the same test, while strace-only checks
+//! print a skip notice on standard error and pass.
 //!
-//! 1. print_atomic.rs's two reset tests check the output only;
-//! 2. fs_make_atomic.rs and fs_write_ops.rs drop only their strace run of
-//!    each program and check the other runs;
-//! 3. fs_write_ops.rs's `eopnotsupp_from_fchmodat2_never_sets_a_mode_by_name`,
-//!    proc_send_signal.rs's `no_signal_reaches_a_pid_after_its_reap`,
-//!    node_fs.rs's three strace tests, stack_cache.rs's seven, and the six
-//!    overflow-read strace tests, three in each of proc_inspect.rs and
-//!    proc_read.rs, check nothing: they say so on standard error
-//!    and pass.
-//!
-//! `LSC_REQUIRE_STRACE=1` makes a missing strace fail every one of them
-//! instead.
+//! `LSC_REQUIRE_STRACE=1` makes a missing or unusable `strace` fail every
+//! caller instead.
 
 use std::path::PathBuf;
 use std::process::Command;

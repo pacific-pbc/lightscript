@@ -91,6 +91,102 @@ fn casesShown(name: str) -> str:
 fn isCaseHolder(name: str) -> bool:
   name.contains("$") and not name.startsWith("$")
 
+// Whether `name` is the holder of a closed case-only type (`owner + "$"`):
+// mixed unions append case names after `$` (`Shape$empty`), never ending in `$`.
+fn isCaseOnlyHolder(name: str) -> bool:
+  isCaseHolder(name) and name.endsWith("$")
+
+fn caseValuesPrefix() -> str:
+  "$case_values:"
+
+fn caseParsePrefix() -> str:
+  "$case_parse:"
+
+fn caseValuesHelperName(holder: str) -> str:
+  caseValuesPrefix() + holder
+
+fn caseParseHelperName(holder: str) -> str:
+  caseParsePrefix() + holder
+
+fn isCaseHelper(name: str) -> bool:
+  name.startsWith(caseValuesPrefix()) or name.startsWith(caseParsePrefix())
+
+// User-facing display name for a generated case helper, e.g.
+// `$case_values:defs::Mode$` -> `defs.Mode.values` (or `Mode.values`
+// for the root module), or null for any other callee name.
+fn caseHelperDisplay(name: str) -> str | null:
+  if hv := name.stripPrefix(caseValuesPrefix()): return writtenName(casesShown(hv)) + ".values"
+  if hp := name.stripPrefix(caseParsePrefix()): return writtenName(casesShown(hp)) + ".parse"
+  null
+
+fn caseValuesFnPlaceholder() -> str:
+  "__case_values__"
+
+fn caseParseFnPlaceholder() -> str:
+  "__case_parse__"
+
+fn caseHolderPlaceholder() -> str:
+  "__CaseHolder__"
+
+// Source of the on-demand `T.values() -> List<T>` helper for a closed
+// case-only type with `names` in declaration order (`1K0A6W`).
+// Single-case types return `[Holder(case: 0)]`; multi-case types use an
+// O(1)-AST loop whose `i` is bounded by `RangeSet.widen` + `i <= last`
+// so `uint8(i)` / `uint16(i)` proves `0..last`.
+fn caseValuesSource(names: List<str>) -> str:
+  fn_name = caseValuesFnPlaceholder()
+  holder = caseHolderPlaceholder()
+  count = names.length()
+  last = count.sub(1, saturate)
+  if last == 0: return f'fn ${fn_name}() -> List<${holder}>:\n  [${holder}(case: 0)]\n'
+  width = caseIntType(count)
+  (
+    f'fn ${fn_name}() -> List<${holder}>:\n'
+    + f'  mut out: List<${holder}> = []\n'
+    + "  let i = 0\n"
+    + f'  while i <= ${last}:\n'
+    + f'    now out.push(${holder}(case: ${width}(i)))\n'
+    + "    now i = i + 1\n"
+    + "  out\n"
+  )
+
+// Source of the on-demand `T.parse(s: str) -> T | ParseError` helper for a
+// closed case-only type, matching exact canonical `x.text()` names in
+// declaration order (grouped by byte length when `names.length() > 16`).
+fn caseParseSource(shown_owner: str, names: List<str>) -> str:
+  fn_name = caseParseFnPlaceholder()
+  holder = caseHolderPlaceholder()
+  let out = f'fn ${fn_name}(s: str) -> ${holder} | ParseError:\n'
+  if names.length() <= 16:
+    let i = 0
+    for c in names:
+      now out = out + f'  if s == "${c}": return ${holder}(case: ${i})\n'
+      now i = i.add(1, saturate)
+  else:
+    mut buckets = Map<int, List<(str, int)>>()
+    let i = 0
+    for c in names:
+      len = c.bytes().length()
+      mut list = buckets.get(len) ?: []
+      now list.push((c, i))
+      now buckets[len] = list
+      now i = i.add(1, saturate)
+    now out = out + "  n = s.bytes().length()\n"
+    for len in buckets.keys().sorted():
+      now out = out + f'  if n == ${len}:\n'
+      for pair in buckets.get(len) ?: []:
+        (c, idx) = pair
+        now out = out + f'    if s == "${c}": return ${holder}(case: ${idx})\n'
+  out + f'  ParseError(message: "invalid `${shown_owner}` case", at: 0)\n'
+
+// Distinct generated case helper names called by `renamed`, in deterministic
+// sorted order (scanned statelessly by `linkCaseHelpers` and `link_patch`).
+fn caseHelpersCalledIn(renamed: Map<int, Node>) -> List<str>:
+  mut seen = Map<str, bool>()
+  for _, n in renamed:
+    if n.kind == "call" and isCaseHelper(n.text): now seen[n.text] = true
+  seen.keys().sorted()
+
 // The integer type that holds `count` cases' numbers.
 fn caseIntType(count: int) -> str:
   if count <= 256: "uint8" else: "uint16"
@@ -216,6 +312,12 @@ fn declareCases(program: Program) -> Program | Diagnostic:
     for c in case_ids:
       old = nodes.get(c) ?: continue
       if c >= 0 and c < nodes.length(): now nodes[c] = Node(...old, kind: "case-decl")
+    // The cases' JSON names, where one gives `@wire("...")`: on the
+    // holder's field, `case` (`holderWires`).
+    wires = caseWires(program, case_ids)
+    if wires.length() > 0:
+      for kid in (nodes.get(struct_id) ?: noNode()).kids:
+        if (nodes.get(kid) ?: noNode()).kind == "field-decl": now more[kid] = wires
     for id, value in shiftedNames(parsed.names, offset):
       now names_map[id] = value
     for id, value in shiftedNames(parsed.more, offset):
@@ -239,6 +341,28 @@ fn declareCases(program: Program) -> Program | Diagnostic:
       public: public
     )
   out
+
+// The JSON name of each of the cases `ids` of `program` (`type` nodes
+// named `.read`), in order: its `@wire("...")`, which the parser keeps in
+// the node's names, else its own name; none where no case gives one, so a
+// type with no `@wire` is held as before.
+fn caseWires(program: Program, ids: List<int>) -> List<str>:
+  if not ids.any(c => program.names.has(c)): return []
+  mut out: List<str> = []
+  for c in ids:
+    n = program.nodes.get(c) ?: noNode()
+    now out.push((program.names.get(c) ?: []).get(0) ?: (n.text.slice(1, n.text.length()) ?: ""))
+  out
+
+// The JSON names of the cases of holder struct `id` of `program`, named
+// `name`, in the order declared, where a case gives `@wire("...")`
+// (`declareCases` keeps them on the holder's one field); else none, and
+// each case is its own name on the wire.
+fn holderWires(program: Program, id: int, name: str) -> List<str>:
+  if not isCaseHolder(name): return []
+  for k in (program.nodes.get(id) ?: noNode()).kids:
+    if (program.nodes.get(k) ?: noNode()).kind == "field-decl": return program.more.get(k) ?: []
+  []
 
 // The types of cases `program` declares, by their holders' names: each
 // holder struct node with the names of its cases (`declareCases`).
@@ -487,9 +611,9 @@ fn caseField(
   )
 
 // Any read or write of a field of a case, as `x?.case`,
-// `if {case} := x:` or `now x.case = 0`: a case's number
-// is hidden, so that no program depends on the order of
-// the cases; only the holder's own `text` reads it.
+// `if {case} := x:` or `now x.case = 0`: a case's integer
+// discriminant is hidden (while `T.values()` exposes declaration
+// order as a `List<T>`); only the holder's own `text` reads it.
 fn caseFields(typer: Typer, env: Env, ty: int, name: str, at: int) -> null | Diagnostic:
   cases = caseTypeOf(env, ty) ?: return null
   if typer.function_name == cases.holder + ".text": return null
@@ -531,6 +655,89 @@ fn caseLiteralCall(typer: Typer, env: Env, id: int, name: str) -> Diagnostic | n
     typer.at(id, f'`${name}` is a type of cases, not a struct')
     f'write one of its cases, as in `${name}.${first}`, or `.${first}` where `${name}` is expected'
   )
+
+// Tailored compile error when `.values()` or `.parse(s)` is called on a
+// type receiver that is not a concrete closed case-only type (valid closed
+// case-only receivers were rewritten to `$case_values:` / `$case_parse:`
+// during linking).
+fn caseTypeMethodError(
+  mut typer: Typer
+  mut env: Env
+  id: int
+  name: str
+  method: str
+) -> Diagnostic | null:
+  now typer.noteText("a:" + name)
+  shown = writtenName(name)
+  if typer.type_scope.has(name):
+    return withHelp(
+      typer.at(
+        id
+        f'`${shown}.${method}` requires a concrete closed case type, but `${shown}` is a type parameter'
+      )
+      "pass a `List<T>` or parser closure from the caller instead"
+    )
+  if cases := declaredCases(env, name):
+    if cases.holder != cases.owner + "$":
+      let non_case = ""
+      if alias_node := env.aliases.get(name):
+        resolved = now env.resolve(alias_node)
+        if resolved is Declared and env.kind(resolved.ty) == "union":
+          for m in env.parts(resolved.ty):
+            if caseTypeOf(env, m.ty) is null:
+              now non_case = env.text(m.ty)
+              break
+      if non_case != "":
+        return withHelp(
+          typer.at(
+            id
+            f'`${shown}.${method}` requires a closed case-only type, but `${shown}` also includes `${non_case}`'
+          )
+          "only a type whose union contains only cases supports `.values()` and `.parse(s)`"
+        )
+      return withHelp(
+        typer.at(id, f'`${shown}.${method}` requires a closed case-only type')
+        "only a type whose union contains only cases supports `.values()` and `.parse(s)`"
+      )
+    return null
+  if alias_node := env.aliases.get(name):
+    resolved = now env.resolve(alias_node)
+    if resolved is Declared:
+      holders = caseHolders(env, resolved.ty)
+      if holders.length() > 0:
+        mut owners: List<str> = []
+        for h in holders:
+          call_hint = if method == "values":
+            f'`${caseOwner(env, h)}.values()`'
+          else:
+            f'`${caseOwner(env, h)}.parse(...)`'
+          now owners.push(call_hint)
+        return withHelp(
+          typer.at(id, f'`${shown}` declares no cases of its own: it holds other types\' cases')
+          f'call `.${method}` on each case type instead: ' + joinTexts(owners, " or ")
+        )
+    return typer.at(
+      id
+      f'`${shown}.${method}` requires a concrete closed case type, not `${shown}`'
+    )
+  through = env.aliasTarget(name) ?: name
+  if env.definition(through) is Definition:
+    if typer.sigs.has(through + "." + method): return null
+    return typer.at(
+      id
+      f'`${shown}.${method}` requires a concrete closed case type, not `${shown}`'
+    )
+  if (
+    env.interfaces.contains(through)
+    or env.isFamily(name)
+    or intTypeId(name) != null
+    or ["str", "String", "bool", "char", "Bytes"].contains(name)
+  ):
+    return typer.at(
+      id
+      f'`${shown}.${method}` requires a concrete closed case type, not `${shown}`'
+    )
+  null
 
 // Pipe-case coverage of cases: whether `covered` holds the case `index` of
 // `holder`, and how many of `holder`'s cases it holds.
@@ -583,13 +790,14 @@ fn caseLiterals(program: Program, typed: Typed) -> Program:
 // take, with their ids, which the caller adds to its program's
 // (`sectionsAfter`).
 fn caseLiteralNodes(mut nodes: List<Node>, typed: Typed) -> NodeSections:
-  // In node order, each module's in a section of their own
-  // (`appendedSection`). A literal in a copy that the link or a pass made
-  // of a module's code is that module's (`slotModuleOf`): the checker's
-  // program, as the passes left it, holds their sections.
+  // Grouped by module (`groupIdsByModule`), in node order within each module,
+  // each module's in one section of its own (`appendedSection`). A literal in
+  // a copy that the link or a pass made of a module's code is that module's
+  // (`slotModuleOf`): the checker's program, as the passes left it, holds
+  // their sections.
   program = typed.env.program
-  mut sections = noNodeSections()
-  for id in typed.case_values.keys().sorted():
+  mut sections = noNodeSections(section_pass: sectionPassCases())
+  for id in groupIdsByModule(program, typed.case_values.keys().sorted()):
     index = typed.case_values.get(id) ?: continue
     enterNodesSection(mut nodes, mut sections, slotModuleOf(program, id))
     // Two new nodes for each, the number under its field, which
@@ -603,9 +811,14 @@ fn caseLiteralNodes(mut nodes: List<Node>, typed: Typed) -> NodeSections:
     )
     init = nodes.length().sub(1, saturate)
     if id >= 0 and id < nodes.length():
-      now nodes[
-        id
-      ] = Node(...node, kind: "struct-lit", text: holder, value: 0, data: noBytes(), kids: [init])
+      now nodes[id] = Node(
+        ...node
+        kind: "struct-lit"
+        text: holder
+        value: 0
+        data: noBytes()
+        kids: [init]
+      )
   closeNodesSection(mut nodes, mut sections)
   sections
 
@@ -614,8 +827,22 @@ fn caseLiteralNodes(mut nodes: List<Node>, typed: Typed) -> NodeSections:
 // of its field, the kid of the literal (`caseLiteralNodes`).
 fn caseLiteralTypes(program: Program, typed: Typed) -> Typed:
   if typed.case_values.length() == 0: return typed
-  mut types = typed.types
-  mut ranges = typed.ranges
+  let mut out = typed
+  caseEntriesApplied(mut out, caseLiteralEntries(program, typed))
+  out
+
+// What `caseLiteralTypes` writes, by node: each case literal's number type
+// and its one value's range. A large program's tests have about 1,200 of
+// these against 2.1M entries in each of `types` and `ranges`, so a build
+// that can write them into maps nothing else holds (build.lsc,
+// `caseInPlaceOn`) makes these alone and copies neither map.
+struct CaseEntries:
+  types: Map<int, int>
+  ranges: Map<int, RangeSet>
+
+fn caseLiteralEntries(program: Program, typed: Typed) -> CaseEntries:
+  mut types = Map<int, int>()
+  mut ranges = Map<int, RangeSet>()
   for id, index in typed.case_values:
     init = (program.nodes.get(id) ?: continue).kids.get(0) ?: continue
     at = (program.nodes.get(init) ?: continue).kids.get(0) ?: continue
@@ -624,7 +851,36 @@ fn caseLiteralTypes(program: Program, typed: Typed) -> Typed:
       now number = intTypeId(caseIntType(cases.names.length())) ?: tyInt()
     now types[at] = number
     now ranges[at] = rangeSingle(boundOf(index))
-  Typed(...typed, types: types, ranges: ranges)
+  CaseEntries(types: types, ranges: ranges)
+
+// `entries` written into `typed`'s `types` and `ranges`: in place where
+// `typed` is their one holder, else on a copy of each, as any write.
+fn caseEntriesApplied(mut typed: Typed, entries: CaseEntries):
+  if entries.types.length() == 0 and entries.ranges.length() == 0: return
+  mut types = typed.types
+  now typed.types = Map<int, int>()
+  for at, ty in entries.types:
+    now types[at] = ty
+  now typed.types = types
+  mut ranges = typed.ranges
+  now typed.ranges = Map<int, RangeSet>()
+  for at, range in entries.ranges:
+    now ranges[at] = range
+  now typed.ranges = ranges
+
+// The casing task's answer (build.lsc): with `in_place`, the entries alone,
+// for the build to write once it is the maps' one holder; else
+// `caseLiteralTypes`' program, as before.
+struct CaseOut:
+  typed: Typed | null
+  entries: CaseEntries
+
+fn caseLiteralOut(program: Program, typed: Typed, in_place: bool) -> CaseOut:
+  if in_place: return CaseOut(typed: null, entries: caseLiteralEntries(program, typed))
+  CaseOut(
+    typed: caseLiteralTypes(program, typed)
+    entries: CaseEntries(types: Map<int, int>(), ranges: Map<int, RangeSet>())
+  )
 
 // The names a module's types of cases take as values, as in
 // `Effect.read`: each type that declares cases, and each
@@ -661,7 +917,7 @@ fn caseValueNames(program: Program) -> List<str>:
 // and where both could fit, or neither, it is an error that says to
 // write `T.name` or `x => x.name`. The parser leaves free nodes after
 // `.name` and after each step of a chain on it (`accessorSlots`); the
-// typer writes the closure into them (`accessorProgram`) and types it,
+// typer writes the closure into them (`accessorProgramIn`) and types it,
 // and `accessorClosures` writes it into the program it typed.
 
 // The parameter of the accessor on `dot`, node `id` of `program`, its
@@ -811,59 +1067,85 @@ fn withNode(nodes: List<Node>, id: int, node: Node) -> List<Node>:
   if id >= 0 and id < out.length(): now out[id] = node
   out
 
-// `program` with the chain `root` written as the accessor's closure, into
-// the nodes the parser left free (`accessorSlots`):
-// the closure takes the chain's node, the step the
-// chain ends with takes the node after its own, `.name` becomes `x.name`
-// (at the node after its own where it ends the chain) and `x` takes the
-// node after that. `.adult()` becomes a method of `x`. Written once.
-fn accessorProgram(program: Program, root: int) -> Program:
-  mut out = program
-  accessorProgramIn(mut out, root)
-  out
-
-// `accessorProgram` in place: the nodes and names are taken out of
-// `program` while they change, so a program that holds them alone is not
-// copied (three copies of a large program's 1.96 M nodes a check, Nov 26).
-fn accessorProgramIn(mut program: Program, root: int):
-  r = program.nodes.get(root) ?: return
-  if r.kind == "closure": return
-  dot = dotRoot(program.nodes, root)
-  if dot < 0: return
-  d = program.nodes.get(dot) ?: return
-  let nodes = program.nodes
-  mut names = program.names
-  now program.nodes = []
-  now program.names = Map<int, List<str>>()
-  param = dot.add(2, saturate)
-  now nodes = withNode(
-    nodes
-    param
-    Node(
-      ...d
-      kind: "name"
-      text: accessorParam(program, dot, d)
-      value: 0
-      data: noBytes()
-      kids: []
-    )
+// `accessorProgramIn` on the typer's own program: its nodes, names and
+// chain sites leave `typer.program` while they change, so where no other
+// binding holds the list (`accessorType` reads it in `accessorReady`
+// for that), it is rewritten where it lies. Rewriting a copy (`now
+// typer.program = ` the rewritten program) copied the whole program at
+// each accessor, as the typer's binding held it through the call: about
+// 0.43 s on a large program's 7 M nodes, once per accessor of each run
+// the check cache replays (about 26 s of a 59 s edit-build of one, Dec 7)
+// and once per accessor of a cold check (about 34 s of its 107 s).
+fn accessorTyperProgram(mut typer: Typer, root: int):
+  if typer.overlay_nodes:
+    accessorOverlayIn(mut typer, root)
+    return
+  mut program = typer.program
+  now typer.program = Program(
+    ...program
+    nodes: []
+    names: Map<int, List<str>>()
+    chain_sites: ChainSites()
   )
+  accessorProgramIn(mut program, root)
+  now typer.program = program
+
+// One node written by `accessorRewrite`.
+struct AccessorWrite:
+  id: int
+  node: Node
+
+// The node writes and parameter name that turn the accessor chain at `root`
+// into its closure, computed once and applied either in place
+// (`accessorProgramIn`) or into a typer's overlay (`accessorOverlayIn`).
+struct AccessorRewrite:
+  writes: List<AccessorWrite>
+  root: int
+  param_name: str
+
+// Compute the closure rewrite of the accessor chain `root` in `program`,
+// into the nodes the parser left free (`accessorSlots`): the closure takes
+// the chain's node, the step the chain ends with takes the node after its
+// own, `.name` becomes `x.name` (at the node after its own where it ends
+// the chain) and `x` takes the node after that; `.adult()` becomes a method
+// of `x`. Null where `root` is already a closure or has no `.name` root.
+fn accessorRewrite(program: Program, root: int) -> AccessorRewrite | null:
+  nodes = program.nodes
+  count = nodes.length()
+  r = nodes.get(root) ?: return null
+  if r.kind == "closure": return null
+  dot = dotRoot(nodes, root)
+  if dot < 0: return null
+  d = nodes.get(dot) ?: return null
+  param = dot.add(2, saturate)
+  param_name = accessorParam(program, dot, d)
+  mut writes: List<AccessorWrite> = []
+  if param >= 0 and param < count:
+    now writes.push(
+      AccessorWrite(
+        id: param
+        node: Node(...d, kind: "name", text: param_name, value: 0, data: noBytes(), kids: [])
+      )
+    )
   // The step on `.name`: `x.name`, or `x.adult(...)` for `.adult(...)`.
   let first = root
   while true:
-    n = nodes.get(first) ?: break
-    if n.kind == "invoke" or (n.kids.get(0) ?: -1) == dot: break
-    if first == dot: break
-    now first = n.kids.get(0) ?: break
+    if first < 0 or first >= count: break
+    fk = nodes[first].kind
+    first_kid = nodes[first].kids.get(0) ?: -1
+    if fk == "invoke" or first_kid == dot or first == dot: break
+    now first = first_kid
   let body = root
   if first == dot:
     // `.name` alone.
     now body = dot.add(1, saturate)
-    now nodes = withNode(
-      nodes
-      body
-      Node(...d, kind: "field", value: 0, data: noBytes(), kids: [param])
-    )
+    if body >= 0 and body < count:
+      now writes.push(
+        AccessorWrite(
+          id: body
+          node: Node(...d, kind: "field", value: 0, data: noBytes(), kids: [param])
+        )
+      )
   else:
     f = nodes.get(first) ?: noNode()
     if f.kind == "invoke":
@@ -872,25 +1154,75 @@ fn accessorProgramIn(mut program: Program, root: int):
         now kids.push(k)
       method = Node(...f, kind: "method", text: d.text, value: 0, data: noBytes(), kids: kids)
       at = if first == root: root.add(1, saturate) else: first
-      now nodes = withNode(nodes, at, method)
-      now nodes = withNode(nodes, dot, Node(...d, kind: "slot", text: "", kids: []))
+      if at >= 0 and at < count: now writes.push(AccessorWrite(id: at, node: method))
+      if dot >= 0 and dot < count:
+        now writes.push(AccessorWrite(id: dot, node: Node(...d, kind: "slot", text: "", kids: [])))
       if first == root: now body = at
     else:
-      now nodes = withNode(
-        nodes
-        dot
-        Node(...d, kind: "field", value: 0, data: noBytes(), kids: [param])
-      )
+      if dot >= 0 and dot < count:
+        now writes.push(
+          AccessorWrite(
+            id: dot
+            node: Node(...d, kind: "field", value: 0, data: noBytes(), kids: [param])
+          )
+        )
     if body == root:
       now body = root.add(1, saturate)
-      now nodes = withNode(nodes, body, nodes.get(root) ?: r)
+      if body >= 0 and body < count: now writes.push(AccessorWrite(id: body, node: r))
   closure = Node(...r, kind: "closure", text: "", value: 0, data: noBytes(), kids: [body])
-  now nodes = withNode(nodes, root, closure)
-  now names[root] = [accessorParam(program, dot, d)]
+  if root >= 0 and root < count: now writes.push(AccessorWrite(id: root, node: closure))
+  AccessorRewrite(writes: writes, root: root, param_name: param_name)
+
+// Like `accessorProgramIn`, but writes the rewritten accessor's nodes,
+// parameter name and chain sites into `typer.node_overlay`,
+// `typer.name_overlay` and `typer.chain_site_overlay` without touching
+// `typer.program.nodes`, `typer.program.names` or `typer.program.chain_sites`.
+// Used by `checkJob` workers and `probeCopy` so rewriting an accessor never
+// triggers a COW clone of the whole program's node list.
+fn accessorOverlayIn(mut typer: Typer, root: int):
+  if typer.kindAt(root) == "closure": return
+  rewrite = accessorRewrite(typer.program, root) ?: return
+  mut overlay = typer.node_overlay
+  mut names = typer.name_overlay
+  mut site_overlay = typer.chain_site_overlay
+  now typer.node_overlay = Map<int, Node>()
+  now typer.name_overlay = Map<int, List<str>>()
+  now typer.chain_site_overlay = Map<int, List<int>>()
+  mut touched: List<int> = []
+  for w in rewrite.writes:
+    now overlay[w.id] = w.node
+    now touched.push(w.id)
+  entries = chainSiteEntries(typer.program.nodes, overlay, typer.program.chain_sites.upto, touched)
+  for (line, id) in entries:
+    chainSiteAdd(mut site_overlay, typer.program.chain_sites.lines, line, id)
+  now names[rewrite.root] = [rewrite.param_name]
+  now typer.node_overlay = overlay
+  now typer.name_overlay = names
+  now typer.chain_site_overlay = site_overlay
+
+// `program` with the chain `root` written as the accessor's closure, into
+// the nodes the parser left free (`accessorSlots`). Written once, in
+// place: the nodes, names and chain sites are taken out of `program`
+// while they change, so a program that holds them alone is not copied
+// (three copies of a large program's 1.96 M nodes a check, Nov 26).
+fn accessorProgramIn(mut program: Program, root: int):
+  rewrite = accessorRewrite(program, root) ?: return
+  mut nodes = program.nodes
+  mut names = program.names
+  now program.nodes = []
+  now program.names = Map<int, List<str>>()
+  mut touched: List<int> = []
+  for w in rewrite.writes:
+    wid = w.id
+    if wid >= 0 and wid < nodes.length():
+      now nodes[wid] = w.node
+      now touched.push(wid)
+  now names[rewrite.root] = [rewrite.param_name]
   // Every node written above, where it now stands (blocks.lsc,
-  // `chainSitesWith`).
-  touched = [root, root.add(1, saturate), dot, dot.add(1, saturate), param, first]
-  sites = chainSitesWith(program.chain_sites, nodes, touched)
+  // `chainSitesIn`).
+  mut sites = program.chain_sites
+  now program.chain_sites = ChainSites()
+  chainSitesIn(mut sites, nodes, touched)
   now program.nodes = nodes
   now program.names = names
   now program.chain_sites = sites
@@ -923,8 +1255,9 @@ fn accessorFallbacksOf(program: Program, roots: List<int>) -> (int, int, int, in
 
 // `accessorFallbacksOf` for the accessors the typer found, over `spread`, the
 // program lowering reads before it writes them as closures (`expandSpreads` of the
-// checked program): the sites lowering's `accessorClosures` call writes
-// (lower_regions.lsc, `regionsProgramInSteps`), which `LSC_LOWER_CACHE=verify`
+// checked program): the sites lowering's `accessorClosures` calls write
+// (lower_regions.lsc, `regionsProgramInSteps`, and, where the program holds
+// no regions, typer_spreads.lsc, `wireRestLists`), which `LSC_LOWER_CACHE=verify`
 // reports (units_cache.lsc, `cachedLowerPlanned`). Not over `typed.env.program`:
 // where the program holds regions, the passes before lowering already made each
 // accessor there a closure, which `accessorFallbacksOf` passes over.
@@ -940,11 +1273,15 @@ fn accessorFallbacksUnder(lower: str, spread: Program, typed: Typed) -> (int, in
   accessorFallbacks(spread, typed)
 
 // `program` with each accessor the typer found written as its closure
-// (`accessorProgram`).
+// (`accessorProgramIn`), mutating `program` in place when it is the sole
+// holder of its node list.
+fn accessorClosuresIn(mut program: Program, typed: Typed):
+  for id in typed.accessors.keys():
+    accessorProgramIn(mut program, id)
+
 fn accessorClosures(program: Program, typed: Typed) -> Program:
   mut out = program
-  for id in typed.accessors.keys():
-    accessorProgramIn(mut out, id)
+  accessorClosuresIn(mut out, typed)
   out
 
 // `.name` where both a closure and a case
@@ -968,16 +1305,11 @@ fn caseOrAccessor(typer: Typer, env: Env, id: int, name: str) -> Diagnostic:
     f'write ${case}, or `x => ${accessorWritten(typer.program.nodes, id)}` for a closure'
   )
 
-// Node `id`, a chain on `.name` where a closure is
-// expected: the accessor, typed as the closure it is. Null
-// where no closure is expected, for the case or its error.
-fn accessorType(
-  mut typer: Typer
-  mut env: Env
-  id: int
-  expected: int
-) -> Typing | Diagnostic | null:
-  if expected < 0: return null
+// Whether `.name` at `id` is an accessor `accessorType` writes as its
+// closure: true where it is, null where it is no accessor, or the error
+// that refuses it.
+fn accessorReady(typer: Typer, env: Env, id: int, expected: int) -> bool | Diagnostic | null:
+  if typer.kindAt(id) == "closure": return null
   nodes = typer.program.nodes
   dot = dotRoot(nodes, id)
   k = env.kind(expected)
@@ -1017,7 +1349,25 @@ fn accessorType(
       )
       "write the closure in full, as `(a, b) => ...`"
     )
-  now typer.program = accessorProgram(typer.program, id)
+  true
+
+// Node `id`, a chain on `.name` where a closure is
+// expected: the accessor, typed as the closure it is. Null
+// where no closure is expected, for the case or its error.
+fn accessorType(
+  mut typer: Typer
+  mut env: Env
+  id: int
+  expected: int
+) -> Typing | Diagnostic | null:
+  if expected < 0: return null
+  // The checks that read the program's nodes, in a function of their own,
+  // so that no binding here holds the node list when the accessor is
+  // written into the program in place (`accessorTyperProgram`).
+  ready = accessorReady(typer, env, id, expected)
+  if ready is Diagnostic: return ready
+  if ready == null: return null
+  accessorTyperProgram(mut typer, id)
   mut accessors = typer.accessors
   now typer.accessors = Map<int, bool>()
   now accessors[id] = true

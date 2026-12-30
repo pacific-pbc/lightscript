@@ -19,7 +19,7 @@ This package passes all 15 vectors.
    goes on. Malformed ops are refused with a `CrdtError`. An op that names a map op as a
    sequence origin or target is rejected, with every op that waits on it,
    and the result is the same in every delivery order.
-3. A value is a `String` that holds its own canonical JSON text (RFC
+3. A value is a `str` that holds its own canonical JSON text (RFC
    8785 JCS). `validate` parses it and refuses any other text (Scope item
    2.9). The map and the sequence never read it.
 4. `encode` and `decode` give a compact binary op log, built on N3 `Bytes`.
@@ -44,19 +44,19 @@ This package passes all 15 vectors.
    (`lib/json`), for the canonical-value check of item 2.9. Code imports
    it as `crdt`.
 2. Ids and ops (`id.lsc`).
-   1. `crdt.Id(counter: int, replica: String)`, a Lamport timestamp. It
+   1. `crdt.Id(counter: int, replica: str)`, a Lamport timestamp. It
       implements `Key` and `Order`. The derived `compare` orders by
       `counter`, then by `replica` as UTF-8 bytes, as the vectors require.
    2. A valid counter is 1 to 2^53 - 1. `crdt.maxCounter()` gives the
       upper bound. `crdt.validCounter(n)` tests it.
    3. `crdt.idText(id)` gives `"<counter>@<replica>"`, for messages.
    4. The four ops are structs, and `crdt.Op` is their union:
-      1. `MapSet(id, key: String, value: String)`;
-      2. `MapDelete(id, key: String)`;
-      3. `SeqInsert(id, left: Id | null, right: Id | null, value: String)`;
+      1. `MapSet(id, key: str, value: str)`;
+      2. `MapDelete(id, key: str)`;
+      3. `SeqInsert(id, left: Id | null, right: Id | null, value: str)`;
       4. `SeqDelete(id, target: Id)`.
    5. `crdt.opId(op)` gives the id of any op.
-   6. `crdt.CrdtError(message: String)` is the one error type.
+   6. `crdt.CrdtError(message: str)` is the one error type.
    7. A replica name must match `[a-z0-9-]{1,64}`, the signed-op rule of
       the reference implementation.
       `crdt.validReplica(name)` tests it. `validate`, `decode` and
@@ -91,9 +91,9 @@ This package passes all 15 vectors.
       `true` if the write won.
    3. A delete keeps its id as a tombstone. A delete of an unseen key is
       a tombstone too.
-   4. Reads: `m.get(key) -> String | null`, `m.has(key) -> bool`,
-      `m.keys()` (live keys in byte order), and `m.state() -> Map<String,
-      String>` (live keys only).
+   4. Reads: `m.get(key) -> str | null`, `m.has(key) -> bool`,
+      `m.keys()` (live keys in byte order), and `m.state() -> Map<str,
+      str>` (live keys only).
    5. The map does not check causality. Any order of the same writes gives
       the same state, including two writes that share one id: unlike a
       plain id comparison, comparing by hash on a tie does not depend on
@@ -106,7 +106,7 @@ This package passes all 15 vectors.
       with none) to hash, rather than storing a hash on every entry.
       `op_hash` is lowercase hex of one fixed length (64), so comparing two
       hashes as bytes and comparing them as text agree; `mapWrite` compares the
-      `String`s directly.
+      `str`s directly.
    7. This is `map.lsc`'s own tie-break rule. `CrdtDoc` never applies two
       versions of one id to the map: a second version with different
       bytes is a fork, and the map only ever gets the resolution's winner
@@ -129,7 +129,7 @@ This package passes all 15 vectors.
    3. `now s.delete(target) -> bool | CrdtError` hides the element. It
       returns `false` for a tombstone, and a `CrdtError` for an unknown
       target. A tombstone keeps its place and can still be an origin.
-   4. Reads: `s.values() -> List<String>` and `s.elements() -> List<Id>`
+   4. Reads: `s.values() -> List<str>` and `s.elements() -> List<Id>`
       (visible, in list order), `s.length()` (visible count), `s.size()`
       (tombstones included) and `s.has(id)`.
 5. The replica (`doc.lsc`).
@@ -154,7 +154,7 @@ This package passes all 15 vectors.
       4. `Rejected(count)`: the op was rejected (Scope item 6.3, or the
          cut, "Forks and proofs" item 4.5). `count` is 1 plus the
          buffered ops rejected with it.
-      5. `Refused(reason: String)`: the op must wait, but a buffer bound
+      5. `Refused(reason: str)`: the op must wait, but a buffer bound
          is full (Scope item 6.2). The op is not recorded.
       6. `Forked(id, versions, rebuilt)`: the op is a new version of a
          seen id ("Forks and proofs" item 4.1.2).
@@ -296,11 +296,11 @@ This package passes all 15 vectors.
 
 ## Canonical text and hash
 
-1. `crdt.opCanonical(op: Op) -> String` gives the op's canonical text: the
+1. `crdt.opCanonical(op: Op) -> str` gives the op's canonical text: the
    RFC 8785 JSON Canonicalization Scheme (JCS) of the op's JSON form,
    matching the reference implementation's `Op::canonical` byte for byte
    (commit `4cc320be`).
-   `crdt.opHash(op: Op) -> String` gives `op_hash`: the lowercase hex
+   `crdt.opHash(op: Op) -> str` gives `op_hash`: the lowercase hex
    SHA-256 of that text.
 2. The JSON form, per kind, has these fields in this exact order,
    matching the reference implementation's `exact_fields` (which sorts names before
@@ -408,20 +408,20 @@ already verified. Everything below is in `lib/crdt/fork.lsc` and
    1. `CrdtError` when fewer than two versions remain (`same bytes`), or
       two versions have different replicas (`different replica`) or
       counters (`different id`).
-   2. `crdt.MapWinner(winner: String, needs_rebuild_if_applied:
-      List<String>)`: every version is a map op. The lowest version wins;
+   2. `crdt.MapWinner(winner: str, needs_rebuild_if_applied:
+      List<str>)`: every version is a map op. The lowest version wins;
       the others are its losers.
-   3. `crdt.SeqValueWinner(winner: String, replace_if_applied:
-      List<String>)`: every version is a `seq.insert` and all share one
+   3. `crdt.SeqValueWinner(winner: str, replace_if_applied:
+      List<str>)`: every version is a `seq.insert` and all share one
       `left` and one `right`. The lowest version's value wins in place.
    4. `crdt.SeqHide(left: Id | null, right: Id | null,
-      needs_rebuild_if_applied: List<String>)`: every version is a
+      needs_rebuild_if_applied: List<str>)`: every version is a
       `seq.insert` and some `left` or `right` differs. The element is a
       tombstone at the lowest version's `left` and `right`. The list holds
       every version whose place is not the lowest's.
    5. `crdt.SeqDeleteAll(targets: List<Id>)`: every version is a
       `seq.delete`. Every target is hidden. `targets` is in version order.
-   6. `crdt.Poison(hashes: List<String>)`: anything else, such as a map op
+   6. `crdt.Poison(hashes: List<str>)`: anything else, such as a map op
       and a sequence op, or an insert and a delete. Every version, and
       every op that names the id, is rejected.
    7. `crdt.Resolution` is the union of the five.
@@ -811,7 +811,7 @@ already verified. Everything below is in `lib/crdt/fork.lsc` and
       bytes, no spaces, strings through `json.quote`, and a number as an
       integer when its value is one. So `2` and `2.0` give `"2"`, as the
       vectors require (crdt-vectors.md, "Vector files" item 5).
-   4. The expected `map` becomes a `Map<String, String>` of canonical
+   4. The expected `map` becomes a `Map<str, str>` of canonical
       texts. The expected `seq` is `fugue`, or `both`.
 2. `FugueSeq` is a struct of arrays: `ids`, `items`, and `cells`, seven
    `int`s per element (parent, depth, side, first left child, first right
@@ -1098,7 +1098,7 @@ already verified. Everything below is in `lib/crdt/fork.lsc` and
       did not change, and the cause of that difference was not measured.
    6. The newest-first case rose from 264 to 323 ms with the per-replica
       bound, in two runs (324 and 323). Each buffered op now does a
-      `Map<String, int>` lookup and update when it buffers, and another
+      `Map<str, int>` lookup and update when it buffers, and another
       when it releases. The other cases do not buffer, and stay within
       the run-to-run spread.
    7. With the canonical-JSON value check (Scope item 2.9) the

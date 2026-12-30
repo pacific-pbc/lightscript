@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------
 // The drag runtime: the membrane's part that runs `ui.drag`. A page build
 // carries this file after jsgen-runtime-dom.js only when the page's code
-// makes a `ui.Drag` (node_build.lsc, `jsDragEntries`), so a page with no
+// makes a `ui.Drag` (node_build.lsc, with js.lsc's `jsLazyPageRuntimes()`, part `"drag"`), so a page with no
 // drag ships none of it. It is the membrane's code, under the membrane's
 // sink rules (tests/dom_membrane.rs), and reaches the membrane only
 // through `$gRun`, which jsgen-runtime-dom.js declares null and the last
@@ -21,6 +21,8 @@ const $gHasCapture = $mMethod($domElementProto, "hasPointerCapture");
 const $gReleaseCapture = $mMethod($domElementProto, "releasePointerCapture");
 const $gUnlisten = $mMethod($mTargetP, "removeEventListener");
 const $gPointerP = $mProto("PointerEvent");
+// Its own stop: the hint runtime's `$mStopProp` is on a page only with a hint.
+const $gStop = $mMethod($mEventP, "stopPropagation");
 const $gPointerId = $mGetter($gPointerP, "pointerId");
 const $gTimeStamp = $mGetter($mEventP, "timeStamp");
 const $gPrimary = $mGetter($gPointerP, "isPrimary");
@@ -519,7 +521,7 @@ function $gOnClick(e) {
   $gSwallow = 0;
   if (late) return;
   $apply($mPrevent, e, []);
-  $apply($mStopProp, e, []);
+  $apply($gStop, e, []);
 }
 
 // The settle: transitions back on, the node at snap `i`, and once the
@@ -636,6 +638,16 @@ function $gAfterRender() {
     },
   ]);
 }
+// What the membrane runs after each patch list: `$gAfterRender`, whose throw
+// is a console line, never a throw out of the list (`$mPatchList`), so a list
+// still gives its result (a stopped one, its stop) and the files step runs.
+function $gAfterList() {
+  try {
+    $gAfterRender();
+  } catch (err) {
+    $domConsoleLine("lsc: the membrane dropped the drags' step after a patch list: " + $errorText(err));
+  }
+}
 
 // What the membrane calls (jsgen-runtime-dom.js, `$gRun`): the problem with
 // listening for a drag's event on a tag, the drag's tags alone for an
@@ -647,5 +659,5 @@ $gRun = {
   tagProblem: $gTagProblem,
   listen: $gListen,
   drop: $gDrop,
-  afterRender: $gAfterRender,
+  afterRender: $gAfterList,
 };

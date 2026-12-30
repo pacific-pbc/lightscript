@@ -1,0 +1,241 @@
+// Tests for zero-clone accessor overlays (`Typer.overlay_nodes`,
+// `accessorOverlayIn`) and the sliding-window job feeder (`CheckJobWindow`).
+
+error struct OverlayCheck:
+  message: str
+
+fn overlaySame(what: str, actual: bool, expected: bool) -> null | OverlayCheck:
+  if actual == expected: return null
+  OverlayCheck(message: f'${what}: expected ${expected}, got ${actual}')
+
+fn overlaySameInt(what: str, actual: int, expected: int) -> null | OverlayCheck:
+  if actual == expected: return null
+  OverlayCheck(message: f'${what}: expected ${expected}, got ${actual}')
+
+fn overlayProgram() -> str:
+  (
+    joinTexts(
+      [
+        "struct Item:"
+        "  name: str"
+        "  tags: List<str>"
+        ""
+        "  fn upper(self) -> str:"
+        "    self.name"
+        ""
+        "fn names(xs: List<Item>) -> List<str>:"
+        "  xs.map(.name)"
+        ""
+        "fn lengths(xs: List<Item>) -> List<int>:"
+        "  xs.map(.name.length())"
+        ""
+        "fn uppers(xs: List<Item>) -> List<str>:"
+        "  xs.map(.upper())"
+        ""
+        "fn nested(xs: List<Item>) -> List<List<int>>:"
+        "  xs.map(.tags.map(.length()))"
+        ""
+        "fn looped(xs: List<Item>) -> int:"
+        "  let total = 0"
+        "  let i = 0"
+        "  while i < 3:"
+        "    ns = xs.map(.name)"
+        "    now total = total.add(ns.length(), saturate)"
+        "    now i = i.add(1, saturate)"
+        "  total"
+        ""
+        "fn main():"
+        "  xs = [Item(name: \"a\", tags: [\"x\", \"yy\"])]"
+        "  _ = names(xs)"
+        "  _ = lengths(xs)"
+        "  _ = uppers(xs)"
+        "  _ = nested(xs)"
+        "  _ = looped(xs)"
+      ]
+      "\n"
+    )
+    + "\n"
+  )
+
+fn checkOverlayVsSerial[task]() waits -> null | OverlayCheck | Diagnostic:
+  tokens = lex(overlayProgram())!
+  parsed = parse(tokens)!
+  typeLinkStage(parsed)!
+  started <= checkStartAs(parsed, unreadOverrides(), false, false, null, "on")
+  start = started!
+  // Snapshot shared program tables before checking.
+  orig_nodes = start.program.nodes
+  orig_names = start.program.names
+  orig_chain_sites = start.program.chain_sites
+  mut dot_ids: List<int> = []
+  let i = 0
+  for n in orig_nodes:
+    if n.kind == "dot-name": now dot_ids.push(i)
+    now i = i.add(1, saturate)
+  overlaySame("has dot-name nodes", dot_ids.length() >= 5, true)!
+  // Check every function serially in overlay mode (`overlay_nodes: true`)
+  // vs in-place mode (`overlay_nodes: false`) and compare every accessor view.
+  overlay_checked = checkTestStart(start, true)
+  if overlay_checked is Diagnostic:
+    return OverlayCheck(message: f'overlay check failed: ${overlay_checked.message}')
+  overlay_typer = overlay_checked.typer
+  overlaySame("node_overlay populated", overlay_typer.node_overlay.length() > 0, true)!
+  overlaySame("name_overlay populated", overlay_typer.name_overlay.length() > 0, true)!
+  overlaySame("chain_site_overlay populated", overlay_typer.chain_site_overlay.length() > 0, true)!
+  // Verify `start.program` tables remain completely untouched after overlay check.
+  overlaySame("shared program.nodes untouched", start.program.nodes == orig_nodes, true)!
+  overlaySame("shared program.names untouched", start.program.names == orig_names, true)!
+  overlaySame(
+    "shared program.chain_sites untouched"
+    start.program.chain_sites == orig_chain_sites
+    true
+  )!
+  // Now run serial in-place check on a fresh copy and assert identical views.
+  serial_checked = checkTestStart(start, false)
+  if serial_checked is Diagnostic:
+    return OverlayCheck(message: f'serial check failed: ${serial_checked.message}')
+  serial_typer = serial_checked.typer
+  let id = 0
+  while id < orig_nodes.length():
+    overlaySame(
+      f'nodeAt(${id}) matches serial'
+      overlay_typer.nodeAt(id) == serial_typer.nodeAt(id)
+      true
+    )!
+    overlaySame(
+      f'nodeNamesAt(${id}) matches serial'
+      overlay_typer.nodeNamesAt(id) == serial_typer.nodeNamesAt(id)
+      true
+    )!
+    now id = id.add(1, saturate)
+  for line, want_ids in serial_typer.program.chain_sites.lines:
+    got_ids = overlay_typer.typerChainSitesAt(line)
+    overlaySame(f'typerChainSitesAt(${line}) matches serial', got_ids == want_ids, true)!
+  // Check every function in a single `checkJob` (which enables overlay_nodes).
+  job = checkJob(start, CheckRun(module: 0, fids: start.ordered), false)
+  overlaySame("checkJob did not fail", job.failed, false)!
+  overlaySame("checkJob clean", job.clean, true)!
+  overlaySame("checkJob quiet", job.quiet, true)!
+  for dot_id in dot_ids:
+    n = start.program.nodes.get(dot_id) ?: noNode()
+    overlaySame(f'node ${dot_id} stays dot-name in shared program', n.kind == "dot-name", true)!
+  // Merging the job into main typer replays accessors cleanly.
+  mut typer = start.typer
+  mut env = start.env
+  mut held: List<HeldCaps> = []
+  why = checkMerge(job, start, mut typer, mut env, mut held)
+  overlaySame(f'checkMerge succeeded (why="${why}")', why == "", true)!
+  overlaySame("merged accessors recorded", typer.accessors.length() >= 5, true)!
+  null
+
+describe "accessor node overlay and job window" [task]:
+  it "checks accessors in overlay mode identically to serial mode without mutating shared program":
+    await checkOverlayVsSerial()!
+
+  it "feeds CheckJobWindow with bounded in-flight work and exact drain counts":
+    work = Channel<CheckWork>(capacity: 64)
+    done = Channel<CheckJobDone>(capacity: 64)
+    mut runs: List<CheckRun> = []
+    mut guesses: List<bool> = []
+    let idx = 0
+    while idx < 10:
+      now runs.push(CheckRun(module: idx, fids: [idx]))
+      now guesses.push(false)
+      now idx = idx.add(1, saturate)
+    mut win = CheckJobWindow(
+      queue: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+      cursor: 0
+      sent: 0
+      window: 3
+      closed: false
+    )
+    skipped0 <= now win.feedWork(work, runs, guesses, done, 0)
+    overlaySameInt("initial skipped", skipped0, 0)!
+    overlaySameInt("initial sent", win.sent, 3)!
+    overlaySame("still open", win.closed, false)!
+    // Simulate runs 0..5 hitting cache without workers consuming them:
+    // cursor advances to 6, unsent runs 3,4,5 are skipped (3), and 6,7,8 are sent.
+    skipped6 <= now win.feedWork(work, runs, guesses, done, 6)
+    overlaySameInt("skipped unsent runs 3..5", skipped6, 3)!
+    overlaySameInt("sent through 8", win.sent, 9)!
+    overlaySameInt("unsent remaining (run 9)", win.unsent(), 1)!
+    // Drain closes channel and accounts for 6 buffered (0,1,2,6,7,8) + 1 unsent (9) = 7.
+    drained <= now win.drainWork(work)
+    overlaySameInt("drained + unsent", drained, 7)!
+    overlaySame("closed after drain", win.closed, true)!
+    // Second drain is a no-op.
+    drained2 <= now win.drainWork(work)
+    overlaySameInt("second drain is 0", drained2, 0)!
+
+  it "caps shared piece workers at jobs, drops refused pieces, and keeps job_work open until drainWork":
+    overlaySameInt("pool full at 2", checkPieceWorkerDelta(2, 2, 10), 0)!
+    overlaySameInt("pool 1 of 4 with 3 pieces", checkPieceWorkerDelta(4, 1, 3), 2)!
+    overlaySameInt("pool 1 of 4 with 10 pieces", checkPieceWorkerDelta(4, 1, 10), 3)!
+    overlaySameInt("pool 4 of 4 with 2 pieces", checkPieceWorkerDelta(4, 4, 2), 0)!
+    overlaySameInt("empty pool at 2", checkPieceWorkerDelta(2, 0, 5), 2)!
+    work = Channel<CheckWork>(capacity: 16)
+    done = Channel<CheckJobDone>(capacity: 16)
+    piece_done = Channel<CheckJobDone>(capacity: 16)
+    runs = [CheckRun(module: 0, fids: [1]), CheckRun(module: 1, fids: [2])]
+    guesses = [false, false]
+    mut win = CheckJobWindow(
+      queue: [0, 1]
+      cursor: 0
+      sent: 0
+      window: 4
+      closed: false
+      keep_open: true
+    )
+    _ <= now win.feedWork(work, runs, guesses, done, 0)
+    overlaySame("keep_open keeps window open after all runs sent", win.closed, false)!
+    _ <= work.send(
+      CheckWork(
+        at: 0
+        run: CheckRun(module: 0, fids: [1])
+        started_task: false
+        reply: piece_done
+        is_piece: true
+      )
+    )
+    _ <= work.send(
+      CheckWork(
+        at: 1
+        run: CheckRun(module: 0, fids: [2])
+        started_task: false
+        reply: piece_done
+        is_piece: true
+      )
+    )
+    // Dropping queued pieces removes only piece items and preserves both regular runs in order.
+    dropped_pieces <= checkDropQueuedPieces(work)
+    overlaySameInt("dropped 2 queued pieces", dropped_pieces, 2)!
+    first <= work.tryReceive()
+    overlaySame(
+      "first preserved item is regular run 0"
+      first is CheckWork and first.at == 0 and not first.is_piece
+      true
+    )!
+    second <= work.tryReceive()
+    overlaySame(
+      "second preserved item is regular run 1"
+      second is CheckWork and second.at == 1 and not second.is_piece
+      true
+    )!
+    third <= work.tryReceive()
+    overlaySame("no piece items left after drop", third is null, true)!
+    // Re-send one regular run + one piece, then drainWork counts only the regular run.
+    _ <= work.send(
+      CheckWork(at: 0, run: CheckRun(module: 0, fids: [1]), started_task: false, reply: done)
+    )
+    _ <= work.send(
+      CheckWork(
+        at: 2
+        run: CheckRun(module: 0, fids: [3])
+        started_task: false
+        reply: piece_done
+        is_piece: true
+      )
+    )
+    drained <= now win.drainWork(work)
+    overlaySameInt("drainWork counts only regular runs", drained, 1)!
+    overlaySame("closed after drainWork", win.closed, true)!

@@ -66,10 +66,15 @@
 //! reader threads drain its stdout and stderr while it runs, and the
 //! harness joins them after that cleanup.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 #[path = "support/syscall_numbers.rs"]
 mod syscall_numbers;
+#[path = "support/waitid.rs"]
+#[allow(clippy::duplicate_mod)]
+mod waitid;
 
 use std::os::raw::c_int;
 use std::os::unix::process::CommandExt;
@@ -83,48 +88,9 @@ unsafe extern "C" {
     fn kill(pid: c_int, signal: c_int) -> c_int;
 }
 
-/// Linux's `siginfo_t` as waitid(2) fills it, as tests/proc_parent_pid.rs
-/// has it.
-#[cfg(target_os = "linux")]
-#[repr(C, align(8))]
-#[derive(Default)]
-struct SigInfo {
-    signal: i32,
-    error: i32,
-    code: i32,
-    padding: i32,
-    pid: i32,
-    rest: [i32; 27],
-}
-
 #[cfg(target_os = "linux")]
 unsafe extern "C" {
     fn prctl(option: c_int, ...) -> c_int;
-    fn waitid(idtype: i32, id: u32, info: *mut SigInfo, options: i32) -> i32;
-}
-
-#[cfg(not(target_os = "linux"))]
-unsafe extern "C" {
-    fn waitid(idtype: i32, id: u32, info: *mut u8, options: i32) -> i32;
-}
-
-/// waitid(P_PID, pid, ..., options): its result and the pid it reports
-/// (0 where none has changed state).
-#[cfg(target_os = "linux")]
-fn wait_pid(pid: c_int, options: c_int) -> (c_int, c_int) {
-    let mut info = SigInfo::default();
-    // SAFETY: `info` is a whole `siginfo_t`; it waits for `pid` alone.
-    let r = unsafe { waitid(P_PID, pid as u32, &mut info, options) };
-    (r, info.pid)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn wait_pid(pid: c_int, options: c_int) -> (c_int, c_int) {
-    let mut info = [0u8; 256];
-    // SAFETY: `info` is larger than a `siginfo_t` (104 bytes on macOS);
-    // it waits for `pid` alone.
-    let r = unsafe { waitid(P_PID, pid as u32, info.as_mut_ptr(), options) };
-    (r, i32::from_ne_bytes(info[12..16].try_into().unwrap()))
 }
 
 fn lsc(args: &[&str]) -> Output {
@@ -241,7 +207,7 @@ fn run_holding(_spawning: MutexGuard<'static, ()>, mut command: Command, limit: 
     let deadline = Instant::now() + limit;
     let mut exited = false;
     while Instant::now() < deadline {
-        if exited_unreaped(pid) {
+        if waitid::waited_pid(pid as u32) == pid {
             exited = true;
             break;
         }
@@ -260,20 +226,6 @@ fn run_holding(_spawning: MutexGuard<'static, ()>, mut command: Command, limit: 
     let stderr = err.join().unwrap();
     assert!(exited, "took longer than {} ms; its stderr:\n{}", limit.as_millis(), text(&stderr));
     Output { status, stdout, stderr }
-}
-
-/// waitid(2)'s P_PID, WEXITED, WNOHANG and WNOWAIT.
-const P_PID: c_int = 1;
-const WEXITED: c_int = 4;
-const WNOHANG: c_int = 1;
-#[cfg(target_os = "linux")]
-const WNOWAIT: c_int = 0x0100_0000;
-#[cfg(not(target_os = "linux"))]
-const WNOWAIT: c_int = 0x20;
-
-/// Whether child `pid` has exited, leaving it unreaped.
-fn exited_unreaped(pid: c_int) -> bool {
-    wait_pid(pid, WEXITED | WNOHANG | WNOWAIT) == (0, pid)
 }
 
 /// This test process's children, each (pid, process group, state), from
@@ -316,7 +268,7 @@ fn become_subreaper() {}
 fn reap_leaderless_zombies(program: c_int) {
     for (pid, group, state) in own_children() {
         if state == 'Z' && pid != group && pid != program {
-            wait_pid(pid, WEXITED | WNOHANG);
+            waitid::wait_pid(pid as u32, waitid::WEXITED | waitid::WNOHANG);
         }
     }
 }
@@ -346,7 +298,7 @@ fn end_left() {
             }
         }
         for &(pid, _, _) in &children {
-            wait_pid(pid, WEXITED);
+            waitid::wait_pid(pid as u32, waitid::WEXITED);
         }
     }
 }
@@ -537,8 +489,8 @@ fn holds(status: &str, gid: u32) -> bool {
 /// The refusal `test` checks in place of its counts, if any: the one
 /// this host's /proc gives (by the runtime's own rule, `host_seen`), where
 /// the counts are not required. They are required with
-/// `LSC_REQUIRE_PROC_COUNT=1`, and on CI (`CI` set, or `LSC_CI_HOME` on
-/// a CI runner, as tests/compiler_lsc_secrets.rs's
+/// `LSC_REQUIRE_PROC_COUNT=1`, and on CI (`CI` or `LSC_CI_HOME` set and
+/// non-empty, as tests/compiler_lsc_secrets.rs's
 /// `LSC_REQUIRE_VALGRIND` does) unless the rule's mirror says this host's
 /// /proc hides other processes (`Seen::Hidden`). Our CI's hosts with
 /// hidepid (three of them) keep their test user out of /proc's `gid=`
@@ -549,7 +501,7 @@ fn holds(status: &str, gid: u32) -> bool {
 /// run, a refusal fails the count cases' output check. Says so when it
 /// checks the refusal.
 fn counts_refused(test: &str) -> Option<&'static str> {
-    let on_ci = std::env::var_os("CI").is_some() || std::env::var_os("LSC_CI_HOME").is_some();
+    let on_ci = ci::on_ci();
     let required = std::env::var_os("LSC_REQUIRE_PROC_COUNT").is_some_and(|v| v == "1")
         || (on_ci && host_seen() != Seen::Hidden);
     let refusal = if required { None } else { host_seen().refusal() };
@@ -1029,7 +981,7 @@ fn group_size_takes_the_proc_mount_on_top() {
 /// The PID-namespace refusal on every Linux host, PR hosts
 /// and our CI included, which give no user namespaces: in a hooked build
 /// the fixture status's `NSpid:` line stands for /proc/self/status's
-/// check: two pids, as
+/// own `NSpid:` line: two pids, as
 /// an outer namespace's /proc lists, or one that is not this program's,
 /// is refused; the mutant that drops the check counts 0.
 /// The wrapper writes its PID before exec, so this fixture checks that a

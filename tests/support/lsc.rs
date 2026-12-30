@@ -5,6 +5,14 @@
 //! `PATH`); this module adds the host scheduler reservation's share of CPU
 //! workers (`pick_jobs`), which a suite that only loads lsc_build.rs
 //! through tests/support/lsc_test_compiler.rs doesn't get.
+//!
+//! A test that runs lsc through this module always tests the lsc built
+//! from the checkout it runs in, even where `LSC_TEST_COMPILER` names
+//! another binary. To test another compiler with such a test, run it
+//! inside that compiler's checkout. When the variable is set and not
+//! empty, the module says so on stderr on Linux and macOS, once per test
+//! process (`test_compiler_notice`), so a run that names another compiler
+//! doesn't pass or fail silently on the checkout's lsc.
 
 #[path = "lsc_build.rs"]
 mod build;
@@ -38,6 +46,31 @@ mod pick_jobs;
 pub use pick_jobs::{registered, reserved_jobs, run_slot, run_slots_dir};
 
 use std::path::Path;
+
+/// The line this module says on stderr, once per test process, when
+/// `LSC_TEST_COMPILER` is set and not empty: what the run named is not
+/// the lsc the tests run (the head of this file).
+pub const TEST_COMPILER_NOTICE: &str = "lsc.rs: LSC_TEST_COMPILER is set but this test runs the lsc built from this checkout; to test another compiler, run inside its checkout";
+
+/// The notice for what this run's environment names, or None where
+/// `LSC_TEST_COMPILER` is unset or empty.
+pub fn test_compiler_notice() -> Option<&'static str> {
+    let named = std::env::var_os("LSC_TEST_COMPILER").is_some_and(|value| !value.is_empty());
+    named.then_some(TEST_COMPILER_NOTICE)
+}
+
+/// Says the notice before the test harness starts a test, by the
+/// executable's initializers, as pick_jobs.rs shares the reservation.
+#[used]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+#[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+static SAY_TEST_COMPILER: extern "C" fn() = say_test_compiler;
+
+extern "C" fn say_test_compiler() {
+    if let Some(line) = test_compiler_notice() {
+        eprintln!("{line}");
+    }
+}
 
 /// lsc as lsc builds itself, for this host: the compiler that ships
 /// as `lsc` (lsc_build.rs, `lsc_stage_2`). The one build of stage 2 that

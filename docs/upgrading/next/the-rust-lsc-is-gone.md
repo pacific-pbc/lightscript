@@ -13,8 +13,10 @@ pr: 5004
    fallback):
    1. `LSC_COMPILER=rust`, which ran the Rust lsc for every command, and
       a non-empty `LSC_RUST`, which named it, are errors with status 2,
-      whatever the command. `LSC_COMPILER=lsc2` still runs lsc2 and keeps
-      its own refusals, and an `lsc-rust` file beside lsc is never read.
+      whatever the command. `LSC_FRONT_DOOR=off` keeps lsc's own refusals
+      (`LSC_COMPILER=lsc2` is dropped:
+      docs/upgrading/next/lsc-compiler-drops-lsc2.md), and an `lsc-rust`
+      file beside lsc is never read.
    2. A construct that lsc2 has no code for yet is lsc's error with status
       1, where the Rust lsc used to build it: `error: <path>: lsc does
       not support <what> yet`

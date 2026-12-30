@@ -849,6 +849,60 @@ fn deps_lock_is_stale_when_deps_lsc_changes() {
     w.fails(&["run", "--dev", "app"], "app/deps.lock does not exist: run `lsc pkg lock app`");
 }
 
+#[test]
+fn transitive_deps_lsc_registry_row_allows_matching_and_refuses_different_registry() {
+    let w = deps_published("transitive_deps_lsc_registry_row_allows_matching_and_refuses_different_registry");
+    // Add a local dependency `mid` whose own deps.lsc declares the same
+    // registry and a matching, version-satisfied registry row for `greet`.
+    std::fs::create_dir_all(w.path("local/mid")).unwrap();
+    std::fs::write(
+        w.path("local/mid/deps.lsc"),
+        "[\n  Registry(at: \"../../reg\")\n  Dep(name: \"greet\", pkg: \"pacific/greet\", version: \"0.1\")\n]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        w.path("local/mid/mid.lsc"),
+        "import greet\nimport lsc/json\n\npub fn who(text: str) -> str:\n  name = greet.named(text)\n  if name is json.JsonError: return name.message\n  name\n",
+    )
+    .unwrap();
+    std::fs::write(
+        w.path("app/deps.lsc"),
+        "[\n  Registry(at: \"../reg\")\n  Dep(name: \"greet\", pkg: \"pacific/greet\", version: \"0.1\")\n  Dep(name: \"mid\", path: \"../local/mid\")\n]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        w.path("app/main.lsc"),
+        "import mid\n\nfn main[log]():\n  log(mid.who(\"{\\\"name\\\": \\\"ada\\\"}\"))\n",
+    )
+    .unwrap();
+    w.ok(&["check", "app"]);
+    assert_eq!(w.ok(&["run", "--dev", "app"]), "ada\n");
+
+    // A different local Registry(at: ...) in mid/deps.lsc is refused naming both files.
+    std::fs::create_dir_all(w.path("other-reg")).unwrap();
+    std::fs::write(
+        w.path("local/mid/deps.lsc"),
+        "[\n  Registry(at: \"../../other-reg\")\n  Dep(name: \"greet\", pkg: \"pacific/greet\", version: \"0.1\")\n]\n",
+    )
+    .unwrap();
+    w.fails(
+        &["check", "app"],
+        "local/mid/deps.lsc: error: registry `other-reg` here does not match `reg` in `app/deps.lsc`",
+    );
+
+    // Omitting Registry(...) in mid/deps.lsc (defaulting to https://pkg.lightscript.org)
+    // while root pins ../reg is also refused naming both files.
+    std::fs::write(
+        w.path("local/mid/deps.lsc"),
+        "[\n  Dep(name: \"greet\", pkg: \"pacific/greet\", version: \"0.1\")\n]\n",
+    )
+    .unwrap();
+    w.fails(
+        &["check", "app"],
+        "local/mid/deps.lsc: error: registry `https://pkg.lightscript.org` here does not match `reg` in `app/deps.lsc`",
+    );
+}
+
 /// A package.lsc consumer of the same release: it and the root see the
 /// packages lsc carries, since neither package.lsc names an `lsc/...`
 /// registry dependency, and the lock pins no `lsc/...` entry.
@@ -1637,8 +1691,10 @@ fn a_package_named_lsc_takes_no_own_name() {
 
 /// The bare own name names the package's root module, as a folder
 /// dependency's own files read their own name: a folder of the package
-/// imports the root as `widget`, in the package's build and a consumer's;
-/// the root importing itself is an import cycle.
+/// imports the root as `widget`, as a consumer's build of it reads (the
+/// package's own lock, check and publish read only the folders its root's
+/// imports reach, so not `top`); the root importing itself is an import
+/// cycle.
 #[test]
 fn a_package_imports_its_root_by_its_own_name() {
     let w = self_named(

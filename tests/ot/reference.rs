@@ -951,7 +951,15 @@ fn read_addr(json: &Json) -> Result<Addr, OtError> {
 /// "Errors": the component count, then for each component in reading
 /// order: shape, path, value shape, empty, normal form, then the caps.
 pub fn parse_op(json: &Json) -> Result<Op, OtError> {
-    read_op(json, true)
+    read_op(json, true, true)
+}
+
+/// Reads a local edit op from its JSON: non-empty and with every per-component
+/// cap enforced, but without the wire `MAX_COMPONENTS` cap, since a client's
+/// `send` splits ops past `MAX_COMPONENTS` (docs/ot.md, The client, item 2.1;
+/// Scenario vectors, item 2.1).
+pub fn parse_local_op(json: &Json) -> Result<Op, OtError> {
+    read_op(json, true, false)
 }
 
 /// Reads a transformed op from a log entry: in normal form, but not held to
@@ -960,10 +968,10 @@ pub fn parse_op(json: &Json) -> Result<Op, OtError> {
 /// format around concurrent inserts, and can drop every component of an op
 /// (docs/ot.md, Signing, item 6.7.4).
 pub fn parse_logged_op(json: &Json) -> Result<Op, OtError> {
-    read_op(json, false)
+    read_op(json, false, false)
 }
 
-fn read_op(json: &Json, limits: bool) -> Result<Op, OtError> {
+fn read_op(json: &Json, limits: bool, count_cap: bool) -> Result<Op, OtError> {
     let Json::List(items) = json else {
         return Err(error(ErrorKind::BadComponent, "an op is a list of components"));
     };
@@ -972,7 +980,7 @@ fn read_op(json: &Json, limits: bool) -> Result<Op, OtError> {
     if limits && items.is_empty() {
         return Err(error(ErrorKind::EmptyComponent, "an op of no components"));
     }
-    if limits && items.len() > MAX_COMPONENTS {
+    if count_cap && items.len() > MAX_COMPONENTS {
         return Err(error(ErrorKind::TooManyComponents, format!("more than {MAX_COMPONENTS} components")));
     }
     items
@@ -4187,6 +4195,116 @@ struct World {
     tp1_checks: usize,
 }
 
+/// The canonical bytes of `b`'s body with an empty `op` (`"op":[]`), prefix
+/// included, as a single-op batch (`after = null`, `batch_size = 1`).
+fn single_body_overhead(client: &Client, doc: &str, b: &BatchOp) -> usize {
+    let body = Body {
+        after: None,
+        author: client.name.clone(),
+        base: client.known,
+        base_head: client.known_head.clone(),
+        batch_size: 1,
+        doc: doc.to_string(),
+        id: b.id.clone(),
+        op: Vec::new(),
+        prov: b.prov.clone(),
+        time: b.time,
+    };
+    OP_PREFIX.len() + jcs(&body_json(&body)).len()
+}
+
+/// How many components from the front of `b.op`, at most `cap`, fit in one
+/// single-op body within `MAX_BODY_BYTES`. Returns 0 if any single component
+/// of `b.op` passes `MAX_BODY_BYTES` on its own, so an unsendable op is
+/// dropped whole rather than sent in part.
+fn split_count(client: &Client, doc: &str, b: &BatchOp, cap: usize) -> usize {
+    let overhead = single_body_overhead(client, doc, b);
+    for c in &b.op {
+        if overhead + component_bytes(c) > MAX_BODY_BYTES {
+            return 0;
+        }
+    }
+    let mut count = 0;
+    let mut used = overhead;
+    for c in &b.op {
+        if count >= cap {
+            break;
+        }
+        let added = component_bytes(c) + usize::from(count > 0);
+        if used + added > MAX_BODY_BYTES {
+            break;
+        }
+        used += added;
+        count += 1;
+    }
+    count
+}
+
+/// The bytes `Message::wire` writes around one body, with a 128-hex-digit
+/// signature as on the wire (docs/ot.md, The client, item 2.2).
+fn signed_op_frame(key: &str) -> usize {
+    let body = Body {
+        after: None,
+        author: String::new(),
+        base: 0,
+        base_head: String::new(),
+        batch_size: 0,
+        doc: String::new(),
+        id: String::new(),
+        op: Vec::new(),
+        prov: None,
+        time: 0,
+    };
+    let body_j = body_json(&body);
+    let signed = object(vec![
+        ("body", body_j.clone()),
+        ("replica_key", string(key)),
+        ("sig", string(&"0".repeat(128))),
+    ]);
+    jcs(&signed).len() - jcs(&body_j).len()
+}
+
+/// The bytes of a message of no ops on the wire, `{"ops":[]}`.
+fn empty_wire_bytes() -> usize {
+    jcs(&object(vec![("ops", Json::List(Vec::new()))])).len()
+}
+
+/// How many ops at the front of `ops` one batch on `known` carries within the
+/// wire reader's byte caps (docs/ot.md, The client, items 2.1 and 2.2): each
+/// body, `OP_PREFIX` included, at most `MAX_BODY_BYTES`, and the wire message,
+/// with 128-hex-digit signatures, at most `MAX_MESSAGE_BYTES`.
+fn fitting(client: &Client, doc: &str, ops: &[BatchOp]) -> usize {
+    let frame = signed_op_frame(&replica_key(&client.name));
+    let prefix = OP_PREFIX.len();
+    let digest_placeholder = "0".repeat(64);
+    let mut total = empty_wire_bytes();
+    for (at, b) in ops.iter().enumerate() {
+        let after = if at > 0 { Some(digest_placeholder.clone()) } else { None };
+        let body = Body {
+            after,
+            author: client.name.clone(),
+            base: client.known,
+            base_head: client.known_head.clone(),
+            batch_size: ops.len() as u64,
+            doc: doc.to_string(),
+            id: b.id.clone(),
+            op: b.op.clone(),
+            prov: b.prov.clone(),
+            time: b.time,
+        };
+        let text = jcs(&body_json(&body)).len();
+        if prefix + text > MAX_BODY_BYTES {
+            return at;
+        }
+        let size = text + frame + usize::from(at > 0);
+        if total + size > MAX_MESSAGE_BYTES {
+            return at;
+        }
+        total += size;
+    }
+    ops.len()
+}
+
 impl World {
     fn client(&mut self, name: &str) -> Result<usize, String> {
         self.clients.iter().position(|c| c.name == name).ok_or_else(|| format!("no client `{name}`"))
@@ -4194,41 +4312,82 @@ impl World {
 
     /// The client sends the front of its buffer, at most `MAX_BATCH_OPS`
     /// ops, as one batch, now in flight. A buffered op that transforms left
-    /// with no components carries no edit, and is dropped unsent. After a
-    /// `revision-expired` refusal the batch holds at most the allowance's
-    /// components; a front op larger than that is split, its first
-    /// components keeping its id and the rest going back to the buffer as
-    /// the next op, with a new id and the same time and `prov`.
+    /// with no components carries no edit, and is dropped unsent. Every op on
+    /// the wire holds at most `MAX_COMPONENTS` components and a body of at
+    /// most `MAX_BODY_BYTES`; after a `revision-expired` refusal the batch
+    /// holds at most the allowance's components. A front op past its component
+    /// cap or (with more than one component) `MAX_BODY_BYTES` is split, its
+    /// first components keeping its id, time and `prov` and the rest going
+    /// back to the buffer as the next op, with a new id and the same time and
+    /// `prov`, unless a single component alone passes `MAX_BODY_BYTES`
+    /// (docs/ot.md, The client, items 2.1, 2.2, 2.4 and 10.5). The batch also
+    /// stays within `MAX_BODY_BYTES` and `MAX_MESSAGE_BYTES`; a front op that
+    /// passes a cap in a batch of its own is dropped along with the buffer,
+    /// and the client shows `known_tree`.
     fn send(&mut self, c: usize) {
         let doc = self.server.doc.clone();
         let client = &mut self.clients[c];
-        client.buffer.retain(|b| !b.op.is_empty());
-        if client.buffer.is_empty() {
-            return;
-        }
         let allowance = batch_allowance(client.expired);
         let mut ops: Vec<BatchOp> = Vec::new();
-        let mut components = 0;
-        while ops.len() < MAX_BATCH_OPS && !client.buffer.is_empty() {
-            let size = client.buffer[0].op.len();
-            if let Some(allowance) = allowance
-                && components + size > allowance
-            {
-                if ops.is_empty() {
-                    let mut front = client.buffer.remove(0);
-                    let rest = front.op.split_off(allowance);
-                    client.edits += 1;
-                    let id = format!("{}-{}", client.name, client.edits);
-                    let prov = front.prov.clone();
-                    client
-                        .buffer
-                        .insert(0, BatchOp { id, op: rest, prov, time: front.time, sig_valid: true });
-                    ops.push(front);
-                }
-                break;
+        let mut rest: Vec<BatchOp> = Vec::new();
+        let mut components = 0usize;
+        let mut full = false;
+        let buffered = std::mem::take(&mut client.buffer);
+        for b in buffered {
+            if b.op.is_empty() {
+                continue;
             }
-            components += size;
-            ops.push(client.buffer.remove(0));
+            if full || ops.len() >= MAX_BATCH_OPS {
+                rest.push(b);
+                continue;
+            }
+            let size = b.op.len();
+            let over_comp = size > MAX_COMPONENTS;
+            let over_allow = allowance.is_some_and(|a| components + size > a);
+            let over_body = !over_comp
+                && !over_allow
+                && size > 1
+                && single_body_overhead(client, &doc, &b) - 2 + op_bytes(&b.op) > MAX_BODY_BYTES;
+            if !over_comp && !over_allow && !over_body {
+                components += size;
+                ops.push(b);
+                continue;
+            }
+            full = true;
+            if !ops.is_empty() {
+                rest.push(b);
+                continue;
+            }
+            let cap = allowance.map_or(MAX_COMPONENTS, |a| a.min(MAX_COMPONENTS));
+            let cut = split_count(client, &doc, &b, cap);
+            if cut == 0 || cut >= size {
+                ops.push(b);
+                continue;
+            }
+            let mut front = b;
+            let tail = front.op.split_off(cut);
+            client.edits += 1;
+            let id = format!("{}-{}", client.name, client.edits);
+            let prov = front.prov.clone();
+            let time = front.time;
+            ops.push(front);
+            rest.push(BatchOp { id, op: tail, prov, time, sig_valid: true });
+        }
+        let mut fit = fitting(client, &doc, &ops);
+        if fit == 0 && !ops.is_empty() {
+            fit = fitting(client, &doc, &ops[..1]);
+            if fit == 0 {
+                client.buffer.clear();
+                client.expired = 0;
+                client.tree = client.known_tree.clone();
+                return;
+            }
+        }
+        let overflow = ops.split_off(fit);
+        client.buffer = overflow;
+        client.buffer.extend(rest);
+        if ops.is_empty() {
+            return;
         }
         let message = Message {
             author: client.name.clone(),

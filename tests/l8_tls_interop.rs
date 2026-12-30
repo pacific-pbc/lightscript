@@ -39,12 +39,16 @@
 //! It needs OpenSSL 3 or later (`-trace`, `-keylogfile`, `-ciphersuites`):
 //! `LSC_OPENSSL` names the binary, else the first `openssl` on PATH that
 //! is one. Without one the test prints a line and passes, but fails when
-//! `CI` is set; the node run does the same without `node`. Each run prints
+//! `CI` or `LSC_CI_HOME` is set and non-empty; the node run does the same without `node`. Each run prints
 //! its matrix; `LSC_TLS_INTEROP_TRACE=1` adds the server's trace to each
 //! case that goes wrong.
+
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -99,7 +103,7 @@ fn openssl_major(binary: &str) -> u32 {
 
 /// The `openssl` to run: `LSC_OPENSSL`, else the first `openssl` on PATH
 /// that is OpenSSL 3 or later. LibreSSL, macOS's /usr/bin/openssl, has
-/// no `-trace`. With `CI` set, finding none fails the test rather than
+/// no `-trace`. On CI (`CI` or `LSC_CI_HOME` set and non-empty), finding none fails the test rather than
 /// skips it.
 fn openssl() -> Option<String> {
     let candidates: Vec<String> = match std::env::var("LSC_OPENSSL") {
@@ -114,16 +118,9 @@ fn openssl() -> Option<String> {
         return Some(binary.clone());
     }
     let why = format!("no OpenSSL 3 or later among {candidates:?}");
-    assert!(std::env::var_os("CI").is_none(), "{why}, and `CI` is set");
+    assert!(!ci::on_ci(), "{why}, and `CI` or `LSC_CI_HOME` is set");
     eprintln!("skipping the openssl interop: {why} (LSC_OPENSSL names one)");
     None
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 // ---------------------------------------------------------------------
@@ -987,7 +984,7 @@ fn run_case(openssl: &str, pki: &Path, client: &Client, case: &Case, index: usiz
 fn interop(target: &str) {
     let Some(openssl) = openssl() else { return };
     if target == "node" && !node_available() {
-        eprintln!("skipping the node run: `node` is not on PATH");
+        eprintln!("skipping the node run: `node` does not run here");
         return;
     }
     let dir = scratch(target);
@@ -1214,7 +1211,7 @@ fn tunnel_cases(port: u16) -> Vec<TunnelCase> {
 fn tunnel(target: &str) {
     let Some(openssl) = openssl() else { return };
     if target == "node" && !node_available() {
-        eprintln!("skipping the node run: `node` is not on PATH");
+        eprintln!("skipping the node run: `node` does not run here");
         return;
     }
     let dir = scratch(&format!("tunnel-{target}"));

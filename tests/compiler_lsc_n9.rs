@@ -170,6 +170,7 @@ const PROGRAMS: &[&str] = &[
     "list-sorted",
     "list-sorted-floats",
     "list-spread",
+    "list-truncate",
     "list-unique",
     "list-unique-optional",
     "lists",
@@ -477,6 +478,9 @@ const RUN_BY_SCHEDULER: &[&str] = &[
 /// equal in different buffers among them), `frees.lsc` (places that
 /// release what they hold, in loops whose leaks would pass the heap),
 /// `frees-tuples.lsc` (the same for the bindings of `(a, b) = value`),
+/// `frees-tuple-if.lsc` (the same when `(a, b) = ...` or `(a, b) <= ...`
+/// lowers an inner block, such as `if`/`elif`/`else`, pipe-case `if`,
+/// `?:` with an `if` fallback, or a call with an `if` argument),
 /// `frees-heads.lsc` (the same for the bindings of a `:=` in an `if` or
 /// a `while` head), `frees-temps.lsc` (the same for new values that no
 /// place takes, which their readers release), `frees-service-args.lsc`
@@ -740,6 +744,7 @@ const OWN: &[&str] = &[
     "frees",
     "frees-borrows",
     "frees-tuples",
+    "frees-tuple-if",
     "frees-heads",
     "frees-temps",
     "frees-service-args",
@@ -1531,10 +1536,9 @@ fn lsc_builds_fs_open_in_a_program_of_modules() {
 /// module's signature, `named.named(s) -> Text`, built natively: the test
 /// `x is named.Name` in `isName<T>` looks inside it and prints `true`.
 /// The program's own file writes no `as` and names no
-/// built-in interface, but the module joins the one linked program, so
-/// `castsWithAs` (compiler/lsc/types.lsc) reads its `as Text`, the check
-/// marks the look inside, and the code generator does not refuse it
-/// (lower_interfaces.lsc, `unflaggedInside`). A package given with `--dep`
+/// built-in interface; every interface table unconditionally emits its two
+/// marker entries (lower_interfaces.lsc, `entryCount`), so the check needs no
+/// whole-program `casts` / `looks_inside` flag. A package given with `--dep`
 /// is linked the same way.
 #[test]
 fn lsc_looks_inside_a_text_from_a_modules_signature() {
@@ -1657,7 +1661,7 @@ fn lsc_refuses_narrowed_capabilities_it_cannot_pass_yet() {
     for (name, text) in [
         (
             "split-log-only",
-            "fn shout[log](x: str):\n  log(x)\n\nfn work[log, mem](xs: List<str>):\n  say = x => shout(x).await\n  for x in xs:\n    say(x)\n\nfn main[log, mem]():\n  out = Channel<str>(capacity: 8)\n  await work[log.into(out, out), mem.split(1000)]([\"a\"])\n",
+            "fn shout[log](x: str):\n  log(x)\n\nfn work[log, mem](xs: List<str>):\n  say = x => shout(x)\n  for x in xs:\n    say(x)\n\nfn main[log, mem]():\n  out = Channel<str>(capacity: 8)\n  work[log.into(out, out), mem.split(1000)]([\"a\"])\n",
         ),
         (
             "split-optional-check",
@@ -1855,6 +1859,10 @@ fn lsc_timings_print_each_phase_and_change_nothing() {
     let stderr = String::from_utf8_lossy(&timed.stderr);
     let phases: Vec<&str> = stderr
         .lines()
+        // The sections of a phase come before its line (`lsc lower times:`,
+        // `lsc link times:`, compiler/lsc/timings.lsc): read the rows by
+        // prefix, so a new section row does not break this.
+        .filter(|line| ["lsc lower times: ", "lsc link times: "].iter().all(|p| !line.starts_with(p)))
         .map(|line| {
             let rest =
                 line.strip_prefix("lsc timing: ").unwrap_or_else(|| panic!("not a timing line: {line}"));
@@ -2250,6 +2258,51 @@ fn lsc_refuses_a_main_error_field_it_cannot_write_yet() {
     assert!(!out.exists(), "lsc wrote {}", out.display());
 }
 
+/// `main`'s returned-error renderer accepts error-family fields
+/// (`IoError`, `IoError | null`) and containers holding them via
+/// `lower_show.lsc`'s `familyShow`, rendering both non-null and `null` values
+/// on stderr without refusing lowering.
+#[test]
+fn lsc_renders_main_error_ioerror_fields() {
+    let directory = scratch("main-error-ioerror");
+    let cases = [
+        (
+            "non-null",
+            "error struct ColdReaderError:\n  message: str\n  cause: IoError\n  io_error: IoError | null\n  close_error: IoError | null\n  extras: List<IoError | null>\n\nfn main() -> null | ColdReaderError:\n  ColdReaderError(\n    message: \"cold read failed\"\n    cause: NotFoundError(message: \"missing\", path: \"/no/file\")\n    io_error: PermissionError(message: \"denied\", path: \"/locked\")\n    close_error: ClosedError(message: \"closed\", path: null)\n    extras: [null, TimedOutError(message: \"slow\", path: null)]\n  )\n",
+            "ColdReaderError: cold read failed\n  cause: NotFoundError(message: \"missing\", path: \"/no/file\")\n  io_error: PermissionError(message: \"denied\", path: \"/locked\")\n  close_error: ClosedError(message: \"closed\", path: null)\n  extras: [null, TimedOutError(message: \"slow\", path: null)]\n",
+        ),
+        (
+            "null",
+            "error struct ColdReaderError:\n  message: str\n  cause: IoError\n  io_error: IoError | null\n  close_error: IoError | null\n  extras: List<IoError | null>\n\nfn main() -> null | ColdReaderError:\n  ColdReaderError(\n    message: \"cold read failed\"\n    cause: NotFoundError(message: \"missing\", path: null)\n    io_error: null\n    close_error: null\n    extras: []\n  )\n",
+            "ColdReaderError: cold read failed\n  cause: NotFoundError(message: \"missing\", path: null)\n  io_error: null\n  close_error: null\n  extras: []\n",
+        ),
+    ];
+    for (name, program, expected_stderr) in cases {
+        let source = directory.join(format!("{name}.lsc"));
+        std::fs::write(&source, program).unwrap();
+        let lowered =
+            Command::new(lsc_bound()).current_dir(root()).arg("--lower").arg(&source).checked_output();
+        succeeded(&format!("lsc --lower {name}"), &lowered);
+        let said = String::from_utf8_lossy(&lowered.stdout);
+        assert!(said.contains(&format!("{name}.lsc: lowers")), "{name}: {said}");
+        let out = directory.join(name);
+        let built = Command::new(lsc_bound())
+            .current_dir(root())
+            .arg("--dev")
+            .arg(&source)
+            .arg("-o")
+            .arg(&out)
+            .checked_output();
+        succeeded(&format!("lsc --dev {name}"), &built);
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            let ran = Command::new(&out).checked_output();
+            assert_eq!(ran.status.code(), Some(1), "{name}: {:?}", ran.status);
+            let stderr = String::from_utf8_lossy(&ran.stderr);
+            assert_eq!(before_trace(&stderr), expected_stderr, "{name}: {stderr}");
+        }
+    }
+}
+
 /// Every Linux and arm64 macOS program runs `main` on the scheduler's
 /// stack segments (compiler/lsc/units.lsc, `schedulesEveryProgram`;
 /// macOS too), which this checks with no QEMU and no Mac:
@@ -2564,14 +2617,16 @@ enum Runs {
     Weak,
     /// An op copied with its callee moved, not a new address.
     Moved,
-    /// A unit's `rt.function(X)`, which `ADDRESS_TAKEN` lists by X.
+    /// A unit's `rt.function(X)` or `rt.drop(X)`, which `ADDRESS_TAKEN`
+    /// lists by X.
     Unit,
 }
 
 use Runs::*;
 
 /// Each function that runtime/ and lsc's own unit (lower_io.lsc) take the
-/// address of with `rt.function(X)`, by file and X, and where it runs.
+/// address of with `rt.function(X)`, or name as a drop callback with
+/// `rt.drop(X)`, by file and X, and where it runs.
 const ADDRESS_TAKEN: &[(&str, &str, Runs)] = &[
     // lsc's own unit's routed print and log writes: a
     // line's wait and a log's bytes on an I/O thread (`lsc_system_call`).
@@ -2627,6 +2682,7 @@ const ADDRESS_TAKEN: &[(&str, &str, Runs)] = &[
     ("runtime/files.lsc", "lockDirectWork", OffSegment),
     ("runtime/files.lsc", "logDirectWrites", Stop),
     ("runtime/files.lsc", "plainWriteWork", OffSegment),
+    ("runtime/files.lsc", "chmodWork", OffSegment),
     ("runtime/files.lsc", "dirSyncWork", OffSegment),
     ("runtime/files.lsc", "flockWork", OffSegment),
     ("runtime/files.lsc", "handleDrop", Entry),
@@ -2634,9 +2690,11 @@ const ADDRESS_TAKEN: &[(&str, &str, Runs)] = &[
     ("runtime/files.lsc", "lockWork", OffSegment),
     ("runtime/files.lsc", "madeWork", OffSegment),
     ("runtime/files.lsc", "makeDirWork", OffSegment),
+    ("runtime/files.lsc", "modifiedWork", OffSegment),
     ("runtime/files.lsc", "openWork", OffSegment),
     ("runtime/files.lsc", "readLinkWork", OffSegment),
     ("runtime/files.lsc", "readWork", OffSegment),
+    ("runtime/files.lsc", "removeDirWork", OffSegment),
     ("runtime/files.lsc", "removeWork", OffSegment),
     ("runtime/files.lsc", "renameWork", OffSegment),
     ("runtime/files.lsc", "statAtWork", OffSegment),
@@ -2652,6 +2710,7 @@ const ADDRESS_TAKEN: &[(&str, &str, Runs)] = &[
     ("runtime/io.lsc", "aclStatsCall", OffSegment),
     ("runtime/io.lsc", "attachCall", OffSegment),
     ("runtime/io.lsc", "attachChildCall", OffSegment),
+    ("runtime/io.lsc", "attachPeerCall", OffSegment),
     ("runtime/io.lsc", "chmodCall", OffSegment),
     ("runtime/io.lsc", "chownCall", OffSegment),
     ("runtime/io.lsc", "copyFileCall", OffSegment),
@@ -2716,11 +2775,30 @@ const ADDRESS_TAKEN: &[(&str, &str, Runs)] = &[
     // in `processDrop`), its kill (`workerCall`) and its wait's attempt
     // (the readiness thread, or `submit` on a system stack).
     ("runtime/processes.lsc", "containRelease", OffSegment),
+    // The extra pipe table's release runs in place on its owning task's
+    // segment, so it needs the checked callback entry too.
+    ("runtime/processes.lsc", "extraPipesDrop", Entry),
     ("runtime/processes.lsc", "flushStreams", Weak),
+    // `proc.fork()`'s hold, release and fork, which the supervisor calls
+    // through the core's packet (runtime/tasks.lsc, `forkServe`) on the
+    // main thread's own stack, which runs no task.
+    ("runtime/processes.lsc", "forkCall", OffSegment),
+    ("runtime/processes.lsc", "forkHold", OffSegment),
+    ("runtime/processes.lsc", "forkRelease", OffSegment),
     // `p.groupSize()`'s count (`workerCall`).
     ("runtime/processes.lsc", "groupSizeCall", OffSegment),
     ("runtime/processes.lsc", "killCall", OffSegment),
     ("runtime/processes.lsc", "killGroupCall", OffSegment),
+    // Darwin tracked containment's dedicated native thread.
+    ("runtime/processes.lsc", "macContainReaperMain", Thread),
+    // A tree wait opens, checks and closes its private wake pipe through
+    // workerCall, which runs on the worker's system stack, not a task's
+    // segment. Its readiness attempt runs in submit (park's system-stack
+    // callback) or on the readiness thread, like treeAttempt below.
+    ("runtime/processes.lsc", "macTreeWaitCheck", OffSegment),
+    ("runtime/processes.lsc", "macTreeWaitClose", OffSegment),
+    ("runtime/processes.lsc", "macTreeWaitOpen", OffSegment),
+    ("runtime/processes.lsc", "macTreeWaitReady", OffSegment),
     ("runtime/processes.lsc", "processDrop", Entry),
     ("runtime/processes.lsc", "sendSignalCall", OffSegment),
     ("runtime/processes.lsc", "spawnChild", Thread),
@@ -2770,9 +2848,11 @@ const ADDRESS_TAKEN: &[(&str, &str, Runs)] = &[
     ("runtime/streams.lsc", "acceptAttempt", OffSegment),
     ("runtime/streams.lsc", "closeCall", OffSegment),
     ("runtime/streams.lsc", "connectAttempt", OffSegment),
-    // A named FIFO's read on macOS, tried on each readiness pass.
+    ("runtime/streams.lsc", "dropCloseCall", OffSegment),
+    // A named FIFO's read or write on macOS, tried on each readiness pass.
     ("runtime/streams.lsc", "fifoEndAttempt", OffSegment),
     ("runtime/streams.lsc", "fifoFirstAttempt", OffSegment),
+    ("runtime/streams.lsc", "fifoWriteEndAttempt", OffSegment),
     ("runtime/streams.lsc", "handleDrop", Entry),
     // The I/O lock's hold test thread (`holdTestStart`), only in a
     // build with the test-only `--test-clock-hook` and LSC_TEST_HOLD_IO set.
@@ -2798,6 +2878,7 @@ const ADDRESS_TAKEN: &[(&str, &str, Runs)] = &[
     ("runtime/streams.lsc", "sleepWarnMain", Thread),
     ("runtime/streams.lsc", "socketCleanup", OffSegment),
     ("runtime/streams.lsc", "stdioCall", OffSegment),
+    ("runtime/streams.lsc", "stdioInheritedCall", OffSegment),
     ("runtime/streams.lsc", "stdioRestore", Stop),
     // The stop test's thread (`stopTestStart`), only in a build with
     // the test-only `--test-clock-hook` and with LSC_TEST_STOP_SUBMIT set.
@@ -2823,6 +2904,9 @@ const ADDRESS_TAKEN: &[(&str, &str, Runs)] = &[
     ("runtime/streams.lsc", "writeWithoutWait", OffSegment),
     ("runtime/strings.lsc", "dropStrings", Entry),
     ("runtime/tasks.lsc", "event", Entry),
+    // `proc.fork()`'s park callback (`taskPark`), on the worker's own
+    // stack after the task left its segment (`suspend`'s action 5).
+    ("runtime/tasks.lsc", "forkAsk", OffSegment),
     ("runtime/tasks.lsc", "ioMain", Thread),
     ("runtime/tasks.lsc", "secondaryEntry", Thread),
     ("runtime/tasks.lsc", "serviceFinished", Stop),
@@ -2855,18 +2939,21 @@ const ADDRESS_TAKEN: &[(&str, &str, Runs)] = &[
     ("runtime/watch.lsc", "watchDrop", Entry),
 ];
 
-/// Each `codegen.FuncAddr` of compiler/lsc, by file and the text of its
-/// callee, and where the function runs.
+/// Each `codegen.FuncAddr` and `codegen.DropIndex` of compiler/lsc, by file
+/// and the text of its callee, and where the function runs.
 const LSC_ADDRESSES: &[(&str, &str, Runs)] = &[
     // The heap's stop (`stopSiteOps`) takes the addresses of the
     // program's first function and of `alloc` only to bound its search for
     // a marker; it never calls them.
     ("heap.lsc", "alloc", Made),
     ("heap.lsc", "place.first", Made),
-    // The checked heap's drops check takes the program's first function's
-    // address only to bound the code a drops word must point into; it
-    // never calls it.
-    ("checked_heap.lsc", "checks.code", Made),
+    // The program's table of drop functions (`fillOps`) takes the address
+    // of each function a `codegen.DropIndex` names, which is listed by its
+    // own site with where it runs.
+    ("drop_table.lsc", "table.functions.get(k) ?: 0", Moved),
+    // A planted bug's list of Strings (`plantedList`, `--plant-heap-bug`)
+    // takes the made `drops.String`, as lower_lists.lsc's `setDrops` does.
+    ("checked_heap.lsc", "madeFunction(mut l, \"drops\", tyString())", Made),
     ("heap.lsc", "root", SegmentTop),
     // Bare metal's `lsc.entry` hands the scheduler `osMain`'s root task,
     // as heap.lsc's start hands it `main`'s (bare.lsc, `bareEntryOps`).
@@ -2932,7 +3019,7 @@ const LSC_ADDRESSES: &[(&str, &str, Runs)] = &[
 ];
 
 /// The drop arguments of an allocation that are neither `rt.null()` nor
-/// `rt.function(X)`, by file, call and argument, each with why it needs no
+/// `rt.drop(X)`, by file, call and argument, each with why it needs no
 /// entry of its own.
 const DROPS_PASSED: &[(&str, &str, &str, &str)] = &[
     (
@@ -3123,9 +3210,11 @@ fn lsc_lists_every_address_taken_function_with_where_it_runs() {
     files.extend(lsc_files("compiler/lsc"));
     for file in &files {
         let text = std::fs::read_to_string(root().join(file)).unwrap();
-        for (_, args) in calls_in(&text, "rt.function") {
-            if args.chars().all(|c| c.is_alphanumeric() || c == '_') && !args.is_empty() {
-                found.push((file.clone(), args.to_string()));
+        for taker in ["rt.function", "rt.drop"] {
+            for (_, args) in calls_in(&text, taker) {
+                if args.chars().all(|c| c.is_alphanumeric() || c == '_') && !args.is_empty() {
+                    found.push((file.clone(), args.to_string()));
+                }
             }
         }
     }
@@ -3138,7 +3227,7 @@ fn lsc_lists_every_address_taken_function_with_where_it_runs() {
     let gone: Vec<_> = listed.iter().filter(|one| !found.contains(one)).collect();
     assert!(
         new.is_empty() && gone.is_empty(),
-        "add each new `rt.function(X)` to ADDRESS_TAKEN with where X runs, and a function that runs in place on a task's segment to compiler/lsc/stacks.lsc's `checkedCallbacks`; drop each gone one\nnew: {new:?}\ngone: {gone:?}"
+        "add each new `rt.function(X)` or `rt.drop(X)` to ADDRESS_TAKEN with where X runs, and a function that runs in place on a task's segment to compiler/lsc/stacks.lsc's `checkedCallbacks`; drop each gone one\nnew: {new:?}\ngone: {gone:?}"
     );
     for (file, name, runs) in ADDRESS_TAKEN {
         if *runs == Entry {
@@ -3156,12 +3245,14 @@ fn lsc_lists_every_address_taken_function_with_where_it_runs() {
     let mut sites: Vec<(String, String)> = Vec::new();
     for file in lsc_files("compiler/lsc") {
         let text = std::fs::read_to_string(root().join(&file)).unwrap();
-        for (line, args) in calls_in(&text, "codegen.FuncAddr") {
-            let callee = top_level_args(args)
-                .into_iter()
-                .find_map(|arg| arg.strip_prefix("callee:"))
-                .unwrap_or_else(|| panic!("{file}:{line}: a `codegen.FuncAddr` with no `callee:`"));
-            sites.push((file.trim_start_matches("compiler/lsc/").to_string(), callee.trim().to_string()));
+        for op in ["codegen.FuncAddr", "codegen.DropIndex"] {
+            for (line, args) in calls_in(&text, op) {
+                let callee = top_level_args(args)
+                    .into_iter()
+                    .find_map(|arg| arg.strip_prefix("callee:"))
+                    .unwrap_or_else(|| panic!("{file}:{line}: a `{op}` with no `callee:`"));
+                sites.push((file.trim_start_matches("compiler/lsc/").to_string(), callee.trim().to_string()));
+            }
         }
     }
     sites.sort();
@@ -3173,7 +3264,7 @@ fn lsc_lists_every_address_taken_function_with_where_it_runs() {
     let gone: Vec<_> = known.iter().filter(|one| !sites.contains(one)).collect();
     assert!(
         new.is_empty() && gone.is_empty(),
-        "add each new `codegen.FuncAddr` of compiler/lsc to LSC_ADDRESSES with where its callee runs; drop each gone one\nnew: {new:?}\ngone: {gone:?}"
+        "add each new `codegen.FuncAddr` or `codegen.DropIndex` of compiler/lsc to LSC_ADDRESSES with where its callee runs; drop each gone one\nnew: {new:?}\ngone: {gone:?}"
     );
 }
 
@@ -3192,12 +3283,12 @@ const METHOD_ONLY: &[(&str, &str, &str, &str)] = &[
         "lower_cancel.lsc",
         "isTaskCancel",
         "if node.kind != \"method\" or node.text != \"cancel\" or checked.callees.has(id): return false",
-        "so that `lowerTyped` lowers `h?.cancel()` through `lowerOptionalCall`'s null test; `freshIn` asks `isOptionalTaskCancel` of it. `waitsItself` (lower_cancel.lsc) misses no wait by it: the checker takes a cancel only as the call of `<=`, `await`, `task`, `within` or a wait-bind (typer_tasks.lsc, `taskCancel`), each a wait of its own to `waitsItself`, and `waitFacts` and `mayStop` (lower_moves.lsc) reach that node before the cancel under it",
+        "so that `lowerTyped` lowers `h?.cancel()` through `lowerOptionalCall`'s null test; `isFresh` asks `isOptionalTaskCancel` of it. `waitsItself` (lower_cancel.lsc) misses no wait by it: the checker takes a cancel only as the call of `<=`, `await`, `task`, `within` or a wait-bind (typer_tasks.lsc, `taskCancel`), each a wait of its own to `waitsItself`, and `waitFacts` and `mayStop` (lower_moves.lsc) reach that node before the cancel under it",
     ),
     (
         "lower_cancel.lsc",
         "mayUnwind",
-        "if k == \"method\" and givesItems(l, l.facts, id) and mayUnwindResume(l, facts, node): return true",
+        "if k == \"method\" and givesItems(l, facts, id) and mayUnwindResume(l, facts, node): return true",
         "`unwindAfter` asks of `lowerOptionalCall`'s method node; `mayStop` (lower_moves.lsc) and `blockMayStop` (lower_regions.lsc) read the `?.` node's receiver without null (`methodReceiverType`) for a `s?.next()` resume and an `i?.m()` of an interface (the lines above), so they see the stop the method form makes (the lsc team's optkind report)",
     ),
     (
@@ -3256,7 +3347,7 @@ const METHOD_ONLY: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "lower_lists.lsc",
-        "freshIn",
+        "isFresh",
         "if k == \"method\" and node.text == \"cancel\":",
         "`h?.cancel()` is the next check's (`isOptionalTaskCancel`)",
     ),
@@ -3269,7 +3360,7 @@ const METHOD_ONLY: &[(&str, &str, &str, &str)] = &[
     (
         "lower_lists.lsc",
         "onlyReads",
-        "if parts and k == \"method\": now reads = builtinPart(l, id, node)",
+        "if parts and k == \"method\": now reads = builtinPart(l, facts, id, node)",
         "`comparedInPlace`'s shortcut (`builtinPart`)",
     ),
     (
@@ -3313,7 +3404,7 @@ const METHOD_ONLY: &[(&str, &str, &str, &str)] = &[
         "lower_strings.lsc",
         "chainBuiltinValue",
         "if node.kind != \"method\" or node.text != \"length\" or node.kids.length() != 1: return false",
-        "`y?.length()` is `int | null`, which `chainBuiltinText`'s receiver-kind check (int, bool or float) refuses before this is asked",
+        "`y?.length()` is `int | null` and any `?.` call is `T | null`, so the receiver-kind check before each call of this refuses it: `chainBuiltinText`'s (int, bool or float) and its own `.length()` receiver's (String, Bytes or list)",
     ),
     (
         "lower_strings.lsc",
@@ -3366,8 +3457,8 @@ const METHOD_ONLY: &[(&str, &str, &str, &str)] = &[
     (
         "units.lsc",
         "calleesOf",
-        "if node.kind == \"method\" and node.text == \"function\":",
-        "`rt.function(f)`: the `rt` namespace is no value",
+        "if node.kind == \"method\" and (node.text == \"function\" or node.text == \"drop\"):",
+        "`rt.function(f)` and `rt.drop(f)`: the `rt` namespace is no value",
     ),
     (
         "units.lsc",
@@ -3407,7 +3498,7 @@ fn method_only_lines(text: &str) -> Vec<(String, String)> {
 /// node made the `?.` form behave unlike its method call (the lsc team,
 /// Nov 13 2026; optional-calls-like-methods.lsc): a service's
 /// `s?.m(x)` crashed (lower_services.lsc, `isServiceCall`); `h?.cancel()`
-/// and `m?.getOr(k, Channel<int>(...))` leaked (lower_lists.lsc, `freshIn`;
+/// and `m?.getOr(k, Channel<int>(...))` leaked (lower_lists.lsc, `isFresh`;
 /// lower_frees.lsc, `isMapFallback`); a stopped task's `w?.next()` dropped
 /// the event it took (lower_cancel.lsc, `deliveredEvent`); and a program
 /// whose only `tryReceive`, `parallelMap` or labeled `text` was a `?.`
@@ -3533,7 +3624,7 @@ fn lsc_method_only_scan_finds_the_checks_that_missed_optional_calls() {
 }
 
 /// The same design: every drop callback that runtime/ and lsc's
-/// own unit pass to an allocation is `rt.function(X)` with X on stacks.lsc's
+/// own unit pass to an allocation is `rt.drop(X)` with X on stacks.lsc's
 /// `checkedCallbacks` for its unit, taking a release's 3 parameters (data,
 /// length, pending), or `rt.null()`, or is listed in DROPS_PASSED with a
 /// reason; and each function of `checkedCallbacks` is one its unit defines.
@@ -3555,8 +3646,7 @@ fn lsc_gives_every_drop_callback_an_entry() {
                 if drop == "rt.null()" {
                     continue;
                 }
-                if let Some(name) = drop.strip_prefix("rt.function(").and_then(|rest| rest.strip_suffix(')'))
-                {
+                if let Some(name) = drop.strip_prefix("rt.drop(").and_then(|rest| rest.strip_suffix(')')) {
                     assert!(
                         callbacks.contains(&(unit.clone(), name.to_string())),
                         "{file}:{line}: the drop callback `{name}` is not on compiler/lsc/stacks.lsc's `checkedCallbacks` for unit `{unit}`"
@@ -3582,7 +3672,7 @@ fn lsc_gives_every_drop_callback_an_entry() {
     known.sort();
     assert_eq!(
         passed, known,
-        "each drop argument that is not `rt.null()` or `rt.function(X)` is listed in DROPS_PASSED, with why it needs no entry of its own"
+        "each drop argument that is not `rt.null()` or `rt.drop(X)` is listed in DROPS_PASSED, with why it needs no entry of its own"
     );
     for (unit, name) in &callbacks {
         assert!(
@@ -4545,8 +4635,8 @@ fn main[net, log]():
         }
     }
 
-    /// Programs that the Rust lsc cannot build yet, so lsc2's build of each
-    /// is checked against its `// expect:` lines. `pipe-equality.lsc`: the
+    /// Programs whose lsc build is checked against their `// expect:`
+    /// lines. `pipe-equality.lsc`: the
     /// pipe's `| == value` on a struct, a list, a map, a union and a tuple
     /// subject. `equals-signatures.lsc`: a struct method
     /// named `equals` that `==` does not call, which the Rust lsc's build
@@ -4559,8 +4649,8 @@ fn main[net, log]():
     /// `--checked-heap` too, whose heap reuses blocks its own way and prints
     /// `reused false`; this test builds it plain only. `generic-equals.lsc`:
     /// a generic struct's own `equals`, `hash` and `compare` at each depth
-    /// `==`, a key and an order reach (a follow-up: it was compiled
-    /// only once its check against the Rust lsc went).
+    /// `==`, a key and an order reach (it was compiled only once its check
+    /// against the Rust lsc went).
     #[test]
     fn lsc_programs_print_their_expected_lines() {
         for name in ["equals-signatures", "pipe-equality", "drops-string-lists-reuse", "generic-equals"] {
@@ -5167,7 +5257,7 @@ fn main[net, log]():
     ///   whose result is a new String.
     ///
     /// So its expected lines say that the place each result fills releases
-    /// it (compiler/lsc/lower_lists.lsc, `freshIn`) and that a service's
+    /// it (compiler/lsc/lower_lists.lsc, `isFresh`) and that a service's
     /// `?.` call is a request (lower_services.lsc, `isServiceCall`). Until
     /// Nov 13 2026 the program stopped in the cancel-after-a-wait loop with
     /// the budget's line (the lsc team's `--checked-heap` probes: 1 block
@@ -5199,7 +5289,7 @@ fn main[net, log]():
     /// draws and 200,000 `fs?.open` opens. So its expected lines say that
     /// each frees what it makes or reads as its plain operation does
     /// (lower_bytes.lsc, `drawsBytes`; lower_frees.lsc, `readsKid`;
-    /// lower_lists.lsc, `freshIn`; lower_io.lsc, `givesHandle`). Until Nov
+    /// lower_lists.lsc, `isFresh`; lower_io.lsc, `givesHandle`). Until Nov
     /// 14 2026 each check took only a method node, and the program stopped
     /// in its first loop with the budget's line (the lsc team's
     /// `--checked-heap` probes: 1 block live a draw or a read in 1,000 of
@@ -5264,6 +5354,16 @@ fn main[net, log]():
     #[test]
     fn lsc_programs_release_the_parts_of_a_tuple() {
         reuses_what_its_places_release("frees-tuples");
+    }
+
+    /// `frees-tuple-if.lsc` destructures tuples from `if`/`elif`/`else`,
+    /// pipe-case `if`, `?:` with an `if` fallback and calls with `if`
+    /// arguments under `--memory 8_mib`, and, as a guard, a waited `if`
+    /// expression: each `=` loop would pass the 8 MiB budget if `tuple-bind`
+    /// skipped holding the destructured bindings.
+    #[test]
+    fn lsc_programs_release_tuples_destructured_from_ifs() {
+        reuses_what_its_places_release("frees-tuple-if");
     }
 
     /// `frees-moves.lsc` edits a 40 MB `Bytes` through 100 calls that move
@@ -5536,7 +5636,8 @@ fn main[net, log]():
     /// makes of a shared map kept the maps unit's drop callback rather than
     /// the map's own drops (runtime/maps.lsc, `writable`), which lsc no
     /// longer stores after each of them. Its set `add` loop stays within
-    /// the heap either way, and keeps that path's copies freed. lsc builds it for this machine only, so `OWN` does not
+    /// the heap either way, and keeps that path's copies freed. lsc builds
+    /// it for this machine only, so `OWN` does not
     /// list it, as `frees-map-keys.lsc`.
     #[test]
     fn lsc_map_copies_release() {

@@ -34,14 +34,14 @@ not a claim that the executable or checkout was independently attested.
 
 ## External generation dependency
 
-Generation is deliberately separate: a supported, serial Mac `secret-run gcp
-call`, with its numeric consumer pin verified by the host owner, may consume
-these requests only under the applicable data/provider permissions. This change
-neither installs nor invokes that consumer, nor grants private-data clearance.
-The supported consumer's 60-second timeout differs from the Claude runner's
-900-second request timeout. Record the consumer pin and times per trial. A
-nonzero exit after a response is an answered/uncertain request, not permission
-to retry it or count it as unstarted.
+Generation is deliberately separate: an external API executor sends each
+exported `request_json` to the provider endpoint only under the applicable
+data/provider permissions and writes receipts in the JSONL schema below. This
+change neither installs nor invokes an executor, nor grants private-data
+clearance. The executor's timeout may differ from the Claude runner's 900-second
+request timeout. Record the executor/consumer pin and start and finish timestamps
+per trial. A nonzero exit after a response is an answered/uncertain request, not
+permission to retry it or count it as unstarted.
 
 The external executor writes one JSON object per receipt line:
 

@@ -13,16 +13,18 @@
 
 #[path = "support/chrome.rs"]
 mod chrome;
+#[path = "support/ci.rs"]
+mod ci;
+#[path = "support/dom_server.rs"]
+mod dom_server;
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use dom_server::Reply;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -101,67 +103,30 @@ struct Seen {
     body: Vec<u8>,
 }
 
-/// Serves `page` at /upload and `DONE` at any POST, on a loopback port,
-/// and logs each request.
+/// Serves `page` at /upload and `DONE` at any POST, on a loopback port via
+/// `tests/support/dom_server.rs`, and logs each request.
 fn serve(page: String) -> (u16, Arc<Mutex<Vec<Seen>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
     let page = Arc::new(page);
     let log = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&log);
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { continue };
-            let page = Arc::clone(&page);
-            let seen = Arc::clone(&seen);
-            std::thread::spawn(move || respond(stream, &page, &seen));
-        }
+    let port = dom_server::listen(move |req, stream| {
+        let content_type = req.header("content-type").unwrap_or_default().to_string();
+        let body = if req.method == "GET" && req.target == "/upload" {
+            page.as_bytes().to_vec()
+        } else {
+            DONE.as_bytes().to_vec()
+        };
+        seen.lock().unwrap().push(Seen {
+            method: req.method,
+            target: req.target,
+            content_type,
+            body: req.body,
+        });
+        let mut reply = Reply::ok("text/html; charset=utf-8", body);
+        reply.nosniff = false;
+        let _ = reply.write_to(stream, "");
     });
     (port, log)
-}
-
-fn respond(mut stream: TcpStream, page: &str, log: &Mutex<Vec<Seen>>) {
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    let mut bytes = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let end = loop {
-        if let Some(at) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-            break at;
-        }
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return,
-            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
-        }
-        if bytes.len() > 1 << 16 {
-            return;
-        }
-    };
-    let head = String::from_utf8_lossy(&bytes[..end]).to_string();
-    let mut lines = head.split("\r\n");
-    let mut words = lines.next().unwrap_or("").split(' ');
-    let method = words.next().unwrap_or("").to_string();
-    let target = words.next().unwrap_or("").to_string();
-    let headers: Vec<(String, String)> = lines
-        .filter_map(|l| l.split_once(':'))
-        .map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_string()))
-        .collect();
-    let header = |name: &str| headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
-    let length = header("content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-    let mut body = bytes[end + 4..].to_vec();
-    while body.len() < length {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => body.extend_from_slice(&chunk[..n]),
-        }
-    }
-    let content_type = header("content-type").unwrap_or_default();
-    let reply = if method == "GET" && target == "/upload" { page } else { DONE };
-    log.lock().unwrap().push(Seen { method, target, content_type, body });
-    let out = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{reply}",
-        reply.len()
-    );
-    stream.write_all(out.as_bytes()).ok();
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {

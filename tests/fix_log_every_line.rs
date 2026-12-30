@@ -7,8 +7,9 @@
 //! that the fix drops with the waits they made needless, `unused-capability`
 //! (the maintainers, on release
 //! bd21c7f7's replay: a reader greps the log by tag). The programs are the
-//! help fixtures of those rules (tests/help/); the lines are fix.log's, or
-//! stderr's where LSC_FIX_LOG is off.
+//! help fixtures of those rules (tests/help/), and one inline program for
+//! `tuple-parens`; the lines are fix.log's, or stderr's where LSC_FIX_LOG is
+//! off.
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;

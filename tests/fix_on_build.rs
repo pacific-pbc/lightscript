@@ -1,7 +1,7 @@
 //! `lsc fix` where agents build: a failed `lsc build`, `check`, `run`
 //! whose errors `lsc fix` repairs runs `lsc fix --errors-only --automatic`
 //! on its sources, lists each edit, and builds again, outside CI only.
-//! `lsc run` fixes a copy of the working directory and runs the program
+//! `lsc run` fixes a copy, mirrored from `/`, and runs the program
 //! from it, leaving its sources as they were, unless `LSC_FIX_RUN_WRITES=on`.
 //!
 //! The repo's own tests run with `LSC_FIX=off` (.cargo/config.toml), so
@@ -85,14 +85,14 @@ fn read(dir: &Path, file: &str) -> String {
 const BROKEN: &str = "fn main[log]() -> int in 0..255:
   x = 1
   x = 2
-  _ <= log.out(f'x is ${x}')
+  log(f'x is ${x}')
   3
 ";
 
 const FIXED: &str = "fn main[log]() -> int in 0..255:
   let x = 1
   now x = 2
-  _ <= log.out(f'x is ${x}')
+  log(f'x is ${x}')
   3
 ";
 
@@ -346,7 +346,7 @@ fn main[log, clock]():
   m = Map([(\"a\", 1)])
   x = 1
   x = add_one(2)
-  await show(m)
+  show(m)
   log(f'${x}')
 ";
     let dir = workspace("warnings", &[("main.lsc", source)]);
@@ -2328,6 +2328,37 @@ fn a_build_fix_leaves_a_python_f_string_with_a_format_spec() {
     }
 }
 
+/// Shell-like plain strings containing `${...}` with an unknown variable
+/// (`${T}`) or a `#` parameter expansion (`${ORIGIN#https://}`, even when
+/// `ORIGIN` is declared in the file) are ambiguous with literal `\${`:
+/// neither `lsc check` nor `lsc build` under `LSC_FIX=on` (nor an explicit
+/// `lsc fix`) promises an edit or rewrites them to `f'...'`.
+#[test]
+fn a_build_fix_leaves_shell_like_plain_strings_with_dollar_brace() {
+    for (name, source) in [
+        ("shell-case", "fn main[log]():\n  a = \"case \\\"${ORIGIN#https://}\\\" in x\"\n  log(a)\n"),
+        ("shell-hash-unknown", "fn main[log]():\n  b = \"x ${ORIGIN#https://} y\"\n  log(b)\n"),
+        (
+            "shell-hash-known-name",
+            "fn main[log]():\n  ORIGIN = \"https://example.com\"\n  b = \"x ${ORIGIN#https://} y\"\n  log(b)\n",
+        ),
+        ("shell-unknown-name", "fn main[log]():\n  c = \"x ${T}op y\"\n  log(c)\n"),
+    ] {
+        for args in
+            [&["check", "main.lsc"][..], &["build", "main.lsc", "-o", "main"][..], &["fix", "main.lsc"][..]]
+        {
+            let dir = workspace(&format!("plain-shell-{name}"), &[("main.lsc", source)]);
+            let out = lsc(&dir, args, &[("LSC_FIX", "on")]);
+            let err = text(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{name} {args:?}: {}", said(&out));
+            assert!(err.contains("a plain `\"...\"` does not interpolate"), "{name} {args:?}: {err}");
+            assert!(!err.contains("makes this edit"), "{name} {args:?}: {err}");
+            assert!(!err.contains("ran `lsc fix"), "{name} {args:?}: {err}");
+            assert_eq!(read(&dir, "main.lsc"), source, "{name} {args:?}");
+        }
+    }
+}
+
 /// Python's `f"bad lines: {bad_lines.join(", ")}"` (the tuning corpus's
 /// ledger-workers#1|4): the `"` inside the braces ends the string, so the
 /// rule writes nothing there. Its help names no `lsc fix` edit but says to
@@ -2364,10 +2395,11 @@ const WAITED: &str = "fn main[fs, log]() -> int in 0..255:
   0
 ";
 
-/// A build with `LSC_FIX=on` of a program whose `fs.readTextStrict` and
-/// `log.err` miss their waits fixes them and builds: the checker's help
-/// says `lsc fix` adds the wait, and writes the log write as its plain
-/// call, `log.error(x)`, so the build runs its fix.
+/// A build with `LSC_FIX=on` of a program whose `fs.readTextStrict` misses
+/// its wait and that writes the old `log.err` fixes both and builds: the
+/// checker's help says `lsc fix` adds the wait, and writes the old log
+/// write as its log line, `log.error(x)` (`log-lines`, step B of
+/// the infallible-log-writes design), so the build runs its fix.
 #[test]
 fn a_build_writes_the_wait_of_a_capability_call_and_a_log_write() {
     let dir = workspace("builtin-waits", &[("main.lsc", NO_WAITS)]);
@@ -2376,7 +2408,7 @@ fn a_build_writes_the_wait_of_a_capability_call_and_a_log_write() {
     assert!(passed_after_fix(&out), "{}", said(&out));
     assert!(err.contains("`text = fs.readTextStrict(\"config.json\")` -> `text <= fs.readTextStrict(\"config.json\")`  [missing-wait]"), "{}", said(&out));
     assert!(
-        err.contains("`log.err(\"bad config\")` -> `log.error(\"bad config\")`  [missing-wait]"),
+        err.contains("`log.err(\"bad config\")` -> `log.error(\"bad config\")`  [log-lines]"),
         "{}",
         said(&out)
     );
@@ -2388,8 +2420,9 @@ fn a_build_writes_the_wait_of_a_capability_call_and_a_log_write() {
 
 /// The help promises the edit exactly where the fix writes it: a call at a
 /// site the fix writes says `lsc fix <file>` adds the wait, and the first
-/// line says it repairs the errors; a log write that is a block's value, a
-/// `random` draw and a call past an `or` keep their error with no promise.
+/// line says it repairs the errors; an old log write that is a block's
+/// value, a `random` draw and a call past an `or` keep their error with no
+/// promise.
 #[test]
 fn the_help_of_a_missing_wait_promises_only_the_waits_the_fix_writes() {
     let promised = workspace("builtin-waits-help", &[("main.lsc", NO_WAITS)]);
@@ -2398,18 +2431,22 @@ fn the_help_of_a_missing_wait_promises_only_the_waits_the_fix_writes() {
     assert!(err.starts_with("`lsc fix main.lsc` repairs 2 of these 2 errors"), "{}", said(&out));
     assert_eq!(err.matches("help: `lsc fix <file>` adds the wait").count(), 1, "{}", said(&out));
     assert_eq!(
-        err.matches(
-            "`, a plain log line that never waits; write `await log.err(x)!` to pass a failed write up"
-        )
-        .count(),
+        err.matches("`log.err` is gone: write `log.error(...)`, a log line, which never fails or waits")
+            .count(),
         1,
         "{}",
         said(&out)
     );
-    let kept = "fn note[log](text: str) -> null | IoError:
+    assert_eq!(err.matches("help: `lsc fix <file>` makes this edit").count(), 1, "{}", said(&out));
+    // The old log write, a type error too since step B, stops the check
+    // before the waits, so it has a program of its own.
+    let kept_log = "fn note[log](text: str) -> null | IoError:
   log.err(text)
 
-fn roll[random]() -> int | IoError:
+fn main() -> null | IoError:
+  null
+";
+    let kept = "fn roll[random]() -> int | IoError:
   n = random.int(1, 6)
   n
 
@@ -2419,15 +2456,20 @@ fn either[fs](path: str) -> bool | IoError:
 fn main() -> null | IoError:
   null
 ";
-    let dir = workspace("builtin-waits-kept", &[("main.lsc", kept)]);
-    let out = lsc(&dir, &["check", "main.lsc"], &[("LSC_FIX", "off")]);
-    let err = text(&out.stderr);
-    assert!(err.contains("`log.err` waits for I/O"), "{}", said(&out));
-    assert!(err.contains("`fs.exists` waits for I/O"), "{}", said(&out));
-    assert!(!err.contains("adds the wait"), "no promise where the fix writes nothing:\n{}", said(&out));
-    assert!(!err.contains("lsc fix main.lsc"), "{}", said(&out));
-    let fixed = lsc(&dir, &["fix", "main.lsc"], &[]);
-    assert_eq!(read(&dir, "main.lsc"), kept, "{}", said(&fixed));
+    for (name, source, error) in [
+        ("builtin-waits-kept-log", kept_log, "`log.err` is gone: write `log.error(...)`"),
+        ("builtin-waits-kept", kept, "`fs.exists` waits for I/O"),
+    ] {
+        let dir = workspace(name, &[("main.lsc", source)]);
+        let out = lsc(&dir, &["check", "main.lsc"], &[("LSC_FIX", "off")]);
+        let err = text(&out.stderr);
+        assert!(err.contains(error), "{}", said(&out));
+        assert!(!err.contains("adds the wait"), "no promise where the fix writes nothing:\n{}", said(&out));
+        assert!(!err.contains("makes this edit"), "no promise where the fix writes nothing:\n{}", said(&out));
+        assert!(!err.contains("lsc fix main.lsc"), "{}", said(&out));
+        let fixed = lsc(&dir, &["fix", "main.lsc"], &[]);
+        assert_eq!(read(&dir, "main.lsc"), source, "{}", said(&fixed));
+    }
 }
 
 /// A Reader's and a Writer's call take the wait too: a Writer's statement
@@ -2573,7 +2615,7 @@ fn main() -> null:
 
 /// A call in parentheses takes the wait where a bare one does: a binding, `_ =`, `return`, an `if`
 /// head and a statement each say `lsc fix <file>` adds the wait, the fix writes it
-/// inside the same parentheses, and a build with `LSC_FIX=on` builds the
+/// and keeps the parentheses, and a build with `LSC_FIX=on` builds the
 /// result and the program runs. A promise the fix did not keep would leave
 /// an error after `lsc fix`: the second check is clean.
 #[test]
@@ -2636,11 +2678,13 @@ fn main[fs]() -> int in 0..255 | IoError:
     assert_eq!(ran.status.code(), Some(0), "{}", said(&ran));
 }
 
-/// A log write that ends in `!` is written `await log.err(x)!`, which passes
-/// its error up, so its help says "adds the wait" and no line about a drop: deleting
-/// `dropsLogWrite`'s `!` test fails it.
+/// An old log write that ends in `!` keeps its error and gets no edit: a
+/// log line has nothing to pass up, and dropping the `!` would change what
+/// the program does, so its help says how to act on a lost line and
+/// promises nothing. The same write with no `!` says `lsc fix` makes the
+/// edit (step B of the infallible-log-writes design).
 #[test]
-fn a_log_write_with_a_bang_promises_the_wait_and_no_drop() {
+fn a_log_write_with_a_bang_keeps_its_error_with_no_edit() {
     let source = "fn main[log]() -> null | IoError:
   log.err(\"x\")!
   null
@@ -2648,24 +2692,27 @@ fn a_log_write_with_a_bang_promises_the_wait_and_no_drop() {
     let dir = workspace("log-bang-help", &[("main.lsc", source)]);
     let out = lsc(&dir, &["check", "main.lsc"], &[("LSC_FIX", "off")]);
     let err = text(&out.stderr);
-    assert!(err.starts_with("`lsc fix main.lsc` repairs"), "{}", said(&out));
-    assert_eq!(err.matches("help: `lsc fix <file>` adds the wait").count(), 1, "{}", said(&out));
-    assert!(!err.contains("drops a failed log write"), "{}", said(&out));
-    assert!(!err.contains("`lsc fix <file>` writes `log.error"), "{}", said(&out));
+    assert!(err.contains("`log.err` is gone: write `log.error(...)`"), "{}", said(&out));
+    assert!(
+        err.contains("help: `!` after a log line has nothing to pass up: a log line doesn't fail or wait: to act on a lost line, write `w <= stdio.error.write(...)` with `[stdio.error]`"),
+        "{}",
+        said(&out)
+    );
+    assert!(!err.contains("adds the wait") && !err.contains("makes this edit"), "{}", said(&out));
+    let fixed = lsc(&dir, &["fix", "main.lsc"], &[]);
+    assert_eq!(read(&dir, "main.lsc"), source, "{}", said(&fixed));
     let bare = "fn main[log]() -> null | IoError:
   log.err(\"x\")
   null
 ";
     let dir = workspace("log-bare-help", &[("main.lsc", bare)]);
     let out = lsc(&dir, &["check", "main.lsc"], &[("LSC_FIX", "off")]);
-    assert!(text(&out.stderr).contains("writes `log.error(x)`, a plain log line that never waits; write `await log.err(x)!` to pass a failed write up"), "{}", said(&out));
+    assert!(text(&out.stderr).contains("help: `lsc fix <file>` makes this edit"), "{}", said(&out));
 }
 
-/// The help of a log write that already ends in `!` (the tuning corpus's
-/// int-stats#1|3, `log.err("invalid input: " + line)!`): the drop form has
-/// no `!` and the pass-up form has one, never two, and the line promises
-/// the edit with the plain "adds the wait". `lsc fix`'s edit is unchanged:
-/// `await log.err(...)!`.
+/// The help of an old log write that already ends in `!` (the tuning
+/// corpus's int-stats#1|3, `log.err("invalid input: " + line)!`) names the
+/// `!` once, never two, and `lsc fix` leaves the line as it is.
 #[test]
 fn the_help_of_a_log_write_that_ends_in_a_bang_has_no_doubled_bang() {
     let source = "fn main[log]() -> int in 0..255 | ParseError:
@@ -2678,21 +2725,12 @@ fn the_help_of_a_log_write_that_ends_in_a_bang_has_no_doubled_bang() {
     let dir = workspace("log-bang-wording", &[("main.lsc", source)]);
     let out = lsc(&dir, &["check", "main.lsc"], &[("LSC_FIX", "off")]);
     let err = text(&out.stderr);
-    assert!(
-        err.contains("help: write `log.error(\"invalid input: \" + line)`, a plain log line that never waits, or `await log.err(\"invalid input: \" + line)!` to pass a failed write up"),
-        "{}",
-        said(&out)
-    );
+    assert!(err.contains("help: `!` after a log line has nothing to pass up"), "{}", said(&out));
     assert!(!err.contains("!!"), "no doubled `!`:\n{}", said(&out));
-    assert!(
-        !err.contains(")!`, a plain log line"),
-        "no `!` after the plain call that drops:\n{}",
-        said(&out)
-    );
-    assert_eq!(err.matches("help: `lsc fix <file>` adds the wait").count(), 1, "{}", said(&out));
+    assert!(!err.contains("adds the wait") && !err.contains("makes this edit"), "{}", said(&out));
     let fixed = lsc(&dir, &["fix", "main.lsc"], &[]);
     assert!(
-        read(&dir, "main.lsc").contains("    await log.err(\"invalid input: \" + line)!\n"),
+        read(&dir, "main.lsc").contains("    log.err(\"invalid input: \" + line)!\n"),
         "{}",
         said(&fixed)
     );
@@ -3453,7 +3491,7 @@ fn the_marker_command_repairs_a_missing_now_and_the_print_behind_it_in_one_run()
         assert!(fixed.status.success(), "{command}: {}", said(&fixed));
         let after = read(&dir, "main.lsc");
         assert!(after.contains("let x = 1") && after.contains("now x = 2"), "{command}: {after}");
-        assert!(after.contains("log.out(x)") && !after.contains("print("), "{command}: {after}");
+        assert!(after.contains("log(x)") && !after.contains("print("), "{command}: {after}");
         let again = lsc(&dir, &["check", "--no-fix", "main.lsc"], &[]);
         assert!(again.status.success(), "{command}: {}", said(&again));
     }
@@ -3477,7 +3515,7 @@ fn the_marker_line_says_lsc_fix_prod_for_a_print_the_prod_build_refuses() {
         assert_eq!(read(&dir, "main.lsc"), src, "{command}");
         let fixed = lsc(&dir, &["fix", "--prod", "main.lsc"], &[]);
         assert!(fixed.status.success(), "{command}: {}", said(&fixed));
-        assert!(read(&dir, "main.lsc").contains("log.out("), "{command}: {}", read(&dir, "main.lsc"));
+        assert!(read(&dir, "main.lsc").contains("log("), "{command}: {}", read(&dir, "main.lsc"));
     }
 }
 
@@ -3806,4 +3844,81 @@ fn a_run_whose_copy_cannot_be_made_fixes_nothing_and_names_lsc_fix() {
     assert!(!err.contains("fixed in a copy"), "{err}");
     assert_eq!(read(&dir, "shut/tool/main.lsc"), USES_STRING);
     assert_eq!(changed(&dir), "", "{err}");
+}
+
+/// A reassigned binding (the build's fix repairs it) beside an `import json`
+/// that a project of its own may own.
+const JSON_PROGRAM: &str = "import json
+
+fn main[log]() -> int in 0..255:
+  x = 1
+  x = 2
+  _ <= log.out(json.quote(f'x is ${x}'))
+  3
+";
+
+/// A case: name, files, the file to check, its flags, and whether the build's
+/// fix repairs the other error.
+type OwnedCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str, &'a [&'a str], bool);
+
+const JSON_MODULE: &str = "pub fn quote(s: str) -> str:\n  s\n";
+
+/// A failed build whose only error is a bare `import json`, which `lsc
+/// check` answers with the package lsc carries: the build's fix writes
+/// `import lsc/json` (`carried-imports`), builds again and passes.
+#[test]
+fn a_failed_build_with_a_bare_carried_import_writes_lsc_slash_and_builds() {
+    let source = "import json\n\nfn main[log]() -> int in 0..255:\n  log(json.quote(\"a\"))\n  3\n";
+    let dir = workspace("carried", &[("main.lsc", source)]);
+    let out = lsc(&dir, &["build", "main.lsc", "-o", "main"], &[]);
+    let err = text(&out.stderr);
+    assert!(passed_after_fix(&out), "{}", said(&out));
+    assert!(err.contains("carried-imports"), "{err}");
+    assert_eq!(read(&dir, "main.lsc"), source.replacen("import json", "import lsc/json", 1));
+}
+
+/// The build's fix leaves `import json` where the project owns the name: a
+/// local `json/` folder and a deps.lsc row, where it still repairs the other
+/// error, and a deeper file (two folders down) with `--dep json=dir`, where
+/// the run stands aside at the modules link and the file must be unchanged.
+/// Only the `--dep json=dir` case has been shown to fail without the run's
+/// `--dep` names in the fix's rules (the fix then writes `import lsc/json`).
+#[test]
+fn a_build_fix_leaves_import_json_where_the_project_owns_the_name() {
+    let cases: [OwnedCase; 3] = [
+        (
+            "dep-flag",
+            &[("app/deep/main.lsc", JSON_PROGRAM), ("dep/part.lsc", JSON_MODULE)],
+            "app/deep/main.lsc",
+            &["--dep", "json=dep"],
+            false,
+        ),
+        ("folder", &[("main.lsc", JSON_PROGRAM), ("json/part.lsc", JSON_MODULE)], "main.lsc", &[], true),
+        (
+            "deps-row",
+            &[
+                ("main.lsc", JSON_PROGRAM),
+                ("lib/part.lsc", JSON_MODULE),
+                ("deps.lsc", "[Dep(name: \"json\", path: \"lib\")]\n"),
+            ],
+            "main.lsc",
+            &[],
+            true,
+        ),
+    ];
+    for (name, files, main, flags, repairs) in cases {
+        let dir = workspace(name, files);
+        let args = [&["check"], flags, &[main]].concat();
+        let out = lsc(&dir, &args, &[]);
+        let err = text(&out.stderr);
+        assert!(!err.contains("carried-imports"), "{name}: {}", said(&out));
+        let after = read(&dir, main);
+        let program = files.iter().find(|(f, _)| *f == main).unwrap().1;
+        if repairs {
+            assert!(after.starts_with(&program[..program.find('\n').unwrap()]), "{name}: {after}");
+            assert!(after.contains("let x = 1"), "{name}: the other error was not repaired:\n{}", said(&out));
+        } else {
+            assert_eq!(after, program, "{name}: the file changed");
+        }
+    }
 }

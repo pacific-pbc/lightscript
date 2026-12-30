@@ -162,7 +162,9 @@ class $Task {
     return typeof v === "object" && v !== null && #task in v;
   }
 }
+// shake: with $Task
 $ObjectSetPrototypeOf($Task.prototype, null);
+// shake: with $Task
 $ObjectFreeze($Task.prototype);
 
 const $isTask = $Task.is;
@@ -354,14 +356,26 @@ function $scheduleSlice() {
   $sliceScheduled = true;
 }
 
-// Closes the open channel once no slice is due. It runs at the end of each
-// entry into the scheduler from the host, where the stack is shallow, and
-// never throws.
+// Called once the scheduler finishes an entry from the host with no tasks
+// queued, no slice scheduled or held, and no deferred microtask due
+// (jsgen-runtime-dom.js sets it only while a caller waits on `__lscIdle`).
+let $onIdle = null;
+
+// Closes the open channel once no slice is due, and notifies any waiting
+// idle hook once the scheduler is completely idle. It runs at the end of
+// each entry into the scheduler from the host, where the stack is shallow,
+// and never throws.
 function $sliceIdle() {
-  if ($sliceChannel === null || $sliceScheduled) return;
-  const c = $sliceChannel;
-  $sliceChannel = null;
-  $closeSliceChannel(c.receiver, c.sender);
+  if ($sliceChannel !== null && !$sliceScheduled) {
+    const c = $sliceChannel;
+    $sliceChannel = null;
+    $closeSliceChannel(c.receiver, c.sender);
+  }
+  if ($onIdle !== null && $qHead === null && !$sliceScheduled && !$inSlice && !$sliceHeld && $deferredQueued === 0) {
+    const fn = $onIdle;
+    $onIdle = null;
+    fn();
+  }
 }
 
 // Runs one task until it parks, yields to the tail, or ends. The running
@@ -678,7 +692,11 @@ let $deferredQueued = 0;
 // `$stepArgs`, which are reset here, and that root's tasks, which no other
 // root's task can wake. So `$rootFault` fails that call alone, and the
 // slice goes on.
-function $runSlice() {
+//
+// With `one`, it runs one step of the task at the head of the run queue
+// and ends, as a slice does: a page's keydown runs its loop's steps this
+// way (`$pageCatchUp`, jsgen-runtime-dom.js).
+function $runSlice(one) {
   if ($dead) return;
   $inSlice = true;
   let t = null;
@@ -708,7 +726,7 @@ function $runSlice() {
         steps += 1;
         // The clock is read every 64 steps: node's `performance.now` checks
         // its receiver's brand on each call.
-        if (steps >= 1000 || ((steps & 63) === 0 && $now() - start >= 5)) break;
+        if (one || steps >= 1000 || ((steps & 63) === 0 && $now() - start >= 5)) break;
       }
       // Only a program runs on past a slice's end; a library returns to
       // its host. A program wakes the sleepers whose time has come, and
@@ -718,7 +736,7 @@ function $runSlice() {
       // `$fireTimers` and `$loopPending` are in jsgen-runtime-timers.js,
       // which both builds carry; `$hostIdle` is in jsgen-runtime-caps.js,
       // and a library build defines an inert stand-in.
-      if (!$runHost) break;
+      if (one || !$runHost) break;
       $fireTimers();
       if ($qHead !== null) {
         if ($loopPending > 0) break;
@@ -907,7 +925,9 @@ class $Fault {
     return typeof v === "object" && v !== null && #fault in v;
   }
 }
+// shake: with $Fault
 $ObjectSetPrototypeOf($Fault.prototype, null);
+// shake: with $Fault
 $ObjectFreeze($Fault.prototype);
 
 const $isFault = $Fault.is;
@@ -1177,15 +1197,23 @@ function $PMap(arr, fn, out) {
 }
 $PMap.prototype = $NoProto;
 
+// A worker that stops asks its caller, and so the other workers, to
+// stop too (native's `lsc.task_stop_owner`): the list may have holes where
+// no call ran, and the caller must not give it back. A worker stopped by
+// its caller's stop finds the caller already stopping.
 function* $pmapWorker(p) {
   const t = $current;
   const n = p.arr.length;
-  for (;;) {
-    if (t.stop) return;
-    const i = p.next;
-    if (i >= n) return;
-    p.next = i + 1;
-    $listSet(p.out, i, yield p.fn(p.arr[i]));
+  try {
+    for (;;) {
+      if (t.stop) return;
+      const i = p.next;
+      if (i >= n) return;
+      p.next = i + 1;
+      $listSet(p.out, i, yield p.fn(p.arr[i]));
+    }
+  } finally {
+    if (t.stop && t.owner !== null) $cancelTask(t.owner);
   }
 }
 
@@ -1718,7 +1746,7 @@ function $logIntoSend(link, which, text) {
   return null;
 }
 
-// `log.out(x)` and `log.err(x)`: `fallback(text)` where `link` is `null`
+// A log line: `fallback(text)` where `link` is `null`
 // (the descriptors), else the line's text to the channel.
 function $logIntoOr(link, which, text, fallback) {
   if (link === null) return fallback(text);
@@ -1752,7 +1780,7 @@ function $logIntoPlainOr(link, which, text, fallback) {
   return null;
 }
 
-// `log.outBytes(b)` and `log.errBytes(b)`: the bytes as text where they
+// A byte write (`LogOutBytes`, `LogErrBytes`): the bytes as text where they
 // are UTF-8, else the write's `IoError` ("log.into: bytes are not
 // UTF-8"), as native checks before it sends.
 function $logIntoBytesOr(link, which, w, fallback) {
@@ -1760,13 +1788,6 @@ function $logIntoBytesOr(link, which, w, fallback) {
   const text = $bytesText(w);
   if (typeof text !== "string") return $ioFailure("log.into: bytes are not UTF-8");
   return $logIntoSend(link, which, text);
-}
-
-// `log.outSecret(s)`: never captured, for a `str` channel would hand its
-// reader a `Secret`'s value.
-function $logIntoSecretOr(link, text, fallback) {
-  if (link === null) return fallback(text);
-  return $ioFailure("log.into: a secret's write is not captured");
 }
 
 function* $serviceCallTask(h, run, waits) {

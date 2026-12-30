@@ -57,6 +57,14 @@ mod lsc_test_compiler;
 #[path = "support/strace_tool.rs"]
 mod strace_tool;
 
+#[path = "support/kernel_release.rs"]
+mod kernel_release;
+use kernel_release::kernel_release;
+
+#[path = "support/key_value.rs"]
+mod key_value;
+use key_value::{field, key_value};
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -110,15 +118,6 @@ fn lines_with(exe: &Path, arguments: &[&str]) -> Vec<String> {
     text(&out.stdout).lines().map(str::to_string).collect()
 }
 
-/// The value after `key=` on `lines`' line that starts with `key=`.
-fn field<'a>(lines: &'a [String], key: &str) -> &'a str {
-    let prefix = format!("{key}=");
-    lines
-        .iter()
-        .find_map(|line| line.strip_prefix(prefix.as_str()))
-        .unwrap_or_else(|| panic!("no {key}= in {lines:?}"))
-}
-
 /// `lsc` with `args` on `source` fails and says `want`.
 fn refused(dir: &Path, args: &[&str], source: &str, want: &str) {
     // A function alone is checked as a program's: give it a `main`.
@@ -137,11 +136,7 @@ fn refused(dir: &Path, args: &[&str], source: &str, want: &str) {
 /// Whether this Linux predates pidfs (6.9), whose attach is
 /// `UnsupportedError` ("6.9 or later"): the one case a test skips for.
 fn no_pidfs() -> bool {
-    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
-    let mut parts = release.trim().split(|c: char| !c.is_ascii_digit());
-    let major: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-    let minor: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-    (major, minor) < (6, 9)
+    kernel_release() < (6, 9)
 }
 
 /// A `sleep` this test starts: a process the programs below did not.
@@ -177,7 +172,7 @@ fn main[proc.read, proc.signal, log, args]():
   let mut h = got
   log(\"attach=ok\")
   log(f'pid=${{h.pid}}')
-  log(\"identity=\" + h.identity)
+  log(\"identity=\" + (h.identity ?: \"\"))
   again <= proc.attach(pid, identity: h.identity)
   log(\"again=\" + (if again is IoError: shown(again) else: \"ok\"))
   other <= proc.attach(pid, identity: \"linux:00000000-0000-0000-0000-000000000000:1\")
@@ -209,11 +204,7 @@ fn attach_holds_a_process_by_its_identity() {
     let out = lines_with(&exe, &[&pid]);
     sleep.kill().unwrap();
     sleep.wait().unwrap();
-    if cfg!(target_os = "macos") {
-        assert_eq!(field(&out, "attach"), "unsupported", "{out:?}");
-        return;
-    }
-    if no_pidfs() {
+    if cfg!(target_os = "linux") && no_pidfs() {
         assert!(field(&out, "message").contains("6.9 or later"), "{out:?}");
         eprintln!("skipped: this kernel has no pidfs (Linux 6.9 or later)");
         return;
@@ -222,9 +213,17 @@ fn attach_holds_a_process_by_its_identity() {
     assert_eq!(field(&out, "pid"), pid, "{out:?}");
     let identity = field(&out, "identity");
     let parts: Vec<&str> = identity.split(':').collect();
-    assert_eq!(parts.len(), 3, "{identity}");
-    assert_eq!(parts[0], "linux", "{identity}");
-    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    assert_eq!(parts.len(), if cfg!(target_os = "macos") { 4 } else { 3 }, "{identity}");
+    // macOS: `macos:<kern.bootsessionuuid>:<p_uniqueid>:<start s.µs>`;
+    // tests/proc_macos_identity.rs checks the number and the start
+    // against the kernel's own records.
+    let (platform, boot) = if cfg!(target_os = "macos") {
+        let o = Command::new("/usr/sbin/sysctl").args(["-n", "kern.bootsessionuuid"]).output().unwrap();
+        ("macos", text(&o.stdout))
+    } else {
+        ("linux", std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap())
+    };
+    assert_eq!(parts[0], platform, "{identity}");
     assert_eq!(parts[1], boot.trim(), "{identity}");
     assert!(parts[2].parse::<u64>().is_ok_and(|n| n > 0), "{identity}");
     assert_eq!(field(&out, "again"), "ok", "{out:?}");
@@ -513,7 +512,10 @@ fn stop_and_cont_through_a_handle_pause_and_resume_the_process() {
     sleep.kill().unwrap();
     sleep.wait().unwrap();
     if cfg!(target_os = "macos") {
-        assert_eq!(field(&stopped, "attach"), "unsupported", "{stopped:?}");
+        // The attach holds it; macOS has no send bound to a held process.
+        assert_eq!(field(&stopped, "attach"), "ok", "{stopped:?}");
+        assert_eq!(field(&stopped, "signal"), "unsupported", "{stopped:?}");
+        assert_eq!(field(&continued, "signal"), "unsupported", "{continued:?}");
         return;
     }
     if no_pidfs() {
@@ -534,9 +536,6 @@ fn attach_refuses_a_pid_out_of_range_and_one_with_no_process() {
     for pid in ["0", "-1", "2147483648"] {
         let out = lines_with(&exe, &[pid]);
         assert_eq!(field(&out, "attach"), "invalid", "{pid}: {out:?}");
-    }
-    if cfg!(target_os = "macos") {
-        return;
     }
     let mut gone = sleeper();
     let pid = gone.id().to_string();
@@ -667,6 +666,8 @@ fn main[proc, log]():
   log(\"info=\" + (if info is IoError: shown(info) else: \"ok\"))
   sent = proc.sendSignal(h, \"term\")
   log(\"signal=\" + (if sent is IoError: shown(sent) else: \"ok\"))
+  // macOS sends nothing through a handle: end the child its own way.
+  if sent is UnsupportedError: now child.kill(force: true)
   ended <= h.wait(timeout_ms: 20000)
   log(\"ended=\" + (if ended is IoError: shown(ended) else: \"yes\"))
   _ <= child.wait()
@@ -688,23 +689,20 @@ fn attach_of_a_child_holds_it_until_it_is_reaped() {
     let dir = fresh("child");
     let exe = built(&dir, &child_source(), &[]);
     let out = lines_with(&exe, &[]);
-    if cfg!(target_os = "macos") {
-        assert_eq!(field(&out, "child"), "unsupported", "{out:?}");
-        return;
-    }
-    if no_pidfs() {
+    if cfg!(target_os = "linux") && no_pidfs() {
         eprintln!("skipped: {out:?}");
         return;
     }
+    let macos = cfg!(target_os = "macos");
     assert_eq!(field(&out, "child"), "ok", "{out:?}");
     assert_eq!(field(&out, "same"), "yes", "{out:?}");
     assert_eq!(field(&out, "info"), "ok", "{out:?}");
-    assert_eq!(field(&out, "signal"), "ok", "{out:?}");
+    assert_eq!(field(&out, "signal"), if macos { "unsupported" } else { "ok" }, "{out:?}");
     assert_eq!(field(&out, "ended"), "yes", "{out:?}");
     assert_eq!(field(&out, "reaped"), "notFound", "{out:?}");
     assert_eq!(field(&out, "reapedMessage"), "not found: the child has been reaped", "{out:?}");
     assert_eq!(field(&out, "afterReap"), "notFound", "{out:?}");
-    assert_eq!(field(&out, "lateSignal"), "notFound", "{out:?}");
+    assert_eq!(field(&out, "lateSignal"), if macos { "unsupported" } else { "notFound" }, "{out:?}");
 }
 
 /// Part 3: a handle's held stream is no child's standard input.
@@ -975,7 +973,7 @@ fn node_refuses_attaching() {
     assert!(stderr.contains(":2:"), "{stderr}");
     assert!(stderr.contains("`proc.attach` is native only: node has no pidfd"), "{stderr}");
     assert!(
-        stderr.contains("help: build for native Linux (macOS gives `UnsupportedError` for now)"),
+        stderr.contains("help: build for native Linux or Apple Silicon macOS (macOS gives `UnsupportedError` for `proc.attach(s)`)"),
         "{stderr}"
     );
 }
@@ -1669,8 +1667,7 @@ kill "$a"
         .map(str::to_string)
         .collect();
     let value = |lines: &[String], key: &str| -> Option<String> {
-        let prefix = format!("{key}=");
-        lines.iter().find_map(|line| line.strip_prefix(prefix.as_str()).map(str::to_string))
+        key_value(lines.iter().map(String::as_str), key).map(str::to_string)
     };
     // Outward: the inner pid file read where its number names the outer
     // sleep.
@@ -1750,7 +1747,9 @@ fn a_zombie_still_reads_through_its_handle() {
 /// `--test-clock-hook` and only with LSC_TEST_ATTACH_PAUSE set, kills the
 /// child there, waits for its zombie and pauses 500 ms under the
 /// reaper's lock, and ends the program with status 97 if the open then
-/// misses (the reaper took the child: without the lock, mutant 10).
+/// misses (the reaper took the child: without the lock, mutant 10), or
+/// with status 98 if the child is still running after the wait (the
+/// hook without its wait).
 fn race_source() -> String {
     format!(
         "{SHOWN}
@@ -1803,7 +1802,8 @@ fn an_attach_holds_the_reaper_off_a_child_that_ends_meanwhile() {
     }
     let dir = fresh("race");
     let (status, out, took) = race_run(&dir, true);
-    // 97: the open missed the child, which the reaper took in the pause.
+    // 97: the open missed the child, which the reaper took in the pause;
+    // 98: the hook's wait returned while the child still ran.
     assert!(status.success(), "{status:?}: {out:?}");
     // The hook ran: its pause is 500 ms.
     assert!(took >= std::time::Duration::from_millis(500), "{took:?}: {out:?}");
@@ -2099,7 +2099,7 @@ fn main[proc.read, log, args]():
     log(\"again=\" + shown(got))
     return
   let mut h = got
-  log(\"identity=\" + h.identity)
+  log(\"identity=\" + (h.identity ?: \"\"))
   now h.close()
 ";
 

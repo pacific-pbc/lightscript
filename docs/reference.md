@@ -57,10 +57,10 @@ one line
    is `log.info(x)` for short, and like `print(x)` it is a plain
    statement, with no value and no wait; a failed one makes the exit
    status nonzero (item 6). `log.warn(x)` and `log.error(x)` write to
-   stderr the same way, and a plain `log.debug(x)` is one too.
-   `log.out(x)` and `log.err(x)` write the same lines but wait and give
-   `null | IoError`, the write's error: `_ <= log.out(x)` drops it on
-   purpose, and `await log.out(x)!` passes it up. For a List or a
+   stderr the same way, and a plain `log.debug(x)` is one too. To act on
+   a write that fails, write the bytes with a Stream:
+   `w <= stdio.output.write(...)` with `[stdio.output]` gives the write's
+   `null | IoError` (`lsc doc streams`). For a List or a
    struct, build a str first, or write `log.debug(x)`: any value that
    holds data, as `print`
    shows it, to stderr, in any build. `debugText(x)` gives that line as a
@@ -75,7 +75,7 @@ one line
    example on this page that uses `print` starts with the line
    `// run: lsc run --dev main.lsc`; the others run with `lsc run main.lsc`.
    `lsc fix --prod` rewrites a `print` of a number, a bool or a str to
-   `_ <= log.out(x)`, which writes the same line on standard output; a
+   `log(x)`, which writes the same line on standard output; a
    failed prod `lsc build`, `check` or `run` makes that edit itself where
    its fix is on (item 19 of "Commands"), and a `print` of any other value
    stays its error.
@@ -87,7 +87,7 @@ one line
    channel or a key, is left out. Each Stream Writer's held bytes are
    written before it (`lsc doc streams`).
 6. A write of standard output or standard error that fails, by any route
-   (`print`, `log.out`, `log.err`, a Stream's write, a Writer's call or
+   (`print`, a log line, a Stream's write, a Writer's call or
    its write at exit), makes the exit status nonzero when `main` gives
    none of its own. The first one decides: 141 for a broken pipe (EPIPE),
    as `prog | head -1` gives once `head` has gone, the status a shell
@@ -95,9 +95,9 @@ one line
    any other failure, such as a full disk or a write with `timeout_ms:`
    that runs out (its output is lost), after one line on stderr, `a
    write to standard output failed: IoError: ` and its message (or
-   `standard error`; with no line when stderr itself failed). A call
-   written with its wait still gets its `IoError`, so `_ <= log.out(x)`
-   gives it to the caller; a plain level or `log.debug` gives none, and
+   `standard error`; with no line when stderr itself failed). A Stream
+   write still gets its `IoError`, so `w <= stdio.output.write(b)`
+   gives it to the caller; a log line gives none, and
    `print` still loses the line,
    and the program runs on. A nonzero status or an error that `main`
    returns wins. A socket's or a child's `p.stdin`'s broken pipe is that
@@ -248,19 +248,21 @@ x9
    the expression above, at any indentation, as `and b < c` under `a`
    in a call's arguments. This applies to binary uses of these tokens;
    `and:` and `or:` still start fields.
-8. A changing method changes a field of a binding in place: `now
-   self.out.push(b)`, `now w.bits.emit(1)`, `now p.seen.add(x)`, and an
-   interface's `mut self` method, as `now h.sink.put(1)` on a field
-   `mut sink: Sink`. The rule is `now p.f = v`'s: the last field is
-   `mut`, or the path is one field of a `mut` binding (a method's `mut
-   self` too). A list's `insert` and `remove`, an iterator's `next`, a
-   `Hasher`'s `add` and an index write (`now p.xs[i] = v`) take a
-   binding: copy the field into a `mut` local, change it, and assign it
-   back. On node each such change copies the field, as that copy-out
-   does, so a loop of changes to a list or `Bytes` field is quadratic
-   there (20,000 `now e.log.push(i)` take seconds): in a hot loop on
-   node, copy the field into a `mut` local before the loop and assign it
-   back after.
+8. A changing method changes a field or indexed element of a binding in
+   place: `now self.out.push(b)`, `now w.bits.emit(1)`, `now p.seen.add(x)`,
+   `now xs[i].push(v)`, `now a.xs[i].push(v)`, `now grid[i][j].push(v)`,
+   and an interface's `mut self` method, as `now h.sink.put(1)` on a field
+   `mut sink: Sink` or `now sinks[i].put(1)` on a `mut` list. The rule is
+   `now p.f = v` / `now p.xs[i] = v`'s: a leading index requires a `mut`
+   binding, and a field step that ends the path or precedes an index
+   requires `mut` (or a direct field of a `mut` binding, a method's `mut
+   self` too). A list's `insert` and `remove`, an iterator's `next` and a
+   `Hasher`'s `add` still take a binding: copy the field or element into a
+   `mut` local, change it, and assign it back. On node each change through
+   an indexed place (and a field whose root holds no owner token) copies
+   the container on the way back up, as that copy-out does, so a hot loop
+   of changes on node is quadratic there: copy the container into a `mut`
+   local before the loop and assign it back after.
 9. `const name = value` goes at the top level of a file. The value is
    known when the program builds: a literal, another constant, an integer
    type's `min` or `max`, or `+ - * / %`, comparisons, `and`, `or` and
@@ -528,7 +530,7 @@ b2true
      sum
 
    fn main[log]():
-     log(total([3, -1, 4]).await)
+     log(total([3, -1, 4]))
    ```
 
    ```output
@@ -969,7 +971,7 @@ fn main[log]():
     `return`, or the call after `now`, `await` or `task` there. Anywhere
     else, as in an operand, an `if` head or brackets, and on one line, a
     call keeps `( )`. The callee is a name or a dotted path, with type
-    arguments or capabilities if it has them: `log.out~`,
+    arguments or capabilities if it has them: `log.info~`,
     `Map<str, int>~`, `save[fs.under(dir)]~`. Nothing follows a group:
     to chain on its value or pass its error up with `!`, write `( )`. A
     call that takes a `:` block keeps `( )` too. `lsc fmt` keeps each call
@@ -1037,8 +1039,9 @@ fn main[log]():
     from the first, and labels may skip any with a default, as
     `box(3, depth: 9)`. A default follows a field default's rules: a
     literal, a constant, a case (`tier: Tier = .commit`, or
-    `Tier.commit`; `lsc doc cases`), `null`, `[]`, an empty
-    `Map<K, V>()`, or a struct's literal of these (`lsc doc structs`).
+    `Tier.commit`; `lsc doc cases`), `null`, `[]`, a list of these, such
+    as `[1, 2]`, an empty `Map<K, V>()`, or a struct's literal of these
+    (`lsc doc structs`).
     Each call that leaves the parameter out gets its own copy, so a `[]`
     is never shared. Outside a generic function, a default may also be
     any expression that uses no capability, waits for nothing and can't
@@ -1046,8 +1049,11 @@ fn main[log]():
     the parameter out, in the scope of the module that declares it.
     One that reads another parameter is an error: take
     `n: int | null = null` and write `n ?: m` in the body.
-    1. Where the type names a type parameter, the default is `null` or
-       `[]`, as `on_click: M | null = null`.
+    1. Where the type names a type parameter, the default must be known
+       when the program builds and fit the parameter's type whatever the
+       type parameters are, as `null` (`on_click: M | null = null`),
+       `[]` (`items: List<M> = []`), or a concrete union member
+       (`prefix: str | ui.Node<M> | null = "$"`).
     2. A block parameter's default is `[]`, for a block whose result is a
        List: a call with no block gets a block with no items.
     3. A `mut` parameter, an interface method's parameter, and a function
@@ -1055,9 +1061,15 @@ fn main[log]():
        default.
     4. A method's defaults fill a `.` item of a receiver block by the
        receiver's type. Any other method call is filled by the method's
-       name, where every method of the name that takes the arguments
-       gives the same defaults and no built-in method has the name;
-       otherwise write the argument.
+       name, where every method of the name that leaves out arguments of
+       the call gives the same defaults and no built-in method has the
+       name; otherwise write the argument, as the error says, which names
+       the methods in the way. A method of the name that takes the call's
+       arguments as written, in the order the filling methods take them,
+       stops no default, and a call that reaches it,
+       directly, through an interface or through a bound, takes them as
+       written: importing a module with `App.finish(call, outcome)` never
+       changes what `status.finish(a, b)` gets.
     5. A node library's export takes `undefined` for a `null` default,
        and the last parameters with `null` defaults are optional in its
        `.d.mts`.
@@ -1185,13 +1197,14 @@ Config(port: 9, host: "localhost")
    the field out takes; `Config()` builds a struct whose every field has
    one. A default is known when the program builds: a literal, a
    constant, a case (`theme: Theme = .dark`, or `Theme.dark`), `null`,
-   `[]`, an empty Map, or a literal of a struct whose fields are these
-   or have defaults, as `tls: Tls = Tls()` or
-   `w: json.JsonWriter = json.JsonWriter()`. A field whose type names a type
-   parameter takes a default that fits whatever the parameters are, as
-   `out: List<M> = []`, `next: T | null = null` or
-   `seen: Map<K, int> = Map<K, int>()`; `value: T = 0` is an error, since
-   `0` is no `T` for every `T`. A generic struct's literal and an
+   `[]`, a list of these, such as `[1, 2]`, an empty Map, or a literal
+   of a struct whose fields are these or have defaults, as
+   `tls: Tls = Tls()` or `w: json.JsonWriter = json.JsonWriter()`. A
+   field whose type names a type parameter takes a default that fits
+   whatever the parameters are, as `out: List<M> = []`,
+   `next: T | null = null`, `seen: Map<K, int> = Map<K, int>()`, or a
+   concrete union member (`label: str | Node<M> = "$"`); `value: T = 0`
+   is an error, since `0` is no `T` for every `T`. A generic struct's literal and an
    interface's field take none. Outside a generic struct, a default may
    also be any expression that uses no capability, waits for nothing and
    can't fail, as `message: str = usageText()`: it runs once in each literal that leaves the
@@ -1418,7 +1431,7 @@ Missing(message: "no such key", key: "a")
 | --- | --- | --- |
 | `IoError` | `message: str`, `path: str \| null` | a capability call: `fs`, `proc`, `net`, `listen`, `keychain`, and the methods of their handles. It is a family: the value is one of the members below, which says what failed |
 | `Utf8Error` | `message: str`, `validUpTo: int` | `b.text()` and `lsc/utf8`'s strict decoder, which decode Bytes the program holds: "invalid UTF-8"; `validUpTo` counts the bytes before the first sequence that is not valid UTF-8. `b.textLossy()` never gives one. Text read from I/O that is not UTF-8 is an `InvalidDataError` instead |
-| `ParseError` | `message: str`, `at: int` | `float64.fromText(s)`: "invalid float" with `at` the byte offset where `s` stops being a number (its length when it ends too soon), or "float out of range" at 0; `int.parse(s)` and the other integer types' `parse`, read left to right with the first failure winning: "invalid int" in the same way, or "int out of range" at the digit that takes the value past the type, even when a byte after it does not fit ("invalid uint8", "uint8 out of range" for `uint8.parse(s)`); `lsc/time`'s `parse`, `parseMs` and `parseNs` and `lsc/url`'s `parse` and `decodeComponent`, with `at` a byte offset into the text; `lsc/csv`'s readers, with the row and column at the start of `message` and `at` a byte offset |
+| `ParseError` | `message: str`, `at: int` | `float64.fromText(s)`: "invalid float" with `at` the byte offset where `s` stops being a number (its length when it ends too soon), or "float out of range" at 0; `int.parse(s)` and the other integer types' `parse`, read left to right with the first failure winning: "invalid int" in the same way, or "int out of range" at the digit that takes the value past the type, even when a byte after it does not fit ("invalid uint8", "uint8 out of range" for `uint8.parse(s)`); `lsc/time`'s `parse`, `parseMs` and `parseNs` and `lsc/url`'s `parse` and `decodeComponent`, with `at` a byte offset into the text; `lsc/csv`'s readers, with the row and column at the start of `message` and `at` a byte offset; a closed case-only type's `T.parse(s)`: "invalid `T` case" at 0, never echoing `s` |
 | `CancelledError` | `message: str` | `h.cancel()` on a task that it stopped ("cancelled"), or a program's own error for work that was called off; "cancelled" when not given |
 | `OutOfMemory` | `message: str` | `mem.request(n)` when the system refuses the room or the heap's reserve is spent ("Memory budgets"); "out of memory" when not given |
 
@@ -1444,7 +1457,8 @@ n)`, since no default can say where text stopped fitting, so
 `ParseError()` or `ParseError(at: 3)` is the error "`ParseError` needs
 field `message`". A `FileInfo` literal, such as a test's fake, gives
 every field, `modifiedNs`, `uid`, `gid`, `links` and `changedNs` too,
-except `modifiedMs`, which it derives from `modifiedNs`.
+except `modifiedMs`, which it derives from `modifiedNs`, and
+`allocatedBytes`, which is then `null`.
 
 | Member | When |
 | --- | --- |
@@ -1458,7 +1472,7 @@ except `modifiedMs`, which it derives from `modifiedNs`.
 | `IsLinkError` | the path is a symbolic link that the call does not follow, or a path that follows too many links (ELOOP) |
 | `CrossDeviceError` | the paths are on different file systems (EXDEV) |
 | `UnsupportedError` | the file system or platform does not support it |
-| `InvalidError` | an argument is not valid: a mode, a prefix, a port, an offset (EINVAL), a `net.unix` or `listen.unix` path longer than the system takes, as "unix socket path is 136 bytes; the limit is 103", or a keychain name that is empty or holds a NUL byte |
+| `InvalidError` | an argument is not valid: a mode, a prefix, a port, an offset (EINVAL), a `net.unix` or `listen.unix` path longer than the system takes, as "unix socket path is 136 bytes; the limit is 103; try a shorter TMPDIR" on macOS, or a keychain name that is empty or holds a NUL byte |
 | `TooLargeError` | the result does not fit the memory budget or the largest `Bytes` (`fs.readBytes` of a file past 2147483647 bytes), or `proc.output`'s `max_bytes:` |
 | `TimedOutError` | a `timeout_ms:` or `within(ms: n, f(x))` ran out ("timed out", path `null`), or the connection timed out (ETIMEDOUT) |
 | `RefusedError` | nothing listens there (ECONNREFUSED) |
@@ -1467,7 +1481,7 @@ except `modifiedMs`, which it derives from `modifiedNs`.
 | `AddressInUseError` | the address or port is taken (EADDRINUSE) |
 | `HostNotFoundError` | the host name does not resolve |
 | `InvalidDataError` | the data is not in the expected form, such as text that is not UTF-8 |
-| `UncertainError` | the call may have changed something before it failed, so whether it did is unknown: a waited `close` of a `FileHandle` or `DirHandle` that gave EIO or EINTR (the descriptor is gone either way, and whether the data landed is unknown), and a DirHandle's `rename` or `remove` whose renameat or unlinkat gave EIO or EINTR (the name may or may not have changed). The message names the errno, as "uncertain: input/output error (EIO)"; test the member, never the message (docs/file-handle.md, "Uncertain") |
+| `UncertainError` | the call may have changed something before it failed, so whether it did is unknown: a waited `close` of a `FileHandle` or `DirHandle` that gave EIO or EINTR (the descriptor is gone either way, and whether the data landed is unknown), and a DirHandle's `chmod`, `rename`, `remove` or `removeDir` whose mutating chmod, renameat2 (renameatx_np on macOS) or unlinkat gave EIO or EINTR (the entry may or may not have changed). The message names the errno, as "uncertain: input/output error (EIO)"; test the member, never the message (docs/file-handle.md, "Uncertain") |
 | `SecretInOutputError` | a write to standard output held a registered secret, and scrub-on-write refused it whole ("a secret reached standard output: refused"; "Secrets", item 7). It never names the value or where it was |
 | `OtherIoError` | any other failure. Where an `fs` call, `fs.removeTree`, a file or directory handle, a socket, a stream, a `log` or `random` call, a process call (`proc.sendSignal`, a tree's kill or wait, a child's pipe used the wrong way, EBADF) or the note a failed standard output leaves at exit got an error number the runtime gives no kind (EEXIST and EISDIR keep their kinds' texts), the message names it, words first: "I/O failed: no space left on device (ENOSPC)", or "I/O failed: errno 135" for a number with no words of ours; a refusal of the runtime's own, with no error number, such as a write that wrote nothing, stays a bare "I/O failed"; a start names its path too, "proc.start \"/x\": text file busy (ETXTBSY)" |
 
@@ -1482,10 +1496,13 @@ EINVAL `InvalidError`, EPIPE and ECONNRESET `ClosedError`, ELOOP
 EADDRINUSE `AddressInUseError`; any other is `OtherIoError`, as is a
 message that names a path before the words, such as a lock call's,
 "I/O failed: open /x/lock: invalid argument (EINVAL)".
-compiler/lsc/io_errno_rows.test.lsc fails if a native `errno_` row
-spells an errno unlike `ioMessageKinds`; node's copies in
-compiler/lsc/carried are not checked by it. Test the member, never the
-message.
+compiler/lsc/io_errno_rows.test.lsc fails if an `errno_` row spells an
+errno unlike `ioMessageKinds`; both native (`lower_io.lsc`) and node
+(`js.lsc`, emitting `$ioMemberOfKind`, `$ioKindTexts` and `$errnoWords`)
+derive directly from compiler/lsc/io_kinds.lsc (verified by
+compiler/lsc/io_kinds.test.lsc, with tests/node_native_tables.rs
+guarding against handwritten copies). Test
+the member, never the message.
 
 Rulings on these errors (the maintainers, November 2026; they may be revisited):
 
@@ -1733,11 +1750,29 @@ Access.read
    Access`, holds both, so `.read` there is an error that asks for
    `Effect.read` or `Access.read`; `Either` declares no cases of its own,
    so `Either.read` is an error too. `==`, `!=`, a Map key and a Set
-   element compare the type and the case. Cases have no order: `<` is an
-   error.
+   element compare the type and the case. Cases have no relational
+   ordering: `<`, `<=`, `>` and `>=` are errors.
 4. `x.text()` gives a case's name, `"read"`, and so does `f'${x}'`;
-   `print` shows its type too, `Effect.read`. A case has no number a
-   program can read, and no fields: `x.case` is an error.
+   `print` shows its type too, `Effect.read`. A case has no readable
+   integer number and no fields: `x.case` is an error.
+   For any concrete closed case-only type `T` (a `type` whose union holds
+   only cases, or a plain alias of one, across modules too):
+   - `T.values() -> List<T>` returns all declared cases of `T` in
+     declaration order (use `T.values().sortedBy(.text())` for
+     alphabetical order; never serialize list indices as wire ordinals,
+     as JSON stays name-based).
+   - `T.parse(s: str) -> T | ParseError` matches `s` byte-for-byte
+     against each declared case's canonical name (`x.text()`, ignoring
+     `@wire("...")`), guaranteeing `T.parse(x.text()) == x` for every
+     `x` in `T.values()`. On a miss it returns a fixed non-echoing
+     `ParseError` (naming only `T`, with `at: 0`, never echoing `s`).
+     Use `T.parse(s) catch null` for optionality and `json.decode<T>`
+     for `@wire` names.
+
+   Both require a concrete closed case-only type: calling `.values()` or
+   `.parse(s)` on a mixed union (`type Shape = Circle | .empty`), a union
+   of case types (`type Either = Effect | Access`), a non-case type, or a
+   generic type parameter is a compile error.
 5. A pipe-case `if` on a value that holds cases covers each case with
    `| == .a`, or ends with `| else:`. A case it misses is an error,
    "`if` does not handle `.destructive`", and an arm for a case already
@@ -1757,10 +1792,12 @@ Access.read
    the cases never changes stored data, in a field, a List, a Map's
    values, `T | null` and at the top. Decoding a name the type does not
    have is an error, `out_of_range`, as for a union's tag. A union of
-   types of cases is a name too, unless a name is a case of two of them:
+   types of cases is a name too, unless two of them share a JSON name:
    that union has no JSON form. `type Maybe = .yes | null` is a name or
    `null`. A union that mixes cases with other types, and a Map keyed by
-   a case, have none yet.
+   a case, have none yet. A case may give another JSON name after it,
+   `.pr_merged @wire("pr-merged")`, which JSON writes and reads in place
+   of its own (item 17 of the `@wire` list in `lsc doc json`).
 10. Where a closure is expected, as by `map`, `filter` or `sortedBy`,
     `.name` is an accessor, the closure `x => x.name`: `users.map(.name)`.
     So is a chain of fields and methods on it, as `.name.length()` or
@@ -1879,6 +1916,12 @@ null
    inside would pass: test for a struct with no type arguments.
    Before this change such a test was always false
    (docs/upgrading/next/interface-downcasts.md).
+   An `as`, but not `is`, may still accept a target when each capable
+   interface member supplies an exact nonreceiver method parameter of its
+   own interface type, and the target's same parameter writes the relevant
+   constructor parameter directly as an interface argument. The method has
+   no type parameters of its own. That constructor parameter is then fixed
+   exactly, ranges included; other parameters still undergo these checks.
 3. An interface takes type parameters as a struct does:
    `interface Store<T>:` with `fn get(self) -> T` and `fn put(self, x: T)
    -> Store<T>`. It is always written with all its arguments, which are
@@ -1891,7 +1934,12 @@ null
    its parameter (`sink: Sink<T>`) is no wider with a wider argument: a
    `Wrap<int in 0..5>` is no `Wrap<int>`. A test or `as` inside an
    interface value that names such a struct is an error where the
-   instance holds an `int` or a `str`, as for a channel above.
+   instance holds an `int` or a `str`, as for a channel above. An `as`
+   has the exact nonreceiver method-parameter exception described in item 2;
+   `is` does not. Each capable interface member must provide the witness,
+   the target must use its constructor parameter directly in that same
+   whole own-interface parameter, and the method has no type parameters
+   of its own. Only the witnessed constructor parameters are fixed.
 4. Bounds. A type parameter takes several, joined by `+`: `<C:
    Component<S, M> + Equal>`, all `:` or all `fits` (`T fits Shape +
    Text`), each interface once. It has every bound's fields and methods,
@@ -1942,7 +1990,18 @@ null
    type have `Key` and `Order`, so `a.compare(b)` and `a.equals(b)` work
    on them:
    1. `Key`: map keys: `fn hash(self, mut into: Hasher)` and
-      `fn equals(self, other: Self) -> bool`;
+      `fn equals(self, other: Self) -> bool`. A `Key` bound takes what a
+      map key takes: a type that says `impl Key` or has those two
+      methods, so `<T: Key>` and `<T fits Key>` take the same types. An
+      `is Key` test still asks for `impl Key`, as `is` does for every
+      interface. Under `<T: Key>`,
+      a map key or set element that is a `T`, or a tuple of such
+      parameters and integers, strings, bools and `Bytes`, is checked at
+      each call where the bound is, and asks nothing more of the
+      function's callers. A
+      type parameter with no `Key` bound may still be a map key in this
+      release: the requirement passes up through the calls to the type
+      that fixes it;
    2. `Order`: `fn compare(self, other: Self) -> Ordering`, used by
       `sorted`; `Ordering` is `int in -1..1`, with no named cases: test
       `c < 0`, `c == 0` or `c > 0`. `a.compare(b)` on numbers and strings
@@ -1955,7 +2014,16 @@ null
       `xs.contains(a)`, `print(a)` and `debugText(a)` work on a `T`; on a
       `T` with no bound they are errors. A closure, a handle, a task or a
       channel does not fit;
-   5. `Iterator<T>`: `fn next(mut self) -> T | End`, used by `for`.
+   5. `Iterator<T>`: `fn next(mut self) -> T | End`, used by `for`;
+   6. `Affine`, a bound only: `<T: Affine>` lets a call pass a `Seq`, or
+      a value that holds one, as a `T`, and the body treats each value of
+      `T` as it treats a `Seq`: it reads it once and never stores it, so
+      `(x, x)` or `[x]` there is an error whatever the calls pass. Every
+      type fits it, a parameter with `fits` bounds too, and no value,
+      field or element has it as its type. A type parameter without it may
+      still take a `Seq` in this release: the body is checked again with
+      the `Seq` put in, for each call that passes one. `lsc fix --generic-bounds` adds the `Key`
+      and `Affine` bounds a program's generic functions need.
 8. A generic call takes its type arguments from its arguments, and from
    the type it is expected to have only for what they leave open. Where
    they give a type that a place which refuses a misfit does not take (a
@@ -2229,7 +2297,7 @@ build
 | `xs.isEmpty()` | `bool` |
 | `xs.get(i)` | `T \| null` |
 | `xs.first()`, `xs.last()` | `T \| null`; `null` for an empty list |
-| `xs[i]` | `T`; `xs` must be a local name, and the checker must prove `0 <= i < xs.length()`. For a field, bind it first: `xs = self.xs`, or use `self.xs.get(i)` |
+| `xs[i]` | `T`; `xs` may be a local name, a field path (`self.xs`), or an indexed list (`grid[r]`), and the checker must prove `0 <= i < xs.length()`. For any other expression, bind it first (`xs = itemsOf(s)`) or use `.get(i)` |
 | `xs.contains(x)` | `bool` |
 | `xs.indexOf(x)` | `int in 0..2147483647 \| null`: the first index whose element `==` `x` |
 | `xs.slice(a, b)`, `xs.slice(a)` | `List<T> \| null`: the elements `a` up to `b`, or `null` for a negative, reversed or past-the-end range; `slice(a)` to the end |
@@ -2259,6 +2327,7 @@ build
 | `now xs.pop()` | `T \| null` |
 | `now xs.remove(i)` | `T`; `i` must be proven in bounds, as for `xs[i]` |
 | `now xs.reserve(n)` | no value: room for `n` additional elements, so that many pushes don't move the list (natively; on `--target node` it only runs `n`); the elements and their order stay, a proof of `xs[i]` from before still holds, `n` of 0 or less does nothing, and room past 2^31 - 1 elements, or more than the heap holds, stops the program natively, where on `--target node` it goes on. Where `xs` shares its buffer with another place, it takes the copy its next push would make, with the room |
+| `now xs.truncate(n)` | `bool`: keeps the first `n` elements; `false` and no change for `n` below 0 or past the length; natively on x86_64 Linux with the default heap, a buffer that keeps 1 MiB or more gives its tail's pages back; a proof of `xs[i]` from before does not survive it, as the list may be shorter; on `--target node` it sets the array's length |
 | `now xs[i] = x` | changes `xs`; `i` must be proven in bounds |
 
 An index is proven by an `if` or `while` condition around it, such as
@@ -2316,8 +2385,10 @@ the calling task, and may wait, as a `map` closure may.
 A List has no `text()`, and `f'${xs}'` is an error: write
 `xs.join(", ")` for a `List<str>`, and `xs.map(x => x.text()).join(", ")`
 for numbers. `join` sizes its str once, so it takes linear time.
-`now xs = xs.concat(ys)` appends in place when no other value shares `xs`,
-so a loop of them takes linear time, as `push` does.
+`xs.concat(ys)` always returns a new list copied from both inputs, even in
+`now xs = xs.concat(ys)` (it does not append in place), so a loop of them
+takes quadratic time; to build a list in a loop in amortized linear time,
+use an unshared `mut xs` with `now xs.push(x)`.
 
 `[0].repeat(n)` is a list of `n` zeros, and `[[0]].repeat(3)` three
 copies of `[0]`, each a value of its own. A list past 2147483647 elements
@@ -2389,8 +2460,9 @@ null
    `lsc fmt` and `lsc fix` write a List of tuples written out in full,
    `Map([("a", 1)])`, as pairs.
 3. A Map keeps insertion order. `length()` counts the entries.
-4. A key is an integer, str, bool, a tuple of them, or a struct declared
-   `impl Key`. A float is never a key.
+4. A key is an integer, str, bool, `Bytes`, a tuple of them, or a struct
+   that fits `Key`: one declared `impl Key`, or one with `Key`'s own
+   `hash` and `equals` methods. A float is never a key.
 5. `m.get(k)` yields `V | null`; `m.lookup(k)` yields `V | End`, so it
    tells a stored `null` from a missing key. A map whose values can be
    `End` has no `lookup`: test `m.has(k)` first. `m.getOr(k, fallback)`
@@ -2521,19 +2593,24 @@ Hello, there
 | `c.codePointText()` of an integer `c` | `str \| OutOfRange`: the one character whose code point is `c` (item 8) |
 | `charCount()` | `int in 0..2147483647`: the characters, as `codePoints()` lists them |
 | `utf16Count()` | `int in 0..2147483647`: the UTF-16 code units, as JavaScript's `length` counts them |
+| `takeUtf16(n)` | `str`: the longest start of `s` of at most `n` UTF-16 code units that cuts no pair (a code point above U+FFFF counts 2); `""` for `n` of 0 or less |
 | `takeChars(n)`, `sliceChars(from, to)` | `str`: the first `n` characters, or those from `from` up to `to` |
 | `takeBytes(n)` | `str`: the longest start of `s` of at most `n` UTF-8 bytes that cuts no character |
 | `lastChar()` | `str \| null`: the last character; `null` for `""` |
+| `byteAt(index)` | `uint8 \| null`: the UTF-8 byte at byte offset `index`; `null` outside `0..s.length()` (end excluded) |
+| `charAt(index)` | `str \| null`: the code point at character index `index`; `null` outside `0..s.charCount()` (end excluded) |
 | `compact()` | `str`: native, a text alone in its block, a copy unless `s` already is (then `s` itself, at no cost); node, the text itself (item 13) |
 | `repeat(n)` | `str`: `s` written `n` times; `""` for `n` of 0 or less |
 | `trim()`, `trimStart()`, `trimEnd()`, `lower()`, `upper()` | `str` |
 | `replace(a, b)`, `nfc()`, `nfd()` | `str` |
 | `bytes()` | `Bytes` |
-| `s.to(str in 1..64)` | `str in 1..64 \| null`, by length |
+| `s.to(str in 1..64)` | `str in 1..64 \| null`, by length; `s.to(str in 1..)`, at least 1 byte |
 | `a.tryConcat(b)` | `str \| null`: `a + b`, or `null` when the memory budget refuses it, where `a + b` stops the process; a compile error on `--target node` |
 
 1. `+` joins two Strings. `"a" + 1` is an error: write `"a" + 1.text()`.
-2. A str cannot be indexed. Use `slice`, `chars()` or `bytes()`.
+2. A str cannot be indexed with `s[i]`. Use `byteAt(i)` for a UTF-8 byte,
+   `charAt(i)` for a character, `slice` for a byte range, or iterate over
+   `chars()`, `codePoints()` or `bytes()`.
 3. `x.text()` converts a number or bool to a str. `<` and `==` compare
    Strings.
 4. `int.parse(s)` gives `int | ParseError`. The text is an optional `+`
@@ -2593,7 +2670,7 @@ Hello, there
     takes the receiver, `s.lines()` is an error, and lsc-89a37e35's `lsc migrate`
     wrote the plain call `lines(s)` in code written for an earlier lsc ("Names",
     "Methods and your own functions"). The same holds for one named
-    `repeat`, `charCount`, `utf16Count`, `takeChars`, `takeBytes`,
+    `repeat`, `charCount`, `utf16Count`, `takeUtf16`, `takeChars`, `takeBytes`,
     `sliceChars` or `lastChar`: beside a `fn repeat(s: str, n: int)`,
     `"-".repeat(3)` is an error and `repeat("-", 3)` calls yours. And for
     one named `compact`: beside a `fn compact(s: str)`, `s.compact()`
@@ -2603,6 +2680,8 @@ Hello, there
     `codePointText` that takes an integer: `c.codePointText()` is an error
     that says to write `codePointText(c)`, which calls yours, and `lsc fix`
     writes it so (`own-code-point-text`): no earlier lsc had the method.
+    A program's own `byteAt` or `charAt` also needs a plain call,
+    `byteAt(s, i)` or `charAt(s, i)`, rather than method syntax.
 11. `length()`, `indexOf` and `slice` count UTF-8 bytes, and `slice`
     gives `null` for an offset inside a character. The character methods
     count characters, code points as `codePoints()` lists them, and never
@@ -2614,7 +2693,15 @@ Hello, there
     `"héllo".charCount()` 5. A character here is a code point, not what a
     reader sees as one: an emoji with a skin tone is two, and
     `graphemes()` gives those. Each walks the str from its start, so it
-    takes time linear in the str. `takeBytes(n)` is for a byte budget,
+    takes time linear in the str. `s.charAt(i)` gives the same result as
+    `s.chars().get(i)`, without allocating a character list: a one-code-point
+    `str`, or `null` for `i < 0` or `i >= s.charCount()`. It walks from the
+    start to that code point; an astral character such as `"😀"` is one
+    character on native and JavaScript alike, not half a surrogate pair.
+    `s.byteAt(i)` instead gives the same result as `s.bytes().get(i)`,
+    including bytes inside a multi-byte character, or `null` for `i < 0` or
+    `i >= s.length()`. It takes constant time and allocates nothing on
+    native. `takeBytes(n)` is for a byte budget,
     as a field or a log line of at most `n` bytes: it keeps the longest
     start of at most `n` bytes that ends on a character's boundary, all of
     `s` when it fits, `""` for `n` of 0 or less, so
@@ -2623,7 +2710,12 @@ Hello, there
     JavaScript's `s.length` does, for code ported from JavaScript and for
     a browser's limits and offsets, such as an input's `maxlength`:
     `"héllo".utf16Count()` is 5 and `"a😀".utf16Count()` 3. It reads the
-    str in place and makes nothing.
+    str in place and makes nothing. `takeUtf16(n)` is the clip for such a
+    limit: the longest start of at most `n` UTF-16 units that never cuts a
+    pair, all of `s` when it fits, `""` for `n` of 0 or less. It is not
+    `takeChars(n)`, which counts characters: where a pair would straddle
+    the cut it stops one unit short, so `("a".repeat(1999) + "😀").takeUtf16(2000)`
+    is the 1,999 `a`s, and it is the same on native and node.
 12. `s.repeat(n)` writes `s` `n` times, as in `"-".repeat(40)` for a rule.
     A result past 2147483647 bytes stops the program, as `a + b` past it
     does, with one line on stderr, "lsc: String.repeat: the result would
@@ -2651,7 +2743,7 @@ Hello, there
     `Bytes` copies the bytes first, unless it is the block's only holder.
     `trim`, `slice` and the other methods that give a piece of a text
     (`trimStart`, `trimEnd`, `stripPrefix`, `stripSuffix`, `cut`,
-    `takeBytes`, `takeChars`, `sliceChars`, `lastChar`) share it too, on
+    `takeBytes`, `takeUtf16`, `takeChars`, `sliceChars`, `lastChar`, `charAt`) share it too, on
     native, when the piece is at least a sixteenth of its buffer's
     capacity, so it keeps at most 16 times its size, and when the text
     itself is a piece that starts past its block's first byte and is under
@@ -2686,6 +2778,9 @@ fn main[log]():
   title = "Ünïcödé names"
   print(title.takeChars(7) + " (" + title.charCount().text() + ")")
   print("a😀bé".sliceChars(1, 3) + " " + ("a😀bé".lastChar() ?: ""))
+  print("é".byteAt(1) ?: 0)
+  print("a😀bé".charAt(1) ?: "none")
+  print("".charAt(0) == null and "é".byteAt(-1) == null)
   print("=".repeat(5))
 ```
 
@@ -2701,6 +2796,9 @@ verbose
 49 false true
 Ünïcödé (13)
 😀b é
+169
+😀
+true
 =====
 ```
 
@@ -2770,6 +2868,7 @@ ParseError(message: "the length is not a multiple of 4", at: 7)
 | `Bytes.fromBase64(s)`, `Bytes.fromBase64Url(s)` | `Bytes \| ParseError`; with `pad:` or `lenient: true` |
 | `now b.push(x)`, `now b.append(other)`, `now b.pushVarint(n)` | changes `b`; a proof of `b[i]` from before still holds, as after `now b.pushU16Le(x)` |
 | `now b.pushUtf8(s)` | changes `b`; appends a str's UTF-8 bytes |
+| `now b.pushCodePoint(c)` | `null \| OutOfRange`; changes `b` by appending the 1 to 4 UTF-8 bytes of scalar code point `c` (any plain integer type) with no intermediate `str`; returns `OutOfRange` and leaves `b` unchanged for a negative value, a surrogate (U+D800 to U+DFFF) or one past U+10FFFF; a proof of `b[i]` from before still holds |
 | `now b.set(i, x)` | `bool`; false when `i` is out of bounds |
 | `now b.setBytes(at, src)`, `now b.setBytes(at, src, from, to)` | `bool`; copies `src` bytes `from..to` to `b` from `at`, false and no change when a range is out of bounds |
 | `now b.truncate(n)` | `bool`; changes `b` |
@@ -2821,7 +2920,7 @@ ParseError(message: "the length is not a multiple of 4", at: 7)
    Bytes: check a computed size first, both ends, as in
    `if n >= 0 and n <= 65536:`. To build Bytes a piece at a time, start
    from `mut b = Bytes()` (or `Bytes.withCapacity(n)` to reserve room) and
-   `push`, `pushUtf8` or `append` to it.
+   `push`, `pushUtf8`, `pushCodePoint` or `append` to it.
 8. `now b.wipe()` zeroes a secret where it lies. It is the one call that changes a
    `Bytes` value under its other holders, so it takes a `mut` binding (or
    a field of one), as each change does, and the name says what it does:
@@ -2935,14 +3034,18 @@ fn main[log]():
 
 1. Types: `int` (= `int64`), `int8`, `int16`, `int32`, `int128`, `uint8`,
    `uint16`, `uint32`, `uint64` and `uint128`. A range type is
-   `int in 0..100`, with both ends included.
+   `int in 0..100`, with both ends included. An open one, `int in 0..`,
+   ends at the type's largest value; `str in 1..` is a `str` of at least
+   1 byte, and `List<T> in 1..3`, written after the `>`, a list whose JSON
+   form has 1 to 3 items (docs/l1-json.md, "Shapes"). `in` binds tighter
+   than `|`: `str in 1.. | null` is a nullable ranged string.
 2. The checker tracks the range of every integer. It must prove that
    `a + b`, `a - b`, `a * b`, `-a`, `abs()` and `pow(n)` do not overflow,
    and that a divisor is not 0. It proves from:
-   1. Comparisons. `if n < 1000:` narrows `n`, and narrows a field path
-      too, as `s.interval_ms` after `if s.interval_ms > 0:`, when its root
-      is no `mut` binding and no field on it is `mut`; a write to the root
-      ends that.
+   1. Comparisons. `if n < 1000:` narrows `n`, and narrows a struct field
+      path too, as `s.interval_ms` after `if s.interval_ms > 0:`,
+      including `mut` fields and `mut` bindings; a write or `mut` call on
+      the root or an overlapping field path ends that.
    2. Comparisons of two integer names, which hold until either changes:
       after `if b <= a:`, `a - b` of two unitless names is at least 0 (its
       top still needs a bound: `b` may be negative), and after
@@ -3504,8 +3607,8 @@ fn main[log, task]():
       takes no wait, and neither does a `.then` call, as
       `(task one()).then.take(h)`: it runs in the task, and the `<=` on the
       task waits for it. A function that holds `proc`, `net`, `listen`,
-      `gpu`, `camera`, `storage` or `log` and waits on no path may take
-      `<=` or `await`, or be a plain call.
+      `gpu`, `camera` or `storage` and waits on no path may take `<=` or
+      `await`, or be a plain call.
    2. `<=` or `await` on a function that waits on no path, as after a
       change made it pure, is the error "nothing to wait for"; `lsc fix`
       drops the wait, from a module's `m.f()` too. A head binding's wait
@@ -3582,11 +3685,15 @@ fn main[log, task]():
    child's wait) and returns through every frame as `!` does: its tasks
    are asked to stop too. The stopped task releases its files, sockets
    and pipes; native handles close when their last reference is
-   released (node keeps them open until `close()`), and the children it started
+   released, except a child-to-parent pipe whose child is still in its
+   `stop_grace_ms:` grace, which the runtime drains until that grace
+   ends (Processes, item 1.10; node keeps handles open until `close()`),
+   and the children it started
    are killed (SIGKILL, or SIGTERM first for one started with
    `stop_grace_ms:`, Processes, item 1.10), with their process group when
    they lead one (`group: true`), and with everything they started when
-   they were started with `contain: true`. A loop that never waits runs on. A generator whose
+   they were started with `contain: true` or `contain: .tracked`. A loop
+   that never waits runs on. A generator whose
    code waits ends there, asking the tasks it started to stop and
    waiting for them, and its reader stops after it. A stop while a
    closure of `map`, `filter` or another list method waits ends the
@@ -3608,7 +3715,12 @@ fn main[log, task]():
    milliseconds, and gives its result or, past them, once the call has
    stopped, `TimedOutError(message: "timed out")`. It needs `task` and `clock`.
    With `n` 0 or less the call never runs. An I/O call's own
-   `timeout_ms:` gives a `TimedOutError` too, with its `path`.
+   `timeout_ms:` gives a `TimedOutError` too, with its `path`. Blocking
+   regular-file kernel calls run on an I/O thread and finish before a stop
+   takes effect, while FIFO waits of whole-file `fs` text/byte writes and
+   text reads (see `fs.makeFifo`) run on the event loop and stop at the
+   deadline (except a FIFO reached through `/dev/fd/N` on macOS, which is
+   written on an I/O thread).
 9. In `tasks.all:`, one failure stops the others:
    1. In `[a, b] <= [f()!, g()!]`, once an element with `!` fails, the
       other tasks are asked to stop, and `!` returns the error. Outside
@@ -3852,7 +3964,11 @@ true
        ceiling=64`.
        `LSC_SCHEDULER_LOG=1` writes one line on stderr as the scheduler
        stops: how often its supervisor thread woke, as
-       `lsc: supervisor wakes=183` (tests/supervisor_wakes.rs).
+       `lsc: supervisor wakes=183` (tests/supervisor_wakes.rs). With wake
+       moves (a woken task may join its waker's worker), lines
+       `lsc: wake moves=<n>`, `lsc: give-backs=<n>` and
+       `lsc: busy keeps=<n>` follow, each only when nonzero
+       (tests/wake_joins_waker.rs).
        `LSC_MIGRATE_CHAOS=1`, for tests, sends every ready task to the
        shared queue, so started tasks change workers as often as the
        scheduler can make them; with `LSC_SCHEDULER_LOG=1` two more lines
@@ -3884,6 +4000,11 @@ true
        channel receive, a join or a watch onto its waker's worker while its
        own worker sleeps (docs/m14-runtime.md); a child confined without
        `env` does not keep it.
+       `LSC_LOCK_SPIN=pure` keeps the runtime's internal lock (`lsc_lock`) a
+       pure spin. By default, a waiter that finds it held reads it up to 4,096
+       times, then naps 8 to 256 µs in the kernel and spins again (Linux and
+       arm64 macOS; x86_64 macOS and bare metal always spin). Any other value
+       keeps the nap. A scheduled program reads it once at start.
        On arm64 Linux, a scheduled program's atomic operations (reference
        counts, locks, channel and scheduler state) use LSE's
        one-instruction forms (`casal`, `ldaddal`, `swpal`) where the CPU
@@ -4216,7 +4337,8 @@ fn main[task]():
    `s.hash()` beside `fn hash(s: str)`, where every supported `lsc`
    called `str`'s `hash` ("Methods and your own functions", item 2),
    is left as it is. It writes a declared local dependency's files too
-   (`--dep`, or the root's `deps.lsc`) unless `--root-only` is given; for
+   (`--dep`, or the root's and transitive local dependencies' `deps.lsc`)
+   unless `--root-only` is given; for
    an item of a package the manifest names it renames the uses in your
    files and says it would rename the item, so run `lsc fix` on that
    package too ("Commands", item 9). A use of a module's item by the
@@ -4303,12 +4425,12 @@ fn main():
    built-in method, rename yours. In code written for an earlier `lsc`
    that called yours, lsc-89a37e35's `lsc migrate` wrote the plain call (Commands,
    items 10.1 and 10.8), except beside str's `compact` (str, item
-   10), a Map's and a List's `reserve` ("Maps", "Lists"), a Bytes' `wipe`, a Stream's `peer` and `closeWrite`, a DirHandle's `listRaw`, a FileLock's `readText` and `writeText`, a Process's `killTree` and `waitTree`, a Listener's `port`, a FileHandle's `info`, `flock` and `unflock`, a linked call (`m::f`) of a DirHandle's methods, a Process's `resizePty` and its
+   10), a Map's and a List's `reserve` ("Maps", "Lists"), a List's `truncate`, a Bytes' `wipe`, a Stream's `peer` and `closeWrite`, a DirHandle's `listRaw`, `removeDir` and `chmod`, a FileLock's `readText` and `writeText`, a Process's `killTree` and `waitTree`, a Listener's `port`, a FileHandle's `info`, `flock`, `unflock` and `setModifiedNs`, a linked call (`m::f`) of a DirHandle's methods, a Process's `resizePty` and its
    `groupSize` ("Handles"), a Stream's `peerAddress` ("Handles"), an integer's
    `codePointText` ("Strings", item 8) and the range methods
    `a.until(b)`, `a.through(b)`, `n.times(...)` and `xs.indices()`, which lsc's last Rust
    release, whose migration this is, does not have: beside `compact`,
-   `reserve`, `wipe`, `peer`, `closeWrite`, `listRaw`, `readText`, `writeText`, `killTree`, `waitTree`, `port`, `info`, `flock`, `unflock` and those linked calls the help says `` `lsc migrate` does not rewrite it``,
+   `reserve`, `wipe`, `peer`, `closeWrite`, `listRaw`, `removeDir`, `chmod`, `readText`, `writeText`, `killTree`, `waitTree`, `port`, `info`, `flock`, `unflock`, `setModifiedNs` and those linked calls the help says `` `lsc migrate` does not rewrite it``,
    and beside the others `lsc fix` writes it (below). Elsewhere `lsc fix`
    does not: on code written today the plain call would be a guess.
    Beside `groupSize`, `resizePty`, `peerAddress`, `codePointText` or a range method,
@@ -4423,8 +4545,8 @@ unset
    stream only as the receiver of `write`, `writer()` or `writeSecret`,
    as in `stdio.output.write(b)`. Binding it, passing it or reading it,
    like `stdio.input`, prompts and `readSecret`, needs `stdio` whole; `dom` holds `dom.tree`,
-   `dom.links`, `dom.title`, `dom.keys`, `dom.status`, `dom.notify` and
-   `dom.html`; `storage` holds `storage.local` and `storage.session`;
+   `dom.links`, `dom.title`, `dom.keys`, `dom.status`, `dom.notify`,
+   `dom.html` and `dom.rtc`; `storage` holds `storage.local` and `storage.session`;
    `cpu` holds `cpu.noYield`, which `cpu.noYield:` needs ("Tasks, channels and services", item
    14.6). `cpu` has no operations and no value at run time, and a local
    may still be named `cpu`.
@@ -4445,13 +4567,11 @@ unset
 | --- | --- | --- |
 | `fs.*` | fs.read or fs.write | files and directories: `lsc doc fs` |
 | `log(x)` | log.stdout | the same as `log.info(x)`: a statement with no value and no wait; where the program's own `log` (a function, a local, a parameter or a service) is in scope, `log(x)` calls that instead, and `log.info(x)` still names the capability |
-| `log.info(x)` | log.stdout | `log.out(x)`'s line, always plain: a statement with no value and no wait, whose failed write makes the exit status nonzero; `_ <= log.info(x)` has nothing to wait for |
-| `log.warn(x)`, `log.error(x)` | log.stderr | `log.err(x)`'s line, always plain, as `log.info` |
-| `log.out(x)`, `log.outBytes(b)` | log.stdout | `null \| IoError`, waits: the write's error, such as a broken pipe (EPIPE) or a full disk (ENOSPC); `_ <= log.out(x)` drops it on purpose |
-| `log.err(x)`, `log.errBytes(b)` | log.stderr | `null \| IoError`, waits, as `log.out` |
-| `log.debug(x)` | log.stderr | written plain, a statement as `log.info` is; written with its wait, `null \| IoError`, as `log.out`; any value that holds data, as `print` shows it, on stderr, in a prod build too |
-| `log.outSecret(s)` | log.stdout | `null \| IoError`, waits, as `log.out`: a `Secret<str>`'s value and a line feed on stdout, on purpose ("Secrets", item 6) |
-| `f[log.into(out, err)](...)` | log, whole | in a call's capability list, with `out` and `err` each a `Channel<str>`: each `log.out(x)`, `log.info(x)` and `log.outBytes(b)` of `f`, and of what `f` passes `log` to, its tasks included, sends its line (without the line feed) to `out`, and each `log.err`, `log.warn`, `log.error`, `log.errBytes` and `log.debug` to `err`, through `trySend`, so a write never waits and nothing reaches the descriptors; a full channel, a closed one, bytes that are not UTF-8 and a secret's write (`log.outSecret`, never captured) each give a waited write's `IoError` (`log.into: channel full`, `channel closed`, `bytes are not UTF-8`, `a secret's write is not captured`) and send nothing; a plain level's or `log.debug`'s line is lost, the call goes on, and after `main` an otherwise-zero exit status is 1, with one note on standard error that counts the lost lines by cause ("Program shape", item 6); an inner `log.into` wins for its own callee; lsc/testing's `logCapture()` reads the lines back; native and node, except that on node a service method holding `log` in a program that makes a `log.into` is not yet supported (the same gap `fs` has) |
+| `log.info(x)` | log.stdout | a number, a bool or a str and a line feed on stdout, always plain: a statement with no value and no wait, whose failed write makes the exit status nonzero ("Program shape", item 6); a wait on it is the error "nothing to wait for" |
+| `log.warn(x)`, `log.error(x)` | log.stderr | the same line on stderr, as `log.info` |
+| `log.debug(x)` | log.stderr | a statement as `log.info` is; any value that holds data, as `print` shows it, on stderr, in a prod build too |
+| `stdio.output.write(b)`, `stdio.error.write(b)` | stdio.output, stdio.error | `null \| IoError`, waits: `Bytes` unchanged, and the write's error, such as a broken pipe (EPIPE) or a full disk (ENOSPC), for a program that acts on a lost write (`lsc doc streams`) |
+| `f[log.into(out, err)](...)` | log, whole | in a call's capability list, with `out` and `err` each a `Channel<str>`: each `log(x)` and `log.info(x)` of `f`, and of what `f` passes `log` to, its tasks included, sends its line (without the line feed) to `out`, and each `log.warn`, `log.error` and `log.debug` to `err`, through `trySend`, so a write never waits and nothing reaches the descriptors; at a full channel or a closed one the line is lost, the call goes on, and after `main` an otherwise-zero exit status is 1, with one note on standard error that counts the lost lines by cause ("Program shape", item 6); an inner `log.into` wins for its own callee; lsc/testing's `logCapture()` reads the lines back; native and node, except that on node a service method holding `log` in a program that makes a `log.into` is not yet supported (the same gap `fs` has) |
 | `clock.nowMs()` | clock | `int in 0..9223372036854`, milliseconds since 1970, so `clock.nowMs() - started` needs no overflow check; `lsc/time`'s `formatMs` writes it as RFC 3339 text; no error member: the read is a system call that answers 0 if it fails, which a supported OS does not do in practice; for the monotonic clock's reads and what a failed one does to waits, see `clock.monoNs()` and item 3 of the notes below this table |
 | `clock.monoNs()` | clock | `int`, a monotonic clock in ns; no error member, as `clock.nowMs()` |
 | `clock.monoMs()` | clock | `int`, the same clock in whole ms: for an elapsed time or a deadline in the ms that `sleepMs` and `timeout_ms:` take (`lsc doc time`); no error member, as `clock.nowMs()` |
@@ -4462,6 +4582,7 @@ unset
 | `proc.start(path, args: [...], ...)` | proc | `Process \| IoError`, waits; its labels: `lsc doc processes` |
 | `proc.output(path, args: [...], timeout_ms: t, ...)` | proc | `ProcessOutput \| IoError`, waits; fields `status`, `stdout`, `stderr` |
 | `failed <= proc.exec(path, args: [...])` | proc | `IoError`, only when the exec fails: on success this program is gone and `path` runs in its place, with its pid and descriptors 0 to 2 ("Processes", item 11); takes `env:`, `inherit:` and `unset:` as `proc.start` does, `default_signals:`, and `secret:` with `secret_fd:` (Bytes on one descriptor 3 to 9); needs `stdio` too; native only |
+| `proc.fork()` | proc | `Process \| null \| IoError`, waits: a copy of this process that goes on from the call, the child's `Process` here and `null` in the child; the forking task must be the program's only one; Linux only; `lsc doc processes`, item 14 |
 | `proc.selfPid()`, `proc.parentPid()`, `proc.umask(mask)` | proc | `int`; `proc.selfPid()` is this program's own process id, `proc.parentPid()` its parent's (getppid), `p.pid` a child's |
 | `proc.selfIds()` | proc | `ProcessIds`, does not wait: this process's `uid`, `euid`, `gid` and `egid` (each `int in 0..4294967295`) and `groups`, a `List<int>` of its supplementary groups as getgroups(2) gives them, which may or may not hold `egid`; no error member: on a kernel with no outside seccomp filter, getuid(2) and its kin never fail, and getgroups(2) fails only when the groups change between its count and its fill, which it asks again for until the two agree, so `groups` is never short or empty for a process that has groups (only the process itself can change them, and this runtime never does); a seccomp filter from outside the program is the exception, call by call: an id whose call it refuses with error number E reads as 4294967296 minus E (4294967295 for EPERM, 4294967283 for EACCES), a refused getgroups(2) makes `groups` empty whatever the process has (a fill refused with EINVAL each time too, after 8 count-and-fill attempts, at most 16 getgroups(2) calls), and refusing only getuid(2) leaves the other ids and `groups` as they are; this runtime's own sandbox refuses none of them; a narrowed `proc` may ask, as for `proc.selfPid()`; native only; `env.userName()` is the user's name |
 | `proc.alive(pid)` | proc | `bool`: whether a process has that id, by kill(2) with signal 0, which sends nothing; `lsc doc processes` |
@@ -4476,13 +4597,14 @@ unset
 | `proc.args(pid)` | proc.inspect | `List<str> \| IoError`, waits: process `pid`'s arguments, its program's name first; native only; `lsc doc processes`, item 12 |
 | `proc.cwd(pid)` | proc.inspect | `str \| IoError`, waits: process `pid`'s working folder; native only |
 | `proc.files(pid)` | proc.inspect | `List<ProcFile> \| IoError`, waits: process `pid`'s open file descriptors, each its `fd`, `kind` and `path`; native only |
-| `proc.attach(pid, identity: i)` | proc.read | `proc.Handle \| IoError`, waits: holds process `pid` by its pidfd; `i` (`str \| null`) names the process meant; Linux only for now (macOS `UnsupportedError`; node a compile error); `lsc doc processes`, item 13 |
-| `proc.attach(p)` | none | `proc.Handle \| IoError`, waits: holds this program's child `p`, under the reaper's lock; Linux only for now (macOS `UnsupportedError`; node a compile error) |
+| `proc.attach(pid, identity: i)` | proc.read | `proc.Handle \| IoError`, waits: holds process `pid` by its pidfd on Linux, by a kqueue exit watch on macOS; `i` (`str \| null`) names the process meant; node a compile error; `lsc doc processes`, item 13 |
+| `proc.attach(p)` | none | `proc.Handle \| IoError`, waits: holds this program's child `p`, under the reaper's lock; Linux and macOS (an exited, unreaped child is held as ended there); node a compile error |
+| `proc.attach(s)` | none | `proc.Handle \| IoError`, waits: holds the process at the other end of Unix stream `s` by SO_PEERPIDFD; `identity` null on Linux 6.5 to 6.8; Linux only (macOS `UnsupportedError`: it gives no handle that pins the peer; node a compile error); `lsc doc processes`, item 13 |
 | `proc.sendSignal(h, name)` | proc.signal | `null \| IoError`: sends `name` (a literal of `hup`, `int`, `quit`, `term`, `kill`, `usr1`, `usr2`, `stop`, `cont`) through `h`'s pidfd; with `group: true`, to the process group `h`'s process leads; Linux only |
 | `net.connect(host, port[, timeout_ms: t])` | net | `port` is a `Port` ("Ports" below); `Stream \| IoError`, waits; with `timeout_ms:`, `TimedOutError("timed out")` when no connection is made within `t` ms, the name lookup included; 0 or less gives it at once |
 | `net.sendUdp(host, port, data)` | net | `port` is a `Port`, `data` the datagram's `Bytes`; `null \| IoError`, waits: one UDP datagram, sent and not answered; narrowed by `net.only(host, port)` as `net.connect` is; at most 65,507 bytes, never cut short; native only ("UDP datagrams" below) |
 | `net.unix(path[, timeout_ms: t])` | net | `Stream \| IoError`, waits; with `timeout_ms:`, `TimedOutError("timed out")` when no connection is made within `t` ms: on Linux a listener whose queue is full is waited on for room, where `net.unix(path)` fails at once (EAGAIN); 0 or less gives it at once; a monotonic clock that can't be read gives `OtherIoError("the monotonic clock could not be read")`; docs/m8-processes-sockets.md, "Sockets" item 4.1 |
-| `listen.tcp(port[, backlog: n])`, `listen.unix(path[, backlog: n])` | listen | `Listener \| IoError`, waits; `port` is a `Port`, on 127.0.0.1, and `Port(0)` asks the system for any free port, which `l.port()` then gives; `backlog:` is the most connections it holds that no accept has taken, 1 to 32767, and 4096 when left out (item 6) |
+| `listen.tcp(port[, backlog: n][, reusePort: r])`, `listen.unix(path[, backlog: n])` | listen | `Listener \| IoError`, waits; `port` is a `Port`, on 127.0.0.1, and `Port(0)` asks the system for any free port, which `l.port()` then gives; `backlog:` is the most connections it holds that no accept has taken, 1 to 32767, and 4096 when left out (item 6); `reusePort: true` (a `bool`, last) sets SO_REUSEPORT before the bind, so other listeners of the same user may listen on the same port and share its new connections: native Linux only, and elsewhere (macOS, node) an `UnsupportedError`, never a listen without it (item 6.5) |
 | `listen.inherited(name)` | listen and net, both whole | `Listener \| IoError`, waits: the listening socket that systemd's socket activation handed over under `name` (LISTEN_FDS, LISTEN_PID and LISTEN_FDNAMES); a TCP one may be bound beyond 127.0.0.1; native Linux only ("Inherited sockets" below) |
 | `args.list()` | args | `List<str>`, the arguments after the program |
 | `args.executable()` | args | `str \| null`: the running program's file, as the system names it, not the name it was started by; still its path once another file was renamed over it while it ran (and on Linux once it was removed), so a program that starts itself again starts what is at that path now |
@@ -4516,6 +4638,7 @@ unset
 | `stdio.output.writeSecret(s)` | stdio.output | `null \| IoError`, waits, as `stdio.output.write`: a `Secret<Bytes>`'s bytes on stdout, on purpose ("Secrets", item 6); `stdio.error` has none |
 | `stdio.prompt(question)` | stdio | `str \| End \| IoError`, waits; the question on stderr, then one line of stdin: "Prompts" in `lsc doc streams` |
 | `stdio.readSecret(prompt)` | stdio | `str \| IoError`, waits; a line from the terminal with echo off; see "Terminals" below |
+| `stdio.inherited(fd: n)` | stdio | `Stream \| IoError`, waits: descriptor `n`, 3 to 9, that a parent left open when it started this program (a pipe, a socket or a regular file), taken once; see "Inherited descriptors" below |
 | `gpu.upload(xs)`, `gpu.zeros(n)`, `gpu.run(kernel, n, ...)` | gpu | waits; `lsc check` only: every target refuses it until the GPU milestone |
 | `camera.list()`, `camera.open(id, format)` | camera | waits; `lsc check` only: every target refuses it until the camera milestone |
 | `dom.writeText(text)` | dom.tree | `null`; replaces what the page's root holds with one text node. Only a page's code has `dom`: a `.dom.lsc` file, or a build with `--target dom`, whose `main` may hold `dom`, `task`, `log`, `clock`, `random`, `net`, `storage` and `cpu` ("The `dom` target" in docs/j1-js-backend.md). A view's loop is `lsc/page`'s, over `lsc/ui`'s trees ("The app loop" there). A server's page may load several page modules, each from its own script with its own root: an island whose root is, holds or is inside another island's, or whose script shares `data-lsc-title`, `data-lsc-html` or `data-lsc-history` with another island's, does not start (its script marked `data-lsc-host="failed"`, one console line), and history is the island's whose script has `data-lsc-history` (compiler/lsc/carried/jsgen-runtime-dom.js, header item 5). An island stops whole when its `main` fails, or when the page dispatches `lsc-unmount` on its script (`script.dispatchEvent(new Event("lsc-unmount"))`): its tasks are asked to stop, its open layers close and give focus back, and its listeners go; a failed root keeps its last view, marked `failed`, and an unmounted one gets back the server's paint and its own values of the style properties the membrane set on it, marked `unmounted` (header item 6). An island whose script carries `data-lsc-unmount` when its `main` would start, which a page sets to end an island that may not have loaded yet, never starts: its root keeps the server's paint, marked `unmounted` (its script is marked when `main` holds no `dom` or names no root that shows text, or one that is, holds or sits inside another island's root, whose mark stays). `lsc build --target dom --callable x.dom.lsc -o x` builds a `.dom.lsc` file with no `main` as a callable instead: `x.callable.js`, one function expression for CDP's `Runtime.callFunctionOn`, and `x.callable.sha256`, its digest; it may list `clock`, `dom.read` and `dom.status` (its reads) only, and the flag is refused with any other target ("A callable for CDP (`--callable`)" in docs/j1-js-backend.md) |
@@ -4527,22 +4650,49 @@ unset
 | `dom.title.get()`, `dom.title.set(text)` | dom.title | `str`, the page's title; `null \| IoError`, sets it, if the page's script grants `data-lsc-title` (else a `sandbox` error), clipped at 1,024 UTF-16 units with an ellipsis; only to `""`, a JSON string a reply from a `data-lsc-text-from` path, or a `net.post` reply from a `data-lsc-text-from-posts` path (each one `data-lsc-posts` names), held whole, or a `data-lsc-title` template (`(#) Note`, `#` for 1 to 9 digits, templates between `\|`), else a `sandbox` error |
 | `dom.status.visible()`, `dom.status.online()`, `dom.status.focused()` | dom.status | `bool`: whether the page is shown, whether the browser says it is online, and whether its document has the focus (`document.hasFocus()`; true in a browser without it); a callable has the three reads too, from its own runtime (no page tail) |
 | `dom.status.next()` | dom.status | `str \| null`, waits: each change, `"visible"`, `"hidden"`, `"online"`, `"offline"`, `"focused"` or `"unfocused"` (the window's own focus and blur, never an element's), oldest first, 16 waiting at most |
-| `dom.read.all(selector)`, `dom.read.text(n)`, `dom.read.attr(n, name)`, `dom.read.value(n)`, `dom.read.matches(n, selector)`, `dom.read.closest(n, selector)`, `dom.read.has(n, selector)`, `dom.read.inView(n)` | dom.read | a callable's read-only view of the page's document (a page that lists `dom.read` does not build): `dom.Found` (`nodes`, at most 512, and `dropped`), `dom.Text` (`text`, at most 65,536 UTF-16 code units, and `clipped`), `str \| null`, `dom.Text \| null` (`value`: the live `.value` of an input, textarea or select, which is what a user typed or a script set, not the attribute, clipped exactly as `text` is, and `null` for any other node; it reads only), `bool`, `dom.Node \| null` (an opaque node that cannot cross an export), `bool`, `bool`; each selector is a string constant ("A callable for CDP" in docs/j1-js-backend.md). A control's state other than its value is a `matches` read, with no operation of its own: `dom.read.matches(n, ":checked")`, `":disabled"`, `":read-only"`. Two caveats: `:read-only` matches every element that cannot be edited (a `div` too), so pair it with a selector that names the control, as `"input:read-only"` or `"textarea:read-only"`; and `:disabled` also holds for a control inside a disabled `fieldset`, which `attr(n, "disabled")` does not see |
+| `dom.read.all(selector)`, `dom.read.text(n)`, `dom.read.attr(n, name)`, `dom.read.value(n)`, `dom.read.matches(n, selector)`, `dom.read.closest(n, selector)`, `dom.read.has(n, selector)`, `dom.read.inView(n)`, `dom.read.visible(n)` | dom.read | a callable's read-only view of the page's document (a page that lists `dom.read` does not build): `dom.Found` (`nodes`, at most 512, and `dropped`), `dom.Text` (`text`, at most 65,536 UTF-16 code units, and `clipped`), `str \| null`, `dom.Text \| null` (`value`: the live `.value` of an input, textarea or select, which is what a user typed or a script set, not the attribute, clipped exactly as `text` is, and `null` for any other node; it reads only), `bool`, `dom.Node \| null` (an opaque node that cannot cross an export), `bool`, `bool` (`inView`: a client rect in the viewport), `str` (`visible`: `"yes"`, `"no"` or `"unknown"`, CSS visibility: connected, a client rect of positive size anywhere, and the browser's `checkVisibility` with opacity and visibility on (not `contentVisibilityAuto`: that option answers false while a `content-visibility: auto` ancestor skips its content, so the answer would change as the page scrolls); `"unknown"` where the browser lacks it or `n` is no element; compare with `== "yes"`, treat everything else, `"unknown"` included, as not shown, and never test `!= "no"`; it does not establish occlusion, `clip`, colour, off-screen position, vendor identity or document and origin); each selector is a string constant ("A callable for CDP" in docs/j1-js-backend.md). A control's state other than its value is a `matches` read, with no operation of its own: `dom.read.matches(n, ":checked")`, `":disabled"`, `":read-only"`. Two caveats: `:read-only` matches every element that cannot be edited (a `div` too), so pair it with a selector that names the control, as `"input:read-only"` or `"textarea:read-only"`; and `:disabled` also holds for a control inside a disabled `fieldset`, which `attr(n, "disabled")` does not see |
 | `dom.read.watch()`, `n = dom.read.unwatch()` | dom.read | `null`; installs one `MutationObserver` on the document and the window's focus and blur, the document's visibility change and `pagehide`, once. `unwatch` removes them all and gives (`int`) how many are still installed, 0 normally; nothing listens while unwatched |
 | `dom.read.after(ms, tag)`, `dom.read.cancel(tag)` | dom.read | `null`; a timer of `ms` (`int in 1..300000`) that reaches `event` as a "timer" item with `tag`; at most 64 live (a tag set again replaces its timer), cleared by `cancel` or an ending |
 | `pub fn event(mut s: State, e: dom.read.Event) -> null` (a callable's) | dom.read | called synchronously, in order, for each mutation batch, focus and blur of the window, visibility change, `pagehide`, timer and the instance's one ending, never while a call runs (it waits, 64 at most). `e.kind` is "mutation", "focused", "unfocused", "visible", "hidden", "pagehide", "timer" or "ended"; `e.at_ms` the floor of `performance.now()` at receipt; `e.tag` a timer's tag, else ""; `e.reason` "idle" or "failed" for "ended", else ""; `e.left` an ending's count of listeners, observers and timers still installed after its cleanup, else 0; `e.trusted` the event's `isTrusted` (false for a page script's synthetic focus, blur, visibility change or `pagehide`; true for the browser's, a mutation batch, a timer and an ending). 300,000 ms after the last call, and on an `event` throw, an op's failure or a full queue, the instance ends itself: cleanup, then one "ended" item |
-| `pub fn <op>(mut s: State, node: dom.Node, a: Args) -> Receipt` (a callable's) | dom.read | an op that reads one bound node: the browser driver resolves the control with `DOM.resolveNode` into the callable's own world and passes the `objectId` as the third `Runtime.callFunctionOn` argument (the file is `function (op, args, node)`). The runtime checks it is an Element, `isConnected` and of this world's document, else the call answers `{"error":"bad_node"}` (also for a node given to an op that declares none and none given to one that does), after `busy`, `unknown_op` and `ended` and before `bad_args`, running no op and ending nothing. The node may only be the first argument of `dom.read.text`, `attr`, `value`, `matches`, `closest`, `has` or `inView`: no assignment, store, comparison, return or helper call; no `State` field whose type reaches a `dom.Node` or `dom.Found`; none on `event`; at most one, second after the State ("A callable for CDP", item 10, in docs/j1-js-backend.md) |
+| `pub fn <op>(mut s: State, node: dom.Node, a: Args) -> Receipt` (a callable's) | dom.read | an op that reads one bound node: the browser driver resolves the control with `DOM.resolveNode` into the callable's own world and passes the `objectId` as the third `Runtime.callFunctionOn` argument (the file is `function (op, args, node)`). The runtime checks it is an Element, `isConnected` and of this world's document, else the call answers `{"error":"bad_node"}` (also for a node given to an op that declares none and none given to one that does), after `busy`, `unknown_op` and `ended` and before `bad_args`, running no op and ending nothing. The node may only be the first argument of `dom.read.text`, `attr`, `value`, `matches`, `closest`, `has`, `inView` or `visible`: no assignment, store, comparison, return or helper call; no `State` field whose type reaches a `dom.Node` or `dom.Found`; none on `event`; at most one, second after the State ("A callable for CDP", item 10, in docs/j1-js-backend.md) |
+| `dom.page.select(selector)`, `dom.page.within(n, selector)`, `dom.page.closest(n, selector)` | dom.page | `List<int>`, `List<int>` and `int \| null`: elements as ids the membrane hands out, never the element; only a classic script's (`x.script.lsc`, `--target script`), and every selector is a string written in the source that the script's `page_grants` names (`"select <selector>"`, `"within <selector>"`); a computed one, a bare `*`, a `select` by tag alone and one over 128 characters are compile errors; a query over 512 matches is a `SandboxError` ("`dom.page`" in docs/j1-js-backend.md) |
+| `dom.page.attr(n, name)`, `.value(n)`, `.text(n)`, `.setAttr(n, name, text)`, `.setValue(n, text)`, `.setText(n, text)`, `.setHidden(n, flag)`, `.setStyle(n, property, text)` | dom.page | reads give `str \| null` (`text` gives `str`), writes `null`; each needs its grant (`read attr <name>`, `read value`, `read text`, `write attr <name>`, `write value`, `write text`, `write hidden`, `write style <property>`); `setText` sets `textContent` only, and no `href`, `src`, `style`, `data` or `on*` attribute is ever writable |
+| `dom.page.make(tag, text)`, `dom.page.append(parent, child)`, `dom.page.listen(n, kind)`, `dom.page.dispatch(n, kind)`, `dom.page.observe(n, attribute)` | dom.page | `int`, `null`, `null`, `null` and `bool` (false where the page has no observers); `make` grants `strong`, `span`, `em`, `b`, `i`, `code`, `small` and `#text` only; `listen` takes `input` or `submit`, `dispatch` takes `input` (an event the script's `event` is not given); each kind is a string written in the source and granted |
+| `pub fn event(mut s: State, e: script.Event)` (a classic script's) | dom.page, storage.local | called one event at a time, in order: a granted `listen` event inside the browser's dispatch, a granted `observe` event (one for each mutation record) from the observer's microtask; `main` returns the `State`; `script.Event` is `kind` (`input`, `submit` or `attribute`), `id`, `name` and `trusted` (`isTrusted`); the capabilities are a subset of `main`'s, and `<=`, `await` and `task` are refused; an event that arrives during a call waits in a FIFO queue of at most 64, one more ends the script with `ScriptError`, as does a throw, and an event the script's own `dispatch`, or an attribute change its own write makes, causes is not delivered |
+| `lsc build --target script x.script.lsc -o x` | none | writes `x.js`, one self-contained classic script that runs `main` when it evaluates (at `DOMContentLoaded` while the page is loading) and does nothing when evaluated twice, and `x.script.sha256`; its `main` may hold `log`, `clock`, `random`, `cpu`, `dom.page` and `storage.local` (synchronous here); it refuses `--main`, `--tests`, `--callable`, `--each`, `--grant`, exports, a wait, Ed25519 and a `node:` import, and `lsc check --target script` gives the same refusals ("The `script` target" in docs/j1-js-backend.md) |
 | `dom.notify.permission()` | dom.notify | `str`: `"granted"`, `"denied"`, `"default"` or `"unsupported"`; `"denied"` when the page's script grants no `data-lsc-notify` |
 | `dom.notify.ask()` | dom.notify | `str \| IoError`, waits: the browser's prompt, then its answer when that is `"granted"` or `"denied"`, else the permission; only within 5 s of a click the loop took, once a click, else a `sandbox` error and no prompt. A browser may answer the prompt before it updates the permission that `dom.notify.permission()` and `dom.notify.show` read, so in the same update an ask can give `"granted"` while `show` still gives a `permission` error: show from a later update |
 | `dom.notify.show(title, body, tag)` | dom.notify | `null \| IoError`: a desktop notification of text only; a `sandbox` error on a page without `data-lsc-notify`, `permission` without the user's leave, `tooLarge` past 10 in 60 s, `invalid` for a tag that is not `""` or 1 to 128 of `A-Z a-z 0-9 _ . : -`, `unsupported` in a browser without notifications; the title is clipped at 1,024 UTF-16 units and the body at 4,096; the title and body each as `dom.title.set` takes them, with `data-lsc-notify`'s templates, else a `sandbox` error |
 | `dom.notify.next()` | dom.notify | `str \| null`, waits: the tag of each notification the user clicked, which focuses the page; the app opens a path with `dom.links.push` |
 | `dom.html.set(name, value)`, `dom.html.remove(name)` | dom.html | `null \| IoError`: sets or removes an attribute of `<html>`, one the page's script's `data-lsc-html` names with its values (`data-lsc-html="data-theme=light,dark"`); any other name or value is a `sandbox` error |
+| `dom.rtc.openMic()`, `dom.rtc.setMicMuted(muted)`, `dom.rtc.stopMic()` | dom.rtc | `openMic`: `null \| IoError`, waits: acquires a local microphone audio track via `navigator.mediaDevices.getUserMedia({ audio: true })`, only within 5 s of a click the loop took (once a click) and on a page whose script grants `data-lsc-rtc="<post paths>"` (each listed in `data-lsc-posts`; else a `sandbox` error); `setMicMuted(muted)`: `null \| IoError` (`track.enabled = !muted`); `stopMic()`: `null`, stops and releases local mic tracks (no-op without grant) |
+| `dom.rtc.createOffer(dc_label)`, `dom.rtc.setAnswer(sdp)`, `dom.rtc.state()`, `dom.rtc.next()`, `dom.rtc.send(text)`, `dom.rtc.close()` | dom.rtc | single active `RTCPeerConnection` per island, gated on `data-lsc-rtc="<post paths>"` (each listed in `data-lsc-posts`; lazy runtime `carried/jsgen-runtime-rtc.js`, none of it on non-RTC pages). `createOffer(dc_label)`: `str \| IoError`, waits: creates the peer connection, attaches the open mic track (or adds a `recvonly` audio transceiver so the offer always has an `m=audio` line), opens a data channel when `dc_label != ""`, runs `createOffer` + `setLocalDescription`, waits for ICE gathering completion (with a 2,000 ms bounded fallback), and returns `pc.localDescription.sdp`. `setAnswer(sdp)`: `null \| IoError`, waits: applies `{ type: "answer", sdp }` via `setRemoteDescription` only when `sdp` came whole from a `net.post` reply to a `data-lsc-rtc` path (raw body or JSON string value; else `SandboxError`). `state()`: `str`, current `connectionState` (`"closed"` when none or without grant). `next()`: `str \| null`, waits on a bounded 256-event queue: delivers `"state:<s>"`, `"remote:ready"`, `"dc:open"`, `"dc:msg:<text>"`, `"dc:binary:<byte_len>"` (binary messages are never dropped silently), `"dc:dropped:<n>"` (overflow past 256 is reported as `"dc:dropped:<n>"`; `close()` and a new `createOffer()` discard events not yet taken), `"dc:close"`, or `null` on close / without grant. `send(text)`: `null \| IoError` on the open data channel. `close()`: `null`, closes PC/DC, stops mic tracks, clears remote `<audio>` `srcObject`, and closes the feed (also runs on island teardown; no-op without grant) |
+| `dom.rtc.setVolume(pct)`, `dom.rtc.setAudioMuted(muted)` | dom.rtc | `null \| IoError`: controls the runtime's detached `<audio>` element (`autoplay = true`, `playsInline = true`, bound to incoming `ontrack` stream via `srcObject` + `play()`); `pct` is `0..100` (out-of-range returns an `invalid` `IoError`) |
 | `ui.onCopy(text, msg)` | none (`lsc/ui`) | `ui.Attr<M>`: a Copy button; only on a button, text of at most 65,536 UTF-16 units. The user's click writes `text` to the clipboard inside the click, and `update` then gets `msg` with `value` `"copied"`, `"refused"`, `"unsupported"` or `"sandbox"`: nothing written, since the page's script grants no `data-lsc-clipboard` or the text is not `""`, a JSON string a reply from a `data-lsc-text-from` path, or a `net.post` reply from a `data-lsc-text-from-posts` path (each one `data-lsc-posts` names), held whole, or a `data-lsc-clipboard` template (as `dom.title.set`'s) |
+| `ui.onKeyCopy(chord, text, msg)` | none (`lsc/ui`) | `ui.Attr<M>`: a keyboard copy; on any element but an input, a textarea or a select, one to an element, `chord` one with Ctrl+, Meta+ or Mod+ (as `ui.onKey` writes it, `"Mod+c"`), text of at most 65,536 UTF-16 units. The chord pressed with focus on the element or below it writes `text` to the clipboard inside the key press and takes the key, and `update` then gets `msg` with the same `value` as `ui.onCopy` (`"copied"`, `"refused"`, `"unsupported"` or `"sandbox"`, under the same `data-lsc-clipboard` grant and text rule). The nearest element whose chord matches writes, so a nested element with another chord does not hide an outer one; a `ui.onKey` binding of the same chord still gets its own message, as the copy does not take the key from it. A `Page+` chord is refused. It leaves the browser's own copy alone for a held key, a press that is not the chord, a press with a field, a select or an editable element focused, and a press while the page has text selected. Focus is not moved |
+| `ui.onAnimationEnd(name, msg)` | none (`lsc/ui`) | `ui.Attr<M>`: the end of the element's own CSS animation `name` (1 to 64 of `A-Za-z0-9_-`), for the `on_animation_end: ui.animationEnd(name, msg)` label of every HTML element builder; `update` gets `msg` with the name in `key`. Once for each time it is put on the element: the browser's animationend or animationcancel of that element (not a descendant's, not another name's), or, when no CSS animation of that name is running on it (`animation: none`, no `@keyframes`, `display: none`, a zero duration, `prefers-reduced-motion: reduce`), on the next frame. Taking it off or removing the element first sends nothing; an animation that repeats forever sends none |
+| `ui.onPainted(token, msg)`, `ui.painted(token, msg)` | none (`lsc/ui`) | `ui.Attr<M>` and `ui.PaintWatch<M>`, for the `on_painted: ui.painted(token, msg)` label of every HTML element builder (or `attrs: [ui.onPainted(token, msg)]`), such as the `div` around an svg scene: `ui.check` refuses it on an svg element itself, as it does every event: `update` gets `msg` once, with no data, after the browser has run two animation frames following the patch list that put the label on the element: the membrane asks for a frame once the list is applied and sends from the frame after it, so the frame the commit appeared in has been rendered. This observes that a frame followed the commit; it does not guarantee what is on screen (a background tab draws no frames, so nothing is sent until it is shown; with no `requestAnimationFrame`, the message comes once the list is applied). `token` is 1 to 128 of `A-Za-z0-9_-`, and a `token` that changes is a new observation: the old one's pending frames are cancelled and its message never sends. Taking the label off, or removing the element, before then sends nothing and cancels the pending frames; putting it on again observes once more. One to an element. Its code is a lazy runtime that a page carries only when it calls `ui.onPainted` (the membrane itself grows by nothing) |
+| `ui.onBoxSize(msg)`, `ui.boxSizeRecord(e)`, `ui.BoxSizeRecord` | none (`lsc/ui`) | `ui.Attr<M>` for `attrs: [ui.onBoxSize(msg)]` on any HTML element (`ui.check` refuses events on svg elements itself: wrap the svg to measure it). Observes the mounted element's actual rendered border-box width and height in CSS pixels (including border and padding, never authored CSS `height`/`min-height`) via a shared `ResizeObserver` (`{ box: "border-box" }`), with no timers or polling. Delivers an initial callback after layout and updates on text wrapping, content changes, dynamic styles, late web-font loads, and viewport/breakpoint resize; preserves fractional subpixel `float64` precision and deduplicates unchanged sizes. Read each event with `ui.boxSizeRecord(e)` → `BoxSizeRecord(width:, height:) \| null`. A mounted `display: none` element reports `0.0, 0.0`, and showing it again reports its restored border-box size. Unmount/removal contract: removing the element, removing an ancestor, unmounting the island, or taking `ui.onBoxSize` off (`unlisten`) immediately unobserves/disconnects and cancels any queued observations so no stale callback is ever dispatched to a destroyed model; owner-driven state reset before or on removing the element is the supported unmount contract (no synthetic callback fires after destruction). Geometry only (no CSS custom properties, safe areas, or overlay clearance policy). In a browser with no `ResizeObserver`, nothing is observed and one console line says so. One to an element. Its code is a lazy runtime (`carried/jsgen-runtime-boxsize.js`) carried only by pages that call `ui.onBoxSize` (zero bytes on untouched pages) |
+| `ui.focusFirstFieldIn(id)`, `ui.focusFirstField(on)` | none (`lsc/ui`) | `ui.Effect<E>` for a component step's `effects:`, and `ui.Attr<M>` for `attrs: [ui.focusFirstField(on)]` on any HTML element (`ui.check` refuses it on an svg element and with a value; the server's HTML writes nothing for it). After the render's patch list applies whole, focus the first native form field inside the container (the element `id` of the asking instance's own view, scoped as `ui.focus` scopes its id, or the element that carries the directive): its first `input` that is not `type=hidden`, `select` or `textarea` in document order, the DOM of child instances included, that the page draws (no `display: none` or `visibility: hidden` on it or around it) and that is not `:disabled` (its own or a disabled fieldset's) or inside `[inert]` or `[hidden]`; readonly counts, an `input` of type button, submit, reset or image counts, a `<button>` element never does. It moves focus once, with `preventScroll`, only when the container is in the root, focus is on nothing, the body or in the root, and focus is not already inside the container; with no such field nothing moves, and nothing waits for a later render. The directive asks when its element is first drawn with `true` and on each `false` to `true`; staying `true`, going `false` or removing the element asks nothing and drops an unapplied ask. In one render the last of the steps' `ui.focus` and `ui.focusFirstFieldIn` requests wins and the directives' asks are spent; else the last directive in patch order is tried. A refused list moves nothing; after a list that stops part-way, an effect's request is tried after the redraw (as a `ui.focus` id is) and a directive's is not. Pages that call neither carry none of its runtime |
+| `ui.onImageLoad(l)`, `ui.imgLoad(ready, failed)` | none (`lsc/ui`) | `List<ui.Attr<M>>` and `ui.ImageLoad<M>`: for the `on_load: ui.imgLoad(ready: m1, failed: m2)` label of `ui.img` (after `src:`, before `alt:`), which tells the app when the image is ready to paint. Exactly one of the two messages is sent for each `src` while the label is on: `ready` once the image has loaded and decoded (`decode()` where the browser has it, else the load event with a width), `failed` when it errors or fails to decode, or, where the browser has no `decode()`, loads with no width; a path the membrane fetches (`reads`) counts as loaded once its blob is. An image already cached sends on the next settle. A new or cleared `src` starts over, and a superseded `src`'s outcome never reaches the new one; an empty or missing `src`, taking the label off, or removing the img sends nothing; putting the label on again re-settles the current `src` and sends once more. The messages carry no data. Any other tag, or a value, is refused. Its code is a lazy runtime that a page carries only when it makes a `ui.ImageLoad` with `ui.imgLoad` (an image with no `on_load:` carries none, and the membrane itself grows by nothing) |
+| `ui.popover(flow:, manual:)` | none (`lsc/ui`) | `ui.Attr<M>`: a non-modal popover layer (`popover="auto"` in the top layer by default; `flow: true` in place without the top layer; `manual: true` as the Popover API's manual popover in the top layer, escaping the root's `contain: paint`, outside the auto-popover chain, opened and closed only by `ui.open`). For `manual: true`, focus stays where it is on open and returns to the opener when closed with `ui.open(false)` while focus is inside; when the view instead clears `ui.popover(manual: true)` (and `ui.open`) from an open non-hidden kept element to return it to normal inline flow (such as across a breakpoint), the membrane drops the layer via `removeAttribute("popover")` focus-neutrally, keeping DOM node identity and `document.activeElement` on any focused control inside it (simultaneously adding `ui.hidden(true)` still returns focus to the opener) |
+| `ui.exitMotion()`, `ui.onExited(msg)` | none (`lsc/ui`) | `ui.Attr<M>`: a layer's exit motion, on a dialog, popover or sheet the view opens and closes with `ui.open`. The layer takes `data-state="open"` or `"closed"` from the membrane (so leave `ui.data` of `state` out), and when it closes the membrane does at once everything a close does (the stack, focus, scroll lock, a dialog's `close()`, one `onToggle` false), makes the layer `inert` and sets `data-state="closed"`; the layer stays drawn while the CSS animations and transitions on it and its subtree run, at most 1 s (so that a paused or stalled animation cannot leave an inert layer drawn over the page), then hides as before. A reopen during the exit ends it with no second close; `prefers-reduced-motion: reduce`, a layer with no running animation or a zero duration hides at once. `ui.onExited(msg)` also sends `msg` once the layer is hidden after an exit (on the next frame when none played; while records of what the user did from before the hide still wait, at the first frame after the app takes them, and none when one of them opens the layer again); `ui.exitMotion()` sends nothing. A popover stays in the top layer during its exit; a modal dialog's exit needs CSS `transition-behavior: allow-discrete` on `display` and `overlay`. A page that uses neither carries none of its runtime (compiler/lsc/carried/jsgen-runtime-exit.js) |
+| `ui.onScroll(ui.scrolled(msg))` | none (`lsc/ui`) | `ui.Attr<M>` (`ui.scrolled(msg)` is the `on_scroll:` label's value): the element's own scroll (not a descendant's), as the `on_scroll:` label of every HTML element builder makes it; at most once a frame, after the scroll. `update` gets `msg` with the metrics in `value`, whole CSS px: scroll left, scroll top, scroll width, scroll height, client width and client height as six numbers between commas, which `ui.scrollInfo(e.value)` reads as a `ui.ScrollInfo` (null for any other text). A horizontal carousel reads `scroll_left` against `scroll_width - client_width` |
+| `ui.anchorEnd(threshold, msg)` | none (`lsc/ui`) | `ui.AnchorEnd<M>`, for the `anchor_end:` label (`ui.onAnchorEnd(a)` makes its `Attr<M>`), `threshold` 0 to 10,000 CSS px, one to an element. A scroller that follows streamed content to its end while its scroll position is within `threshold` of the end (pinned). While pinned, a child that lands or text that grows a child keeps the end in view; a change that adds or rewrites no node or text (a class or style patch, an image that loads later) is not followed. Scrolling above it unpins, and while unpinned nothing moves and the scroller counts the children that land in it (an element added inside a child already there, or one moved within the scroller, is not counted). `update` gets `msg` when `pinned` or the count changes (not for a scroll that changes neither) with "pinned,count" in `value`, which `ui.anchorState(e.value)` reads as a `ui.AnchorState` (`pinned`, `new_count`). Reaching the end by hand pins and clears the count. A log that should open held at its top says so with `scroll_to: ui.scrollTo(.y, 0, 1)`, which runs once and leaves it unpinned. The app's own send is the app's to ask for with `ui.jumpToEnd`; a child that landed the frame before it is counted once |
+| `ui.scrollTo(axis, px, request, smooth)`, `ui.jumpToEnd(request, smooth = true)` | none (`lsc/ui`) | `ui.ScrollTo`, for the `scroll_to:` label (`ui.onScrollTo(s)` makes its `Attr<M>`): a scroll the app asks for, which the view carries. It runs once in the frame after it is first put on the element, and again each time `request` (0 to 1,000,000, a number the app counts up) changes; a view that draws again with the same `request`, a parent's draw or a keyed move of the scroller included, scrolls nothing. A scroller that is removed and put back is a first appear and runs it again. `scrollTo` goes to `px` CSS px along `axis` (`.x` or `.y`), `jumpToEnd` to the end, and on an `anchor_end:` scroller also pins it and clears its count. Smooth, unless `smooth` is false or the user asks for reduced motion (`prefers-reduced-motion: reduce`), which makes it instant. A log that jumps to its end when a turn arrives counts the turns in the model, `scroll_to: ui.jumpToEnd(m.turns.length())`, and has no handler. No membrane op: the scroll runtime (`jsgen-runtime-scroll.js`) is carried only by a page whose code makes a `ui.Scrolled`, `ui.AnchorEnd`, `ui.ScrollTo`, `ui.LengthOf`, `ui.Landed`, `ui.ChildAt` or a `ui.scrollToChild` |
+| `ui.scrollToChild(axis, index, request, align, smooth, keep)` | none (`lsc/ui`) | `ui.ScrollTo`, for the `scroll_to:` label: `scrollTo` aimed at the element child number `index` (from 0) of the scroller, aligned to `align` (`.start` or `.center`) on `axis`, so a view needs no pixels. It runs on the same terms as `scrollTo`: once when first put on the element (first paint, with no scroll event) and again each time `request` changes; smooth unless `smooth` is false or the user asks for reduced motion. With `keep` it also aligns again, at once, whenever the scroller or a child it held then changes size, until the reader scrolls by hand (a wheel, touch, pointer or key gesture that is followed by a scroll: a tap or key that scrolls nothing does not count) or the next request, and again once the view answers a swipe; a view that draws again with the same `request` and another `index` only changes the child a resize keeps, and aligns it at once if it is not the one shown. A missing child scrolls nothing. No membrane op: the child runtime (`jsgen-runtime-child.js`), carried after the scroll runtime only by a page that makes a `ui.ChildAt` or a `ui.scrollToChild`, runs it |
+| `ui.onChildAt(ui.childAt(axis, align, msg))`, `ui.childIndex(value)` | none (`lsc/ui`) | `ui.Attr<M>`, for `attrs:`: `update` gets `msg` with the index of the element child nearest the `align` edge of the scroller in `value` once its scroll has been still for 8 frames; `ui.childIndex(value)` reads it. Not sent for the end of a scroll the runtime itself started (`scrollToChild`, which may stop short of its child: the last cards of a box that holds several), nor when the child is the one last sent. On a scroller that also has `scrollToChild`, the owner may refuse a swipe by leaving its `index` and `request` as they are: if the view has not put a new spec within 3 frames of the message, the scroller is put back at once to the child its spec names; a spec that names another child than the one shown, however late, is aligned at once, and the swiped index moves nothing. The child runtime (`jsgen-runtime-child.js`) runs it, carried only by a page that makes a `ui.ChildAt` or a `ui.scrollToChild` |
+| `ui.slotBind(attrs)` | none (`lsc/ui`) | `ui.Node<E>`, in a component's view where `ui.slot()` would go (or inside / directly returned by `ui.slotEach`'s `SlotWrap.wrap`): projects the component's own attributes and `E` event/key handlers in `attrs` (scoped to the component's mount) directly onto each slotted caller element with no wrapper element, while keeping each kid in `kidNodes()` so `ui.mapTree` transforms, disables, hides, inerts or removes it. Empty or text kids (`ui.text("")`) are a clean no-op; a component placement kid is refused; caller `disabled`, `hidden`, `inert`, `id`, `type`, `name`, `form` and `value` stay intact when set by the caller, `class` merges, other projected attributes/styles replace colliding caller slots, and projected `E` handlers compose cleanly with any caller `M` handler on the same event |
+| `ui.slotEach(wrap)` | none (`lsc/ui`) | `ui.Node<E>`, in a component's view where `ui.slot()` would go: each kid is drawn in the node `wrap.wrap(index, count)` (a `ui.SlotWrap<E>`) gives, in place of that node's one `ui.slot()` or `ui.slotBind(attrs)` (or straight through with no wrapper element when `wrap` returns `ui.slot()` or `ui.slotBind(attrs)` directly), keyed by the kid's key unless the node has one, so a kid keeps its events, its key and the state of the instances in it as the active one moves; the node's own attributes and events go to the component. A view has one `slot()`, `slotBind` or `slotEach`; a wrapper with no slot draws no kid |
+| `ui.mapTree(n): x => f(x)` | none (`lsc/ui`) | `ui.Node<M>`: the description `n`, before it is rendered, with the block applied once to each of its nodes, post-order (a node's children, then the kids a `ui.component` placement was given, each mapped before the node, which the block sees with them mapped; what it gives is not walked again); a placement is rebuilt with the same component, props, attributes and key and the mapped kids, so a render keeps its instance and its state and draws its view again with the new kids, and the kids' events stay the caller's. The attributes the block leaves on a placement are checked as `ui.component` and `ui.island` check theirs: a handler or a class it adds there is refused as theirs would be. A `ui.key` it adds, changes or takes out of a node's attributes moves the node's key with it, unless the block gives the node a key other than the one it was handed. A component's own view, a `ui.island` (which has no kids), a `ui.placedIn` or `ui.placedIdIn` reader and a `ui.slotEach` are kept as they are, unmapped: what they draw is known only at render. For descriptions, before `ui.diff` or `ui.html`, not for a mounted tree. A block, as `ui.mapTree(view): n => edit(n)` |
+| `ui.lengthOf(property, msg)`, `ui.lengthPx(value)` | none (`lsc/ui`) | `ui.LengthOf<M>`, for the `on_length:` label (`ui.onLength(l)` makes its `Attr<M>`): the element reports its computed CSS length of `property` (a custom property such as `--sl-space`, or a CSS property such as `font-size`; 1 to 64 letters, digits, `_` or `-`) as whole px, rounded to the nearest (halves up), `px`, `rem` and `em` only (`rem` against the root font size, `em` against the element's), when first put on the page and whenever the value differs, rechecked a frame after an attribute change anywhere on the page and on window resize (a CSS-only change such as a media query, or a web font that loads later, is seen only at the next of those). `ui.lengthPx(e.value)` reads it: null for no length. One to an element. |
+| `ui.landed(container, voice, msg)`, `ui.landedVoices(value)` | none (`lsc/ui`) | `ui.Landed<M>`, for the `on_landed:` label (`ui.onLanded(l)` makes its `Attr<M>`): the element reports each batch of items that newly become direct children of an element carrying the attribute `container`, at any depth, alone or inside a bigger piece that lands whole; not a node moved or removed and added in the batch, not text growth, and not what was there when the view was first put on the page. `ui.landedVoices(e.value)` is a `List<str | null>`, one per item in the order they landed (document order within a piece that lands whole): the value of attribute `voice` on the item or its nearest ancestor that has it (1 to 64 letters, digits, `_` or `-`; any other value, or no attribute, is null). One to an element, seen whether or not the element scrolls. |
 | `ui.download()` | none (`lsc/ui`) | `ui.Attr<M>`: `download` with no value, only on a link whose `href` is a same-origin path the page's script names in `data-lsc-saves` as well as `data-lsc-links`: its click saves the reply under the name the server gives, else the path's last segment. The membrane checks `href` and `download` together, in either order: any other `href` is taken off, and `update` gets a `ui.Broken`. The saved file's URL, a pattern's `*` word included, lands in the browser's download list and, on macOS, in the file's "Where from", so a page whose `*` word could hold typed text names its save paths whole |
 | `ui.newTab()` | none (`lsc/ui`) | `ui.Attr<M>`: `target="_blank"`, only on a link, and never to an `#id`: its click opens the link's `href`, held to the same grants, in a new tab with `rel="noopener"`. A save or new-tab link's click is the browser's: the membrane neither cancels it nor gives a `click` record to the link or to an element around it, and `ui.onClick` on such a link or inside it is refused |
-| `net.get(path)`, `net.post(path, body)` | net | `str \| IoError`, waits; a page's only `net`: a same-origin request to a path its script's `data-lsc-reads` (get) or `data-lsc-posts` (post) declares, which follows no redirect; the reply's body as UTF-8, at most 16 MiB; `net.page()` narrows to it. For a request whose status, form body or headers matter, or a `PATCH` (`data-lsc-patches`) or `DELETE` (`data-lsc-deletes`): `lsc/page`'s `r <= page.send(page.Request(...))`, `page.Reply \| IoError`; for server-sent events, `s <= page.stream(page.Request(...))`, then `page.events(s)` and `e <= now events.next()` ("The app loop" in docs/j1-js-backend.md) |
-| `storage.get(key)` | storage | `str \| null \| IoError`, waits; a page's own key, kept in IndexedDB (`lsc-storage`), under its script's `data-lsc-storage` prefix |
+| `net.get(path)`, `net.post(path, body)` | net | `str \| IoError`, waits; a page's only `net`: a same-origin request to a path its script's `data-lsc-reads` (get) or `data-lsc-posts` (post) declares, which follows no redirect; the reply's body as UTF-8, at most 16 MiB; `net.page()` narrows to it. For a request whose status, form body or headers matter, or a `PATCH` (`data-lsc-patches`) or `DELETE` (`data-lsc-deletes`): `lsc/page`'s `r <= page.send(page.Request(...))`, `page.Reply \| IoError`; for a binary body (a map tile, an image), `r <= page.sendBytes(page.Request(...))`, `page.BytesReply \| IoError`, the same request whose `body` is `Bytes` as it came, at most 16 MiB; for server-sent events, `s <= page.stream(page.Request(...))`, then `page.events(s)` and `e <= now events.next()` ("The app loop" in docs/j1-js-backend.md) |
+| `storage.get(key)` | storage | `str \| null \| IoError`, waits; a page's own key, kept in IndexedDB (`lsc-storage`), under its script's `data-lsc-storage` prefix. Each of `storage`'s calls that IndexedDB holds back for 5 s of the page's clock while it still answers the page (an open queued behind another tab's delete or upgrade, which that tab's open connection blocks; a transaction behind another tab's that never ends) gives a `TimedOutError`, and the console says so once; a `set`, `setIf` or `remove` that timed out may still be done later. A browser whose IndexedDB answers nothing at all, not even its list of databases, holds the call, as it holds every IndexedDB call |
 | `storage.set(key, value)`, `storage.remove(key)` | storage | `null \| IoError`, waits; keys of 1 to 128 of `A-Z a-z 0-9 _ . : -`, values of at most 4,194,304 UTF-16 units, at most 4,096 keys and 67,108,864 units in all; `storage.under(name)` narrows to the keys under `name:` |
+| `storage.setIf(key, expected, value)` | storage | `bool \| IoError`, waits; a compare-and-set on the page's own keys: writes `value` only while the key holds `expected` (a `str`, or null for no value), reading and writing in one IndexedDB transaction, and gives whether it wrote, so of two tabs that read the same value and write over it, one is told `false`; `set`'s caps |
 | `storage.local.get(key)`, `storage.session.get(key)` | storage.local, storage.session | `str \| null \| IoError`, waits; a key of `localStorage` or `sessionStorage` by its own name, outside the page's prefix, that the page's script's `data-lsc-storage-keys` names (`local:rg.theme`, `session:lsc-outbox`, or a prefix as `local:rg.you.*`); any other key is a `sandbox` error, and so is any call through a `storage.under` narrowing |
 | `storage.local.set(key, value)`, `storage.local.remove(key)`, and `storage.session`'s | storage.local, storage.session | `null \| IoError`, waits; values of at most 1,048,576 UTF-16 units, and under a granted prefix at most 256 keys and 1,048,576 units in all |
 | `keychain.get(service, account)` | keychain | `Bytes \| null \| IoError`, waits; the secret, or null when there is none; native macOS only: `lsc doc keychain` |
@@ -4570,9 +4720,9 @@ unset
    never guessed: the wait ends at once with `OtherIoError("the
    monotonic clock could not be read")`, after taking what is ready
    when it starts; `ch.receive` and `s.acquire`, whose one error is
-   `TimedOutError`, give that (native). `fs.writeText` to a FIFO
-   that waits for a reader gives the same `OtherIoError` as the I/O
-   waits. A name lookup with no deadline, an
+   `TimedOutError`, give that (native). `fs.writeText`, `fs.writeBytes`,
+   `fs.appendText` and `fs.appendBytes` to a FIFO that wait for a reader
+   give the same `OtherIoError` as the I/O waits. A name lookup with no deadline, an
    untimed `net.connect(host, port)` or `net.sendUdp`, resolves as
    before, counting such a read as time 0. Nothing the call started stays open after it, no socket,
    descriptor or timer, with two exceptions.
@@ -4612,15 +4762,13 @@ unset
    when they are called (`lsc doc tasks`); `fs.tryLock(path)` does not
    wait for the lock, though like the other `fs` calls it is written with
    `<=`.
-4. A log write and a random draw are I/O that can fail (L3.2), so each
-   waits and gives `IoError` with the real failure: `_ <= log.out(x)`
-   drops the write's error on purpose, `await log.out(x)!` passes it up,
-   and `x <= random.int(1, 6)!` passes a failed draw up. Before L3.2 a
-   write that failed lost its line and a failed draw stopped the
-   program; lsc-89a37e35's `lsc migrate` wrote the new forms (`log-random-waits`).
-   The levels, `log.info`, `log.warn` and `log.error`, and a plain
-   `log.debug`, are statements that give no value and take no wait; a
-   failed one makes the exit status nonzero. Code that must react to a
+4. A random draw is I/O that can fail (L3.2), so it waits and gives
+   `IoError` with the real failure: `x <= random.int(1, 6)!` passes a
+   failed draw up. Before L3.2 a failed draw stopped the program;
+   lsc-89a37e35's `lsc migrate` wrote the new forms (`log-random-waits`).
+   A log line, `log(x)` and the levels `log.info`, `log.warn`,
+   `log.error` and `log.debug`, is a statement that gives no value and
+   takes no wait; a failed one makes the exit status nonzero. Code that must react to a
    failed write writes through `stdio.output.write(b)` or
    `stdio.error.write(b)`, which give the write's `IoError`.
 5. The clock reads give no `IoError`. Nor do `env.getRaw`, `env.list`,
@@ -4667,6 +4815,29 @@ unset
       smaller, and resets the rest as they come: a flood cannot use up
       the process's descriptors. A connect to a node listener past that
       bound connects, then reads a reset.
+   5. `listen.tcp(port, reusePort: true)`, or `listen.tcp(port,
+      backlog: n, reusePort: true)`, sets SO_REUSEPORT on the socket
+      before its bind, beside the SO_REUSEADDR every TCP listener sets.
+      Then another listener of the same user (the same effective uid),
+      in this process or another, may listen on the same port, and Linux
+      spreads new connections among them; when one closes, the others
+      still take new ones. So a server can start its successor on the
+      same port before it stops, and the streams it has accepted need
+      not be cut. Linux joins only sockets that all set it and share a
+      uid, so a listener without it, or another user's, still finds the
+      port in use ("address already in use"). Each listener has its own
+      queue. Closing the old listener only once the new one listens
+      leaves no moment without a listener, and the old process finishes
+      the connections it accepted before it ends; but connections still
+      in the old listener's queue when it closes are reset, unless the
+      host sets `net.ipv4.tcp_migrate_req` (Linux 5.14), so a client that
+      must lose none retries a reset connect. `reusePort:` takes a
+      `bool`, comes last and needs its label; `reusePort: false`, or
+      none, listens as before. Native Linux only: on macOS, whose
+      SO_REUSEPORT does not spread connections as Linux's does, and on
+      node, the call is an `UnsupportedError` ("listen.tcp: reusePort is
+      supported on Linux only, ..."), never a listen without the flag.
+      It needs `listen`, as any `listen.tcp` does.
 7. An item written with `?` is optional: `fn main[fs?, log]()`, `fn
    cache[fs.write?](...)`. The function runs whether or not its caller
    holds it, and holds it only where it checked it (on node and dom too, where a service method may
@@ -4719,15 +4890,16 @@ unset
       unless the caller's own package never holds `fs` either: then its
       call sits under a check of `fs` that reads absent, or in a function
       that lists `fs` and is never called with it, since a caller that
-      holds `fs` may not call it, so it is never taken. Such a method fits no interface, whoever calls it. So a
-      package that declares `proc?` may grant it to one that requires
-      `proc`, as lib/jobs's package.lsc does lib/svc's, each a path
-      dependency (a carried `lsc/<pkg>` has no manifest and takes no
-      grant: item 10): its call compiles inside a check that covers every capability the
-      function needs, and where its importer grants nothing the call is
-      never made. A grant that gives `fs` where another
-      importer's leaves it out is a warning. A grant of `fs` needs `fs`
-      declared, and `fs?` needs `fs` or `fs?`.
+      holds `fs` may not call it, so it is never taken. Such a method
+      fits no interface, whoever calls it. So a package that declares
+      `proc?` may grant it to one that requires `proc`, as lib/jobs's
+      package.lsc does lib/svc's, each a path dependency (a carried
+      `lsc/<pkg>` has no manifest and takes no grant: item 10): its call
+      compiles inside a check that covers every capability the function
+      needs, and where its importer grants nothing the call is never
+      made. A grant that gives `fs` where another importer's leaves it
+      out is a warning. A grant of `fs` needs `fs` declared, and `fs?`
+      needs `fs` or `fs?`.
    10. A carried package, one lsc carries from its lib/ and a program
       imports as `lsc/<pkg>` with no `Dep`, has no manifest in a build:
       lsc reads only its .lsc files, so the `capabilities:` in its
@@ -4961,11 +5133,13 @@ true
 | `p.stdin`, `p.stdout`, `p.stderr` on a `Process` | `Stream` |
 | `p.pty` on a `Process` | `Stream`: the master of the terminal a `pty:` child has as its standard input, output and error ("Processes", item 1.11); what is written to it the child reads as typed, and what the child writes is read from it, until the end once the child and everything holding its terminal have ended; without `pty:` it reads the end at once |
 | `p.pid` on a Process | `int in 1..2147483647`, the child's process id |
+| `p.containKind` on a Process | `str \| null`, read-only: `"cgroup"` for Linux containment, `"macos-tracked"` for macOS tracked containment, `null` without containment; retained after `p.wait()` |
+| `p.identity` on a Process | `str \| null`, immutable: Linux `linux:<boot_id>:<uint64 pidfs_inode>`, macOS `macos:<kern.bootsessionuuid>:<uint64 p_uniqueid>:<start seconds>.<6 digits of µs>`, captured inside start before reaping; retained after `p.wait()`. Null is unknown/unavailable (including kernels without pidfs identity—normally Linux before 6.9—and Node), never evidence of completion or no child. Only the original Process's wait joins its exact child, not descendants. |
 | `p.wait([timeout_ms: t])` on a `Process` | `int \| IoError`, waits; the exit status, or `TimedOutError("timed out")` with the child still running |
 | `p.tryWait()` on a `Process` | `int \| null \| IoError`, waits for nothing: the exit status once the child has been reaped, null while it runs |
 | `now p.kill([force: true])`, `now p.killGroup()` on a `Process` | `null` |
-| `now p.killTree([force: true])` on a `Process` | `null \| IoError`: kills everything a `contain: true` child started ("Processes", item 1.6); its error cannot be dropped |
-| `p.waitTree(timeout_ms: t)` on a `Process` | `null \| IoError`, waits: `null` once nothing a `contain: true` child started runs, or `TimedOutError("timed out")` |
+| `now p.killTree([force: true])` on a `Process` | `null \| IoError`: kills the tree of a `contain: true` or `contain: .tracked` child ("Processes", item 1.6); its error cannot be dropped |
+| `p.waitTree(timeout_ms: t)` on a `Process` | `null \| IoError`, waits: `null` once the contained tree has no live members, or `TimedOutError("timed out")` |
 | `now p.resizePty(rows: r, cols: c)` on a `Process` | `null \| IoError`: sets the size of a `pty:` child's terminal, whose foreground group gets SIGWINCH ("Processes", item 1.11); `InvalidError` for `r` or `c` outside 1..65535, `UnsupportedError` for a child started without `pty:`, `ClosedError` once `p.pty` is closed or given to another child; its error cannot be dropped; beside your own function `resizePty` that takes a `Process`, `p.resizePty(...)` is an error that says to write `resizePty(p, ...)`, which `lsc fix` writes (`own-resize-pty`); native only |
 | `p.groupSize()` on a `Process` | `int \| IoError`, waits: how many processes of the group a `group:`, `session:` or `pty:` child leads have not ended, zombies (its exited leader's included) not counted but a process whose leader thread alone has exited counted, so 0 once the group is empty; best-effort: a member that forks and exits during the scan can be missed, so 0 (given only after three scans in a row read 0) means "no member seen", not proof, and a stop still sends `killGroup(force: true)` after it; read from `/proc` on Linux and sysctl `KERN_PROC_PGRP` on macOS; needs no capability: the Process is the authority; `UnsupportedError` for a child that leads no group the program holds (started without `group:`, `session:` or `pty:`, or with `detach: true`), for a `/proc` mounted with `hidepid=` other than `0` or `off` (unless the mode is `1`, `2`, `noaccess` or `invisible`, gid_map is the full identity map `0 0 4294967295`, or there is none (a kernel without user namespaces), and the program holds the mount's `gid=` group, 0 when none is named, as its filesystem group or a supplementary one), for a `/proc` of another PID namespace, for a `/proc/self/status` with no `NSpid:` line (a Linux before 4.1, or one built without PID namespaces), and for a mountinfo that shows no single `/proc` mount on top, never a short count; beside your own function `groupSize` that takes a `Process`, `p.groupSize()` is an error that says to write `groupSize(p)`, which `lsc fix` writes (`own-group-size`); native only |
 | `p.stopOnExit()` on a `Process` | `Cleanup`: stops the child when the program ends ("Cleanups" below); native on Linux and macOS, and `--target node` |
@@ -4974,10 +5148,11 @@ true
 | `l.port()` on a Listener | `Port`, does not wait: the port it listens on, the one the system chose for `listen.tcp(Port(0))`; `Port(0)` for a Unix listener and a closed one, not an error: `Port(0)` can never be a bound TCP port, so it reads as "no port", and it saves every caller an error branch for a case that's almost always a bug elsewhere; native and `--target node` |
 | `w.next([timeout_ms: t])` on a Watch | `WatchEvent \| null`, waits: the next change, with `kind` (`"created"`, `"modified"`, `"removed"`, `"renamed"` or `"overflow"`), `path` and, for `"renamed"`, `from`; null once closed or ended; with `timeout_ms:`, also `TimedOutError("timed out")`; a stop (`h.cancel()`, `within`) ends the wait at once, and `next()` itself drops no event: one handed to the task as the stop came goes back to the watch, and a `next()` that gave its event lets the task run to its next wait, which drops it, as natively does the return from any function that can wait (a helper that called `next()`, or the task's call); to lose none, pass each event on without waiting (`trySend`) in the function that called `next()`, before it returns or waits; docs/m11-files.md, "Watching a path" |
 | `readAt`, `writeAt`, `sync(full: b)`, `truncate`, `size`, `linked`, `info`, `close` on a FileHandle | native on Linux and Apple Silicon macOS, and `--target node`; `f.info()` is `FileInfo \| IoError`, fstat of the held descriptor; `now f.close()` as a statement drops the close's result, and waited, as `closed <= now f.close()`, gives it, `null \| IoError` (docs/file-handle.md, "Closing"); on Linux a `readAt` of 64 KiB or less of cached data, a `writeAt` of 64 KiB or less, `size`, `linked`, `info`, `lock`, `unlock`, `flock` and `unflock` run on the task's worker; `LSC_IO_DIRECT_WRITE=off` keeps the writes on the I/O threads, `LSC_IO_DIRECT=off` all of them, and `LSC_IO_DIRECT_LOG=1` prints the writes over 1 ms at exit (docs/file-handle.md, "Native") |
-| `open(name, write: b, create: b, exclusive: b, mode: m, owner: u, group: g)` or `open(name, write: b, create: true, exclusive: b, createMode: m)` (the mode openat asks for, which the umask and a default ACL narrow, as for `fs.appendText`), `openDir(name, search: s)`, `makeDir(name, mode: m)`, `info()`, `infoAt(name)`, `sync()`, `close` on a DirHandle | native on Linux and Apple Silicon macOS; one name each, never followed; docs/file-handle.md, "Directory handles" |
+| `open(name, write: b, create: b, exclusive: b, mode: m, owner: u, group: g)` or `open(name, write: b, create: true, exclusive: b, createMode: m)` (the mode openat asks for, which the umask and a default ACL narrow, as for `fs.appendText`) or `open(name, write: false, setTimes: true)` (read-only, but its `setModifiedNs` works; needs a DirHandle opened to write), `openDir(name, search: s)`, `makeDir(name, mode: m)`, `info()`, `infoAt(name)`, `sync()`, `close` on a DirHandle | native on Linux and Apple Silicon macOS; one name each, never followed; docs/file-handle.md, "Directory handles" |
 | `readLink(name)` on a DirHandle | `str \| IoError`, waits: readlinkat(2) of one name in the held directory, the link's text as stored, never resolved, so a directory renamed on the path after the open is never reached; a name that is no link is `not a link` (`InvalidError`), a missing one `not found`, a text that is not UTF-8 `InvalidDataError`; native on Linux and Apple Silicon macOS, a compile error on `--target node`; docs/file-handle.md, "Directory handles" |
 | `openBeneath(path)`, `openDirBeneath(path)` on a DirHandle | `FileHandle \| IoError` (reading) and `DirHandle \| IoError` (writing where the held one does), each waits; `path` is single names joined by `/`: an absolute path or a `..` is `InvalidError`. Linux only: one openat2 with RESOLVE_BENEATH, RESOLVE_NO_SYMLINKS and RESOLVE_NO_XDEV, so a symbolic link at any name is `IsLinkError`, and a mount point (bind mounts too) or a directory renamed out of the tree before the walk ends `SandboxError`; Linux before 5.6, a seccomp filter that refuses openat2 with EPERM, and macOS, which has no such call, give `UnsupportedError`; docs/file-handle.md, "Opening beneath a held directory" |
-| `rename(from, to)`, `remove(name)`, `list()`, `listRaw()` on a DirHandle | `null \| IoError`, `null \| IoError`, `List<str> \| IoError`, each on single names in the held directory: `rename` is renameat(2), replacing an existing `to` in one step; `remove` takes a file or a link, never what it names, and refuses a directory (`IsDirError`); `list` gives the names sorted, never `.` or `..`, as `fs.list` does, and `listRaw` each name's bytes, sorted, as `fs.listRaw` does (`List<Bytes> \| IoError`), so a name that is not UTF-8 is listed; `rename` and `remove` need `write: true`, and an EIO or EINTR from the call itself is an `UncertainError`, never retried; native on Linux and Apple Silicon macOS; docs/file-handle.md, "Names in a held directory" |
+| `chmod(name, mode: m)`, `rename(from, to[, toDir: dst][, noReplace: b])`, `remove(name)`, `removeDir(name[, device: d, inode: i])`, `list()`, `listRaw()` on a DirHandle | `null \| IoError`, `null \| IoError`, `null \| IoError`, `null \| IoError`, `List<str> \| IoError`, `List<Bytes> \| IoError`, each on single names in the held directory: `chmod` sets the mode (`0..0o7777`, required `mode:` label) relative to the held descriptor without following links (`IsLinkError` for a symbolic link; `fchmodat2(..., AT_SYMLINK_NOFOLLOW)` on Linux 6.6+ with `openat`+`fchmod` and `O_PATH`+`/proc/self/fd` fallback before 6.6, and `fchmodat(..., AT_SYMLINK_NOFOLLOW)` on Apple Silicon macOS); `rename` moves `from` in `d` to `to` in `d` or in `dst` when `toDir: dst` is given (both handles must be open and writable; `CrossDeviceError` on `EXDEV`), replacing an existing `to` in one step by default; with `noReplace: true` it refuses an existing destination (`ExistsError`), or gives `UnsupportedError` when the kernel or file system lacks atomic no-replace rename, never falling back; macOS checks source in `d` then destination in `d` or `dst` without following links before the exclusive syscall, including on insensitive APFS; a missing source gives `NotFoundError`, and precheck failures are definite; a concurrent same-vnode alias creation or source substitution can reach Darwin’s alias exception, so callers needing to exclude that edge must own both names throughout the awaited call; `remove` takes a file or a link, never what it names, and refuses a directory (`IsDirError`); `removeDir` removes one empty directory via `fstatat(AT_SYMLINK_NOFOLLOW)` then `unlinkat(AT_REMOVEDIR)`, refusing symlinks (`IsLinkError`), other non-directories (`NotDirError`), and non-empty directories (`NotEmptyError`); optional `device:` and `inode:` (together, both `int` from `d.infoAt`) check `(st_dev, st_ino)` before unlinking and fail with `OtherIoError` (`not the expected directory: its device or inode differs`) on mismatch (POSIX has no atomic expected-inode `unlinkat`, so concurrent final-leaf replacement still requires exclusive target ownership or cooperative locks); `list` gives the names sorted, never `.` or `..`, as `fs.list` does, and `listRaw` each name's bytes, sorted, as `fs.listRaw` does (`List<Bytes> \| IoError`), so a name that is not UTF-8 is listed; `chmod`, `rename`, `remove` and `removeDir` need `write: true`, and an EIO or EINTR from the mutating call itself is an `UncertainError`, never retried; native on Linux and Apple Silicon macOS; docs/file-handle.md, "Names in a held directory" |
+| `f.setModifiedNs(ns)` on a FileHandle | `null \| IoError`, waits: sets the held file's modified time to `ns`, signed nanoseconds since the Unix epoch as `FileInfo.modifiedNs` gives them, over the whole `int` range, and leaves its access time; the held descriptor only, never a path, so a file renamed or replaced at the path after the open is never reached; needs a handle opened with `write: true` or `setTimes: true` (`the file handle is read-only`, `InvalidError`, otherwise), `ClosedError` after `close`; a file system that keeps another time than the one asked for gives `the file system keeps another modified time` (`OtherIoError`); utimensat(2) on Linux, fsetattrlist(2) on Apple Silicon macOS; a compile error on `--target node`, whose `futimes` takes seconds as a double; docs/file-handle.md, "Times" |
 | `lock(start, length, shared: b)`, `unlock(start, length)` on a FileHandle | native on Linux and Apple Silicon macOS; a compile error on `--target node`, which has no byte-range lock |
 | `flock(shared: b)`, `unflock()` on a FileHandle | `bool \| IoError` and `null \| IoError`: flock(2)'s whole-file lock, never waiting (false while another holder has one that conflicts), as `flock(1)` takes it; it belongs to the handle, not the process; native on Linux and Apple Silicon macOS; a compile error on `--target node`, which has no flock; docs/file-handle.md, "Whole-file locks" |
 | `now lock.close()` on a FileLock | `null`; it releases the lock for every copy (when a running `readText` or `writeText` ends, where one runs), and a second close does nothing |
@@ -4992,10 +5167,17 @@ sockets gives EPERM or EACCES. docs/m8-processes-sockets.md, "Sockets"
 item 6, lists the names. On node, `l.accept()` gives no IoError: node
 drops a server's accept errors, and the call keeps waiting.
 
-A `net.unix` or `listen.unix` path longer than the system's `sun_path`
-takes (103 bytes on macOS, 107 on Linux) fails before a socket opens, with
-"unix socket path is N bytes; the limit is 103" (107 on Linux) and kind
-`"invalid"`, on native and node alike.
+On native Linux, `net.unix` and `listen.unix` resolve a path of 108 bytes
+or more through an `O_PATH` descriptor for its parent directory and
+`/proc/self/fd/<fd>/<basename>`, without changing the working directory.
+The original path is still the one capability narrowing checks and listener
+close removes. The basename and short alias must fit 107 bytes; otherwise
+the call returns kind `"invalid"`, with "unix socket path is N bytes; the
+limit is 107". Opening or resolving the directory can return an operating
+system error, including where `/proc/self/fd` is unavailable or blocked.
+Native macOS and node retain their system path limit (103 bytes on macOS,
+107 on Linux). Too-long paths return the same byte-counted `"invalid"`
+error; on macOS it also says "; try a shorter TMPDIR".
 
 TCP peer addresses. Use `s.peerAddress()` for a TCP caller's IP and port;
 use `s.peer()` for Unix peer process credentials. `TcpPeer` has fields
@@ -5034,7 +5216,9 @@ other end of a Unix stream, a `StreamPeer` with `pid` (`int in
    the effective gid, and LOCAL_PEERPID's pid, which is the process that
    last used the peer's socket: the connecting process, unless it shares
    the socket with another that used it since. Use the pid for a log
-   line, the uid for a decision. On Linux the pid is 0 for a peer in a
+   line, the uid for a decision, and `proc.attach(s)` ("A process held
+   by its identity", item 3) to read or signal the peer itself, by the
+   kernel's pidfd of it rather than by this number. On Linux the pid is 0 for a peer in a
    pid namespace this process cannot see, and a peer whose uid or gid
    has no mapping in this process's user namespace reads as the
    overflow id (65534 unless /proc/sys/kernel/overflowuid or
@@ -5296,6 +5480,85 @@ LISTEN_FDS their count, LISTEN_FDNAMES their names, colon-separated (a
    and that route waits until it is proved on a Mac that launchd answers
    only the job's own process. On `--target node` it is a compile error: node can serve
    on a descriptor, but cannot check that it is a listening socket.
+
+### Inherited descriptors
+
+```lsc-check
+// Started as `proc.start(exe, args: [], secret: key, secret_fd: 9)`,
+// or from a shell as `prog 9<key.txt`.
+fn main[stdio, log]() -> int in 0..255:
+  got <= stdio.inherited(fd: 9)
+  if got is IoError:
+    log.error(got.message)
+    return 1
+  // Every byte to the writer's close, at most 4096 (more is
+  // TooLargeError), within 2 s.
+  key <= got.reader().readAll(max_bytes: 4096, timeout_ms: 2000)
+  now got.close()
+  if key is IoError:
+    log.error(key.message)
+    return 1
+  log(key.length())
+  0
+```
+
+`s <= stdio.inherited(fd: n)` takes descriptor `n`, one a parent left
+open across exec, as a `Stream`: the read end of a parent's
+`proc.start(secret:, secret_fd: n)`, a shell's `9<file` or `9<&0`, or a
+socket a supervisor hands over. `s.read(max:, timeout_ms:)`, `s.reader()`
+and the rest of a Stream's methods then work on it, with their caps and
+deadlines: a read whose writer stays open gives `TimedOutError` at its
+deadline, on Linux and macOS alike. `fs.readBytes("/dev/fd/9")` is no
+substitute: on Linux it fails for a pipe or socket (ELOOP), and on macOS
+it reads with no cap and waits for the writer to close.
+
+1. `n` is 3 to 9, the numbers `proc.start`'s `secret_fd:` and a shell's
+   redirections use. 0, 1 and 2 are `stdio.input`, `stdio.output` and
+   `stdio.error`, and the runtime moves its own long-lived descriptors to
+   10 and above where it can, so any other `n` is an `InvalidError`.
+   What keeps a runtime descriptor from being taken is item 2's record,
+   not the range.
+2. Only a descriptor that was open when the program started is taken.
+   The runtime records which of 3 to 9 were open before it or the
+   program opens anything, so a file the program opened itself, which may
+   land at 3, is never taken; a descriptor that was not open is a
+   `NotFoundError`.
+3. It may be a pipe or FIFO, a socket (of any family, as a socketpair's
+   end), or a regular file, which reads from where the parent left its
+   offset. A terminal, another device or a directory is an
+   `InvalidError`: a device may ignore non-blocking mode and stall the
+   runtime's I/O thread. `stdio.inherited` itself refuses a terminal or
+   other device with `InvalidError`, so a program need not check first.
+   `fs.info("/proc/self/fd/9", follow: true)` (Linux) or
+   `fs.info("/dev/fd/9", follow: true)` (macOS) gives `"pipe"` for a pipe
+   or FIFO, `"socket"` or `"file"`, and `"other"` for a device.
+4. Each descriptor is taken once: a second `stdio.inherited` of the same
+   `n`, even after the first Stream was closed, is an `InvalidError`, so no
+   two Streams own one number. Closing the Stream closes the descriptor.
+5. A descriptor taken is close-on-exec and non-blocking; one not taken
+   keeps its mode, though on Linux any `proc.start` marks it
+   close-on-exec, as it does every descriptor above 2. Its open file description may be shared with the
+   parent, so the runtime makes it non-blocking again before each read and
+   write, as it does for standard input, and puts back the flags it had
+   when the program started (item 2's record reads them) once the
+   program is done with it: when the Stream closes, when `proc.start`
+   hands the Stream to a child, at `proc.exec`, and at exit. While the
+   Stream is open, a parent or sibling that reads the same pipe with
+   blocking calls may see EAGAIN, as with any child that uses
+   non-blocking I/O; a program killed outright puts nothing back. Two
+   programs that both take one shared pipe interfere: one's close can
+   make it blocking under the other's read, which then waits for bytes
+   or the writer's close past its deadline, and one started after the
+   other's take puts back the non-blocking mode it started with. Give
+   each pipe one taking program.
+6. It needs `stdio`, as `stdio.input` does: the descriptor is the
+   process's own, handed to it at start, and that holds for a connected
+   socket too, whose peer the parent chose: `net` and its narrowings
+   (`net.only`) do not apply to it. On `--target node` it is a compile
+   error.
+7. A listening socket that systemd hands over wants `listen.inherited`
+   ("Inherited sockets"), which accepts on it; a Stream only reads and
+   writes.
 
 ### Cleanups
 
@@ -5993,16 +6256,17 @@ written at exit
    gives stays. A program that a runtime error or a signal ends writes
    nothing it holds: flush first.
 5. A failed write of standard output or standard error, while the
-   program runs or at exit, by any route (`print`, `log.out`, `log.err`,
+   program runs or at exit, by any route (`print`, a log line,
    a Stream's write, a Writer's call or its write at exit), makes the
    exit status nonzero when `main` gives none of its own ("Program
    shape", item 6). The first one decides: 141 for a broken pipe (EPIPE),
    as `program | head -1` gives once `head` has gone, the status a shell
    shows for a program that SIGPIPE ended, with nothing written; 1 for
    any other failure, after one line on stderr, `a write to standard
-   output failed: IoError: ` and its message. The call still gets its
-   `IoError` (`await w.writeLine(s)!` and `await log.out(x)!` pass it up),
-   a Writer that failed holds nothing at exit, `print` loses the line, and
+   output failed: IoError: ` and its message. A Stream's write or a
+   Writer's call still gets its `IoError` (`await w.writeLine(s)!` and
+   `await stdio.output.write(b)!` pass it up), a log line gives none, a
+   Writer that failed holds nothing at exit, `print` loses the line, and
    the program runs on: handling the error does not clear the status.
 6. A Writer that holds bytes keeps its Stream open, and its buffer, until
    a flush empties it or the program ends: the program keeps a list of
@@ -6013,8 +6277,8 @@ written at exit
    you drop or close the Stream: `r <= w.flush()`, then `now s.close()`.
 7. A Writer is a handle, as a Stream is: a copy writes to the same
    buffer. It has no fields and no `close`: flush it, then close the
-   Stream. A write of the Stream itself, `print` or `log.out` for
-   `stdio.output`, or `log.err` for `stdio.error`, goes ahead of what a
+   Stream. A write of the Stream itself, `print` or `log.info` for
+   `stdio.output`, or `log.error` for `stdio.error`, goes ahead of what a
    Writer holds: write each Stream one way.
 8. Native and node both run it.
 9. A call in a task that `h.cancel()`, `within` or a failing sibling
@@ -6129,14 +6393,23 @@ already exists
    directory the program cannot search, or a path outside `fs.under`. Do
    not treat any `IoError` from `fs.info` as "missing".
 2. `fs.info(path)` is `FileInfo | IoError`. `kind` is `"file"`, `"dir"`,
-   `"link"`, `"socket"` or `"other"`; `mode` is the permission bits, in
+   `"link"`, `"socket"`, `"pipe"` (a pipe or a FIFO, as `fs.makeFifo`
+   makes) or `"other"` (a character or block device, such as a terminal
+   or `/dev/null`); `mode` is the permission bits, in
    `0..0o7777`; `mine` is whether this user owns it, and `rootOwned`
    whether root does; `size` is in bytes; `modified` is seconds since
    1970, `modifiedMs` milliseconds, the unit of `clock.nowMs()`, and
    `modifiedNs` nanoseconds, each rounded down; `device` and `inode`
    identify the file; `uid` and `gid` are its owner's and group's ids,
-   `links` its count of names, and `changedNs` its status change time
-   (st_ctim) in nanoseconds. `f.info()` on a FileHandle, and `d.info()`
+   `links` its count of names, `changedNs` its status change time
+   (st_ctim) in nanoseconds, and `allocatedBytes`, an `int | null`, the bytes
+   the file system allocated to it, `st_blocks * 512` (st_blocks counts
+   512-byte blocks): `0` for an empty, inline or wholly sparse file,
+   `null` where the platform gives no st_blocks, it is negative or the
+   product would overflow; for clones, reflinks, snapshots and
+   compression it is what stat(2) reports, which does not by itself
+   prove that removing the file frees it (docs/m11-files.md, "File
+   information", item 11). `f.info()` on a FileHandle, and `d.info()`
    and `d.infoAt(name)` on a DirHandle, give the same from a held
    descriptor (docs/file-handle.md, "Held identity"). A missing path is an
    `IoError` whose message is `not found`. A read of a missing file is a
@@ -6147,7 +6420,8 @@ already exists
    milliseconds), which holds `clock.nowMs()`'s 0..9223372036854, so
    `clock.nowMs() - info.modifiedMs > 10000` needs no overflow check. A
    `FileInfo` literal, such as a test's fake, gives every field but
-   `modifiedMs`, which it derives from `modifiedNs`, rounded down.
+   `modifiedMs`, which it derives from `modifiedNs`, rounded down, and
+   `allocatedBytes`, which is then `null`.
 3. Neither follows a link at `path` itself (lstat): a link is `kind`
    `"link"`, and a dangling link exists. Links in the parent are
    followed. To ask whether a link's target exists, write
@@ -6180,17 +6454,36 @@ already exists
    excludes; on a local Linux file system a flock and an fcntl `lock`
    never exclude each other, while on NFS or SMB (flock(2)) and on macOS
    they can, so use one kind per lock file.
-   A DirHandle renames, removes and lists the names in the directory it
-   holds: `d.rename(from, to)` is renameat(2), which replaces an existing
-   `to` in one step; `d.remove(name)` removes a file, or a link itself,
-   and refuses a directory (`IsDirError`); `d.list()` gives the names,
-   sorted, as `fs.list` does, through an open file description of its
-   own, so the held one never moves. When the rename or unlink call
-   itself fails with EIO or EINTR, the name may or may not have changed:
-   the error is an `UncertainError`, and the call is never retried. Every
-   other failure is definite, with its usual member. `remove`'s check and
-   its unlink are two calls, so share a directory under your own lock
-   (`f.flock`). docs/file-handle.md, "Names in a held directory".
+   A DirHandle changes modes, renames, removes and lists the names in the
+   directory it holds: `d.chmod(name, mode: m)` sets the mode (`0..0o7777`,
+   required `mode:` label) relative to the held descriptor without following
+   links (`IsLinkError` for a symbolic link; `fchmodat2` on Linux 6.6+ with
+   `openat`+`fchmod` and `O_PATH`+`/proc/self/fd` fallback before 6.6, and
+   `fchmodat(..., AT_SYMLINK_NOFOLLOW)` on Apple Silicon macOS);
+   `d.rename(from, to[, toDir: dst][, noReplace: b])` moves `from` in `d`
+   to `to` in `d`, or in another held writable directory `dst` when
+   `toDir: dst` is given (`CrossDeviceError` on `EXDEV`), replacing an
+   existing `to` in one step by default. With `noReplace: true`,
+   renameat2(2) (`RENAME_NOREPLACE`) on Linux or renameatx_np(2)
+   (`RENAME_EXCL`) on Apple Silicon macOS refuses an existing destination
+   (`ExistsError`), symbolic links and directories included. macOS first
+   checks source in `d` then destination in `d` or `dst` without following
+   links; a missing source takes precedence. Its exclusive syscall refuses
+   concurrent distinct-file destinations, but a concurrent source
+   substitution or same-vnode alias creation can reach Darwin's
+   insensitive-volume exception. Callers needing to exclude that edge must
+   own both names throughout the awaited call. Unsupported atomic
+   no-replace rename gives `UnsupportedError`, never a replacing or
+   link/unlink fallback. All forms use the held directory descriptor(s);
+   `d.remove(name)` removes a file, or a link itself, and refuses a
+   directory (`IsDirError`); `d.list()` gives the names, sorted, as
+   `fs.list` does, through an open file description of its own, so the
+   held one never moves. When the chmod, rename or unlink call itself fails
+   with EIO or EINTR, the entry may or may not have changed: the error is
+   an `UncertainError`, and the call is never retried. Every other failure
+   is definite, with its usual member. `chmod`'s and `remove`'s checks and
+   mutating calls are separate calls, so share a directory under your own
+   lock (`f.flock`). docs/file-handle.md, "Names in a held directory".
 7. `fs.makeDirs(path)` makes the directory and each missing parent, as
    `mkdir -p` does, and is `null` when it is already there (a link to a
    directory counts). Something else at `path` is an `ExistsError`,
@@ -6269,7 +6562,13 @@ already exists
 14. `fs.makeFifo(path)` makes a FIFO, a named pipe, 0666 less the umask,
     or exactly `m` with `fs.makeFifo(path, mode: m)`; something at `path`
     is `already exists`. A writer's open waits for a reader, and a
-    reader's for a writer, so a FIFO gates one process on another. It is
+    reader's for a writer, so a FIFO gates one process on another. Natively,
+    `fs.writeText`, `fs.writeBytes`, `fs.appendText`, `fs.appendBytes`,
+    `fs.readTextStrict` and `fs.readTextLossy` open a FIFO without blocking,
+    on an I/O thread, then wait for its other end and read or write it on
+    the event loop, so `h.cancel()` and `within(ms:)` stop them without
+    blocking other tasks (regular-file kernel I/O, `fs.readBytes`, and a
+    FIFO reached through `/dev/fd/N` on macOS still run on an I/O thread). It is
     native only: node has no mkfifo, so `--target node` refuses it at
     compile time; run `proc.output("/usr/bin/mkfifo", ...)` there.
 15. `fs.swap(a, b)` swaps two names in one step (`renameat2` with
@@ -6425,7 +6724,7 @@ already exists
 | `fs.readTextStrict(path)` | fs.read | `str \| IoError`, waits; an `InvalidDataError` for a file that is not UTF-8 |
 | `fs.readTextLossy(path)` | fs.read | `str \| IoError`, waits; U+FFFD in place of each bad sequence, as `b.textLossy()` |
 | `fs.readBytes(path)` | fs.read | `Bytes \| IoError`, waits; natively, a `TooLargeError`, "the file is larger than 2147483647 bytes, the largest Bytes", for a file past 2147483647 bytes |
-| `fs.info(path[, follow: b])` | fs.read | `FileInfo \| IoError`, waits; fields `kind`, `mode`, `mine`, `size`, `modified`, `device`, `inode`, `rootOwned`, `modifiedNs`, `modifiedMs`, `uid`, `gid`, `links`, `changedNs`; `follow: true` is the file a link leads to |
+| `fs.info(path[, follow: b])` | fs.read | `FileInfo \| IoError`, waits; fields `kind`, `mode`, `mine`, `size`, `modified`, `device`, `inode`, `rootOwned`, `modifiedNs`, `modifiedMs`, `uid`, `gid`, `links`, `changedNs`, `allocatedBytes` (`int \| null`, `st_blocks * 512`); `follow: true` is the file a link leads to |
 | `fs.exists(path)` | fs.read | `bool \| IoError`, waits; `false` only for a `NotFoundError` or a `NotDirError` |
 | `fs.list(dir)` | fs.read | `List<str> \| IoError`, waits; a name that is not UTF-8 fails it with an `InvalidDataError`, "a name is not UTF-8", naming `dir` |
 | `fs.listRaw(dir)` | fs.read | `List<Bytes> \| IoError`, waits; `fs.list` with each name's exact bytes, so a name that is not UTF-8 lists too |
@@ -6456,7 +6755,7 @@ already exists
 | `fs.removeTree(path[, device: d, inode: i][, writable: b])` | fs.write | `null \| TreeError`, waits; with `device:` and `inode:`, as `fs.info` gives them, only while `path` is that file, else `not the expected file: its device or inode differs`, and what is at `path` stays, but for two one-step windows (docs/m11-files.md); with `writable: true`, each folder of the caller's own that lacks any of 0o700 gets them first, changed on Linux from a checked descriptor, on macOS by name without following a link, and a folder on another device than `path`'s stops the walk, `on another file system` (node on macOS refuses a folder that needs the change) |
 | `fs.symlink(target, link)` | fs.write | `null \| IoError`, waits; `target` is written as given, unchecked, but may not be empty |
 | `fs.link(existing, new)` | fs.write | `null \| IoError`, waits; `new` becomes a second name (a hard link) of the file at `existing`, which is not followed, so a link there gets the name itself; both paths are checked against `fs.write`, as `fs.rename`'s are; anything at `new` is `already exists`, and another file system is the system's own error (EXDEV); `unsupported` on node, which can't hold the link to a narrowing's checks |
-| `fs.open(path, write: b, create: b, noFollow: b)` | fs.read, and fs.write to write | `FileHandle \| IoError`, waits; only a regular file opens, and the open is always non-blocking (O_NONBLOCK), so a FIFO is `not a regular file` at once, never a wait for its writer, and on Linux a file under another process's conflicting lease is `I/O failed: another process holds a lease (EWOULDBLOCK)` at once, never a wait for its holder; native on Linux and Apple Silicon macOS, and `--target node`; docs/file-handle.md, "Opening" |
+| `fs.open(path, write: b, create: b, noFollow: b, setTimes: b)` | fs.read, and fs.write to write or to set times | `FileHandle \| IoError`, waits; `setTimes: true`, written out and only with `write: false`, opens the file read-only (O_RDONLY, so an owned file of mode 0400 opens) but lets `setModifiedNs` set its time; only a regular file opens, and the open is always non-blocking (O_NONBLOCK), so a FIFO is `not a regular file` at once, never a wait for its writer, and on Linux a file under another process's conflicting lease is `I/O failed: another process holds a lease (EWOULDBLOCK)` at once, never a wait for its holder; native on Linux and Apple Silicon macOS, and `--target node`; docs/file-handle.md, "Opening" |
 | `fs.syncDir(path)` | fs.write | `null \| IoError`, waits; native on Linux and Apple Silicon macOS, and `--target node`; `F_FULLFSYNC` on macOS |
 | `fs.openDir(path, write: b, search: s)` | fs.read, and fs.write to write | `DirHandle \| IoError`, waits; the directory held, its last name never followed; `search: true` holds it for search only (O_PATH on Linux, O_SEARCH on macOS), so a directory of mode 0o111 is held and its known names reached, though `list` needs read permission; native on Linux and Apple Silicon macOS, a compile error on `--target node`, which has no openat; docs/file-handle.md, "Directory handles" |
 | `fs.tryLock(path)` | fs.write | `FileLock \| null \| IoError`, waits; `null` when another open holds the lock; native on Linux and macOS (arm64), a compile error on `--target node`; on Linux a lock file under another process's conflicting lease is `I/O failed: another process holds a lease (EWOULDBLOCK)` at once; docs/file-lock.md |
@@ -6490,7 +6789,8 @@ security: permission denied
 1. `proc.start(path, args: [...])` takes the path first, then labels in
    any order. `args:` is required (`args: []` for none); each label left
    out takes its default. The child gets nothing of this program's own
-   that a label does not give it: each signal takes its default action
+   that a label does not give it, except the internal tracking token on
+   macOS inside a contained tree (item 6): each signal takes its default action
    in the child, except one this program started with ignored, as
    `nohup` starts it with SIGHUP, which stays ignored (native only).
    SIGPIPE and SIGCHLD always take their defaults. The
@@ -6502,7 +6802,7 @@ security: permission denied
    | Label | Default | Meaning of the default | Also needs |
    | --- | --- | --- | --- |
    | `args:` | required | the program's arguments, after its name | |
-   | `env:` | `[]` | the child's whole environment: no `HOME`, `PATH` or `USER` unless listed | |
+   | `env:` | `[]` | the child's whole environment: no `HOME`, `PATH` or `USER` unless listed; macOS preserves the internal `__LSC_CONTAIN` token inside a tracked tree (item 6) | |
    | `detach:` | `false` | the child can be waited and killed | |
    | `inherit:` | `false` | `true` starts from this program's environment, then applies `unset:` and `env:`; a `List<str>` passes only the names listed | `env` |
    | `unset:` | `[]` | names to drop; only with `inherit: true` | |
@@ -6514,12 +6814,13 @@ security: permission denied
    | `terminal:` | `false` | pipes, not this program's descriptors | `stdio` |
    | `session:` | `false` | the child stays in this program's session | |
    | `confine:` | none | the child gets all of this user's authority at the OS level; a `proc.Grants` holds it to those grants (item 5) | |
-   | `contain:` | `false` | the child shares this program's cgroup; `true` gives it and everything it starts one of their own, for `p.killTree` and `p.waitTree` (item 6) | |
+   | `contain:` | `false` | no tree containment; `proc.Contain` is `bool \| .tracked`: `true` requires Linux cgroup v2, `.tracked` uses cgroup v2 on Linux and tracked containment on macOS (item 6) | |
    | `nice:` | `null` | the child keeps this program's nice value; an `int` from -20 to 19 sets the child's (item 7) | |
    | `tied:` | `false` | the child may outlive this program; `true` has the kernel end it when this program ends (item 9) | |
    | `stop_grace_ms:` | `0` | a stop of the task that started the child sends it SIGKILL at once; `n` from 1 to 600000 sends SIGTERM first and SIGKILL `n` ms later if it still runs (item 10) | |
    | `pty:` | `null` | pipes; a `proc.Pty(rows: r, cols: c)` gives the child a new terminal of its own, read and written through `p.pty` (item 11) | |
-   | `secret:`, `secret_fd:` | none | the child gets no descriptor above 2; `secret: key, secret_fd: 9` gives it the Bytes `key` on descriptor 9 (3 to 9), then end of file (item 12) | |
+   | `pipes:` | `[]` | no extra pipe; each `proc.Pipe(fd: n, direction: d)` gives the child one pipe end on descriptor `n`, 3 to 255 (item 13) | |
+   | `secret:`, `secret_fd:` | none | no secret descriptor; `secret: key, secret_fd: 9` gives it the Bytes `key` on descriptor 9 (3 to 9), then end of file (item 12) | |
 
    1. `inherit:` needs `env` unless it is the literal `false`.
       `inherit: ["HOME", "PATH"]` gives the child this program's value of
@@ -6543,7 +6844,10 @@ security: permission denied
    2. `p.pid` is the child's process id, an `int in 1..2147483647`, set
       while the Process is open and after it ends. Once `p.wait()` has
       returned, the system may give that pid to another process, so a
-      later `kill -0` probe of it can find a stranger. `proc.selfPid()`
+      later `kill -0` probe of it can find a stranger. `p.identity` retains
+      spawn correlation after reap where supported; guard it nonnull before
+      using `proc.attach(p.pid, identity: id)`, since null is a wildcard for
+      the current holder of that pid, not correlation. `proc.selfPid()`
       is this program's own. Before S1-11 it was `proc.pid()`, now a
       compile error that `lsc fix` rewrites.
    3. A pipe that nobody reads holds the child once it fills (about 64
@@ -6603,7 +6907,16 @@ security: permission denied
          else, as before. Where the kernel has Landlock, the start first
          removes each file in lsc's folder that has a second name, a
          hard link elsewhere through which the child could write it;
-         the child cannot make a new one. The account's own lsc folder,
+         the child cannot make a new one. It leaves out the folders
+         directly in lsc's folder whose files lsc checks as it reads
+         them: `build/` (a hit checks the entry's size, inode,
+         modification time and status change time, which any write
+         through any name sets, before and after it reads the bytes,
+         and refuses a meta file or record with a second name),
+         `tmp/` (new for each build), `pkg/` (each tree's hash),
+         `seeds/` (each seed's sha256) and `run/` (its manifests and meta
+         files sealed, and each kept program checked again by that
+         identity just before it starts). The account's own lsc folder,
          `<home>/.cache/lsc` with `<home>` from /etc/passwd for the
          process's uid (or `<folder>/lsc` where root's
          /etc/lsc/account-cache names `<folder>` for an account with no
@@ -6670,7 +6983,8 @@ security: permission denied
          program's own `LSC_CONFINE_CGROUP_WRITE=1` is the kill switch:
          with it, a child without `proc` writes there as before (any
          other value leaves it out). Because /sys/fs/cgroup is now
-         always left out without `proc`, a start with `fs_write` and no
+         left out without `proc` (unless the starter sets
+         `LSC_CONFINE_CGROUP_WRITE=1`), a start with `fs_write` and no
          cache folder (`HOME` and `XDG_CACHE_HOME` unset) no longer
          gets writes everywhere: entries directly in `/`, `/sys` and
          `/sys/fs` are refused, which only a child run as root could
@@ -6716,7 +7030,8 @@ security: permission denied
          must not change. A pipe or a socket (the default
          `null`, or a Stream given to `stdin:`) gets no such rule and
          gives the child no path to any file, so it is the safe channel.
-   6. `contain: true` starts the
+   6. `contain:` takes `proc.Contain`, defined as `bool | .tracked`, with
+      default `false` (no containment). `contain: true` starts the
       child in a cgroup v2 of its own, `lsc-<pid>-<n>` under this
       program's, on Linux. Everything the child ever starts stays in it,
       by any route: a nested `group:` or `session:`, `setsid`, a double
@@ -6747,9 +7062,9 @@ security: permission denied
          member stuck in the kernel (uninterruptible sleep) after
          `killTree(force: true)` shows as that timeout: report it as a
          failure, never as settled.
-      3. On a child started without `contain: true`, each gives an
-         `UnsupportedError` whose message says so: "the child was started
-         without `contain: true`, so it has no tree".
+      3. On a child started without containment, each gives an
+         `UnsupportedError`: "the child was started without `contain: true`
+         or `contain: .tracked`, so it has no tree".
       4. The forced timeout: `now p.kill()`, which lets the child's own
          cleanup run; `p.wait(timeout_ms: grace)`; `now
          p.killTree(force: true)!`; then `p.waitTree(timeout_ms: t)!`.
@@ -6778,16 +7093,81 @@ security: permission denied
          `Delegate=yes`, such as `systemd-run --user --scope -p
          Delegate=yes ...`"; Linux before 5.14 (no `cgroup.kill`) or
          5.7 (no CLONE_INTO_CGROUP), or a seccomp filter that refuses
-         clone3; or macOS, which gives a program no cgroups. A caller
-         that wants a weaker path writes it, such as `group: true` and
-         `killGroup`. On `--target node`, `contain:` other than the
+         clone3; or macOS, which gives a program no cgroups. On macOS
+         the error names `contain: .tracked`, an explicit weaker mode
+         described below; `contain: true` never silently uses it. On
+         `--target node`, `contain:` other than the
          literal `false`, `killTree` and `waitTree` are compile errors,
          as is `proc.output`'s `contain:`.
       8. A task asked to stop kills the tree of each child it started
-         with `contain: true`, but a detached one, as it kills a group
-         leader's group: a child that has ended too, while its `Process`
+         with `contain: true` or `contain: .tracked`, but a detached one,
+         as it kills a group leader's group: a child that has ended too, while its `Process`
          is held, so a grandchild that holds its pipes dies. It does not
          wait for the tree to settle.
+      9. `contain: .tracked` uses the same strict cgroup v2 backend on
+         Linux: missing delegation still gives `UnsupportedError`, never
+         a PID-walk fallback. On Apple Silicon macOS it opts into tracked
+         containment, with `p.containKind == "macos-tracked"` rather than
+         `"cgroup"`. This tracks ordinary forks, double forks, new groups
+         and `setsid()`, but is not a kernel security boundary.
+         `p.containKind` is `null` when `contain: false`, including its
+         default, and stays available after the child exits.
+      10. The macOS tracker inherits a dormant Mach exception-port right
+          across forks and execs; `waitTree` waits on kernel notifications,
+          verifies there are no live send rights, and checks the process
+          table before reporting settlement. Zombies do not count.
+          `killTree` discovers descendants using never-reused process and
+          creator identities, plus a per-start environment token for
+          same-user orphans whose creator has exited, and signals with
+          audit tokens so PID reuse cannot target an unrelated process.
+          A timeout is not proof of settlement: report it as a failure.
+          Layer 3 normally reads only newborn same-effective-user orphans
+          whose recorded creator is at least as new as the tracked root
+          and is no longer alive outside its known descendants. Darwin
+          can reset that creator identity on exec after adoption by PID 1.
+          A second path also admits newborn same-effective-user candidates
+          with current parent PID 1, its live queried unique identity, and
+          a nonzero original-parent version different from PID 1's current
+          version. Both paths require this handle's own exact token as a
+          complete comma-delimited element; buffers are immediately scrubbed
+          and matched descendants are reclosed by lineage.
+      11. On macOS, LightScript automatically passes its internal
+          `__LSC_CONTAIN` token through subsequent `proc.start` calls from
+          inside a tracked tree, even with `env: []` or `inherit: false`.
+          This one runtime-owned name is not an ordinary environment
+          grant; `HOME`, `PATH` and other names still need explicit values
+          or inheritance. Do not clear or replace the token. An external
+          non-LightScript program that clears it and exits its creator
+          can escape `killTree`; `waitTree` still reports a timeout while
+          its inherited Mach right remains alive.
+      12. macOS supports two active nesting levels, using the dormant
+          emulation and RPC-alert exception slots. A third level, an
+          occupied slot, a parent already inside the macOS sandbox, or
+          missing kernel support fails closed with `UnsupportedError`
+          before starting a child. An unconfined parent may combine
+          `contain: .tracked` with a confined child. Tracking does not
+          cover work handed to `launchd`/XPC, a hostile same-user process,
+          or set-user/group-ID orphans whose creator has already exited.
+          A process that clears its inherited exception slot can hide
+          later descendants if their creators exit and the token is
+          cleared **or the OS withholds their environment**. In particular,
+          macOS's `cs_restricted` checks can omit protected executables'
+          environments from `KERN_PROCARGS2` even when that query succeeds;
+          success does not prove the token was visible. With no remaining
+          inherited Mach right or recorded lineage, such an orphan can
+          escape `killTree` and falsely appear settled to `waitTree`.
+          This limit is not confined to a program clearing its token.
+          Conversely, even an unrelated older process can copy the token,
+          fork a newborn worker, exit, and have that worker exec after
+          adoption; it can then satisfy the second path and be signaled.
+          The original-parent version is 32-bit, not a boot-unique creator
+          identity; wrap or a later PID 1 exec limits historical inference.
+          The token is not an authority boundary: do not copy it outside
+          the operation. Pre-existing processes and direct children of a
+          currently live unrelated shell/server remain excluded.
+          `detach:`, `group:`, `session:` and `pty:` compose as usual;
+          positive `stop_grace_ms:` with either contained mode is refused
+          with `UnsupportedError` before starting anything.
    7. `nice: n` starts the
       child with nice value `n`, -20 (scheduled first) to 19 (last), set
       in the child before it executes (setpriority), so the program runs
@@ -6844,7 +7224,7 @@ security: permission denied
          after, it shares the nonblocking mode, as a `terminal:` child
          does. So a program that writes `stdio.error` as a Stream on a
          terminal and then shares `stdio.output` gives the child a
-         nonblocking stdout; write standard error with `log.err`, which
+         nonblocking stdout; write standard error with `log.error`, which
          changes no mode, to keep it blocking.
       3. A Stream already closed or given away fails the start with a
          `ClosedError`, "stdin: the stream is closed, or given to another
@@ -6893,11 +7273,17 @@ security: permission denied
        (Tasks, item 7): the child, or the group it leads (`group:`,
        `session:`, `pty:`), gets SIGTERM, then SIGKILL once `n` milliseconds have
        passed, unless the runtime has reaped it by then. When
-       cancellation releases the last reference to a pipe's Stream, this
-       program's end closes; another task can keep it open by holding
-       either the Process or that Stream (Tasks, item 7). A child that
-       writes to a pipe whose end has closed gets SIGPIPE or EPIPE during
-       its grace; give it `stdout:` or `stderr:` paths for its last words.
+       cancellation releases the last reference to a child-to-parent pipe
+       (`stdout`, `stderr`, `pty`, or a child-to-parent `pipes:` entry)
+       while the child is stopping within its grace, the runtime keeps that
+       descriptor open and discards what the child writes until the child
+       exits or the grace ends, so a child that writes during its grace
+       neither dies by SIGPIPE nor stays blocked on a full pipe (the
+       runtime reads up to 64 KiB from each such pipe on every 10 ms
+       pass; `stdin` still
+       closes, and another task that holds the Process or that Stream keeps
+       reading it as usual, Tasks, item 7); give it `stdout:` or `stderr:`
+       paths to keep its last words.
        The readiness thread polls with a 10 ms timeout; scheduling, lock
        contention, and pass work can delay escalation. A child that
        leads no group and ends within the grace is never signalled
@@ -6928,9 +7314,9 @@ security: permission denied
           grace beside `detach: true`, whose child no stop reaches,
           gives an `InvalidError` too, "stop_grace_ms: a detached child
           is never stopped with its task; leave `stop_grace_ms:` out",
-          and starts nothing. A positive grace with `contain: true` returns
-          `UnsupportedError` and starts nothing; zero remains supported
-          with both.
+          and starts nothing. A positive grace with `contain: true` or
+          `contain: .tracked` returns `UnsupportedError` and starts
+          nothing; zero remains supported with either contained mode.
        2. When `main` returns during a grace, the program's end waits
           it out: it ends once each child still in its grace has ended,
           or sends that child, or what is left of its group, the
@@ -7025,9 +7411,9 @@ security: permission denied
        environment or a file. The runtime makes a pipe, writes the bytes
        into it whole and closes its write end before the child starts;
        the child holds its read end as `secret_fd:`, so it reads the
-       bytes, then end of file. Every other descriptor above 2 still
-       closes (a planned change would give a child more); with `confine:` the child
-       keeps this one too, as it is the start's own gift, not a file a
+       bytes, then end of file. Every other descriptor above 2 closes,
+       except the child ends that `pipes:` declares (item 13); with `confine:` the child
+       keeps this one, and those pipes, too, as it is the start's own gift, not a file a
        rule would hold, placed once the Landlock rules are in. It needs
        nothing beyond `proc`.
        1. The two labels go together: either alone is a compile error
@@ -7047,6 +7433,38 @@ security: permission denied
        2. `proc.exec` takes both labels too, the same way (item 11).
        3. Native Linux and macOS. On `--target node`, `proc.start` with
           `secret:` is a compile error that names it.
+   13. `pipes: [proc.Pipe(fd: 3, direction: .read), proc.Pipe(fd: 4,
+       direction: .write)]` creates additional pipes, on native Linux,
+       and Node. The macOS implementation is cross-built, but its runtime
+       behavior has not yet been tested on a macOS host. Direction is the **child's**: `.read` gives the
+       parent a `proc.PipeWriter` through `p.writer(3)`; `.write` gives
+       it a `proc.PipeReader` through `p.reader(4)`. Each accessor returns
+       its one static type or `IoError`; an undeclared descriptor or the
+       wrong accessor gives an error, not null. Readers have `read(max:,
+       timeout_ms:)` and `close()`; writers have `write(bytes,
+       timeout_ms:)` and `close()`, with the same results as Stream.
+       Close the writer to deliver EOF. `p.close()` closes all its pipes.
+       Descriptors must be distinct, in 3..255, and must not equal
+       `secret_fd:`. Out-of-range or duplicate literal descriptors are compile
+       errors; other invalid declarations give `InvalidError` before a child starts.
+       On native, an OS pipe-setup failure gives `IoError` naming
+       `pipes:` and preserves the underlying error kind; on Node it is the
+       ordinary start failure, with the same kind.
+       Invalid declarations name the descriptor and rule, with the same
+       `InvalidError` text on native and Node: `pipes: descriptor 256 is outside
+       3..255`, `pipes: descriptor 3 is declared twice`, or (native only,
+       where `secret:` is supported) `pipes: descriptor 9 is also secret_fd:`.
+       Wrong-direction accessors name the child's end and the correct method:
+       `p.reader(3): descriptor 3 is the child's .read end; use p.writer(3)`.
+       An undeclared end names the accessor and descriptor:
+       `p.writer(8): no pipe is declared on descriptor 8`. No message includes
+       arguments, environment or secret bytes. The
+       common range bounds the dense stdio table Node must allocate.
+       Pipe wrappers expose no fields, so their underlying Stream cannot
+       be used to call a method in the other direction.
+       No parent descriptor is supplied or implicitly inherited:
+       only the child's named ends survive exec, alongside its standard
+       streams and an explicitly declared `secret_fd:`.
 2. `p.wait(timeout_ms: t)` gives `TimedOutError("timed out")` when the child has
    not ended within `t` milliseconds. The child runs on: kill it, or wait
    again.
@@ -7079,9 +7497,12 @@ security: permission denied
       child then leads a process group of its own, and a timeout, too
       much output or a cancel kills the whole group, grandchild included.
       Node has no `group:` yet, and refuses it.
-   5. `contain: true` (Linux; item 1.6) starts the child contained, so a
+   5. `contain:` takes `proc.Contain` (default `false`), as on
+      `proc.start` (item 1.6). `true` requires Linux cgroup v2; `.tracked`
+      uses that same backend on Linux and tracked containment on macOS.
+      Either contained mode starts the child contained, so a
       grandchild that leaves the group, as `setsid` does, is reached too:
-      each kill is `killTree(force: true)`, and before the call returns,
+      each kill is `killTree(force: true)` before any group kill, and before the call returns,
       however it ends but a stop of its task, whatever the child started
       that still runs is killed and waited for, a daemon it left running
       too. A tree that has not ended 5 s after its kill, such as a member
@@ -7117,7 +7538,8 @@ security: permission denied
       uses the first TERM's deadline while the clock remains available;
       an unknown TERM timestamp or a later failed clock read causes
       prompt escalation. A positive grace with
-      `contain: true` returns `UnsupportedError` (`proc.start`'s); zero
+      either `contain: true` or `contain: .tracked` returns
+      `UnsupportedError` (`proc.start`'s); zero
       remains supported. Node refuses a grace other than the literal
       `0`.
 4. `proc.only(path)` is checked at run time: a narrowed `proc` refuses
@@ -7161,6 +7583,17 @@ security: permission denied
    narrowing of `proc`, as `proc.alive` does, signals nothing and does
    not wait. It is native only: node has no getsid, so `--target node`
    refuses it at compile time.
+   `proc.containSlots()` reads this task's dormant containment slots and
+   returns `int | IoError`, without waiting. On native macOS its value is
+   the occupied mask: `0`, `0x200`, `0x10`, or `0x210`. Only live send
+   rights count; null and dead names are free. It never changes this
+   task's slots. A native query before the ABI probe caches a pass or
+   permanent failure (including repeated queries while both slots remain
+   occupied) may run the existing ABI probe in a scratch child, never a user
+   command. Linux and Node return `0`
+   (Node cannot inspect Mach ports even when its host is macOS). A failed
+   native query is an error, never evidence that a slot is free. This
+   reads only the caller's own task and works under a narrowed `proc`.
 7. `proc.disableCoreDumps()` stops the system writing a core of the
    program, so no core can hold a secret it had in memory, wherever
    `/proc/sys/kernel/core_pattern` sends cores: to a file, or through a
@@ -7360,13 +7793,14 @@ security: permission denied
     default action but one this program started with ignored, unless
     `default_signals:` names it, with SIGPIPE and SIGCHLD at their
     defaults always; none blocked (so no capture of `signals` is left
-    behind); and the standard descriptors back in the modes they had when
-    this program started. It gives an `IoError` only when the exec fails,
+    behind); and the standard descriptors, and each descriptor
+    `stdio.inherited` took and still holds, back in the modes they had
+    when this program started. It gives an `IoError` only when the exec fails,
     named `proc.exec "<path>": ...` as a failed start is (a bare name's
     say "not found on its PATH" and "its environment has no PATH"), and
     then this program goes on as it was before the call: its signal mask,
     the signal actions the exec changed for the new program and its
-    standard descriptors' modes are put back. Two things stay: each
+    standard and taken descriptors' modes are put back. Two things stay: each
     descriptor above 2 stays close-on-exec, as after any start, and
     terminal settings the exec put back for a failed `stdio.readSecret`
     stay back (below). A cleanup (`fs.removeOnExit`, `p.stopOnExit`) armed
@@ -7525,10 +7959,11 @@ security: permission denied
     ```
 13. A process held by its identity.
     `h <= proc.attach(pid, identity: i)` holds process `pid` through a
-    pidfd and gives a `proc.Handle`: `h.pid`, and `h.identity`, on Linux
-    `linux:<boot id>:<pidfs inode>`, a name for that one process for as
-    long as the machine runs, which a later process at the same PID never
-    has. It needs `proc.read`.
+    pidfd (on macOS, a kqueue exit watch) and gives a `proc.Handle`: `h.pid`, and `h.identity`, on Linux
+    `linux:<boot id>:<pidfs inode>` and on macOS
+    `macos:<kern.bootsessionuuid>:<p_uniqueid>:<start s.µs>`, a name for
+    that one process for as long as the machine runs, which a later process at the
+    same PID never has. It needs `proc.read`.
     1. `identity: null` holds whatever runs at `pid` now. A string holds
        only the process it names: once that one ended and another took its
        PID, the attach is `NotFoundError("not found: pid N is another
@@ -7539,13 +7974,61 @@ security: permission denied
        reaper's lock, so it is that child and no later one; it needs no
        capability, and once `p.wait()` reaped the child it is
        `NotFoundError` ("the child has been reaped").
-    3. `proc.info(h)`, `proc.args(h)`, `proc.cwd(h)` and `proc.files(h)`
+    3. `proc.attach(s)` holds the process at the other end of the Unix
+       socket `Stream` `s` (from `net.unix`, or a `listen.unix`
+       listener's `accept`): the one that made the connection, through
+       the pidfd the kernel itself gives of it (SO_PEERPIDFD, Linux 6.5 or
+       later), never by its pid, so it is that process and no later one
+       at the same PID. It needs no capability: the connected stream is
+       one, as for `s.peer()`. `h.pid` is the pidfd's own pid. On Linux
+       a stream that is closed or given to a child is the error
+       `s.peer()` gives, and any other that is no connected Unix stream
+       socket is `UnsupportedError`, as for `s.peer()`, its message
+       naming `proc.attach(s)`; on macOS `proc.attach(s)` is
+       `UnsupportedError` (item 7). A peer already reaped is `NotFoundError`,
+       whether or not anything holds its PID now (one that has exited but
+       is not reaped yet is held, and reads as item 4 says); a peer with
+       no pid in
+       this program's PID namespace, and a kernel before 6.5, are
+       `UnsupportedError`. `h.identity` is `str | null`: null only here,
+       on Linux 6.5 to 6.8, whose pidfds are not on pidfs and so give no
+       identity. Such a handle still names that one process, and every
+       read and send through it acts on that process or fails, never on
+       another that holds the same pid, but there is no identity to
+       attach by later: `proc.attach(pid, identity: h.identity)` with
+       that null holds whatever runs at `pid` then, so keep the handle
+       instead. A group send (`group: true`) through it that reaches the
+       kernel (its process leads its group, or has been reaped) is
+       `UnsupportedError` there, since the kernel has
+       PIDFD_SIGNAL_PROCESS_GROUP from 6.9; one whose process is alive
+       and leads no group is `InvalidError`, as on any kernel. `s.peer()`'s `pid`
+       is only a number, the right one when the call ran; hold the peer
+       with `proc.attach(s)` to act on it. A read of the peer's own by
+       its pid, such as a /proc file this library does not read, was
+       that live process's when, after the read, `after <= proc.info(h)`
+       succeeds with `after.state` neither `"zombie"` nor `"dead"`:
+       `proc.info(h)` checks that the pidfd's process has not been
+       reaped, so its pid was never another's in between, and a state
+       other than those two says it had not exited either (an exited
+       process that is not reaped yet reads `"zombie"`; once reaped,
+       `proc.info(h)` is `NotFoundError`: so treat any `IoError` as not
+       alive). Without `proc.read`,
+       `h.wait(timeout_ms: 0)` after the read answers the same question:
+       it polls the pidfd and never waits, `TimedOutError` while the
+       process runs and `null` from the moment it exits, zombie or
+       reaped (it reaps nothing).
+    4. `proc.info(h)`, `proc.args(h)`, `proc.cwd(h)` and `proc.files(h)`
        read the held process as item 9 and item 12 read a pid, then check
        that it has not been reaped: one that has been is
        `NotFoundError`, never another process's facts; one that ended
-       but is not reaped yet reads as a zombie. A handle whose `pid` or
-       `identity` was changed is `InvalidError`.
-    4. `proc.sendSignal(h, name)` sends `hup`, `int`, `quit`, `term`,
+       but is not reaped yet still reads, as a zombie (`proc.info` gives
+       state `"zombie"`).
+       A handle whose `pid` or
+       `identity` was changed is `InvalidError` while its process is not
+       reaped (`NotFoundError` once it is), a null `identity` on a
+       handle whose process has one, or one on a handle whose process has
+       none, among them.
+    5. `proc.sendSignal(h, name)` sends `hup`, `int`, `quit`, `term`,
        `kill`, `usr1`, `usr2`, `stop` or `cont`, written as a string
        literal, through the pidfd (pidfd_send_signal), so it never
        reaches a process that took the PID later. `stop` pauses the
@@ -7574,11 +8057,11 @@ security: permission denied
        (`SandboxError` for another's), as item 12's narrowing bounds
        `proc.inspect`; `proc.only(path)` holds no `proc.signal`; and
        `--grant proc.signal.user=NAME` narrows `main`.
-    5. `h.wait(timeout_ms: t)` gives `null` once the process has ended and
+    6. `h.wait(timeout_ms: t)` gives `null` once the process has ended and
        `TimedOutError` past `t` milliseconds; it reaps nothing, so a
        child's `p.wait()` still gives its status. `now h.close()` lets the
        hold go.
-    6. Where this program's /proc belongs to another PID namespace than
+    7. Where this program's /proc belongs to another PID namespace than
        its own, attach is `UnsupportedError`, naming the cause. Under
        `lsc run --os-sandbox` on Linux, with Landlock active and
        no file system grant permitting the /proc reads attach needs,
@@ -7587,11 +8070,48 @@ security: permission denied
        later keeps the signal scope even when `proc.signal` is granted. A
        /proc file of the program's own that is missing (/proc mounted with
        `subset=pid` hides /proc/sys) is an `OtherIoError` that says so,
-       never `NotFoundError`. On macOS, `proc.attach(pid, identity: i)`,
-       `proc.attach(p)`, and `proc.sendSignal(h, "term")` return
-       `UnsupportedError` for now. `--target node` refuses each at compile time: node has no
-       pidfd.
-    7. The pid-reuse and PID namespace cases (a later process at a reaped
+       never `NotFoundError`. On macOS (Apple Silicon) the handle is a
+       kqueue that watches the process's exit (EVFILT_PROC, NOTE_EXIT),
+       and the identity is `macos:<kern.bootsessionuuid as the kernel
+       gives it>:<p_uniqueid in decimal>:<start seconds>.<6 digits of
+       microseconds>`: the unique id from proc_pidinfo's
+       PROC_PIDUNIQIDENTIFIERINFO, a number the kernel gives each new
+       process once per boot and keeps across `exec`, and the start time
+       from the public kern.proc sysctl, which the kernel sets once at
+       fork and keeps across `exec`. A stored identity matches only a
+       process with both the same, so a change in the private unique id's
+       meaning can't by itself match another process. `proc.attach(pid,
+       identity: i)` registers the watch first and reads the identity
+       after, so the watched process is the one read; a process that
+       ended in between, or one that took the pid, is tried again, and
+       after 16 tries the attach is `OtherIoError` ("the pid kept naming
+       a new process at each try"), which is no verdict on any identity:
+       try again. `identity: null` holds whatever process is live at
+       `pid`, as item 1 says, its `h.identity` that process's; an identity
+       of an ended process is `NotFoundError` at any later process at its
+       pid, since the kernel never gives a unique id twice in a boot; and
+       `proc.attach(pid)` with no `identity:` is a compile error, as on
+       every target. A process that has exited and is not reaped yet is
+       `NotFoundError` for `proc.attach(pid, identity: i)`, as on Linux
+       for a reaped one: macOS refuses an exit watch on any zombie, and
+       only `proc.attach(p)` knows a zombie is this program's own child.
+       `proc.attach(p)` holds an exited child the program has not
+       reaped yet as an ended handle: `h.wait` gives `null` at once. On
+       macOS a read through the handle (`proc.info(h)` and the others)
+       of a process that has exited, reaped or not, is `NotFoundError`,
+       never a zombie's facts. `proc.attach(s)` is `UnsupportedError`:
+       macOS gives a stream's peer only as a pid and an audit token, and
+       no exit watch or handle bound to either. `proc.sendSignal(h,
+       name)` is `UnsupportedError` for now: the audit-token send that
+       binds it to the held process is not built yet. Don't fall back to `kill(pid)` after
+       checking the identity: the pid can name a new process between the
+       check and the kill, the race the handle exists to close. A caller
+       that must stop such a process can still `h.wait()` and keep what
+       it holds until the process ends. `p.identity` of a child `Process` has the same
+       form, read when `proc.start` lists the child, before its reaper
+       can see it exit. `--target node` refuses each at compile time:
+       node has no pidfd.
+    8. The pid-reuse and PID namespace cases (a later process at a reaped
        pid, by pid and by child, one in the same clock tick, a pid file
        read across namespaces, another namespace's /proc, and a user ID
        past 2^31) are tested only with `LSC_REQUIRE_USERNS=1`, on a host
@@ -7599,7 +8119,7 @@ security: permission denied
        printing `needs user namespaces; PR hosts refuse them`; the PR
        hosts refuse user namespaces and never set it. They ran green on
        main at fb009a5c, on a disposable host with user namespaces, on
-       Nov 26, 2026: 32 of 32 passed, none skipped. The mutants that show they catch a reused pid (mutants 5 and 15) are still owed, until a PR host has a
+       Nov 26, 2026: all 32 tests of tests/proc_attach.rs, these cases among them, passed, none skipped. The mutants that show they catch a reused pid (mutants 5 and 15) are still owed, until a PR host has a
        user-namespace lane. A program that signals by pid can rely on
        `proc.attach` by identity meanwhile: a wrong accept of a reused
        pid would be the same wrong kill that kill(1) by pid risks every
@@ -7608,8 +8128,9 @@ security: permission denied
        (`serverKill`) and the nightly bench's served arm do.
 
     The example below is checked, not run: it needs Linux 6.9 or later,
-    whose pidfds are on pidfs, where it prints `true` twice; on macOS, and
-    on an older kernel, `proc.attach(p)` is `UnsupportedError`.
+    whose pidfds are on pidfs, where it prints `true` twice; on an older
+    kernel `proc.attach(p)` is `UnsupportedError`, and on macOS
+    `proc.sendSignal(h, "term")` is.
 
     ```lsc-check
     fn main[proc, log]() -> null | IoError:
@@ -7617,7 +8138,7 @@ security: permission denied
       p = started!
       attached <= proc.attach(p)
       let mut h = attached!
-      log(h.identity.startsWith("linux:"))
+      log((h.identity ?: "").startsWith("linux:"))
       sent = proc.sendSignal(h, "term")
       if sent is IoError: return sent
       ended <= h.wait(timeout_ms: 5000)
@@ -7627,7 +8148,54 @@ security: permission denied
       log(status is int)
       null
     ```
-14. docs/m8-processes-sockets.md has the full rules.
+14. `forked <= proc.fork()` makes a copy of this process, by fork(2),
+    which goes on from the call: here `forked` is the child's `Process`
+    (no pipes: `p.wait()`, `p.kill()` and `p.pid` work as a started
+    child's do), in the child it is `null`. Linux only: macOS gives
+    `UnsupportedError`, and `--target node` refuses it at compile time.
+    It needs the unnarrowed `proc` (else `SandboxError`), and it waits:
+    the runtime parks the forking task, waits until every other thread
+    of the process holds no lock, and forks there, so the child, which
+    has one thread, never meets a lock a thread it lacks held; it then
+    starts its own threads as it needs them, as a program does at its
+    start. So the forking task must be the program's only live task, no
+    child process it started may be unreaped, no I/O request may be
+    pending outside a task, and no byte range of a file may be locked
+    (`FileHandle.lock`: fork(2) gives the child none of those POSIX
+    locks, which belong to the process), or the call is `InvalidError`,
+    naming which;
+    threads that do not settle within 5 s give `TimedOutError`; a
+    program that links the C library's threads gets `UnsupportedError`.
+    The child is tied to the parent: it ends by SIGKILL when the parent
+    does, as a `tied: true` child does. It starts with no exit cleanups
+    (`fs.removeOnExit` and the stops of the parent's are the parent's),
+    signals of its own, and the parent's open descriptors: a socket, a
+    connection or a file open in both names one kernel object, so the
+    two copies must not both accept, read or write on it (a TLS stream
+    breaks), and a close in either closes only its own copy; a
+    `listen.unix` listener's socket file is removed only by the close or
+    drop of the process that bound it, so a child that drops its copy
+    leaves the parent listening on the path. A `FileLock`
+    the parent held stays the parent's: the child's copy reads and
+    writes the same file, and its close or drop closes only the child's
+    descriptor, never the parent's lock; a lock the child takes is its
+    own.
+    Output that standard output or standard error still held unwritten,
+    such as a scrubbed partial line, is in both copies. A disposable
+    worker for a build server is the use it was made for.
+
+    ```lsc-check
+    fn main[proc, log]() -> int in 0..255:
+      forked <= proc.fork()
+      if forked is IoError: return 1
+      if forked is null:
+        log("in the child")
+        return 7
+      status <= forked.wait()
+      if status is int: log(f'child ended ${status}')
+      0
+    ```
+15. docs/m8-processes-sockets.md has the full rules.
 
 ## Sandbox: `lsc run --os-sandbox` (`lsc doc sandbox`)
 
@@ -7659,9 +8227,11 @@ child started with `proc.start(..., confine: grants)` gets the same rules
       /etc/passwd, or `<folder>/lsc` where root's /etc/lsc/account-cache
       names `<folder>` for an account with no home, where the run keeps its builds and kept programs
       whatever `XDG_CACHE_HOME` or `HOME` say), `/var/tmp/lsc-<uid>`
-      (where the run builds when it can't write the account's folder; where
-`/var/tmp/lsc-<uid>` is missing and can't be made, a fresh private folder
-in `TMPDIR` instead), made 0700 at each start where missing and left
+      (where the run builds when it can't write the account's folder;
+      where `/var/tmp/lsc-<uid>` is missing and can't be made, or is
+      this uid's, mode 0700, but on a read-only file system, the run
+      builds in a fresh private folder in `TMPDIR` instead, which
+      `fs.write` does reach), made 0700 at each start where missing and left
       out where it is this uid's with mode 0700, and the folder holding
       lsc. An account /etc/passwd has no line for (on macOS, nor a
       `/Users/<login name>` it owns), and that /etc/lsc/account-cache
@@ -7786,17 +8356,16 @@ in `TMPDIR` instead), made 0700 at each start where missing and left
       program started, since the program will hit it.
 5. The way back: run without `--os-sandbox`; the language's capability
    checks hold either way.
-6. macOS. With Seatbelt on (switch row
-   `lightscript/os-sandbox-macos`, on by default; the starter's
-   `LSC_CONFINE_MACOS=refuse` turns it off, `LSC_CONFINE_MACOS=on` on), `--os-sandbox` and `proc.start(confine:)` start the program
-   through `/usr/bin/sandbox-exec` with a deny-by-default profile built
+6. macOS. `--os-sandbox` and `proc.start(confine:)` start the program
+   through `/usr/bin/sandbox-exec` with a deny-by-default Seatbelt profile built
    from its grants, and this program's own file runs first inside the
    sandbox to report that the profile applied. A grant with a path
    (`fs.read.under=<dir>`, `fs.write.under=<dir>` and their kin) reads or
    writes beneath its paths only; a path with a symlink on the way (on
    macOS, /tmp, /var and /etc lead into /private: `fs.realPath` gives the
    path to grant) is refused, of kind `invalid`, as on Linux, and a path
-   missing at the start gets no rule. The grants, as Seatbelt rules:
+   missing at the start, or one this user can't open for reading, gets no
+   rule. The grants, as Seatbelt rules:
    - always: reading the system's own files (`/System`, `/usr/lib`,
      dyld's cache, time zones) and what Apple's own `dyld-support.sb`
      allows dyld (the cryptexes the shared cache lives in), the program's file, `/dev/null` and the
@@ -7819,8 +8388,9 @@ in `TMPDIR` instead), made 0700 at each start where missing and left
      `/var/tmp/lsc-<uid>` (made 0700 at each start where missing),
      `LSC_CONFINE_KEEP_OUT`'s folders and, with `keep_out_starter`, the
      starter's folder, nor each folder on the way to one of those; files
-     with a second name in the two lsc folders and `/var/tmp/lsc-<uid>`
-     are removed first;
+     with a second name in the two lsc folders (but in their `build/`,
+     `tmp/`, `pkg/` and `seeds/`, whose files lsc checks as it reads them)
+     and `/var/tmp/lsc-<uid>` are removed first;
    - `net`: outbound connections, and /etc/hosts and resolv.conf;
    - `listen`: binding and accepting, and making socket files (anywhere
      without `fs.write` or with `fs.write`'s paths);
@@ -8022,20 +8592,19 @@ true
 | Form | Gives |
 | --- | --- |
 | `Secret(x)` | `Secret<T>` for an `x` of type `T` |
-| `s.reveal()` | the `T`: with `log.outSecret(s)` and `stdio.output.writeSecret(s)`, which write it (item 6), and `json.encode` of a struct that says `@wire(secrets: send)` (item 4), the only way to the value |
+| `s.reveal()` | the `T`: with `stdio.output.writeSecret(s)`, which writes it (item 6), and `json.encode` of a struct that says `@wire(secrets: send)` (item 4), the only way to the value |
 | `s.text()`, `f'${s}'` | `"(secret)"` |
 
 1. A `Secret<T>` holds a `T` that no text form shows: `print`,
    `log.debug`, `debugText`, `${s}`, `s.text()`, the report of an error
    `main` returns, and a failed test write `(secret)` in its place, at any
    depth, on native and node. Only `s.reveal()` reads the value, and only
-   `log.outSecret(s)` and `stdio.output.writeSecret(s)` write it (item
-   6), so a search for the names `reveal`, `outSecret` and `writeSecret`
-   finds every place a program takes a secret's value out of its
-   `Secret`, apart from `json.encode` of a struct that says
-   `@wire(secrets: send)` (item 4). Search for the names, not for
-   `outSecret(`: a call with a capability list, such as
-   `log.outSecret[log.stdout](s)`, has no `outSecret(` in it.
+   `stdio.output.writeSecret(s)` writes it (item 6), so a search for the
+   names `reveal` and `writeSecret` finds every place a program takes a
+   secret's value out of its `Secret`, apart from `json.encode` of a
+   struct that says `@wire(secrets: send)` (item 4). Search for the
+   names, not for `writeSecret(`, which a call with a capability list
+   does not hold.
    What `reveal()` gives is a plain value from there on, which the search
    does not follow: a binding of it, or a value made from it, prints as
    any other.
@@ -8059,29 +8628,26 @@ true
    A secret is in memory as any value is: nothing zeroes it when it is
    freed.
 6. A secret revealed straight into a write to standard output or
-   standard error is a compile error: `x.reveal()` as the argument of
-   `log.out`, `log.err`, `log.debug`, `log.outBytes`, `log.errBytes`,
-   `print`, `stdio.output.write` or `stdio.error.write`, or `${x.reveal()}`
-   in an f-string passed to one. Drop the reveal, so the line shows
-   `(secret)`, or write the secret to standard output on purpose:
-   `log.outSecret(x)` writes a `Secret<str>`'s value and a line feed,
-   and needs `log.stdout`; `stdio.output.writeSecret(x)` writes a
-   `Secret<Bytes>`'s bytes, and needs `stdio.output` (which `stdio`
-   holds). Each waits, as the write
-   in it does, and gives `null | IoError`: `_ <= log.outSecret(x)`. A
-   search for the names `outSecret` and `writeSecret`, which also match a
-   call with a capability list (`log.outSecret[log.stdout](x)`), finds
-   each place a program writes a secret on purpose, not each place one is
-   printed: a value
-   revealed into a binding first, or changed on the way
-   (`x.reveal() + "\n"`, `x.reveal().bytes()`), is not refused here and
-   still prints through `log.out` and the other writes. Nor is a
-   revealed value passed to `stdio.prompt` or `stdio.readSecret`, whose
-   prompt goes to standard error, to a Writer on `stdio.output` or
-   `stdio.error`, or to `lsc/log`'s Logger. A line that holds a secret
-   is one `Secret`: `log.outSecret(Secret(f'password=${token.reveal()}'))`.
-   For a `Secret<str>` `x`, `lsc fix` writes `log.out(x.reveal())` as
-   `log.outSecret(x)`.
+   standard error is a compile error: `x.reveal()` as the argument of a
+   log line (`log(x)`, `log.info`, `log.warn`, `log.error` or
+   `log.debug`), `print`, `stdio.output.write` or `stdio.error.write`, or
+   `${x.reveal()}` in an f-string passed to one. Drop the reveal, so the
+   line shows `(secret)`, or write the secret to standard output on
+   purpose: `stdio.output.writeSecret(x)` writes a `Secret<Bytes>`'s
+   bytes, with no line feed, and needs `stdio.output` (which `stdio`
+   holds). It waits, as the write in it does, and gives
+   `null | IoError`: `_ <= stdio.output.writeSecret(x)`. A line that
+   holds a secret is one `Secret` of its bytes:
+   `_ <= stdio.output.writeSecret(Secret(f'password=${token.reveal()}\n'.bytes()))`.
+   A search for the name `writeSecret` finds each place a program writes
+   a secret on purpose, not each place one is printed: a value revealed
+   into a binding first, or changed on the way (`x.reveal() + "\n"`,
+   `x.reveal().bytes()`), is not refused here and still prints through a
+   log line and the other writes. Nor is a revealed value passed to
+   `stdio.prompt` or `stdio.readSecret`, whose prompt goes to standard
+   error, to a Writer on `stdio.output` or `stdio.error`, or to
+   `lsc/log`'s Logger. `lsc fix` makes no edit here: the error's help
+   gives the line to write.
 7. At run time, scrub-on-write, natively and on
    node: the runtime scans this process's LightScript writes to standard
    output and standard error, subject to the permit and documented
@@ -8098,10 +8664,10 @@ true
    SecretInOutputError: the line held a registered secret`; on the
    signal exit path, the signal still terminates the process. A write the
    scan could not make (fail closed) is "I/O failed".
-   `log.outSecret` and `writeSecret` write one on purpose. On standard
+   `writeSecret` writes one on purpose. On standard
    error each registered value becomes `(secret)`, and each token or key
-   shape `(secret: <kind>)`, on every path to it alike (`log.err`,
-   `log.errBytes`, `stdio.error.write`). A card number's digits run
+   shape `(secret: <kind>)`, on every path to it alike (`log.warn`,
+   `log.error`, `log.debug`, `stdio.error.write`). A card number's digits run
    together inside a hex word of 32 characters or more (a git sha, a
    sha256, an md5; 40 when the word is glued after a letter or `_`) are a
    digest, not a card, and are written as they are; a card glued to a
@@ -8116,17 +8682,17 @@ true
    blocking descriptor the exit write waits as in the switch-off build.
    Natively, a child's start releases each descriptor's held line first,
    but never waits for a descriptor's print mutex another task holds: a
-   `log.out` or print that blocks, such as one to a full pipe nobody
+   log line or print that blocks, such as one to a full pipe nobody
    reads, does not hold up a `proc.start` in another task. A Stream write
    that waits for room leaves the mutex free, and a start can still wait
    to pay what the scrub owes for it.
 
 ```lsc-error
-// error: `log.out` is given `key.reveal()`, which writes the secret where logs and terminals keep it
-// fix: write it on purpose: `_ <= log.outSecret(key)`.
+// error: `log.info` is given `key.reveal()`, which writes the secret where logs and terminals keep it
+// fix: drop the reveal, or write its bytes on purpose: `_ <= stdio.output.writeSecret(Secret((key.reveal() + "\n").bytes()))`.
 fn main[log]():
   key = Secret("made-up")
-  _ <= log.out(key.reveal())
+  log.info(key.reveal())
 ```
 
 ```lsc-error
@@ -8825,15 +9391,17 @@ Each row is the summary at the top of its package's
 | `lsc/css` | `quote(text)` → `str`: `text` as a CSS string, with its quotes, safe inside a `<style>` element and a quoted `style="..."` attribute |
 | `lsc/csv` | RFC 4180 CSV, with no capability (`lsc doc csv`): `parse(text)` → `List<List<str>> \| ParseError`; `parseMaps(text)` → `List<Map<str, str>> \| ParseError`, under a header row; `write(rows)` → `str`; `parseWith`, `parseMapsWith` and `writeWith` take `options()`; `readRows(s)` and `readMaps(s)` read a Stream as it comes; `parser(options)` reads text in pieces |
 | `lsc/done` | Done files, a program's own file of the keys of work already done, one per line, as pure functions of its text with no capability: `isDone(done, key)` (a whole line, key and lines trimmed), `doneWith(done, key, keep)` → the text with `key`, trimmed, as its newest line, blank lines and an older copy dropped, at most the newest `keep` |
-| `lsc/flags` | Command lines: `command(name, summary)` with `.flag(f)`, `.arg(a)`, `.subcommand(c)`; `boolFlag`, `intFlag`, `stringFlag`, `listFlag`; `arg`, `optionalArg`, `restArgs`; `parse(program, args.list())` → `Parsed \| Help \| FlagError`; `read(program, args.list())` → `Parsed \| Exit`, which gives the help or refusal `Exit` for a program to write and return. Every call: `lsc doc flags` |
+| `lsc/flags` | Command lines: `command(name, summary)` with `.flag(f)`, `.arg(a)`, `.subcommand(c)`; `boolFlag`, `intFlag`, `stringFlag`, `listFlag`; `arg`, `optionalArg`, `restArgs`; `parse(program, args.list())` → `Parsed \| Help \| FlagError`; `read(program, args.list())` → `Parsed \| Exit`, which gives the help or refusal `Exit` for a program to write and return; `values(read, json.codec<T>())` and `chosen(read, json.codec<Cmd>())` → `T \| FlagError`, the chosen command as one member of a union of structs; `missingMembers(program, json.codec<Cmd>())` → the leaf commands the union lacks, then each tag that two commands share, with their paths; `.example(cmdline, what)`, `.group(heading)`, `.internal()` and `.notes(text)` for the help; `completion(program, shell)` → the bash, zsh or fish completion script. Every call: `lsc doc flags` |
 | `lsc/git` | Git's object and pack formats, with no capability (lib/git): `Kind` (`.commit`, `.tree`, `.blob`, `.tag`), `Object`; `encodeObject`, `objectId`, `idHex`, `idFromHex`, `encodeLoose`, `decodeLoose`, `decodeObject`, `loosePath`; `parseTree`, `encodeTree`, `sortEntries`; `parseHeaded`, `encodeHeaded`, `parseCommit`, `encodeCommit`, `parseTag`, `encodeTag`; `applyDelta`; packs: `checkPack`, `readEntry`, `indexPack`, `checkConnected(pack, tips, max)` → `PackIndex \| ParseError \| IoError` (`indexPack`, plus, as `git index-pack --strict`, every object any object in the pack names in the pack, of the kind named, and each tip in it; a tree entry's mode read as git reads it, `TreeEntry.names()` and `isTree()`), `verifyPack`, `objectAt`, `findObject`, `encodePack` → `WrittenPack \| IoError`, and `packWriter(count)` → `PackWriter`, a pack of any size a piece at a time (`header()`, `add(o, level)`, `finish()` → `WrittenTail`); the v2 index: `parseIndex` → `PackIndex \| ParseError`, `encodeIndex`. `encodeTree`, `encodeHeaded`, `encodeCommit`, `encodeTag`, `encodePack` and `encodeIndex` take a most size, kept to `object_limit`, and give a `TooLargeError` past it; `encodeLoose`'s is kept to `gzip.zlib_limit`; `encodeObject`, `encodePack` and `PackWriter.add` refuse an object over `object_limit`, and `encodePack` and `PackWriter.add` zlib data past `gzip.zlib_limit`, each with a `TooLargeError`; `packWriter` and `add` take no most size. Each reader that makes bytes (`decodeLoose`, `decodeObject`, `applyDelta`, `indexPack`, `checkConnected`, `verifyPack`, `objectAt`, `findObject`) takes one and refuses an object over it with a `ParseError`. Two `TooLargeError`s come from inflating: the pack readers (`indexPack`, `checkConnected`, `verifyPack`, `objectAt`, `findObject`) give `gzip.unzlibAt`'s for an entry that inflates past the size its header gives, and `decodeLoose` gives `gzip.unzlib`'s when the inflated bytes pass the limit plus 32. `decodeLoose` gives an `InvalidError` for a `max_bytes` below 0, and `PackWriter` one for an object past its count, an object added twice or a `finish()` short of its count. Other bad input is a `ParseError` |
 | `lsc/gzip` | DEFLATE and its gzip and zlib formats, with no capability (`lsc doc gzip`): `gzip(b, level)`, `deflate(b, level)`, `zlib(b, level)` → `Bytes`, at a level 0 to 9; `gunzip(b, max_bytes)`, `inflate(b, max_bytes)`, `unzlib(b, max_bytes)` → `Bytes \| ParseError \| IoError`, never more than `max_bytes` bytes; `unzlibAt(b, start, max_bytes)` → `Unzlibbed \| ParseError \| IoError`, one zlib stream from `start` and where it ends; `zlibWithin(b, level, max_bytes)` → `Bytes \| IoError`, `zlib` that stops with a `TooLargeError` as its output passes `max_bytes`, kept to `zlib_limit`; `crc32(b)`, `adler32(b)` → `uint32`, and `crc32Update(crc, b)`, `adler32Update(adler, b)` for data in pieces; `gunzipper(max_bytes, chunk: n)` → `Gunzipper`, a streaming gunzip (`push(piece)`, `next()` → a chunk, null for more input, or End, `finish()`), and `gunzipStream(s, max_bytes)` → an iterator of chunks over a Stream |
 | `lsc/hold` | Holds, pure leases a program keeps in its own records, on the caller's clock, with no capability: `Hold(holder:, until_ms:)`, `holdUntil(since_ms, ttl_ms)`, `holdAlive(h, now_ms)` (held up to and at `until_ms`), `takeHold(cur, holder, now_ms, ttl_ms)` → `Hold \| null` (null: another holder's is alive; the holder's own renews), `holdChain(until_ms, beats, ttl_ms)` → `(int, bool)`, the end of the continuous renewals and whether every beat joined |
+| `lsc/html` | The WHATWG HTML parser (Living Standard §13.2), with no capability (lib/html/README.md): `parse(html, scripting)` → `Document` and `parseFragment(html, Context(name, namespace, attributes, mode, in_form))`, the tree builder of §13.2.6 and §13.4 (insertion modes, adoption agency, foster parenting, templates, SVG and MathML), into an arena `Document` of `Node`s (`.element` with `Namespace` and `Attr`s, `.text`, `.comment`, `.doctype`, `.processing_instruction`, template contents as `.document_fragment`), its `QuirksMode` and every `ParseIssue`; and the tokenizer of §13.2.5: `tokenize(input, options)` → `Tokens`, and `tokenizer(input, options)`, a `Tokenizer` whose `next()` stops after each start tag for a tree builder's `setState`; the serializer of §13.3: `serialize(doc, id)` (inner HTML) and `outerHtml(doc, id)`; and read-only queries: `textContent`, `getAttribute`, `getElementById`, `getElementsByTagName` and `ByClassName`, a Selectors Level 4 subset (`parseSelector`, `querySelectorAll`, `querySelector`, `matches`, `closest`), and typed extraction in tree order: `title`, `links`, `headings`, `metas` and `forms` with their fields (`links(doc, document_url)` and `forms(doc, document_url)` resolve hrefs and actions); URLs: `resolveUrl(reference, base_url)` and `documentBaseUrl(doc, document_url)`; and the static page reader: `readPage(html, base_url)` and `readDocument(doc, base_url)` → `PageRead(title, text, needs_script, reason)`, the page's readable text with links as `[label](url)`, or `needs_script` with a `reason` for an app shell that only script would fill in; and a static accessibility tree (HTML-AAM, accname 1.2): `accessibilityTree(doc, base_url, scripting)` → `AxTree` of `AxNode`s (role, name, description, level, `href` and resolved `url`, value, states), with `render()`, `interactive()` and `landmarks()`; `computedRole`, `accessibleName`, `accessibleDescription` |
 | `lsc/http` | Client: `request(method, host, path)` → `Request`, with `.header(n, v)`, `.withBody(b)`, `.withReadTimeout(ms)`; `authority(host, port)`, `port` a `Port`; `encodeRequest(req)`; `writeRequest(s, req)`; `send(s, req)` and `readResponse(s, method)` → `Response \| HttpError \| IoError`, where `s` is a `Stream` or an `http.Conn`, such as a TLS connection (`lsc doc http`). `Response`: `status`, `reason`, `headers`, `body` (`now body.read()`, `now body.readAll()`, `now body.close()`); `events(body)` reads server-sent events. Server: `requestLimits()`, `readRequest(...)`, `responseWriter(conn, status, reason, headers, length, timeout_ms)` → `ResponseWriter \| HttpError \| IoError`, a body sent in pieces, sized or chunked, each piece's write within `timeout_ms` (`now w.write(b)`, `now w.finish()`, `now w.abort()`, `w.sent`), `encodeResponse(...)` (an empty body on a 1xx, 204 or 304 is no body; a 205 goes out with `Content-Length: 0` and is refused a body), `encodeAnswer(method, status, reason, headers, body)` → `ResponseBytes \| HttpError` (`bytes`, and `dropped`: the body or Content-Length a 1xx, 204, 205 or 304 went without, for the log), `encodeRefusal(e)` (a 413 sends the `RequestLimits.body_too_large` hook's `Refusal` when set, and any refusal the `RequestLimits.refused` hook's), `encodeServerError(head_only)` (the 500 to send when `encodeResponse` refused an answer; `head_only: true`, for a HEAD request, leaves out its body). WebSocket: `webSocketAccept`, `webSocketUpgrade`, `webSocketResponse`, `webSocketReader`, `webSocketText`, `webSocketBinary`, `webSocketPing`, `webSocketPong`, `webSocketClose`; a client's: `webSocketRequest(req, key, protocols)`, `webSocketAccepted(head, key, protocols)`, `webSocketClientReader()`, `webSocketMask(frame, key)`. `Conn`, a connection as an interface (`read`, `write`, `close`), and `plain(s)` → `Conn` for a Stream. RFC 9457 problems: `problem(status)` → `Problem`, with `.withDetail(d)`, `.withType(uri)`, `.withInstance(uri)`, `.withMember(name, json)`, `.withString(name, s)`, `.withInt(name, n)`; `problemJson(p)` → `str \| HttpError`, `problemResponse(p, headers)` → `Bytes \| HttpError`; `reasonPhrase(status)`, `jsonString(s)` |
 | `lsc/https` | A whole request to an `http:` or `https:` URL, and TLS connections, with the system's roots (`lsc doc http`), holding `net`, `clock`, `random`, `fs.read`, `env` and `task`: `get(url)`, `request(method, url)` → `FetchRequest`, with `.header(n, v)`, `.withBody(b)`, `.withTimeout(ms)` (30 s for the whole request), `.withMaxBytes(n)` (16 MiB), `.withRedirects(n)` (none), `.withoutRedirectBody()` and `.withRoots(roots)`; `fetch(req)` → `FetchResponse \| HttpError \| IoError \| TlsError \| ParseError` (fields `url`, `version`, `status`, `reason`, `headers`, `body`); `fetchInto(req, f)`, `f` a `FileHandle` that writes, → `FetchedInto` (fields `response`, `size`, `sha256`) or the same errors, the body written to `f` as it comes; `connect(host, port, alpn, timeout_ms)`, `port` a `Port`, → `TlsStream \| IoError \| TlsError`, whose `t.wipeSecrets()` zeroes its keys and closes it after a `read` or `write` that `within` stopped |
 | `lsc/icons` | lucide's icons as data, with no capability: `Icon(name:, shapes:)`, one function for each icon by lucide's file name in camelCase, as `x()`, `arrowLeft()` and `trash2()`, and `all()`; `draw(icon, size, attrs)` → `ui.Node<M>`, an inline `svg` `size` pixels square drawn as lucide draws it (stroked in `currentColor`, 2 wide, round caps and joins), hidden from assistive technology unless `attrs` hold `ui.label(...)`, where an attribute in `attrs` takes the place of lucide's of the same name, as `ui.svgAttr("stroke-width", "1.5")`. tools/generate-icons.lsc writes lib/icons/lucide.lsc from lucide's git repository at one tag, with its ISC licence (lib/icons/LICENSE) |
+| `lsc/ids` | Type-prefixed, time-sortable ids, `<prefix>_<9 time chars><random chars>` in lower-case Crockford base32, the time in ms from 2025-01-01 (lib/ids/README.md): `format(prefix, ms, random, random_chars: 16)` → `str \| IdError`, pure; `mint[clock, random](prefix, random_chars: 16)` → `str \| IdError \| IoError`; `Minter(prefix:, random_chars:)`, `now m.next(ms, random)` (pure) or `now m.mint()`, in order within one ms (the last random part plus one; one past its top an `IdError`); `Minter.restore(id, prefix: null, random_chars: null)` → `Minter \| ParseError`, to carry on from a stored id; `parse(s, prefix: null)` → `ParsedId` (`prefix`, `ms`, `random`) `\| ParseError`, any random width up to 64 characters in all; `isValid(s, prefix: null)`, `validPrefix(p)`, `randomBytesFor(n)`; `epoch_ms`, `min_ms`, `max_ms`, `time_chars`, `default_random_chars`, `max_prefix`, `max_length` |
 | `lsc/jobs` | A durable job queue on River's design (`lsc doc jobs` has its guide, examples and behaviour, and this row its whole API): `JobState` (`.scheduled`, `.available`, `.running`, `.retryable`, `.completed`, `.cancelled`, `.discarded`), `Job`, `Kind(name:, timeout_ms:, max_attempts:, max_backoff_s:)`, `EnqueueRequest`, `Unique(key:, preset:, period_s:)` with `Uniqueness` `.coalesce` or `.once`; the log's records, `Change`; `emptyState()` → `State`, with `now st.apply(change, mono_ms)` and `st.snapshot()`; `startSnapshot(st)` → `SnapshotBuild`, the same records built a chunk at a time while the state changes (`now b.note(st, changes)` before each change applies, `now b.step(st, n)`, `b.done()`, `now b.take()`); the rules, each giving the records it decided: `enqueueJob`, `fetchJobs`, `startRun`, `beatRun`, `finishRun` (outcomes `Done`, `Retry(message:)`, `Cancel(reason:)`, `Snooze(ms:)`), `rescueRuns`, `cancelJob`, `retryJob`, `pruneJobs` (it reads the ended jobs by when they ended, only as far as those old enough) and `pruneJobsByWalk` (the walk of every ended job it replaced, `ServeConfig.prune_by_walk`'s kill switch), `switchTriggers`, `triggersOn`, `nextWakeInMs`, `backoffMs(attempt, max_backoff_s, jitter_permille)`; periodic schedules: `Schedule`, `Calendar` (UTC), `CatchUp` `.latest` or `.each`, `checkSchedule`, `schedulesDue`, `nextScheduleInMs`, `latestMatch`, `earliestMatch`; the log store, which uses the `fs` it is given, so grant it `fs.under(<state folder>)`: `openLog[fs](dir, now_ms, mono_ms, limit_bytes:, queue_capacity:)` (both optional) → `Opened(replayed:, writer:) \| IoError \| LogError`, replaying to the last whole record; `LogWriter`: `submit(changes)` and `compact(snapshot)` → `Channel<Synced \| IoError> \| Full \| Stopped` (Stopped after `stop()`), never blocking, and `compactLater()` → `CompactLater(reply:, snapshot:) \| Full \| Stopped`, a compaction placed now whose snapshot is sent on `snapshot` once built; and the writer task `run[fs, task, clock](start_bytes)`, one write and sync for every batch waiting; `encodeLine`, `decodeLine`; the server, `serve[fs, clock, random, listen, task, log](cfg: ServeConfig)` → `null \| IoError`: a worker port and a forge port on 127.0.0.1 and an admin unix socket in its state folder, its config landed (`ServeConfig`, `Follower(unit:, host:, owner:, timeout_ms:, max_backoff_s:, max_attempts:, on_push:, on_release:)`, `Caller(name:, host:, queues:, kinds:, owner:)`), each caller's token read from its credentials folder and kept only as a sha256; it returns the error that broke its log, so its unit restarts it; `sudoRefusal(sudo_uid, args, followers)` → `str \| null`, what `lsc-jobs` refuses under sudo: it fails closed, so root (`SUDO_UID` 0) runs everything and every other caller only `triggers off\|on [<one follower>]` and `help`; `ping_kind` and `pingKind()`, the kind of the admin ping (`POST /v1/ping`, `lsc-jobs ping`); `percentEncode(s)` and `percentDecode(s)` for admin query values; the protocol, `FetchRequest`, `WireJob`, `FetchAnswer`, `LeaseRequest`, `PulseAnswer`, `EndRequest`, `WireOutcome`, `EnqueueWire`, `EnqueueAnswer`, `Refusal`, the admin structs, and `protoUsed(theirs)` (versions n and n-1); the client, `Client(url:, token: Secret<str>)`, `call[net](c, path, body, timeout_ms)` → `Answer \| IoError`, and `enqueue[net, clock](c, req, timeout_ms)` → `Queued(id:, deduped:) \| EnqueueError`, which retries a 429, a 5xx or no answer at 0.5, 1, 2 ... up to 10 s until `timeout_ms`; the worker, `work[net, clock, task, proc, fs, env, log](cfg: WorkerConfig, runner: Runner)` → `null \| IoError`, which leases jobs for `slots` at once, runs each body as a task (`/v1/start` first, the start report as it starts, a beat every `beat_ms`, cancelled at its timeout, on a `lost` or `cancel` pulse and after `cut_off_ms` unanswered) and returns when its `binary` changes; `Runner` (`units`, `runJob`, `ended`), the kinds a worker runs, each passing its kind only the grants it names; `JobCtx` (with `key()`, the idempotency key); `HostKinds` (`unit`, which starts one of the host's own units by `svc.start`, the `discard-notice` and `flood-notice` kinds, sent with the mail tool, and `ping`, Done at once with no grant used); the backstop (backstop.lsc), a follower's own timer run: `Backstop` (its `env`, the mail tool's environment), `backstopBegin[fs, clock, proc, env?](b, owed)` → `Gate \| IoError`, `backstopEnd[fs, clock, proc, env?](b, g, done: RunFound)` → `EndLines \| IoError` (granted `env` with no `b.env`, the mail tool gets this program's PATH and HOME), `poEnv(env_list, home)` → the list with HOME added where it has none, and the pure `decide(Seen)` → `Decision` |
-| `lsc/json` | `parse(text)`, `parseStrict(text)` → `Doc \| JsonError`; `Doc` reads by node: `getString(i, key)` → `str \| JsonError`, `getStringOr(i, key, fallback)` → `str`, `optString(i, key)` → `str \| null \| JsonError`, and the same for `Int`, `Float` and `Bool`; `jsonWriter()`, `quote(s)`, `jcs(doc, i)`; `decode<T>(text)` → `T \| DecodeError` and `encode<T>(value)` → `str \| JsonError`, written for each `T`. Every call: `lsc doc json` |
+| `lsc/json` | `parse(text)`, `parseStrict(text)` → `Doc \| JsonError`; `Doc` reads by node: `getString(i, key)` → `str \| JsonError`, `getStringOr(i, key, fallback)` → `str`, `optString(i, key)` → `str \| null \| JsonError`, and the same for `Int`, `Float` and `Bool`; `jsonWriter()`, `jsonRawWriter()`, `quote(s)`, `jcs(doc, i)`, `jcsRaw(doc, i)`; `decode<T>(text)` → `T \| DecodeError` and `encode<T>(value)` → `str \| JsonError`, written for each `T`; `edit(text)` → `Editor \| JsonError` queues lossless snapshot edits with typed codec or raw set/add/insert, remove, and strictly checked render. Every call: `lsc doc json` |
 | `lsc/jsonpath` | `query(doc, path)` → `List<int> \| QueryError`, `compile(path)`. jq: `jq(program)`, `jqOptions()`, `jqRun(input, program, options)` → `JqResult \| QueryError` (fields `outputs`, `text`), `jqLines`, `toJson`, `jqText`, `rawText` |
 | `lsc/jsonschema` | JSON Schema (draft 2020-12 subset), with no capability (`lsc doc jsonschema`): `compile(text)` → `Schema \| SchemaError`; `validate(schema, doc, i)` → `List<Violation>`, `[]` when valid, each with `instance`, `keyword`, `schema` and `message`; `validateText(schema, text)` → `List<Violation> \| JsonError` |
 | `lsc/log` | A leveled logger, imported as `import lsc/log as logger`: `new()` → `Logger`, with `.level(name)` → `Logger \| LogError`, `.jsonLines()`, `.textLines()`, `.with(fields)`; `field(key, value)`; `l.debug(m)`, `l.info(m)`, `l.warn(m)`, `l.error(m)` on stderr; `l.line(level, m)` → `str \| LogError`; `l.enabled(level)`. Every call: `lsc doc logging` |
@@ -8841,9 +9409,9 @@ Each row is the summary at the top of its package's
 | `lsc/notedb` | NoteDB's paired files: `foo.md`, edited by hand, beside `.foo.md.note`, a SQLite replica of its lsc/ot history. Lines as a tree: `treeOfText`, `textOfTree`, `diffOp(tree, text, mut mint)`. `newReplica(author, doc, random)` → `Replica` (`ingest(text, ms)` and `ingestOver(base, text, ms)` → `Ingested` or `TooLarge`, `outgoing()`, `absorb(answer)` → `Absorbed` with `lost` lines, `status()`, `takeEvents()`), `replay(author, doc, random, events)`; `openSidecar[fs, random](path)` → `Sidecar` (`meta`, `events`, `append`, `appendWith`, synchronous=FULL), `sidecarPath(md)`; the server side `newHub()` → `Hub` (`open`, `receive`, `since`, `text`, `textAt`), `pullJson`, `answerJson`; tailnet trust in `trust.lsc` |
 | `lsc/oslog` | The system log as records, holding `proc` and `clock`, granted `proc` for the one tool (`lsc doc system`): `show[proc.only("/usr/bin/log")](q, timeout_ms: t)` → `List<Entry> \| IoError` from `log show --style ndjson` or `journalctl -o json`; `stream(q)` → `Follow`, whose `nextEntry(timeout_ms: t)` → `Entry \| End \| IoError` and `stop()`; `Query(level:, os:, predicate:, units:, matches:, last_ms:, start_ms:)`; `Entry`: `time_ms`, `process`, `pid`, `subsystem`, `level`, `priority`, `message`, `raw` |
 | `lsc/ot` | `apply(tree, op)`, `transform(a, b, side)`, `parseOpText(s)`, `treeOf(blocks)`, `paragraph(id, text)`, `markdown(tree)`. `apply` and `parseOpText` give `T \| OtError`; the others cannot fail |
-| `lsc/outbox` | Sends that must happen once, as intents under an idempotency key, pure (a pruned key is remembered, the newest `remember_max`, 4096 by default; past that, or in a fresh outbox after a stop, since `close` hands over entries and not `remembered`, it reads as new): `Outbox<T>()`; `now o.offer(Entry(key:, group:, fingerprint:, payload:, queued_at:, next_at:))` → `Offered` (`.queued`, `.same` for a replay of the key with its group and fingerprint, `.conflict` for another request under it, `.closed`); `now o.claimDue(now_ms)` hands out each group's oldest unsent entry when it is due, one attempt per group until `now o.release(group)`; `now o.markAttempt(key)` (uncertain from here); `now o.settle(key, outcome, now_ms, policy)` with `Accepted()`, `Refused(status:, reason:)`, `NoAnswer(maybe:)` or `Cut()` → `Settled<T> \| null` (`entry`, `final`; a refusal's `status` is kept on the entry); `Policy(backoff: retry.Backoff(...), patience_ms:, gave_up:, uncertain_reason:)`; `due`, `get`, `group`, `unsent`, `keep(e, now_ms)`, `put`, `prune(shown, now_ms, keep_ms)`, `close()`; `now o.supersede(group, by_key, now_ms)` fails a group's unsent entries and marks its in-flight one (it ends failed unless accepted); `markAttempt(key, attempt_id)`; `foldEvents(events, live)` rebuilds an outbox from the `EvOffer<T> \| EvOther` log (`EvOffer`, `EvAttempt`, `EvSettle`, `EvSupersede`, `EvPrune`, `EvRelease`, `EvRemember`, plain structs `json.codec` encodes), an attempt whose id is not in `live` reading as uncertain; `settleAttempt(key, attempt_id, ...)` → `Settled<T> \| Stale` settles only the entry marked with that attempt; the durable form, shared by processes, is lsc/outbox_durable. A page's sends while it may be offline (queue.lsc): `emptyQueue(owner, online, policy)` → `Queue \| QueueError` (an empty owner refused), a `Queue` over `Outbox<Post>` (`Post(path:, body:)`, a JSON body; its fingerprint `fingerprintOf(post)`, 32 hex digits of a SHA-256), which drops sent sends older than its `keep_ms` (10 minutes) as it enqueues and settles, remembering their keys (`page_remember_max`, 128), and keeps a failed send until `now q.dismiss(key)`; `now q.enqueue(key, group, post, now_ms)` → `Offered \| QueueError` (it drops every sent send before it refuses one for room; refused, nothing kept, when its text would still pass `saved_max_units`, 131,072, a thirty-second of one `storage` value); `waiting()`, `sent()`, `failed()`, `get(key)`; `now q.setOnline(online, now_ms)` (back online, every waiting send is due at once); `now q.claim(now_ms)`, each group's due send marked, none offline; `now q.settle(key, outcome, now_ms)` (null, changing nothing, unless `key` is in flight); `nextAt()`; `prune(shown, now_ms, keep_ms)`; `encode()` → `str \| QueueError` (refused only past `value_max_units`, 4,194,304, one value, so a queue saved under a larger cap still saves and drains; the text an enqueue measured, `restore` read or `now q.keep()` (→ `str \| QueueError`) encoded, is kept as `q.encoded`, an `Encoded`, and given again while it is the queue's as it is, so an enqueue and its save encode once, and a save after `keep()` and the next `restore` over that queue encode nothing more) and `restore(text \| null, owner, online, policy, known:)` → `Queue \| Dropped \| QueueError` (a send in flight comes back uncertain; `known`, a queue the caller holds, is given back with no decode when `text` is its own text (kept, or encoded once) and none of its sends is in flight; a value saved under another owner is `Dropped(count:, settled:, queue:)`, never restored; an empty owner refused; `keep_ms` kept); `outcomeOf(status)`; `pagePolicy()` (1 s doubling to 30 s, a week's patience) |
+| `lsc/outbox` | Sends that must happen once, as intents under an idempotency key, pure (a pruned key is remembered, the newest `remember_max`, 4096 by default; past that, or in a fresh outbox after a stop, since `close` hands over entries and not `remembered`, it reads as new): `Outbox<T>()`; `now o.offer(Entry(key:, group:, fingerprint:, payload:, queued_at:, next_at:))` → `Offered` (`.queued`, `.same` for a replay of the key with its group and fingerprint, `.conflict` for another request under it, `.closed`); `now o.claimDue(now_ms)` hands out each group's oldest unsent entry when it is due, one attempt per group until `now o.release(group)`; `now o.markAttempt(key)` (uncertain from here); `now o.settle(key, outcome, now_ms, policy)` with `Accepted()`, `Refused(status:, reason:)`, `NoAnswer(maybe:)` or `Cut()` → `Settled<T> \| null` (`entry`, `final`; a refusal's `status` is kept on the entry); `Policy(backoff: retry.Backoff(...), patience_ms:, gave_up:, uncertain_reason:)`; `due`, `get`, `group`, `unsent`, `keep(e, now_ms)`, `put`, `prune(shown, now_ms, keep_ms)`, `close()`; `now o.supersede(group, by_key, now_ms)` fails a group's unsent entries and marks its in-flight one (it ends failed unless accepted); `markAttempt(key, attempt_id)`; `foldEvents(events, live)` rebuilds an outbox from the `EvOffer<T> \| EvOther` log (`EvOffer`, `EvAttempt`, `EvSettle`, `EvSupersede`, `EvPrune`, `EvRelease`, `EvRemember`, plain structs `json.codec` encodes), an attempt whose id is not in `live` reading as uncertain; `settleAttempt(key, attempt_id, ...)` → `Settled<T> \| Stale` settles only the entry marked with that attempt; the durable form, shared by processes, is lsc/outbox_durable. A page's sends while it may be offline (queue.lsc): `emptyQueue(owner, online, policy)` → `Queue \| QueueError` (an empty owner refused), a `Queue` over `Outbox<Post>` (`Post(path:, body:)`, a JSON body; its fingerprint `fingerprintOf(post)`, 32 hex digits of a SHA-256), which drops sent sends older than its `keep_ms` (10 minutes) as it enqueues and settles, remembering their keys (`page_remember_max`, 128), and keeps a failed send until `now q.dismiss(key)`; `now q.enqueue(key, group, post, now_ms)` → `Offered \| QueueError` (it drops every sent send before it refuses one for room; refused, nothing kept, when its text would still pass `saved_max_units`, 131,072, a thirty-second of one `storage` value); `waiting()`, `sent()`, `failed()`, `get(key)`; `now q.setOnline(online, now_ms)` (back online, every waiting send is due at once); `now q.claim(now_ms)`, each group's due send marked, none offline; `now q.settle(key, outcome, now_ms)` (null, changing nothing, unless `key` is in flight); `nextAt()`; `prune(shown, now_ms, keep_ms)`; `encode()` → `str \| QueueError` (refused only past `value_max_units`, 4,194,304, one value, so a queue saved under a larger cap still saves and drains; the text an enqueue measured, `restore` read or `now q.keep()` (→ `str \| QueueError`) encoded, is kept as `q.encoded`, an `Encoded`, and given again while it is the queue's as it is, so an enqueue and its save encode once, and a save after `keep()` and the next `restore` over that queue encode nothing more) and `restore(text \| null, owner, online, policy, known:)` → `Queue \| Dropped \| QueueError` (a send in flight comes back uncertain; `known`, a queue the caller holds, is given back with no decode when `text` is its own text (kept, or encoded once) and none of its sends is in flight; a value saved under another owner is `Dropped(count:, settled:, queue:)`, never restored; an empty owner refused; `keep_ms` kept; the queue's `stored`, a `Stored(text:)`, is the value it was read from); `merge(q, text)` → `Queue`, `q` with the sends another page saved in `text` since `q` was read (by key: a send either side has dropped stays dropped, one it forgot past `page_remember_max` too (`forgot_through`), of one both hold the one further along, the other's in flight back as uncertain), `stored` set to `text`; `outcomeOf(status)`; `pagePolicy()` (1 s doubling to 30 s, a week's patience) |
 | `lsc/outbox_durable` | The durable form of lsc/outbox's `Outbox<T>`: a log in a folder that any number of processes share, on lsc/store; native only (`import lsc/outbox_durable`; the pure `Outbox<T>`, the events and `foldEvents` are lsc/outbox's): `Durable(dir:, codec: json.codec<EvOffer<T> \| EvOther>(), name:, limit_bytes:, fault_compaction:)` (`limit_bytes` a fixed compaction threshold, null for the default rule below; `fault_compaction` a test seam: a due compaction reports a failure instead of running): files `.lock`, `outbox.log`, `.claim-<id>`; one transaction at a time, `begin(d, wait_ms, from:)` → `Txn<T> \| DurableError` (lock, replay, rebuild; with `from:` an earlier `Txn.cache`, a `Cache<T>`, only what was written since unless a compaction replaced the file, `Txn.read_from_start` saying which), its `offer`, `supersede`, `settle`, `settleAttempt`, `prune`, `release` (each applied and recorded), `end(txn)` → `Committed \| DurableError` (append, wait for Synced; from then on a success, with a compaction's failure as `warning`; compact when the log is 64 KiB and twice its live snapshot; stop the writer, release) or `abandon(txn)`, or `endNow(txn)` → `Committed \| DurableError` (with `fs` alone, no task: the batch is written in the caller through `TypedLog.appendNow`, never compacted, and `.lock` is let go; a message starting "outcome uncertain" means the batch may be in the log, so replay with a fresh `begin`); a send outside the lock: `claim(d, now_ms)` → `List<Claimed<T>> \| DurableError` (one attempt id each, its `.claim-<id>` flock taken before `EvAttempt` is written and held across the request) and `settleClaim(d, claimed, outcome, policy, now_ms)` → `Settlement<T> \| DurableError` (`settled`, `warning` as `Committed`'s; `EvSettle` with the attempt id, synced, lock let go, then the claim released; `stale` and nothing written when the entry is no longer marked with that attempt); `claimFrom(d, now_ms, from:)` → `Claims<T>` (`claimed`, `warning`) and `settleClaim(..., from:)` take `begin`'s `from:` and give back their transaction's `cache` and `read_from_start`; a claimer that died leaves its entry uncertain and its group free on the next transaction (liveness is a `takeLock` of the claim, not a pid); the ordering, ownership and crash cases are in durable.lsc's header |
-| `lsc/page` | A view's loop on a page, holding `dom`, `net` for its requests and `clock` for a component's timers, for `lsc build --target dom` only, as a page's `main` runs it: `s: page.Screen<Msg> = page.screen(64)`, the loop's inbox of `capacity` items (1 to 65,536) and the page's grants; `let mut shown: page.Shown<Msg> = page.empty()`, what the page shows before the first render; in `tasks.all:`, `task page.listen(s)`, the listener, which sends the loop one token for each record the page queued, in order; then each turn `now shown = page.render(s, shown, view(m))`, which applies the view, diffed from what the page shows, as one patch list (the first starts with the `parts` patch of `ui.printPatches` where the view places components), and gives a `Shown` whose `error` is what it refused or why it mounted the page again, and names each component instance whose effects the page refused because its request ids ran out, with how many, and `e <= page.next(s, mut shown)` → `ui.Event<Msg> \| ui.Request \| ui.Stop \| ui.Broken \| null`: what the user did or an effect's outcome (`ui.got(msg)` sent to `s.inbox`) as a `ui.Event` whose `msg` goes to `update`, with the control's `value` and `checked` and a key event's `key` and modifiers; a `ui.Broken` (`why`) for an image the page could not show, a link to a host it does not name, or a loop that cannot go on; or null once the inbox is closed or the task is asked to stop. A record whose handler is in a component's view, and a reply to a component's request, run that instance's `update` (`ui.route`, `ui.answer`): `next` applies the list that draws what changed, with no view of the app's, to `shown`, and gives what the steps queued, one item a call and in order, before it takes another record or reply: an out under the root as a `ui.Event`, a `ui.Request` (`instance`, `id`, `kind`, `path`, `body`, `ms`, `lasts`) for the loop to run, and a `ui.Stop` (`instance`, `id`) for it to end the timer or subscription it runs for that pair. A render's queued items, from `init` and `changed`, come after those queued before it, and its `ui.focus` ids are focused after its list. `task page.run[net.page(), clock](s, request, stop)` runs the closed set and sends each reply into `s.inbox` as `ui.replied(reply)`: `read` (`net.get`) and `post` (`net.post`) once, `after` once after `ms` unless `stop` gets a value first, and `every` and `poll` (a read) each `ms` until `stop` gets a value; any other kind fails, with no request made. The loop keeps each lasting request's `stop` by (instance, id), sends to it at its `ui.Stop`, and sends to every one left as it ends (lib/page/page.lsc's head has the loop). `next` clears `shown.error` as it starts, and keeps in it every list it drew that was refused, or why it drew the page again, with what that drawing refused, and each instance whose effects it refused, in order: its message names each, joined by "; then ". Pass `render` and `next` the `Shown` the last `render` or `next` left. `page.focus(s, id)` focuses the element with that id after the next render's list; a list the membrane refuses, or that stops twice, drops it, as it drops a component's `ui.focus`. Requests to the page's own origin, which its script's `data-lsc-*` attributes declare: `r <= page.send(page.Request(method:, path:, body:, headers:))` → `Reply \| IoError`, a `Reply` (`status`, `body`, `headers`, `ok()`, `header(name)`) for every status; `s <= page.stream(request)` → `OpenReply \| IoError`, its status and headers first, then its body once, by `page.events(s)` → `Events \| IoError` (server-sent events: `e <= now events.next()` → `sse.Event \| End \| IoError`, `lastId()`, `retry()`, `resume()`), `page.text(s)` → `str \| IoError`, or `page.close(s)` → `bool`. A body is `Json(text:)`, `Form(fields:)` or null; a header or form field is `Field(name:, value:)`. A send queue that waits out the network (lsc/outbox's `Queue`, lib/page/queue.lsc): `QueueStore`, keyed text whose `get`, `set` and `remove` each wait and give a union with an error, and `PageStorage()`, the page's own `storage`; `q <= page.loadQueue(store, key, owner, online, policy, known:)` → `outbox.Queue \| outbox.Dropped \| outbox.QueueError \| IoError`, empty when nothing is saved, and a queue saved under another owner removed and given back as `outbox.Dropped` (its count), and an empty owner refused with the store untouched, and `known`, the queue the page holds, given back with no decode when the store holds its own text and none of its sends is in flight; `r <= page.saveQueue(store, key, q)` → `null \| outbox.QueueError \| IoError` (a queue with no owner never saved); `o <= page.post(entry, header)` → `outbox.Outcome`, one `POST` of the entry's JSON body with its idempotency key in `header` |
+| `lsc/page` | A view's loop on a page, holding `dom`, `net` for its requests and `clock` for a component's timers, for `lsc build --target dom` only, as a page's `main` runs it: `s: page.Screen<Msg> = page.screen(64)`, the loop's inbox of `capacity` items (1 to 65,536) and the page's grants; `let mut shown: page.Shown<Msg> = page.empty()`, what the page shows before the first render; in `tasks.all:`, `task page.listen(s)`, the listener, which sends the loop one token for each record the page queued, in order; then each turn `now shown = page.render(s, shown, view(m))`, which applies the view, diffed from what the page shows, as one patch list (the first starts with the `parts` patch of `ui.printPatches` where the view places components), and gives a `Shown` whose `error` is what it refused or why it mounted the page again, and names each component instance whose effects the page refused because its request ids ran out, with how many, and `e <= page.next(s, mut shown)` → `ui.Event<Msg> \| ui.Request \| ui.Stop \| ui.Broken \| null`: what the user did or an effect's outcome (`ui.got(msg)` sent to `s.inbox`) as a `ui.Event` whose `msg` goes to `update`, with the control's `value` and `checked` and a key event's `key` and modifiers; a `ui.Broken` (`why`) for an image the page could not show, a link to a host it does not name, or a loop that cannot go on; or null once the inbox is closed or the task is asked to stop. A record whose handler is in a component's view, and a reply to a component's request, run that instance's `update` (`ui.route`, `ui.answer`): `next` applies the list that draws what changed, with no view of the app's, to `shown`, and gives what the steps queued, one item a call and in order, before it takes another record or reply: an out under the root as a `ui.Event`, a `ui.Request` (`instance`, `id`, `kind`, `path`, `body`, `ms`, `lasts`, and an upload's `input` and `fields`) for the loop to run, and a `ui.Stop` (`instance`, `id`) for it to end the timer or subscription it runs for that pair. A render's queued items, from `init` and `changed`, come after those queued before it, and its `ui.focus` ids are focused after its list. `task page.run[net.page(), clock](s, request, stop)` runs the closed set and sends each reply into `s.inbox` as `ui.replied(reply)`: `read` (`net.get`) and `post` (`net.post`) once, `upload` once (a `multipart/form-data` POST of its `fields`, then the files its file input holds, which the page reads as it sends; no such input, or no files, fails with no request made), `after` once after `ms` unless `stop` gets a value first, and `every` and `poll` (a read) each `ms` until `stop` gets a value; any other kind fails, with no request made. The loop keeps each lasting request's `stop` by (instance, id), sends to it at its `ui.Stop`, and sends to every one left as it ends (lib/page/page.lsc's head has the loop). `next` clears `shown.error` as it starts, and keeps in it every list it drew that was refused, or why it drew the page again, with what that drawing refused, and each instance whose effects it refused, in order: its message names each, joined by "; then ". Pass `render` and `next` the `Shown` the last `render` or `next` left. `page.focus(s, id)` focuses the element with that id after the next render's list; a list the membrane refuses, or that stops twice, drops it, as it drops a component's `ui.focus`. `task page.media(s, "(min-width: 64rem)", msg)` follows a CSS media query: it sends `msg` to the loop as a `ui.Event` whose `checked` is whether the page matches, once as it starts and then at each change; the query is a string literal or a constant whose value is one, and in a browser with no `matchMedia` it matches nothing. Requests to the page's own origin, which its script's `data-lsc-*` attributes declare: `r <= page.send(page.Request(method:, path:, body:, headers:))` → `Reply \| IoError`, a `Reply` (`status`, `body`, `headers`, `ok()`, `header(name)`) for every status; `r <= page.sendBytes(request)` → `BytesReply \| IoError`, the same request under the same checks, whose `body` is the reply's `Bytes` as they came (at most 16 MiB, never decoded); `s <= page.stream(request)` → `OpenReply \| IoError`, its status and headers first, then its body once, by `page.events(s)` → `Events \| IoError` (server-sent events: `e <= now events.next()` → `sse.Event \| End \| IoError`, `lastId()`, `retry()`, `resume()`), `page.text(s)` → `str \| IoError`, or `page.close(s)` → `bool`. A body is `Json(text:)`, `Form(fields:)` or null; a header or form field is `Field(name:, value:)`. A send queue that waits out the network (lsc/outbox's `Queue`, lib/page/queue.lsc): `QueueStore`, keyed text whose `get`, `set`, `remove` and `setIf` (a compare-and-set) each wait and give a union with an error, and `PageStorage()`, the page's own `storage`, whose calls IndexedDB holds back for 5 s behind another tab give a `TimedOutError`; `q <= page.loadQueue(store, key, owner, online, policy, known:)` → `outbox.Queue \| outbox.Dropped \| outbox.QueueError \| IoError`, empty when nothing is saved, and a queue saved under another owner written over with an empty queue, only while the key still holds it, and given back as `outbox.Dropped` (its count), and an empty owner refused with the store untouched, and `known`, the queue the page holds, given back with no decode when the store holds its own text and none of its sends is in flight; `r <= page.saveQueue(store, key, q)` → `outbox.Queue \| outbox.QueueError \| IoError`, the queue storage then holds (a queue with no owner never saved; it writes only over the value `q` was read from, `q.stored`, else reads, merges with `outbox.merge` and tries again, `save_tries`, 8, times, so two tabs that save at once both keep their sends; go on with the queue it gives, `now q = saved`); `o <= page.post(entry, header)` → `outbox.Outcome`, one `POST` of the entry's JSON body with its idempotency key in `header` |
 | `lsc/path` | POSIX paths by their text alone, with no capability: `join(...parts)`, `clean(p)`, `dir(p)`, `base(p)`, `ext(p)`, `stem(p)` → `str`; `split(p)` → `List<str>`; `isAbsolute(p)`, `isWithin(child, parent)` → `bool`; `relative(from, to)` → `str \| null` |
 | `lsc/pin` | Finds and verifies the lsc a project's lightscript.pin names, before anything starts it (docs/update.md, "Finding the pinned lsc"): `verifiedCompiler[fs.read, env, proc](root, pin_text, explicit, use_path, also_sha256)` → `str \| Unverified`; `searchWith(root, pin_text, explicit, use_path, also_sha256, places)` → `Search` (`found`, `looked`); `locate`, `verify`, `verifyWith`, `checkExplicit`, `version`, `commit`, `sha256Row`, `hostTarget`, `targetFor`, `onPath`, `runfilesCompiler`, `testCompiler`, `testPath`, `linkFolder`, `stableLinkFolder`, `pathEntry`, `pathEntryWith`, `placesFromEnv`, `updateRootFrom`, `keyTarget`, `notFound` |
 | `lsc/plist` | XML property lists, as launchd reads them, with no capability (`lsc doc plist`): `parse(text)` → `Value \| ParseError`; `write(v)` → `str \| WriteError` in plutil's layout; `getPath(v, path)` → `Value \| null`; `setPath(v, path, to)` and `removePath(v, path)` → `Value \| PathError`, which keep the other keys' order |
@@ -8860,24 +9428,24 @@ Each row is the summary at the top of its package's
 | `lsc/sqlite_reader` | A read-only reader service for `lsc/sqlite`, one per process: `serve[fs, random, task, clock](reg, allowed, requests)` keeps one read-only connection per database file on the process's lock registry, and `read(requests, path, sql, params, timeout_ms)` → `api.Rows \| ReadError` asks it, so callers with no `fs` write capability read live WAL databases |
 | `lsc/sqlite_registry` | The process's lock registry for `lsc/sqlite_disk` (`OpenOptions.locks`), a service, so two connections to one file in one process exclude each other as two processes do |
 | `lsc/sse` | Server-sent events by the WHATWG rules, over text already decoded as strict UTF-8, with no capability: `parser()` → `Parser`, whose `now p.feed(text)` gives `List<Event> \| TooLargeError` (a partial line, an event's data and one feed's events at most 1 MiB each; after one error, every feed gives it); `p.lastId()` (as of the last blank line), `p.retry()` → `int \| null`. `Event`: `event`, `data`, `id`, `retry`. lsc/page's `page.events` reads a page's stream with it |
-| `lsc/store` | The durable record store's lock, one holder at a time for a file path, which names its holder (lib/store/README.md): `takeLock(path, name, pid: 0, timeout_ms: 0)` (with `fs` and `clock`) → `Held \| Busy \| IoError`, flock(2) through `fs.lock` plus a `<path>.holder` record; `releaseLock(held)` → `null \| IoError`; `peekLock(path)` (with `fs.read`, through `fs.lockHeld`) → `Busy \| Free \| IoError`; `lockHolder(path)` → `Holder \| null \| IoError`; `holderPath(path)`, `holderWords(holder)`. `Holder`: `name`, `pid`, `since_ms`; `Held`: `path`, `holder`, `left_by` (a killed holder's record), `file`; `Busy`: `path`, `holder`; `Free`: `path`, `left_by`. Records, keyed JSON text with compare-and-swap by version: `Records(dir:)`, `makeStoreDir(dir)`; `get(s, key)` → `Got \| Missing \| StoreError`; `create(s, key, text)`, `swap(s, key, version, text)` (each also takes `writer:` and `wait_ms:`, with `fs` and `clock`) → `Wrote \| Conflict \| StoreError`; `put(s, key, text)` → `Wrote \| StoreError`; `list(s, prefix:, after:, limit:)`; `isKey(key)`. Typed: `Typed(records:, codec: json.codec<T>())` with `t.getItem(key)` → `Item<T> \| Missing \| StoreError`, `t.createItem`, `t.swapItem`, `t.putItem`. The append log: `openLog(dir, name, LogFormat(name:, version:), now_ms)` (with `fs`) → `Opened \| IoError \| LogError` (`replayed`: `texts`, `version`, `good_bytes`, `dropped_bytes`, `kept_in`; `writer`); `openTypedLog(dir, name, format, codec, now_ms)` → `TypedOpened<T> \| IoError \| LogError` (`values`, `replayed`, `log`); `LogWriter.run(start_bytes)` (with `task`, and `fs` and `clock`, each optional: with either withheld it is an IoError that says so and writes nothing), `submit(texts)`, `appendTexts(texts)` → `Synced \| IoError \| Full \| Stopped \| LogError` (a text that is empty or holds a line end is a `LogError`), `compact(snapshot)`, `compactLater()`, `stop()`, `appendNow(start_bytes, texts)` (with `fs` alone, no task: one batch written in the caller under the log's lock, never while its `run` is going; a log that is not `start_bytes` long is a `LogError`, nothing written; it never compacts) → `Synced \| IoError \| NotAppended \| LogError` (an `IoError`: the batch was cut back; a `NotAppended`: it may remain, replay first); `TypedLog<T>.append(values)`, `submitValues`, `compactValues`, each also `\| LogError`, and `TypedLog<T>.appendNow(start_bytes, values)`; `logLine(text)`, `logHeaderLine(format)`, the header line with its line end; `logWriter(dir, name, format, limit_bytes, queue_capacity)` → `LogWriter`, for a program that opens and replays its log itself (lib/jobs); `replayLog(path, format, now_ms, from:)`. A replay's `mark`, passed back as `from:` (replayLog, openLog, openTypedLog), reads only what was written since (LogMark), or the whole log once a compaction replaced the file (`from_start`). `compactLater()`'s snapshot channel takes the records in chunks, then an empty list to end them. The plain line log, no header: `readLineLog(path)` → `Lines \| IoError` (`whole`, `torn`, `size`); `appendLineLog(path, lines, rule, mode: 0o600)` (with `fs` and `clock`) → `Appended \| NotAppended \| IoError \| LogError` (`size`, `torn`: a `TornFix`; NotAppended: `error`, `torn`, `lines_may_remain`, `cut_failed`); `repairLineLog(path, rule)`; `linesOf(bytes)` → `Lines`; `TornRule` is `TornEnd(mark:, whole_json:)` (with `whole_json`, a whole JSON object left without its line end is closed with a bare newline) or `.cut`. Native only |
+| `lsc/store` | The durable record store's lock, one holder at a time for a file path, which names its holder (lib/store/README.md): `takeLock(path, name, pid: 0, timeout_ms: 0)` (with `fs` and `clock`) → `Held \| Busy \| IoError`, flock(2) through `fs.lock` plus a `<path>.holder` record; `releaseLock(held)` → `null \| IoError`; `peekLock(path)` (with `fs.read`, through `fs.lockHeld`) → `Busy \| Free \| IoError`; `lockHolder(path)` → `Holder \| null \| IoError`; `holderPath(path)`, `holderWords(holder)`. `Holder`: `name`, `pid`, `since_ms`; `Held`: `path`, `holder`, `left_by` (a killed holder's record), `file`; `Busy`: `path`, `holder`; `Free`: `path`, `left_by`. Records, keyed JSON text with compare-and-swap by version: `Records(dir:)`, `makeStoreDir(dir)`; `get(s, key)` → `Got \| Missing \| StoreError`; `create(s, key, text)`, `swap(s, key, version, text)` (each also takes `writer:` and `wait_ms:`, with `fs` and `clock`) → `Wrote \| Conflict \| StoreError`; `put(s, key, text)` → `Wrote \| StoreError`; `list(s, prefix:, after:, limit:)`; `isKey(key)`. Typed: `Typed(records:, codec: json.codec<T>())` with `t.getItem(key)` → `Item<T> \| Missing \| StoreError`, `t.createItem`, `t.swapItem`, `t.putItem`. Guarded CAS: `swapGuarded(s, key, version, text, guard)` and `t.swapItemGuarded(key, version, value, guard)` → `Wrote \| Conflict \| GuardRejected \| StoreError`; `SwapGuard.allow[fs.read, clock]()` → `bool \| StoreError` runs under the normal lock after the version check, immediately before writing; false/errors write nothing and keep the version. The append log: `openLog(dir, name, LogFormat(name:, version:), now_ms)` (with `fs`) → `Opened \| IoError \| LogError` (`replayed`: `texts`, `version`, `good_bytes`, `dropped_bytes`, `kept_in`; `writer`); `openTypedLog(dir, name, format, codec, now_ms)` → `TypedOpened<T> \| IoError \| LogError` (`values`, `replayed`, `log`); `LogWriter.run(start_bytes)` (with `task`, and `fs` and `clock`, each optional: with either withheld it is an IoError that says so and writes nothing), `submit(texts)`, `appendTexts(texts)` → `Synced \| IoError \| Full \| Stopped \| LogError` (a text that is empty or holds a line end is a `LogError`), `compact(snapshot)`, `compactLater()`, `stop()`, `breakLog(e)` (stops the log, and `run` gives `e` back), `appendNow(start_bytes, texts)` (with `fs` alone, no task: one batch written in the caller under the log's lock, never while its `run` is going; a log that is not `start_bytes` long is a `LogError`, nothing written; it never compacts) → `Synced \| IoError \| NotAppended \| LogError` (an `IoError`: the batch was cut back; a `NotAppended`: it may remain, replay first); `TypedLog<T>.append(values)`, `submitValues`, `compactValues`, each also `\| LogError`, and `TypedLog<T>.appendNow(start_bytes, values)`; `logLine(text)`, `logHeaderLine(format, generation: 0)`, the header line with its line end; `logWriter(dir, name, format, limit_bytes, queue_capacity, generation:)` → `LogWriter`, for a program that opens and replays its log itself (lib/jobs; one that replays from a mark passes `generation:`, the generation it replayed); `replayLog(path, format, now_ms, from:)`. A replay's `mark`, passed back as `from:` (replayLog, openLog, openTypedLog), reads only what was written since (LogMark), or the whole log once a compaction replaced the file (`from_start`). `compactLater()`'s snapshot channel takes the records in chunks, then an empty list to end them. The plain line log, no header: `readLineLog(path)` → `Lines \| IoError` (`whole`, `torn`, `size`); `appendLineLog(path, lines, rule, mode: 0o600)` (with `fs` and `clock`) → `Appended \| NotAppended \| IoError \| LogError` (`size`, `torn`: a `TornFix`; NotAppended: `error`, `torn`, `lines_may_remain`, `cut_failed`); `repairLineLog(path, rule)`; `linesOf(bytes)` → `Lines`; `TornRule` is `TornEnd(mark:, whole_json:)` (with `whole_json`, a whole JSON object left without its line end is closed with a bare newline) or `.cut`. Native only |
 | `lsc/svc` | This user's background jobs, a launchd user agent or a systemd user unit, under `proc.only` of the tool and `fs.write.under(grantOf(m))`, which lets `install` make a missing folder (`lsc doc svc`): `forUser(home, uid)` (uid: `proc.selfIds().euid`) → `Manager`; `install(m, spec)`, `remove(m, label)`, `kick(m, label)` → `null \| IoError \| SpecError`; `status(m, label)`, `start(m, label, timeout_ms)` (with `clock`) → `Status \| IoError \| SpecError`; `check(spec)`; `launchdPlist(spec)` → `plist.Value \| SpecError` |
 | `lsc/sync` | Local-first sync of records, pure: `plan(rules, base, local, remote)` → `Plan \| SyncError`, the record ops (`Settle`, `Create`, `Adopt`, `Push` with only the changed fields, `Pull`, `AcceptBase`, `Archive`, `Move`, and `SyncBody` under `Rules.body: MergedBody()`, a body changed on either side for the program to merge through its OT server) and typed states, conflicts and losses, each reporting Note's directory-sync line (`p.stateLines()`, `conflictLines()`, `lossLines()`). `Rules` holds each field's rule (`ThreeWay`, `ReadOnly`) and normal form; a program implements `Remote<P>` (`read`, `prepare`, `send` → `Answer`) and `BaseStore<S>` (`lock`, `load`, `save`): lib/sync/README.md |
-| `lsc/testing` | Checks for tests (`lsc doc testing`): `expect(ok, message)` → `null \| TestFailure`; `expectEqual(actual, expected)` → `null \| NotEqual` (fields `message`, `at`, `expected`, `actual`); `Failure` is either. Each failure's `at` is the caller's `file:line`. `skip(message)` → `TestSkipped` (fields `message`, `at`, `lsc_testing`) ends a test that does not run here: `testing.skip(why)!`, which `lsc test` counts as skipped. `listenFree()` → `(Listener, Port) \| IoError` and `freePort()` → `Port \| IoError` give a test a free port on 127.0.0.1, drawn from 20000 to 25999 (below the ephemeral range and the port-lock users' band from 26000, above the CI guards' ports) and drawn again when taken. They need `listen` and `random`. Imported as the carried `lsc/testing`, the caller must hold both, and so must the program: its package.lsc declares them, or, in a script, `main` lists them (capabilities item 7.10). Only a path dependency on a copy of lib/testing takes a grant (`grant: [listen, random]`): there, where another package in the same build imports that copy without them, it holds neither and the call is a compile error that names that importer (item 7.9). A build that never calls them needs neither. `logCapture(capacity:)` → `LogCapture` (fields `out`, `err`, two `Channel<str>`; `outLines()` and `errLines()` take what each holds) reads back what a call wrote through `log.into(c.out, c.err)`. |
+| `lsc/testing` | Checks for tests (`lsc doc testing`): `expect(ok, message)` → `null \| TestFailure`; `expectEqual(actual, expected)` → `null \| NotEqual` (fields `message`, `at`, `expected`, `actual`); `Failure` is either. Each failure's `at` is the caller's `file:line`. `skip(message)` → `TestSkipped` (fields `message`, `at`, `lsc_testing`) ends a test that does not run here: `testing.skip(why)!`, which `lsc test` counts as skipped. `listenFree()` → `(Listener, Port) \| IoError` and `freePort()` → `Port \| IoError` give a test a free port on 127.0.0.1, drawn from 20000 to 25999 (below the ephemeral range and the port-lock users' band from 26000, above the CI guards' ports) and drawn again when taken. They need `listen` and `random`. Imported as the carried `lsc/testing`, the caller must hold both, and so must the program: its package.lsc declares them, or, in a script, `main` lists them (capabilities item 7.10). Only a path dependency on a copy of lib/testing takes a grant (`grant: [listen, random]`): there, where another package in the same build imports that copy without them, it holds neither and the call is a compile error that names that importer (item 7.9). A build that never calls them needs neither. `logCapture(capacity:)` → `LogCapture` (fields `out`, `err`, two `Channel<str>`; `outLines()` and `errLines()` take what each holds) reads back what a call wrote through `log.into(c.out, c.err)`. `runCli(): c => cmd[log.into(c.out, c.err)](argv)` → `CliRun` (fields `code`, `out`, `err`; `stdout()`, `stderr()`) runs a command in-process. `onCi()` → `bool` returns `true` when `CI` or `LSC_CI_HOME` is set and non-empty; needs `env` (optional capability). |
 | `lsc/time` | RFC 3339 at `Z` or a fixed offset: `formatMs(ms)`, `formatNs(ns)` → UTC `str`; `parseMs(s)`, `parseNs(s)` → `int \| ParseError`; `parse(s)` → `Timestamp \| ParseError` (fields `ms`, `extra_ns`, `offset_minutes`), `t.format(digits)` → `str`; `fromMs(ms)`, `fromNs(ns)`. Calendar `Date`s, `strftime` patterns and durations; time zones: `zone(name)`, `parseZone(name, data)` → `Zone \| ParseError`, `civil(ms, zone)` → `Civil`: `lsc doc time` |
 | `lsc/tls` | X25519, the TLS 1.3 key schedule and the certificate checks (docs/l8-tls.md), with no capability: `x25519(k, u)`, `x25519Base(k)` → `Bytes \| X25519Error`; `hkdfExtract(salt, ikm)`, `hkdfExpand(prk, info, length)`, `transcriptHash(messages)`, `nextTrafficSecret(secret)` → `Bytes`; `handshakeSecrets(shared, hello_hash)` → `HandshakeSecrets`, `appSecrets(master, finished_hash)` → `AppSecrets`, `trafficKeys(secret, key_length)` → `TrafficKeys` and `finishedData(secret, transcript_hash)` → `Bytes`, each or a `KeyScheduleError`. Roots: `parseRoots(pem)` (one PEM or a list) → `Roots \| TlsError`; `Roots`: `certificates` (DER), `skipped` (why each bad block is left out). `serverKey(chain, host, roots, now_ms)` → the server's key `Bytes \| TlsError`; `verifyCertificateVerify(spki, scheme, content, signature)` → `null \| TlsError`. `TlsError`: `alert`, `message` (`lsc doc tls`) |
 | `lsc/tls_client` | A TLS 1.3 client on a `Stream` the caller connected (`lsc doc tls`), which checks the server's chain, host and CertificateVerify: `config(roots)` → `Config`, with `roots` a `tls.Roots`, and `.withAlpn(protocols)` and `.withTimeout(ms)`; `connect[random, clock](s, host, cfg)` → `TlsStream \| tls.TlsError \| IoError`, which reads the clock for each handshake. `connect[random, clock](s, host, cfg, keys: k)` also holds every secret it makes, a KeyUpdate's too, in `k`. `Keys` is a handle on those secrets: `keys()` → `Keys`, empty, and `wipeKeys(k)` zeroes each secret `k` holds and empties it, for a caller that stops the connect's or a `TlsStream` call's task (`within`), whose own wipes never run ("Bytes", item 8.6); a connection whose keys it zeroed fails at its next record. Copies of a `Keys` share what it holds; it has no other method, and its field is internal. `TlsStream`: `read(max, timeout_ms)` → `Bytes \| IoError \| null`, `write(b, timeout_ms)` → `null \| IoError`, `close()`, `wipeSecrets()`, which zeroes what the stream's `Keys` holds and closes it, for a caller that stopped a `read` or `write` (lsc/https's `connect` gives its stream a `Keys`), `alpn`; `t as http.Conn` for lsc/http and lsc/websocket. Its error is lsc/tls's `TlsError`: `alert`, `message` |
 | `lsc/tls_roots` | The system's CA bundle for `tls.parseRoots`: `systemPem[fs.read, env]()` → `List<Bytes> \| IoError`, one PEM a file, from `SSL_CERT_FILE`, `SSL_CERT_DIR` and `bundlePaths()` (`lsc doc tls`) |
 | `lsc/toml` | TOML 1.0, with no capability (`lsc doc toml`): `parse(text)` → `Table \| ParseError`; `parseDoc(text)` → `Doc \| ParseError`, whose `set(path, value)` and `remove(path)` → `Doc \| EditError` change only the edited bytes of `text()`; `write(table)` → `str \| EditError`; `table(entries)` |
 | `lsc/tzdata` | `zone(name)` → `time.Zone \| ParseError`: any of tzdata's zones and links, embedded, on every target; `names()`, `version()` (`lsc doc time`) |
-| `lsc/ui` | A view's tree of values for the `dom` flavor, with no capability. Every new browser frontend is written with it and `lsc/page`'s loop, never React, JSX or npm (`lsc doc guide`): `Node<M>`, where `M` is the app's message union; builders with receiver blocks, which tools/ui-builders.lsc writes into lib/ui/builders.lsc from one table: a tag's text first, then its attributes as labels in one shared order, each the attribute builder's name in snake_case (`on_click: m`, `tab_index: 0`, `aria_describedby: id`, `submit: true`, `disabled: b`, `role: .menu` and `aria_current: .page` from the case types `Role`, `AriaCurrent`, `EnterKeyHint`, `Loading`, `Decoding` and `Scope`, `keys: [ui.press("Enter", m)]`, `style: Map("width": "62%")`), any other `Attr` in `attrs: [...]`, then a block of children, `(.Kids<M>) -> List<Node<M>>`, whose items are `.tag(...)` with the same parameters, `.text(s)` and `.add(node)`: `ui.li(key: id):` over `.a(title, href: url, on_click: Open(id: id))`; a label out of order is a compile error whose help writes the call in order; a message in a top-level builder's own labels is given as a `Msg`; events `ui.onClick`, `ui.onInput`, `ui.onChange`, `ui.onSubmit`, `ui.onClose`, `ui.onToggle`, `ui.onKey`, `ui.onTypeahead`, and `ui.onCopy(text, msg)`, a button's clipboard write; `drag: ui.drag(.x \| .y, at:, snaps: [ui.snap("0px", m), ui.snap("100%", m2)], cancel:, threshold:)` on a div, section, aside, article or li, a drag the membrane runs itself: it follows the pointer through `--lsc-drag` and `--lsc-drag-progress`, which the page's stylesheet reads, `ui.html` writes `data-lsc-at` (the resting snap) for the first paint, and on release the app gets the chosen snap's message, or `cancel`; `ui.dragRoutes(view)` → `List<str>`, a lint for tests, names each drag with no button, click or key binding inside it (WCAG 2.2, 2.5.7); a control's accessible name is its required `label:` (`ui.textarea(label: "Message")`), `ui.img`'s alt text its required `alt:` and `ui.labelFor`'s control its required `control:`; `label:`, or `ui.label(name)` in `attrs:`, is the one spelling of `aria-label`. `check(node, grants)` → `null \| RenderError` and `html(node, grants)` → `str \| RenderError` (`check` checks a node as a server's page, `ui.html`, does; a mounted page's own refusals, such as a password field, come from `diff`) refuse a tag, attribute or nesting outside the allowlists, a nesting the HTML parser would read back as another tree, a URL the page's `Grants(root:, reads:, images:, links:, outbound:, saves:, form_posts:)` do not declare (`javascript:` never), a `ui.download()` link whose `href` `saves` (default `[]`) does not name, a `form`'s `action` that is not a same-origin path `form_posts` (default `[]`, a page's `data-lsc-form-posts`, apart from `data-lsc-posts`) names or a `method` other than `post` (`ui.form(action: p, post: true)` posts natively before the page mounts; mounted, its submit still never navigates; a form with only one of them is refused; `html(node, grants, form_fields: Map(...))` writes server-only hidden inputs, such as a forgery token and nonce, first in each form with an `action`, never in the tree, and refuses a name a control there also takes, a component's view included; `Field`, `Column`, `WireKind`, `InputKind` and `formJson(fields, pairs, input: .create \| .update)` → `FormJson(text:, problems:)` are a model's view data and a native post's reader, which turns form pairs into the JSON text the model's derived decode reads; `ui.form(action: p, post: true, multipart: true)` posts as `multipart/form-data`, and `ui.fileInput(label:, name:, accept:, capture: .environment \| .user, multiple:)` is a file picker, for a server's page, whose files go only by that post: one with a value, one in a form that is not multipart, either in a mounted page (`ui.diff`), and `accept`, `capture` or `multiple` off one are refused; on a server's page, `ui.monthInput` and `ui.passwordInput`, which takes no value, `min:` and `max:` on a number, date, month, time or datetime-local input, written as its type writes a value, `pattern:` on a one-line text input, `enter_key_hint:` (`EnterKeyHint`), and any autocomplete value the HTML standard's autofill grammar allows, in lowercase, card, password, one-time-code and passkey tokens included, where such a field takes no value; a mounted page takes the month field, `min:`, `max:`, `pattern:`, `enter_key_hint:` and an autocomplete that asks for no credential, each checked as a server's page checks it, and refuses `ui.passwordInput` and a card, password, one-time-code or passkey autocomplete), a `ui.newTab()` link to an `#id`, a `ui.onClick` on or inside either kind of link, a style value with an escape, a quote or a function other than `var`, `calc`, `min`, `max`, `clamp`, `repeat`, `minmax`, `rgb`, `rgba`, `hsl`, `hsla`, `oklch` and `color-mix`, and a repeated or mixed key; `html` escapes text and attributes and writes each id as `lsc-<root>-<id>`, where a root is letters, digits and `_`, and writes a combobox whose listbox is not in the paint (in a popover, which a first paint leaves out) as a plain field, without `role="combobox"`, `aria-expanded`, `aria-controls`, `aria-activedescendant` or `aria-autocomplete`, which the client writes when it mounts. `diff(mounted, view, grants)` → `Diffed(mounted:, patches:, error:)` is the keyed diff: from `emptyRoot()` or the last `Mounted`, a list of `Patch` records (`create`, `createText`, `text`, `attr`, `clear`, `style`, `unstyle`, `listen`, `unlisten`, `value`, `checked`, `insert`, `move`, `remove`, on small integer ids, root 0) for the JS membrane; keyed rows keep their ids and move the fewest times a longest increasing subsequence allows; a list that fails a check keeps its last good children while the rest is patched, and `error` says why; `diffAt(mounted, path, sub, grants)` → `Diffed` redraws only the subtree at `path`, the child indexes from the root, as `sub`, and gives exactly the patches, `mounted` and `error` the whole-page diff gives for that view; `diffAtMany(mounted, redraws, grants)` → `Diffed` redraws several subtrees, each a `Redraw(path:, sub:)`, in one patch list, with the same promise for the view with each replaced (a path under another's is dropped, and of two with the same path the later is kept); `messageFor(mounted, id, event, key)` is the message an event delivers; one component instance's engine: a component's methods give a `Step(state:, out:, effects:)`, with effects from `read`, `post`, `after`, `every`, `poll`, `focus`, `named` and `cancel`, and `liveMount`, `liveUpdate`, `liveProps` and `liveAnswer` apply one to a `Live` instance, giving the `Request`s and `Stop`s for the app's loop, which answers each with `reply(request, ok, value)`; `replyEvent(live, reply)` → `Event<E> \| null` is the event that reply gives the instance's `update`, its `ok` or `fail` message with the reply's text as `value`, or null when the request is not pending in this mount or its outcome has no message; `liveStops(live)` → `List<Stop>` gives the stops for its timers and subscriptions as it unmounts; its pending reads and posts are not stopped, and their replies are dropped; `liveDrawn(live)` → `Live` is the instance once its view is drawn, with `dirty` (its state or props changed since the last draw) cleared; `liveView(live, view)` → `Node<E>` is the instance's view with each id, and each id a `for`, `popovertarget`, `anchor`, `popupOf`, `hintFor`, ARIA reference or `#id` link names, written `<mount>-<id>` (`html` writes `lsc-<root>-<mount>-<id>`), as is a `focus` effect's id in `Ran.focus`, so two instances' ids never clash and a reference names its own view's ids only; a view's own id still can't be written that way, the root's ids are written as before, and a node a parent passes in props, rather than as kids, is scoped as the instance's own. Scoping is not isolation: any code of the page still reaches every element, and a mount number is no secret; components in the tree: `component(c, attrs, kids)` → `Node<M>` places `c`, a struct of props that implements `Component<S, E, M>` (`init`, `update`, `changed`, `view`), where `M`, the messages of the view that places it, is a struct or a union of structs, not `str` or `int`, which narrowing cannot tell from a `str` or `int` with a range, with `attrs` taking only `key` (`check`, the diff and `html` refuse any other, as a handler or a class there would have nowhere to go), and `diff`, `diffAt` and `diffAtMany` mount it (`init`, a new mount number counted depth first; a placement that would take the mount number `int.max` is refused as its list's problem, as a bad placement attribute is), keep its instance where the diff matches its place to one of the same component, skip it when its props `==` the last ones and its state has not changed (its controlled values, checked states and open states are still sent again), run `changed` then `view` when its props differ (each view drawn through `liveView`, so its ids are the instance's, `<mount>-<id>`), and unmount it with the stops for its timers and subscriptions; the node holds the instance in `part: Instance<M> \| null`, so `Node`, `Mounted` and `Diffed` no longer fit `Equal`, and `sameNodes(a, b)` compares two lists of nodes, messages included; `Mounted` gains `mounts` and `ids`, and `Diffed` gains `queue` (each instance's requests and stops, then its outs under the root as events for the app, in tree order) and `focus`; an effect that would take the request id `int.max` is refused, and `Diffed.error` names each instance whose effects a render, `route` or `answer` refused and how many, as "Search #3: the page refused 1 effect, since its request ids ran out", though the list applies; `check` leaves a placement's view to the diff, which checks its instance's view where the placement sits, a view whose top is another placement or a kid included, and the layers of the whole page, and `html` of a tree that holds one mounts it as the browser's first render does, running each instance's `init` in tree order with the same mount numbers, so its scoped ids are the browser's, and writes each instance's view, its slot holding its kids; it drops the steps' effects and outs, so no effect runs on the server and no out from `init` changes a parent in the first paint, and it refuses the tree where that render, with no out from `init` taken, would refuse part of it; it then checks the mounted page again with `check` as plain nodes, each instance's view in its placement's place, and refuses what that check refuses, so nothing a render passed is written unchecked, and starts the HTML with `<!--lsc-parts <print>-->`, `paintPrint` of the instances it mounted (none for a page with no instance; the membrane looks for it among the root's own children, so the HTML goes straight into the root; key the rows whose fields take typed text, since unkeyed instances match by place); `remount(mounted, grants)` → `Diffed` draws the page `mounted` again from nothing, for a page whose patch list stopped in the middle and which resets its root: the patches build every node anew under an empty root, with new ids, while every instance keeps its state, mount number and pending effects and is drawn from its last view, with no `init`, no `changed` and no effect asked for again, so its `queue` holds only the stops of instances it could not draw again, where a check refused that part of the page; `allStops(mounted)` → `List<Stop>` gives the stops for every timer and subscription of every instance the page holds, for a page left empty; `route(mounted, tree, record, grants)` → `Diffed` takes one `Record(id:, event:, value:, checked:, key:, shift:, alt:, ctrl:, meta:)` from the page, its message found in `tree`, the page as the user saw it: a handler in the app's own view gives the app its event in `queue` and draws nothing, and one in an instance's view runs that instance's `update` now, each out going to its parent at once (a parent component runs its own `update` on it before the next out, depth first; under the root it is an event for the app), then draws again every instance whose state changed, with no view of the app's, in one patch list that sends every controlled value, checked state and open state again, so a change the instance refused is undone; `answer(mounted, reply, grants)` → `Diffed` takes a reply the same way, and drops it unless its request is pending in the instance mounted as `reply.instance`; each sets `Diffed.taken` when an instance's `update` took the record or reply, so the page applies the list even when it is empty; `replied(reply)` → `Item<M>` carries a reply from the app's loop to `page.next`, as `got(msg)` carries an effect's outcome; `diff`, `diffAt`, `diffAtMany`, `route` and `answer` then take the outs that new or changed instances sent a parent component from `init` or `changed`, in tree order, and draw the instances that changed in the same list, for up to 64 rounds; `slot()` → `Node<E>` marks where a component's view draws its placement's `kids`, in a list of the view's own children below its top: the kids are the parent's nodes in the parent's messages, so an event in them goes to the component's parent as if the component had sent it as an out, and its `update` never sees it, and a component placed in them is the parent's, its outs going to the parent too, and their ids are the parent's, scoped to it when it is an instance; a placement whose props `==` the last ones but whose kids differ (`sameNodes`) draws its view again with no `changed`; a view has one slot, and the checks refuse a second, and a `slot()` anywhere else (the app's own view, a view's top, the kids of a placement in the view); `seen(mounted)` → `List<Seen>` lists every instance the page holds, in tree order, a parent before the instances in its view and its kids, each a `Seen(path:, component:, mount:, props:, state:, pending:, dropped:, refused:, key:)`: its place, as `section > Menu[0] > div > RowMenu[1]`, where the top of a component's view follows the component, its component's name and mount number, its props and state as `debugText` writes them, its pending effects as their request ids, each with its name and `lasts` or `repeats` where it has them, how many replies to it were dropped because their request was no longer pending there, which `answer` counts in the `mounted` it gives, how many effects its steps asked for that the page refused because its request ids ran out (`refused`, 0 by default), and its placement's `ui.key`, or null; a reply for an instance that has unmounted is dropped with no instance to count it; `paintPrint(mounted)` → `str` is 16 hex digits of FNV-1a over each instance's mount number, component, key and place, in tree order, or `""` for a page with no instance, and `printPatches(mounted)` → `List<Patch>` the one `parts` patch that gives the membrane that print (none for a page with no instance), which `lsc/page`'s first render sends before its list: the membrane moves text typed into an instance's field in the first paint (`lsc-<root>-<mount>-<id>`) only when the paint's print is the list's, and drops it otherwise, while the app's own fields keep theirs. |
+| `lsc/ui` | A view's tree of values for the `dom` flavor, with no capability. Every new browser frontend is written with it and `lsc/page`'s loop, never React, JSX or npm (`lsc doc guide`): `Node<M>`, where `M` is the app's message union; builders with receiver blocks, which tools/ui-builders.lsc writes into lib/ui/builders.lsc from one table: a tag's text first, then its attributes as labels in one shared order, each the attribute builder's name in snake_case (`on_click: m`, `tab_index: 0`, `aria_describedby: id`, `submit: true`, `disabled: b`, `role: .menu` and `aria_current: .page` from the case types `Role`, `AriaCurrent`, `EnterKeyHint`, `Loading`, `Decoding` and `Scope`, `keys: [ui.press("Enter", m)]`, `style: Map("width": "62%")`), any other `Attr` in `attrs: [...]`, including `ui.phased("autocomplete", paint: "address-line1", mounted: "off")` and `ui.phased("data-1p-ignore", paint: null, mounted: "true")` on an input: null is absent, empty is present; selection follows the render's phase, including paint inside a placed component. Both branches are checked under their own phase, and each phased entry owns its name even if null/null. Only those two names on input are supported; use ordinary builders for other names/tags. ui.phased refuses card, password, one-time-code and passkey autocomplete in either branch: a credential filled before mount must not reach the app's loop (check.lsc's credentialFill/nodeProblem). Ordinary credential autocomplete remains for server-only pages. Mount replaces paint nodes; ui.id names fields for existing eligible value/focus/selection carry-over. The real phased mount lifecycle remains unverified; static metadata is not proof of carry-over or native autofill. Then a block of children, `(.Kids<M>) -> List<Node<M>>`, whose items are `.tag(...)` with the same parameters, `.text(s)` and `.add(node)`: `ui.li(key: id):` over `.a(title, href: url, on_click: Open(id: id))`; a label out of order is a compile error whose help writes the call in order; a message in a top-level builder's own labels is given as a `Msg`; events `ui.onClick`, `ui.onInput`, `ui.onChange`, `ui.onFocus` and `ui.onBlur` (a control's own, each event's `value` the text then; focus and blur also on a button, a summary, a link with an href or an element with `tabindex`, with a `value` of ""), `ui.onSubmit`, `ui.onClose`, `ui.onToggle`, `ui.onKey`, `ui.onPageKey(key, msg)` (a key binding for the page's body alone, on any element at any depth: it fires with focus on nothing, never from the element or below it, while the node is drawn; Escape and Tab, and Space and the scroll keys with no Ctrl, Alt or Meta, are the page's and refused; in `keys:` write `ui.press("Page+j", msg)`), `ui.noImplicitSubmit()` (the membrane keeps it off the page: Enter, held or not, in a one-line field below it submits no form and sends no message, and a button, a textarea, a select, a check box or a field outside it is left as the browser has it), `ui.onTypeahead`, `ui.onPaste(msg, consume: true)`, an input's or a textarea's paste, whose event `value` is the clipboard's plain text ("" when it has none) and whose `key` is "files" when it holds files, as an image: with `consume: true` nothing is inserted, otherwise the browser inserts the text as it would have, and `ui.onVisible(enter, leave, ratio:, thresholds:, root_margin:, root_id:, root:, viewport:)` in `attrs:`, which tells the app when an element starts and stops intersecting its root (the nearest `ui.scrollRoot()`, else the viewport; `root_id: "x"` names the element with `ui.id("x")` in this view instead, `root: e` the `ElementId` of the placing view's element (`ui.placeId`, `ui.placedIdIn`), `viewport: true` the viewport inside a scroll root; a root no element has, or that is no ancestor, observes nothing and logs one console line) by the browser's IntersectionObserver (read each event with `ui.visibleRecord(e)`: `ratio`, and `top` in px from the root; the value text is internal; with no IntersectionObserver in the browser nothing is observed, no message is sent and one console line says so), `ui.onVisibleMotion(msg, epoch:, root_id:, root:, viewport:)` in `attrs:`, which reports genuine user reading movement on the resolved root (the element itself if it is a `ui.scrollRoot()`, else its nearest ancestor `ui.scrollRoot()`, else the viewport; or `root_id:`, `root:`, `viewport: true`) passively without consuming native defaults, enqueued synchronously in the root's `scroll` event strictly before any IntersectionObserver callbacks from that scroll (read each event with `ui.visibleMotionRecord(e)` → `VisibleMotionRecord(epoch:, seq:, direction: .forward \| .backward, delta_x:, delta_y:, scroll_x:, scroll_y:) \| null`; jumps rendered with a new `epoch`, geometry-changing fold/layout patches, focus moves, activation keys, editable keys, plain clicks/taps and zero-displacement boundary scrolls emit nothing, and bumping `epoch` resets `seq` and supersedes earlier queued records), `boundary: "x"` on `ui.anchor`, `ui.popupOf` and `ui.hintFor`, which flips and slides the popover inside the box of the element with `ui.id("x")` (cut to the window) and writes `data-side`, `place_at: "p"` on `ui.popupOf`, which splits placement geometry (measured against `ui.id("p")`, which need not be focusable, re-placed on render, window resize and scroll, not on `boundary` resize alone) from focus/dismiss/Escape ownership (`id`), and `ui.onPlaced(msg)` in `attrs:` of that popover, sent with the side it took (read with `ui.placedSide(e)`), on open and whenever the side changes, `ui.onPointer(down, move:, up:, cancel:, capture:, got:, lost:, consume_context_menu:)` in `attrs:`, an element's own pointer events for a drag the page runs itself (an aside's resize edge, a sheet pulled to shut, a row swiped to archive): with `capture: true` the membrane captures each pointer that goes down on it in the browser's own `pointerdown`, so its later events come to the element wherever it goes, through any render that keeps the element, until it lifts or is cancelled or a render takes `capture` off; with `consume_context_menu: true` the membrane cancels the first `contextmenu` event that follows a mouse or pen right press on the element, wherever it lands, so the browser's menu does not open there (the press still comes as a `down` with `button` 2; the Menu key, Shift+F10 and a touch long press keep the browser's menu); moves come at most once a frame for each pointer (read each event with `ui.pointerRecord(e)`: `phase`, `pointer_id`, `kind` (`.mouse`, `.touch`, `.pen` or `.other`), `primary`, `button`, `buttons`, `client_x` and `client_y` in viewport CSS px to 1/100 px, `x` and `y` from the element's border box, and its `width` and `height`), with the `touch-action` style (`ui.style("touch-action", "pan-y")`) saying how a touch on it pans, and `ui.onCopy(text, msg)`, a button's clipboard write; `ui.onKeyCopy(chord, text, msg)`, the same write inside a key press (a Ctrl, Meta or Mod chord, on any element but a field, never over a selection or in a field); `ui.onAnimationEnd(name, msg)`, `ui.animationEnd(name, msg)` and the `on_animation_end:` label, an element's own CSS animation's end, one per listen, sent on the next frame when no animation of that name runs; `ui.onImageLoad(ui.imgLoad(ready, failed))` (`on_load:` on an `img`), exactly one of its two messages for each `src`, once the image has decoded or cannot be shown; `ui.onPainted(token, msg)` and `ui.painted(token, msg)` (the `on_painted:` label of every HTML element, such as the `div` around an svg scene), `msg` once when a browser frame has followed the element's commit (two animation frames), for each token it is put on with; `ui.onBoxSize(msg)` in `attrs:` of any HTML element (read each event with `ui.boxSizeRecord(e)` → `BoxSizeRecord(width:, height:) \| null`), continuous `ResizeObserver`-backed border-box size observation in CSS pixels (including border and padding, preserving fractional subpixel `float64` values, deduplicating unchanged sizes, no timers or polling; `display: none` reports `0.0, 0.0` and showing again reports the restored size; removing the element or attribute immediately disconnects/unobserves and cancels any queued observations so no stale callback reaches a destroyed model — owner-driven state reset before/on removal is the supported unmount contract; geometry only, lazy runtime carried only by pages calling `ui.onBoxSize`); `ui.focusFirstFieldIn(id)`, a component step's effect, and `ui.focusFirstField(on)` in `attrs:` of any HTML element, a directive that asks when it is first drawn `true` and on each `false` to `true`: after the render, focus the first `input` (not `type=hidden`), `select` or `textarea` inside the container, in document order, that the page draws and that is not disabled or inert (readonly counts, a `<button>` never), once and without scrolling, only when focus is on nothing, the body or in the root and not already inside the container; a step's `ui.focus` or `ui.focusFirstFieldIn` wins over a directive in the same render, no field means no move, and nothing waits (lazy runtime carried only by pages calling either); the scroll seam, `ui.scrolled(msg)` (`on_scroll:`, the element's own scroll once a frame, its metrics read by `ui.scrollInfo`), `ui.anchorEnd(threshold, msg)` (`anchor_end:`, follow streamed content while within `threshold` px of the end, with `pinned` and the count of children that landed while unpinned, read by `ui.anchorState`) and `ui.scrollTo(axis, px, request, smooth)` / `ui.jumpToEnd(request)` (`scroll_to:`, an intent that runs on first appear and when `request` changes), `ui.scrollToChild(axis, index, request, align, smooth, keep)` (the same intent aimed at the index-th element child, so no pixels are counted; `keep` aligns it again when the scroller or its children resize, until the reader scrolls by hand) and `ui.onChildAt(ui.childAt(axis, align, msg))` in `attrs:` (the index of the child the scroller rests on, read by `ui.childIndex`); `ui.slotBind(attrs)`, `slot()` that projects component-owned attributes and `E` event/key handlers directly onto each slotted caller element (in the component's own mount scope) with no wrapper element, while keeping the slotted element in `kidNodes()` so `ui.mapTree` transforms, disables, hides, inerts or removes it (text/empty is a no-op; a component placement kid is refused; caller `disabled`, `hidden`, `inert`, `id`, `type`, `name`, `form` and `value` stay intact when set by the caller, `class` merges, other projected attributes/styles replace colliding caller slots, and projected `E` handlers compose cleanly with any caller `M` handler on the same event); `ui.slotEach(wrap)`, `slot()` with each kid in a node the component's `wrap(index, count)` writes around one `slot()` or `slotBind(attrs)` (or directly through `slot()` / `slotBind(attrs)` with no wrapper element), the kid's key kept; `ui.mapTree(n): x => f(x)`, a description's nodes edited post-order before it is rendered, a placement's kids included, the placement kept as the same instance; `ui.readOnly(on)`, the native `readonly` of an input or textarea, which keeps focus and is still sent with its form, unlike `ui.disabled` (`read_only:`, `on_focus:` and `on_blur:` on `input`, `textarea` and `dateInput`); `ui.indeterminate(on)`, a checkbox's dash, "some of them" (`indeterminate:` on `checkbox`), which the model owns as it owns `checked`: the browser's `indeterminate` property, with no HTML attribute, sent on every render: a click clears it, and a render whose model still says true sets it again; `ui.html` writes nothing for it (a first paint shows the box as `checked` says until the page mounts); `drag: ui.drag(.x \| .y, at:, snaps: [ui.snap("0px", m), ui.snap("100%", m2)], cancel:, threshold:)` on a div, section, aside, article or li, a drag the membrane runs itself: it follows the pointer through `--lsc-drag` and `--lsc-drag-progress`, which the page's stylesheet reads, `ui.html` writes `data-lsc-at` (the resting snap) for the first paint, and on release the app gets the chosen snap's message, or `cancel`; `ui.dragRoutes(view)` → `List<str>`, a lint for tests, names each drag with no button, click or key binding inside it (WCAG 2.2, 2.5.7); a control's accessible name is its required `label:` (`ui.textarea(label: "Message")`), `ui.img`'s alt text its required `alt:` and `ui.labelFor`'s control its required `control:`; `label:`, or `ui.label(name)` in `attrs:`, is the one spelling of `aria-label`. `check(node, grants)` → `null \| RenderError`, `html(node, grants)` → `str \| RenderError`, and `htmlDisablingRefusedLinks(node, grants, form_fields:, inline_style:)` → `HtmlPage(html:, refused_links:) \| RenderError` (`check` checks a node as a server's page, `ui.html`, does; `htmlDisablingRefusedLinks` is the opt-in server-page variant that draws any `<a>` whose `href` fails `grants` disabled with no `href`, `target` or `download` and with `aria-disabled="true"`, and returns each refusal as `<where>: <what>` in `refused_links` for the caller to log while keeping strict `RenderError` for structural link misuse and every non-link problem; a mounted page's own refusals, such as a password field, come from `diff`) refuse a tag, attribute or nesting outside the allowlists, a nesting the HTML parser would read back as another tree, a URL the page's `Grants(root:, reads:, images:, links:, outbound:, saves:, form_posts:)` do not declare (`javascript:` never; a same-origin link is matched on its path and query, and may end in `#` and one id, written as it is, so an id on this page is named as the page writes it, `lsc-<root>-<id>`, and an instance's, `lsc-<root>-<mount>-<id>`, can't be named that way), a `ui.download()` link whose `href` `saves` (default `[]`) does not name, a `form`'s `action` that is not a same-origin path `form_posts` (default `[]`, a page's `data-lsc-form-posts`, apart from `data-lsc-posts`) names or a `method` other than `post` (`ui.form(action: p, post: true)` posts natively before the page mounts, and when mounted without `on_submit:` performs a browser-native POST navigation to `p`; with `on_submit:`, the app handles the event and does not navigate while the page runs; a form with only one of them is refused; `html(node, grants, form_fields: Map(...))` writes server-only hidden inputs, such as a forgery token and nonce, first in each form with an `action`, never in the tree, and refuses a name a control or submit button there also takes, a component's view included; a submit button (`ui.button(..., name:, submit: true, value:)`) may carry `name:` and `value:` to distinguish submit buttons in one form, while non-submit buttons refuse both; a form (`ui.form(name:, autocomplete:, no_validate:)`) may carry a `name` (which posts no value, so it clashes with no form field, and is rooted `lsc-<root>-<name>` as an id is, so it hides no property of `document`), an `autocomplete` of `on` or `off` alone (a field's autofill tokens are the field's) and the boolean `novalidate`, on a server's page and mounted; a control's or a submit button's `name` is the field name a native POST sends, so both a server's page and a mounted page write non-radio control names as written, while a mounted `<input type="radio">` keeps `lsc-<root>-<name>` in the DOM so a radio joins no group of the page's and rewrites its entry back to `<name>` on `formdata` so native POSTs send literal names; server-only hidden fields from `form_fields:` are written only on a server's page; after a failure stops the page, its nodes stay without listeners, so a submit there is not cancelled, even with `on_submit:`, and posts natively with non-radio names as written, radio names rooted and none of the server-only hidden fields; `Field`, `Column`, `WireKind`, `InputKind` and `formJson(fields, pairs, input: .create \| .update)` → `FormJson(text:, problems:)` are a model's view data and a native post's reader, which turns form pairs into the JSON text the model's derived decode reads; `ui.form(action: p, post: true, multipart: true)` posts as `multipart/form-data`, and `ui.fileInput(label:, name:, accept:, capture: .environment \| .user, multiple:, on_files:, files_edit:)` is a file picker: on a server's page its files go only by that post; in a mounted page it needs `on_files: m`, and the app gets `m`, read with `ui.filesRecord(e)` → `FilesRecord(files:, via:, refused:, list:) \| null` (each file a `ChosenFile(name:, size:, type:, last_modified_ms:)`, its `name` null when it is not well-formed Unicode), whenever its list changes (a pick, or a drop or paste of files onto the input itself, held to its `accept` and `multiple`) and once when the page mounts, carrying files chosen in the first paint; its bytes never cross and lsc/ui logs no name; `files_edit: ui.filesEdit(.clear \| .remove, list: g, request: n, indices:)` edits the list whose record had generation `g`, does nothing on a stale one and sends a record either way; one with a value, one in a form that is not multipart on a server's page, a multipart form in a mounted page, a mounted file input without `on_files:` or with its own input, change or paste listener, and `accept`, `capture`, `multiple`, `on_files:` or `files_edit:` off one are refused; on a server's page, `ui.monthInput` and `ui.passwordInput`, which takes no value, `min:` and `max:` on a number, date, month, time or datetime-local input, written as its type writes a value, `pattern:` on a one-line text input, `enter_key_hint:` (`EnterKeyHint`), and any autocomplete value the HTML standard's autofill grammar allows, in lowercase, card, password, one-time-code and passkey tokens included, where such a field takes no value; a mounted page takes the month field, `min:`, `max:`, `pattern:`, `enter_key_hint:` and an autocomplete that asks for no credential, each checked as a server's page checks it, and refuses `ui.passwordInput` and a card, password, one-time-code or passkey autocomplete), a `ui.newTab()` link to an `#id`, a `ui.onClick` on or inside either kind of link, a style property off the list (sizes, `aspect-ratio`, `object-fit`, `object-position`, flex, grid, spacing, colours, type, borders, opacity, transition timings, `touch-action`, insets and `--*` custom properties) or a style value with an escape, a quote, an invalid `object-fit`/`object-position`/`touch-action` value or a function other than `var`, `calc`, `min`, `max`, `clamp`, `repeat`, `minmax`, `rgb`, `rgba`, `hsl`, `hsla`, `oklch` and `color-mix`, and a repeated or mixed key; `html` escapes text and attributes, omits inline `style` attributes by default for strict CSP without `'unsafe-inline'` (pass `inline_style: true` to emit checked custom properties `--*` and properties that paint inside the element's own box — `object-fit`, `object-position`, `color`, `background-color`, `border-color` and `opacity` — as `style="prop1:val1;prop2:val2"` for first paint, refusing layout, size, margin, padding and inset properties with `RenderError` because the mounted root's `contain: paint` and `clip-path` pins are not set before JS mounts; `object-fit` and `object-position` stay inside the box only while the element keeps the browser's default `overflow: clip`: a page that opts in must not set `overflow: visible` on an element it gives either property, since browsers then draw the image outside the box; a custom property paints nothing itself, but a page rule that reads it through `var()` in a layout, size, margin, padding or inset property carries its value into the first paint unpinned, so a page that opts in must not read such a property there; opting in requires `style-src-attr 'unsafe-inline'` or `'unsafe-hashes'` with each attribute's hash in the page's CSP), writes each id as `lsc-<root>-<id>`, where a root is letters, digits and `_`, and writes a combobox whose listbox is not in the paint (in a popover, which a first paint leaves out) as a plain field, without `role="combobox"`, `aria-expanded`, `aria-controls`, `aria-activedescendant` or `aria-autocomplete`, which the client writes when it mounts, and writes an `img`'s `src` when it is a `data:image/` URL or a same-origin path an `images` pattern matches, so the first paint shows it before any script (a path only `reads` grants gets no `src`, and the client loads it through `fetch` once it mounts); a page that paints an image path keeps its CSP's `img-src` to `'self'`, `blob:` and `data:`, so the browser refuses a redirect off the origin (CSP checks a redirect's origin, not its path, so a granted image path answers directly), and the mounted page shows a path the paint loaded, or still loads, from the paint's load, with no second request. `diff(mounted, view, grants)` → `Diffed(mounted:, patches:, error:)` is the keyed diff: from `emptyRoot()` or the last `Mounted`, a list of `Patch` records (`create`, `createText`, `text`, `attr`, `clear`, `style`, `unstyle`, `listen`, `unlisten`, `value`, `checked`, `indeterminate`, `insert`, `move`, `remove`, on small integer ids, root 0) for the JS membrane; keyed rows keep their ids and move the fewest times a longest increasing subsequence allows; a list that fails a check keeps its last good children while the rest is patched, and `error` says why, and a render that creates a form, or sets an id, so that two forms share one id is patched and `error` names the id; `diffAt(mounted, path, sub, grants)` → `Diffed` redraws only the subtree at `path`, the child indexes from the root, as `sub`, and gives exactly the patches, `mounted` and `error` the whole-page diff gives for that view; `diffAtMany(mounted, redraws, grants)` → `Diffed` redraws several subtrees, each a `Redraw(path:, sub:)`, in one patch list, with the same promise for the view with each replaced (a path under another's is dropped, and of two with the same path the later is kept); `messageFor(mounted, id, event, key)` is the message an event delivers; one component instance's engine: a component's methods give a `Step(state:, out:, effects:)`, with effects from `read`, `post`, `upload(path, input, ok, fail, fields:)` (a `multipart/form-data` POST of `fields`, then the files the instance's own file input `input`, one with `on_files:`, holds as it is sent, so the bytes never cross; no such input, no files, no `name` or a field that takes its name makes no request and gives `fail`), `after`, `every`, `poll`, `focus`, `named` and `cancel`, and `liveMount`, `liveUpdate`, `liveProps` and `liveAnswer` apply one to a `Live` instance, giving the `Request`s and `Stop`s for the app's loop, which answers each with `reply(request, ok, value)`; `replyEvent(live, reply)` → `Event<E> \| null` is the event that reply gives the instance's `update`, its `ok` or `fail` message with the reply's text as `value`, or null when the request is not pending in this mount or its outcome has no message; `liveStops(live)` → `List<Stop>` gives the stops for its timers and subscriptions as it unmounts; its pending reads, posts and uploads are not stopped, and their replies are dropped; `liveDrawn(live)` → `Live` is the instance once its view is drawn, with `dirty` (its state or props changed since the last draw) cleared; `liveView(live, view)` → `Node<E>` is the instance's view with each id, and each id a `for`, `popovertarget`, `anchor`, `popupOf`, `hintFor`, ARIA reference or `#id` link names, written `<mount>-<id>` (`html` writes `lsc-<root>-<mount>-<id>`), as is a `focus` effect's id in `Ran.focus`, so two instances' ids never clash and a reference names its own view's ids only; a view's own id still can't be written that way, the root's ids are written as before, and a node a parent passes in props, rather than as kids, is scoped as the instance's own. Scoping is not isolation: any code of the page still reaches every element, and a mount number is no secret; components in the tree: `component(c, attrs, kids)` → `Node<M>` places `c`, a struct of props that implements `Component<S, E, M>` (`init`, `update`, `changed`, `view`), where `M` is the messages of the view that places it, a struct, a union of structs, `str` or `int`, with `attrs` taking `key`, `provide(key, value)` and `formRef(name)`, each name once (`check`, the diff and `html` refuse any other, as a handler or a class there would have nowhere to go; `placeKey<T>(name)` → `PlaceKey<T>`, whose name may not start with form:, which formRef's names take (a provide, provided or placeId with such a key is refused); `provide` on a placement hands a value to the placed component's view and every component view below it, the nearest placement's first, which `placedIn(key, reader)` reads through a `PlacedView<T, M>`, in a component's view, in the kids a placement is given, in the root and in any element but in a `ui.island`'s view, the nearest provider's value or null for none; `provided(n, key, value)` provides one from a view to what is below `n`, the components in the kids its `slot()` takes in included, with no mark on the page; `formRef(name)` names a form whose view writes `ui.form(attrs: [placedForm(name)])` and whose creator's buttons name it as `form: name`; a bare `placedForm` outside a component's view, or in a placement's kids, is refused, as are two forms with one id on a page `check` or `html` reads whole; `placeId(key, id)` on a placement names an element of the placing view, which `placedIdIn(key, reader)` hands the view as an `ElementId` whose `labelledBy()` writes an `aria-labelledby` and whose `returnFocusTo()` writes a `ui.returnFocusTo` in the placing view's scope, and `check` (the root's view) and `html` (a component's view too, on the page it mounts) name the key when that view has no such element; a `placedIn` that reads an `ElementId` is refused), and `diff`, `diffAt` and `diffAtMany` mount it (`init`, a new mount number counted depth first; a placement that would take the mount number `int.max` is refused as its list's problem, as a bad placement attribute is), keep its instance where the diff matches its place to one of the same component, skip it when its props `==` the last ones, its state has not changed and the scopes its placement and the placements above give it are the same (a changed provided value or form name draws its view again, with no `changed`) (its controlled values, checked states and open states are still sent again), run `changed` then `view` when its props differ (each view drawn through `liveView`, so its ids are the instance's, `<mount>-<id>`), and unmount it with the stops for its timers and subscriptions; the node holds the instance in `part: Instance<M> \| null`, so `Node`, `Mounted` and `Diffed` no longer fit `Equal`, and `sameNodes(a, b)` compares two lists of nodes, messages included; `Mounted` gains `mounts` and `ids`, and `Diffed` gains `queue` (each instance's requests and stops, then its outs under the root as events for the app, in tree order) and `focus`; an effect that would take the request id `int.max` is refused, and `Diffed.error` names each instance whose effects a render, `route` or `answer` refused and how many, as "Search #3: the page refused 1 effect, since its request ids ran out", though the list applies; `check` leaves a placement's view to the diff, which checks its instance's view where the placement sits, a view whose top is another placement or a kid included, and the layers of the whole page, and `html` of a tree that holds one mounts it as the browser's first render does, running each instance's `init` in tree order with the same mount numbers, so its scoped ids are the browser's, and writes each instance's view, its slot holding its kids; it drops the steps' effects and outs, so no effect runs on the server and no out from `init` changes a parent in the first paint, and it refuses the tree where that render, with no out from `init` taken, would refuse part of it; it then checks the mounted page again with `check` as plain nodes, each instance's view in its placement's place, and refuses what that check refuses, so nothing a render passed is written unchecked, and starts the HTML with `<!--lsc-parts <print>-->`, `paintPrint` of the instances it mounted (none for a page with no instance; the membrane looks for it among the root's own children, so the HTML goes straight into the root; key the rows whose fields take typed text, since unkeyed instances match by place); `remount(mounted, grants)` → `Diffed` draws the page `mounted` again from nothing, for a page whose patch list stopped in the middle and which resets its root: the patches build every node anew under an empty root, with new ids, while every instance keeps its state, mount number and pending effects and is drawn from its last view, with no `init`, no `changed` and no effect asked for again, so its `queue` holds only the stops of instances it could not draw again, where a check refused that part of the page; `allStops(mounted)` → `List<Stop>` gives the stops for every timer and subscription of every instance the page holds, for a page left empty; `route(mounted, tree, record, grants)` → `Diffed` takes one `Record(id:, event:, value:, checked:, key:, shift:, alt:, ctrl:, meta:, sel_start:, sel_end:, sel_backward:, input_type:)` from the page, its message found in `tree`, the page as the user saw it (an input record's selection in UTF-8 bytes of its value, which the membrane converts from the browser's UTF-16 and snaps to whole characters and to the value's end, -1 for none, reaches the event as `selection`, a `TextRange(start:, end:, direction:)`, or null, and its `inputType` as `input_type`): a handler in the app's own view gives the app its event in `queue` and draws nothing, and one in an instance's view runs that instance's `update` now, each out going to its parent at once (a parent component runs its own `update` on it before the next out, depth first; under the root it is an event for the app), then draws again every instance whose state changed, with no view of the app's, in one patch list that sends every controlled value, checked state and open state again, so a change the instance refused is undone; `answer(mounted, reply, grants)` → `Diffed` takes a reply the same way, and drops it unless its request is pending in the instance mounted as `reply.instance`; each sets `Diffed.taken` when an instance's `update` took the record or reply, so the page applies the list even when it is empty; `replied(reply)` → `Item<M>` carries a reply from the app's loop to `page.next`, as `got(msg)` carries an effect's outcome; `diff`, `diffAt`, `diffAtMany`, `route` and `answer` then take the outs that new or changed instances sent a parent component from `init` or `changed`, in tree order, and draw the instances that changed in the same list, for up to 64 rounds; `slot()` → `Node<E>` marks where a component's view draws its placement's `kids`, in a list of the view's own children below its top: the kids are the parent's nodes in the parent's messages, so an event in them goes to the component's parent as if the component had sent it as an out, and its `update` never sees it, and a component placed in them is the parent's, its outs going to the parent too, and their ids are the parent's, scoped to it when it is an instance; a placement whose props `==` the last ones but whose kids differ (`sameNodes`) draws its view again with no `changed`; a view has one slot, and the checks refuse a second, and a `slot()` anywhere else (the app's own view, a view's top, the kids of a placement in the view); `seen(mounted)` → `List<Seen>` lists every instance the page holds, in tree order, a parent before the instances in its view and its kids, each a `Seen(path:, component:, mount:, props:, state:, pending:, dropped:, refused:, key:)`: its place, as `section > Menu[0] > div > RowMenu[1]`, where the top of a component's view follows the component, its component's name and mount number, its props and state as `debugText` writes them, its pending effects as their request ids, each with its name and `lasts` or `repeats` where it has them, how many replies to it were dropped because their request was no longer pending there, which `answer` counts in the `mounted` it gives, how many effects its steps asked for that the page refused because its request ids ran out (`refused`, 0 by default), and its placement's `ui.key`, or null; a reply for an instance that has unmounted is dropped with no instance to count it; `paintPrint(mounted)` → `str` is 16 hex digits of FNV-1a over each instance's mount number, component, key and place, in tree order, or `""` for a page with no instance, and `printPatches(mounted)` → `List<Patch>` the one `parts` patch that gives the membrane that print (none for a page with no instance), which `lsc/page`'s first render sends before its list: the membrane moves text typed into an instance's field in the first paint (`lsc-<root>-<mount>-<id>`) only when the paint's print is the list's, and drops it otherwise, while the app's own fields keep theirs. A named frame: `ui.framed(n, "overlay")` marks `n` as the frame that `ui.lift("overlay")` in any component below it lifts into, as a portal: the lifted element is a child of the frame element in the page, placed after the frame's ordinary children in tree declaration order (regardless of mount or open history), while staying where its writer wrote it in the tree, so its messages, mounts, keys and removal are its writer's; `ui.framed(n)` takes only unnamed lifts of its own view. Both `ui.diff` and `ui.check` check layer clashes in the target frame, so ordinary and lifted layers in the same frame are checked together (with nearest-frame scoping and nested dialog/sheet ownership preserved). Limits: the nearest frame of the name above wins; a name no frame above gives, and a named lift in the app's own root view or in the same view as its frame (it needs a component boundary between it and its frame), are refused, while a lift in a kid the app places in a shell's slot is drawn in the shell's view, below the shell's frame, and is accepted; `ui.island` resets the names; the first paint (`ui.html`) leaves a named lift out, as a layer. |
 | `lsc/url` | `parse(text)` → `Url \| ParseError`. `Url`: `scheme`, `username`, `password`, `host` (`str \| null`), `port` (`Port \| null`), `path`, `query`, `fragment` (`str \| null`); `text()`, `resolve(ref)` → `Url \| ParseError`, `origin()`, `authority()`, `target()`, `portOrDefault()` → `Port \| null`, `queryPairs()`, `withQuery(pairs)`, `withFragment(f)`, `withPath(p)` → `Url \| ParseError`, `hasOpaquePath()`. `encodeComponent(s)`, `encodePath(s)`, `encodeBytes(b)` → `str`; `decodeComponent(s)` → `str \| ParseError`; `decodeBytes(s)` → `Bytes`. `parseQuery(q)`, `parseForm(body)` → `List<(str, str)>`; `encodeQuery(pairs)`, `encodeForm(pairs)`; `firstValue(pairs, n)`, `allValues(pairs, n)`; `defaultPort(scheme)` → `Port \| null` |
 | `lsc/utf8` | Text from Bytes that come in pieces, as a Stream's reads give them: `decoder()` → `Utf8Decoder`, whose `now d.push(b)` gives the characters the bytes so far complete and `now d.finish()` the error for an unfinished one, each `str \| Utf8Error`, with `validUpTo` counted from the first byte pushed; `lossyDecoder()` → `Utf8LossyDecoder`, the same giving `str`, with U+FFFD in place of each bad sequence. Every split gives what `b.text()` or `b.textLossy()` gives for all of the bytes |
 | `lsc/wasm` | A WebAssembly 2.0 VM (no SIMD), with no capability (docs/wasm-vm.md); it validates and runs modules natively only, one memory up to 32,767 pages (just under 2 GiB): `decode(b)` → `Module \| DecodeError`, `validate(m)` → `null \| ValidationError`, `assemble(text)` → `Bytes \| TextError` and `parseScript(text)` for `.wat` and `.wast`; `Store(limits:)`, `instantiate(mut store, m, imports)` → `int \| LinkError \| Trapped`, `invoke(mut store, address, args, fuel)`, `resume`, `answer` and `answerTrap` return an `Outcome`: `Returned`, `Trapped`, `OutOfFuel` or `HostCall`; `cancel` drops the call and clears its stack without returning an `Outcome` |
-| `lsc/web` | A web framework with no capability (docs/l10-web.md): `app(name, version, ops, auth)` → `App`, with `auth` `requireAuth()` or `noAuth(why)`, served at `/api/v<major>` as JSON and at `/mcp/v<major>` as MCP tools from one set of handlers; `op(path, summary, effects, schema)` with `.withOutput(s)`, `.withGet()`; `now app.use(m)` for a `Middleware` (`before`, `after`); `now app.route(method, pattern, name)`; `now app.begin(req, now_ms)` → `Reply \| Call \| Routed`, `now app.finish(call, outcome)`, `now app.answer(routed, reply)`; `done(json)`, `problem(status, code, detail)`, `invalid(op, e)`; `connection(s)` (every request lsc/http refuses gets an RFC 9457 problem: `requestRefused()`, `refusedCode(status)`, and a body over the limit `bodyTooLarge()`'s 413; an app's own `refused` or `body_too_large` wins) with `now conn.next()` (null once closed; `conn.ended` says why, for the log) and `now conn.send(req, reply)` → `Sent \| IoError` (`dropped`: what the reply went without, for the app to log); `connectionWith(s, limits, write_timeout_ms:)` (null, no deadline, by default), `now conn.stream(req, status, headers)` → `ReplyStream \| IoError` (`now rs.write(b)`, `now rs.finish()` → `Sent \| IoError`, `now rs.abort()`; chunked, sized or close-delimited) and `now conn.handOff()` → `HandOff(stream, rest)`; `encodeReply(reply, method, keep_alive)` → `http.ResponseBytes`; `router()`; `jsonReply`, `textReply`, `emptyReply`, `problemReply`; the typed server over a union `U` of `@route` structs: `routeTable<U>()`, `routeNames<U>()`, `decodeRoute<U>(routed)` → `U \| BadRequest` (`kind` `.missing`, `.invalid` or `.malformed`; a body as JSON or a urlencoded form, a field from `@cookie("<name>")`, a multipart form's plain fields and files into `MultipartFile` fields; a multipart refusal keeps its `status`), `replyTo<T>(got, status:)` → `Reply`; `cookies(headers)`, `cookie(headers, name)`; `now app.routes(table, hook)`, `now app.policy(hook)`, `app.ready()` → `null \| NoHook`, `app.anyOrigin(why)` → `null \| NoReason`, `app.startLines()`, `app.exactTargets()`, `wordsPolicy()`, `op.withAuth(word)`; a form with files: `readMultipart(content_type, body, limits:)` → `Multipart \| MultipartRefused` (`.problem()`: 415, 413 or 400 `malformed_multipart`) under `MultipartLimits(body_bytes:, parts:, head_bytes:, value_bytes:)` |
+| `lsc/web` | A web framework with no capability (docs/l10-web.md): `app(name, version, ops, auth)` → `App`, with `auth` `requireAuth()` or `noAuth(why)`, served at `/api/v<major>` as JSON and at `/mcp/v<major>` as MCP tools from one set of handlers; `op(path, summary, effects, schema)` with `.withOutput(s)`, `.withGet()`; `now app.use(m)` for a `Middleware` (`before`, `after`); `now app.route(method, pattern, name)`; `now app.begin(req, now_ms)` → `Reply \| Call \| Routed`, `now app.finish(call, outcome)`, `now app.answer(routed, reply)`; `done(json)`, `problem(status, code, detail)`, `invalid(op, e)`; `connection(s)` (every request lsc/http refuses gets an RFC 9457 problem: `requestRefused()`, `refusedCode(status)`, and a body over the limit `bodyTooLarge()`'s 413; an app's own `refused` or `body_too_large` wins) with `now conn.next()` (null once closed; `conn.ended` says why, for the log; or in two phases, `now conn.nextHead()` → `http.RequestHead \| null \| OutOfTurn`, then, from another task if need be, `now conn.readBody(admit)` → `Request \| null \| OutOfTurn` or `now conn.answerHead(answer)` → `null \| OutOfTurn`) and `now conn.send(req, reply)` → `Sent \| IoError` (`dropped`: what the reply went without, for the app to log); `connectionWith(s, limits, write_timeout_ms:, request_timeout_ms:, read_failed:, head_gate:, body_timeout_ms:)` (writes: null, no deadline, by default; a whole request: 10000 ms from its first byte, then a 408, where the caller holds `clock`; `read_failed`, a `ReadFailed`, answers a read that fails or a deadline; `head_gate`, a `HeadGate`, checks each head before its body is read, with `HeadAnswer(reply, reason:, linger:)` or `HeadAdmit(body_bytes:, body_timeout_ms:)`; `body_timeout_ms` bounds a body from the end of its head), `now conn.stream(req, status, headers)` → `ReplyStream \| IoError` (`now rs.write(b)`, `now rs.finish()` → `Sent \| IoError`, `now rs.abort()`; chunked, sized or close-delimited) and `now conn.handOff()` → `HandOff(stream, rest)`; `now conn.linger_413 = false` (a 413 closes with no lingering close; lingering is the default); `encodeReply(reply, method, keep_alive)` → `http.ResponseBytes`; `router()`; `jsonReply`, `textReply`, `emptyReply`, `problemReply`; the typed server over a union `U` of `@route` structs: `routeTable<U>()`, `routeNames<U>()`, `decodeRoute<U>(routed)` → `U \| BadRequest` (`kind` `.missing`, `.invalid` or `.malformed`; a body as JSON or a urlencoded form, a field from `@cookie("<name>")`, a multipart form's plain fields and files into `MultipartFile` fields; a multipart refusal keeps its `status`), `replyTo<T>(got, status:)` → `Reply`; `cookies(headers)`, `cookie(headers, name)`; `now app.routes(table, hook)`, `now app.policy(hook)`, `app.ready()` → `null \| NoHook`, `app.anyOrigin(why)` → `null \| NoReason`, `app.startLines()`, `app.exactTargets()`, `wordsPolicy()`, `op.withAuth(word)`; a form with files: `readMultipart(content_type, body, limits:)` → `Multipart \| MultipartRefused` (`.problem()`: 415, 413 or 400 `malformed_multipart`) under `MultipartLimits(body_bytes:, parts:, head_bytes:, value_bytes:)` |
 | `lsc/websocket` | A WebSocket client over an `http.Conn`, holding `clock` and `random`: `handshake(host, target)` → `Handshake`, with `.header(n, v)`, `.protocol(p)`, `.withMaxMessage(bytes)`; `connect(conn, hs, timeout_ms)` → `WebSocket \| HttpError \| IoError`. `WebSocket`: `protocol`; `now ws.sendText(text, ms)`, `now ws.sendBinary(b, ms)`; `now ws.receive(ms)` → `WebSocketEvent \| HttpError \| IoError`; `now ws.close(code, reason, ms)`. docs/l6-http.md, "The WebSocket client" |
 | `lsc/which` | `which[fs.read](name, path)` → `str \| null` |
-| `lsc/yaml` | YAML front matter and config subset, with no capability: `parse(text)` → `Value \| YamlError`, a `Value` being null, bool, int, float64, str, `Sequence` or an ordered `Mapping`; `write(v)` → `str` in serde_yaml 0.9's layout; `splitFront(text)` → `Front \| YamlError` and `joinFront(f)`; `toJson(v)`, `fromJson(doc, i)`; `decode(codec, text)` → `T \| json.DecodeError` and `encode(codec, value)` → `str \| json.JsonError` through `json.Codec<T>` |
+| `lsc/yaml` | YAML 1.2 data reader and serde_yaml-layout writer, with no capability: `parse(text, options)` → `Value \| YamlError`, a `Value` being null, bool, int, float64, str, `Sequence` or an ordered `Mapping`; `toJsonText(text, options)` → `str \| YamlError`; `events(text, options)` → `List<Event> \| YamlError`; `ParseOptions` with `resolve` (`.core`, the default, or `.serde_yaml`), `tags`, `max_depth` and `max_bytes`; anchors, `? ` keys, `<<` and several documents refused with line and column; `write(v)` → `str`; `splitFront(text, options)` → `Front \| YamlError` and `joinFront(f)`; `toJson(v)` → `str \| YamlError`, `fromJson(doc, i)`; `decode(codec, text, options)` → `T \| json.DecodeError` and `encode(codec, value)` → `str \| json.JsonError` through `json.Codec<T>` |
 | `lsc/zoneinfo` | `load[fs.read](name)` → `time.Zone \| IoError \| ParseError`: the system's time zone `name` (`lsc doc time`) |
 
 `lsc/ui` has no memo like React's `useMemo`: `view` runs whole on every
@@ -8952,6 +9520,18 @@ placed in its `slot()` keep their writer's ids. ReadyGo's gallery, with
 its pieces in four such components and its switch outside them, flips
 the switch in about a third of the time. `lsc/ui` has no lazy node,
 as Elm's `Html.lazy`: a component does what one would.
+
+A component that sends its parent nothing, such as a time stamp with
+its zone in a hint, can be placed in any messages with `ui.island(c,
+attrs)`. Its component's messages to its parent are `ui.Quiet`, which
+no other package can build, so its parent's messages need not fit
+`Equal` and a generic `fn stamp<M>(...) -> ui.Node<M>` can place it. It
+is a mount of its own, so its ids are scoped to it as a component's are:
+two islands of the same props write different ids, and each hint pairs
+with its own trigger. It has no kids and takes nothing from the views
+that place it: the diff refuses a `ui.slot()`, `ui.placedIn`,
+`ui.placedIdIn` or `ui.placedForm` in its view, and the scopes named
+above it (`ui.provide`, `ui.formRef`) stop at it.
 
 lsc removed `lsc/base64`, since base64 is built in (`lsc doc bytes`).
 `import lsc/base64`, and a dependency on a copy of it in a manifest or
@@ -9195,16 +9775,29 @@ for a directory that has a `package.lsc`.
    directory; a `--dep` of the same name must name the same directory. A
    row takes no `grant`: each function names the capabilities it takes.
    A registry row, `Dep(name: "hostpick", pkg: "acme/hostpick",
-   version: "0.1")`, takes a published package (item 4). The root
-   folder's list is the only one read: it covers the
-   imports of the dependencies' files too, and a dependency's own
-   `deps.lsc`, or one in a folder above, does not count. It is data, not
+   version: "0.1")`, takes a published package (item 4). Local path
+   dependencies' own `deps.lsc` files are read transitively, resolving
+   each relative `path` from that dependency's folder and scoping its
+   local bindings to that dependency package alone (never polluting the
+   root or unrelated sibling dependencies). Root path bindings (`--dep` or
+   a path row of the root `deps.lsc`) remain visible to every package and
+   override a dependency folder's path binding for the same name, without
+   reading the overridden path. A dependency's path row named like a root
+   registry row, or its registry row named like a root path binding, is
+   refused. Entries that resolve to the same canonical directory (diamonds,
+   cycles, or self-aliases) share one compiled package and terminate cycles
+   cleanly; distinct dependency folders may bind the same local name to
+   different directories in their own `deps.lsc`. A registry row in a
+   dependency's `deps.lsc` must use the same registry and be satisfied by a
+   matching row locked in the root `deps.lsc`. A `deps.lsc` in a folder
+   above the root does not count. It is data, not
    code: a named `deps.lsc`, as a shell glob over the folder names it, is
    left out of the sources, and one in any folder lsc reads that is no
    such list is an error. A `deps.lsc` beside a named source that is not
    in the root folder is an error too, since lsc would not read it: name
-   one folder's sources. A folder holds a `deps.lsc` or a `package.lsc`,
-   not both: lsc refuses it, naming both files; list the rows in
+   one folder's sources. A folder (root or dependency) holds a `deps.lsc`
+   or a `package.lsc`, not both: lsc refuses it, naming both files; list
+   the rows in
    package.lsc's `deps: [...]` (a registry row also needs its `registry:`),
    delete deps.lsc and deps.lock, and run `lsc pkg lock` (item 3).
    `lsc pkg publish` refuses path rows and a `registry:`, so a library to
@@ -9484,6 +10077,14 @@ fn main[log]() -> null | json.JsonError:
 | --- | --- |
 | `json.parse(text)`, `json.parseBytes(b)` | `Doc \| JsonError`; `JsonError` has `at` (a byte offset), `path` (as in `$.items[3].name`) and `message`; a literal names each, as `json.JsonError(at: 0, message: m, path: "")` |
 | `json.parseStrict(text)`, `json.parseBytesStrict(b)` | `Doc \| JsonError`; a repeated key in one object is an error |
+| `json.edit(text)` | `Editor \| JsonError`: strictly parse one value with no repeated decoded object keys; preserve its original bytes for disjoint edits |
+| `ed.node(path)` | `int \| JsonError`: original node index; `path: List<str \| int>` uses decoded object keys and zero-based array indexes, `[]` for the root |
+| `ed.get(codec, path)` | `T \| DecodeError \| JsonError`: decode the original value with `codec: json.Codec<T>` |
+| `ed.set(codec, path, value)`, `ed.setRaw(path, raw)` | `Editor \| JsonError`: replace an existing value; `raw: json.Raw` and codec-produced text must be strict JSON |
+| `ed.insert(codec, path, at, value)`, `ed.insertRaw(path, at, raw)` | `Editor \| JsonError`: insert into an original array at `0..length`, retaining surrounding bytes |
+| `ed.add(codec, path, key, value, before: keyOrNull)`, `ed.addRaw(path, key, raw, before: keyOrNull)` | `Editor \| JsonError`: add a new object key; explicit `before: str \| null` inserts before an original key or appends with `null`; neither call has a default |
+| `ed.remove(path)` | `Editor \| JsonError`: remove a non-root member or element and its local comma/trivia footprint |
+| `ed.render()` | `str \| JsonError`: apply queued disjoint footprints and strictly recheck the complete output. All paths/reads use the original snapshot; bind each returned editor (even `!` does not assign it), and render/reopen with `json.edit` to address inserted values or shifted indexes. Conflicting footprints fail when queued. See [lossless editing](l1-json.md#lossless-edits-jsonedit) for exact preservation/conflict rules |
 | `doc.root()` | `int`, the top value |
 | `doc.kind(i)` | `"null"`, `"bool"`, `"number"`, `"string"`, `"list"`, `"object"`, or `"invalid"` for no node |
 | `doc.string(i)`, `doc.int(i)`, `doc.float(i)`, `doc.bool(i)` | `T \| JsonError` |
@@ -9499,15 +10100,22 @@ fn main[log]() -> null | json.JsonError:
 | `doc.at(i)` | `int`, the byte offset where the node starts, as a `JsonError`'s `at` counts; `0` for no node |
 | `mut w = json.jsonWriter()`; `now w.objectStart()`, `listStart`, `end`, `key(k)`, `string`, `int`, `float`, `bool`, `nullValue`, `raw(text)` | then `w.text()` → `str \| JsonError`; a helper takes one as `mut w: json.JsonWriter` |
 | `json.quote(s)`, `json.number(f)` | `str`, and `str \| JsonError` |
+| `json.quoteInto(s, mut out)` | appends `json.quote(s)`'s bytes to `out: Bytes`, with no `str` made |
 | `json.serdeNumber(f)` | `str \| JsonError`: `f` as serde_json writes an `f64` (`2.0`, `1e16`, `1e-7`), for a reader that compares bytes with a Rust program's (a hand-written writer); a typed encode keeps `number`'s text; an error where `number` gives one |
 | `json.jcs(doc, i)`, `json.jcsString(s)` | canonical JSON (RFC 8785, integers only): `str \| JsonError`, and `str` |
+| `json.jcsRaw(doc, i)` | `json.Raw \| JsonError`: `json.jcs(doc, i)`'s text as a `Raw` that carries a proof (one value, no key repeated, its exact container depth), so a `Raw` field that holds it is written with no scan, as a `json.encodeRaw<T>` result is; the same refusals as `jcs` |
+| `json.jsonRawWriter()` | `json.JsonRawWriter`: `json.jsonWriter()`'s calls, and its text byte for byte, but that a key already written in the same object is refused (`duplicate object key`), in a `raw(text)` value's objects too; `w.finishRaw()` → `json.Raw \| JsonError`, the text as a `Raw` that carries a proof (one value, no key repeated, its container depth: exact, or an `encodeRaw` member's bound), so a `Raw` field that holds it is written with no scan. `w.rawValue(r)`, on both writers, writes a `json.Raw` whose proof still covers its bytes with no scan, any other as `raw` writes its text |
 | `json.decode<T>(text)` | `T \| DecodeError`: the value of type `T` that `text` holds; the error holds every problem |
 | `json.decodeDoc<T>(doc, i)` | `T \| DecodeError`: the value of type `T` that node `i` of the `Doc` holds, by the decoder `json.decode<T>(text)` runs after it parses: `decode(text)` is `json.parse(text)` then `decodeDoc<T>(doc, 0)`, so the two give the same value and problems (paths and offsets are the `Doc`'s, from its root); `@wire(max_bytes:)` and `max_depth:` limit a text, so only `decode` applies them; `json.decodeDoc<T>(doc, i, warnings: mut dropped)` collects the `@wire(items: lenient)` warnings as `decode<T>`'s `warnings:` does |
-| `json.encodeRaw<T>(value)` | `json.Raw` for a `T` whose encode can't fail (no float, no `Raw`, no `@check`, nests at most 512 deep and does not hold itself), else `json.Raw \| JsonError`: `json.encode<T>(value)`'s text as a `Raw`. For the first, the encoder's proof goes with it (the text is one value whose objects repeat no key, nesting at most the type's static bound), so a `Raw` field that holds it is written with no scan; for the second, a `T` that does not hold itself and nests at most 512 deep proves its text too, with no scan of it (its depth the larger of the type's bound and its deepest `Raw` member's, so a proved `Raw` member's proof carries through), and any other `T` gets `json.Raw.of` of the text |
+| `json.encodeRaw<T>(value)` | `json.Raw` for a `T` whose encode can't fail (no float, no `Raw`, no `@check`, nests at most 512 deep and does not hold itself), else `json.Raw \| JsonError`: `json.encode<T>(value)`'s text as a `Raw`. For the first, the encoder's proof goes with it (the text is one value whose objects repeat no key, nesting at most the type's static bound), so a `Raw` field that holds it is written with no scan; for the second, a `T` that does not hold itself and nests at most 512 deep proves its text too, with no scan of it (its depth the larger of the type's bound and its deepest `Raw` member's, so a proved `Raw` member's proof carries through), a recursive `T` (one that holds itself or can nest past 512) or a `T` with an `@extra` field proves the depth its own encode reached (an `@extra` field's members' depth recorded as `typedExtraRaw` checks them), and any of them that holds a `json.Raw.verbatim` member gets a verbatim `Raw` with no proof |
 | `e.problemsJson()`, `e.status()` | the problems of a `DecodeError` as a JSON array, for an RFC 9457 document's `problems` member; and its HTTP status, 400 when the text is not JSON, else 422 |
 | `json.encode<T>(value)` | compact JSON: `str` when `T` holds no float, no `json.Raw` and no `@check`, nests at most 512 deep and does not hold itself (it can't fail); else `str \| JsonError`, an error for a float that is not finite, a refused `Raw` or `@check`, or nesting past 512 |
 | `json.encode<T>(value, spaced: true)` | the same JSON with a space after each `,` and `:` outside a string, as hand-written JSON and Python's `json.dumps` write them; nothing else changes (no indentation, strings as they were; a `json.Raw` member's separators get one space too, none added where its bytes already have whitespace); `spaced: false` is the compact form; a `json.Codec<T>`'s `encodeSpaced(value)` gives the same |
+| `json.ensureAscii(text)` | `str`: `text` with each character past ASCII, and DEL, written as `\uXXXX` in lower-case hex (a UTF-16 surrogate pair past U+FFFF), as Python's `json.dumps(value)` writes them; every other byte as it is. For Python's bytes: `json.ensureAscii(json.encode<T>(value, spaced: true))`, with `!` after the encode only where `T`'s encode can fail (`str \| JsonError`). |
 | `json.encode<T>(value, indent: n)` | the same JSON laid out as Python's `json.dumps(value, indent=n)` lays it out: a newline and `n` more spaces after each `{` or `[`, `,` at a line's end, `: ` between a key and its value, empty `{}` and `[]` on one line; strings as they were, and a `json.Raw` member's own whitespace replaced by the same layout; `indent: 0` puts each value on its own line, unindented; not with `spaced:` (a compile error); a `json.Codec<T>`'s `encodeIndented(value, n)` gives the same |
+| `json.encode<T>(value, indent: n, inline_leaves: true)` | `indent: n`'s layout, except that each list or object whose items are all scalars (strings, numbers, bools, nulls) is written on one line, spaced, as `["a", "b"]` or `{"critical": 3}`; one that holds a list or an object, an empty one included, is laid out as `indent:` lays it out, and an empty one stays `{}` or `[]`; strings as they were; only after `indent:` (else a compile error); `inline_leaves: false` gives `indent:`'s text; a `json.Codec<T>`'s `encodeInlineLeaves(value, n)` gives the same |
+| `json.encode<T>(value, indent: n, compact_items: true)` | `indent: n`'s layout, except that each list has its items one a line, each written compact (`,` and `:` with no space, a list or object inside the item on its line, the whitespace a `json.Raw` brought dropped), as `[\n  {"name":"a","host":"h"},\n  {"name":"b","host":"h2"}\n]`; an empty list stays `[]`; objects are laid out as `indent:` lays them out; a value whose `@wire(layout:)` says `compact` or `spaced` keeps it; after `indent:`, in place of `inline_leaves:`, and before `keep_verbatim:` (which writes a `Raw.verbatim` item as it is), else a compile error; `compact_items: false` gives `indent:`'s text; a `json.Codec<T>`'s `encodeCompactItems(value, n)` gives the same |
+| `json.encode<T>(value, indent: n, keep_verbatim: true)` | `indent: n`'s layout, except that each `json.Raw.verbatim` member (and a `json.encodeRaw<T>` result holding one) is written byte for byte, its whitespace and any repeated key included; a decode of the output into a `json.Raw` field gives back its value's bytes (not the whitespace around them) and still refuses a repeated key; a `Raw.of` or decoded `Raw` is laid out as before; goes last, after `indent:` or after `indent:` and `inline_leaves:` or `compact_items:` (else a compile error); `keep_verbatim: false` gives the text without it; a `json.Codec<T>` gives the same through `encodeKeepVerbatim(value, n)`, `encodeInlineLeavesKeepVerbatim(value, n)` and `encodeCompactItemsKeepVerbatim(value, n)` (while `spaced:` and `encodeIndented` still lay a verbatim member out) |
 
 ### Typed decode and encode
 
@@ -9554,7 +10162,9 @@ $.sku: unknown field "sku": `Strict` has `name`
 ```
 
 1. lsc writes the decoder and encoder of `T` when it links the program.
-   `T` is a struct (generic and recursive ones too), `List<T>`,
+   `T` is a struct (generic and recursive ones too), `List<T>` (with a
+   length range, `List<T> in a..b` or `List<T> in a..`, that decode
+   checks and `lsc schema` writes as `minItems` and `maxItems`),
    `Map<str, T>` (a key may be `str in a..b`), `T | null`, a union
    of structs (item 8), an integer type or range, `float64`, `float32`,
    `bool`, `str`, `Bytes`, `Secret<T>` (item 10), a `Port`, or an alias of one.
@@ -9594,7 +10204,9 @@ $.sku: unknown field "sku": `Strict` has `name`
    tuple, an interface, a type parameter, a handle (a `Stream`, its
    `Reader`, a `Task`), a `Set<T>` (use `List<T>` for now) and a `Map`
    whose keys are not Strings have no JSON form: the call is a compile
-   error that says what to use instead.
+   error that says what to use instead. A pair or tuple on the wire is a
+   `@wire(shape: array)` struct (item 8 of the `@wire` list below), as
+   `["pr-1",3]` for `pr: str` and `count: int`.
 7. A field's JSON key is its own name, or the one it gives with
    `@wire("displayName")`. A struct that says `@wire(case: camel)` names
    each field's member in camelCase (`order_id` as `orderId`), unless the
@@ -9656,6 +10268,14 @@ fn main[log]() -> null | json.JsonError | json.DecodeError:
    the tag field first as a `const`; a `Secret<T>` (item 10) is `T`'s
    schema, and a field that holds one where `encode` leaves it out says
    `writeOnly`. docs/l1-json.md, "JSON Schema", has the rules.
+   At run time, `json.schema<T>()` gives the same text as a `json.Raw`,
+   made when the program is linked; `json.schema<T>(inline: true)` writes
+   every struct in place, with no `$defs`, members in declared order; and
+   `json.schema<T>(strict: anthropic)` or `strict: openai` writes it for
+   that provider's structured outputs, every object closed and every
+   member required, a bound the provider doesn't take carried into the
+   field's `description`, and a shape it can't express a compile error at
+   the call (docs/l1-json.md, "A type's JSON Schema at run time").
 10. A `Secret<T>` (`lsc doc secrets`) decodes as a `T`, wrapped, and a
     problem in it is told at the secret, by the JSON kind, with no
     length, key, index or offset inside it. `encode` leaves out each
@@ -9727,19 +10347,29 @@ fn main[log]() -> null | json.JsonError | json.DecodeError:
        Reading applies the object rules to positions: a trailing position
        the list lacks takes the field's initializer or `null`, else is
        `missing_field` at its index (`absent: reject` makes each one
-       required); items past the last field are ignored, or under
+       without `omit:` required); items past the last field are ignored, or under
        `unknown: reject` the first is `unknown_field`. A problem's path
        names the index and its message the field, as ``$.marks[3][2]
-       (`value`): expected an int``. Encode writes every position, so
-       `omit:`, `group:`, a field's `@wire("name")` and `case:` are
-       compile errors, and so is a field that holds a secret unless the
-       struct says `secrets: send`. It can't be a member of a tagged
-       union. Declaration order is the format, so `lsc test` fails a
+       (`value`): expected an int``. Encode writes every position except
+       trailing ones left out by `@wire(omit: default)` or `@wire(omit:
+       null)`, which only a trailing run of fields may say (a field
+       without it after one with it is a compile error). Encode leaves
+       out the longest trailing run at its omit values and writes one at
+       its omit value before a written one, so a later position stays
+       put: with `walk: int = 0` under `omit: default`, a `Seen` is
+       `["a",6]` or `["b",7,2]`. Outside a lenient read, a list whose
+       last item is an `omit:` field at its omit value is
+       `written_default`, so each value has one byte form; `absent:
+       reject` exempts `omit:` fields. `group:`, a field's
+       `@wire("name")` and `case:` are compile errors, and so is a field
+       that holds a secret unless the struct says `secrets: send`. It
+       can't be a member of a tagged union. Declaration order is the format, so `lsc test` fails a
        program it compiles that decodes or encodes such a struct and that
        the `wire.lock` of its package (beside its package.lsc, or beside
        the program) does not record; `lsc schema --fingerprint
        --write <source>` writes the lock, which records each member's
-       position, so a reorder then fails `lsc test`.
+       position and `omit:`, so a reorder, or an `omit:` added or taken
+       away, then fails `lsc test`.
     9. `@wire(items: lenient)` on a `List` or `Map` field (or one
        `| null`) drops each item, or entry, that has any problem and keeps
        the rest. Each dropped one is an `item_dropped` warning, never an
@@ -9768,12 +10398,33 @@ fn main[log]() -> null | json.JsonError | json.DecodeError:
         keeps them as the text has them, encode writes them unchanged
         after checking they are one value, repeat no key and fit in the depth left. `json.Raw.of(text)`
         makes one, trimmed, and refuses a text that is not one value or
-        repeats a key; `.text()` gives the bytes. `omit: null` works on
+        repeats a key. `json.Raw.verbatim(text)` keeps the text byte for
+        byte, whitespace and repeated keys included, and refuses only a
+        text that is not one value or nests past 512; encode checks it
+        only to be one value within the depth left (so it may write a
+        repeated key that decode refuses), an `encodeRaw<T>` result
+        holding one carries no proof and is itself verbatim;
+        an `@extra` field still refuses a repeated key and is written
+        member by member, keeping only the bytes of each member's value,
+        not the whitespace or key spelling around them; and
+        `spaced:`/`indent:` still lay out its whitespace (exact bytes in
+        compact output, and under `indent: n, keep_verbatim: true`).
+        `.text()` gives the bytes. `omit: null` works on
         `json.Raw | null`; `omit: default` is a compile error.
     13. `json.fields<T>()` gives struct `T`'s members as `json.Field`s in
         the order declared: `name` (JSON name, or position in a `shape:
         array` struct), `field`, `omit`, `group`, `required` (the strict
         read refuses it absent) and `secret`.
+        `json.assertFieldsCovered<Source, Projection>()` takes two concrete
+        closed JSON object structs and no values. At compilation it checks
+        that every direct source JSON field name occurs in the projection,
+        including nullable/defaulted/secret declarations and canonical
+        `@wire` names; projection-only named fields are allowed. Arrays,
+        unions, scalars and `@extra` bags are refused. It returns `null`
+        and is checked even in an uncalled function. This proves direct
+        field-name coverage, not field types, nested schemas or conversion
+        value preservation; prefer sharing one declaration when possible.
+        docs/l1-json.md, "An explicit field-coverage relationship".
     14. A struct with a `fn new` is decoded through it, and `new`
         overrides how a member is read (design rule 1): `json.decode`
         reads each member as `new`'s parameter takes it. A parameter of
@@ -9794,6 +10445,35 @@ fn main[log]() -> null | json.JsonError | json.DecodeError:
         `json.decode` call that builds the struct. Encode writes
         the fields, unchanged. Test: tests/json_typed/model_new_reads.lsc,
         native and node.
+    15. `@wire(layout: compact)` or `@wire(layout: spaced)` on a struct
+        or a field writes that value on one line, with `,` and `:` or
+        with `, ` and `: `, whatever the encode call's mode: under
+        `indent: n` the member stays on its key's line, under a compact
+        call `spaced` spaces it alone. What it holds is laid the same way
+        unless it says its own layout; a field's wins over its type's.
+        Decode ignores it; `json.Codec<T>`'s methods apply it;
+        `json.encodeRaw<T>` gives the compact text. A type with no layout
+        anywhere in it encodes as before. Any other value is a compile
+        error. docs/l1-json.md, "One member's layout".
+    16. `@extra` on one field of a struct, a `Map<str, T>` or a
+        `json.Raw` object: encode writes its entries as the struct's own
+        members at the field's place (an empty one writes nothing), and a
+        key a named member has, or a `json.Raw` that is no object, is a
+        `JsonError`, so the struct's encode gives `str | JsonError`;
+        decode reads every member no field names into it, a member that
+        is not a `T` a problem at its path (dropped with a warning under
+        `items: lenient`). Two `@extra` fields, one with `unknown:
+        reject`, one in a `shape: array` struct and one of another type
+        are compile errors. `lsc schema` writes `additionalProperties`
+        from `T`. docs/l1-json.md, "Members no field names".
+    17. `@wire("pr-merged")` after a case of a type of cases, `type
+        Status = .open | .pr_merged @wire("pr-merged")`, on its line
+        (after any `|` of the multi-line form too), is the case's JSON
+        name: encode writes it, decode reads it and not the case's own
+        name, and `lsc schema` lists it in the `enum`; `x.text()` stays
+        the own name. Anything but one string, two cases with one JSON
+        name, and a JSON name that is another case's own name are
+        compile errors. docs/l1-json.md, "A case's JSON name".
 
 ```lsc
 // run: lsc run --dev main.lsc
@@ -9868,13 +10548,53 @@ check_failed: $.id: expected lowercase hex
        `codec.decode(text)`, or `codec.decodeDoc(doc, i)` for a `Doc` it
        parsed (`json.decodeDoc<Config>(doc, i)`'s generic form). `json.decode<T>`, `json.encode<T>` and
        `json.codec<T>()` with `T` a type parameter are compile errors
-       that say to take a `json.Codec<T>` parameter.
+       that say to take a `json.Codec<T>` parameter. A codec also reports
+       how its type is tagged on the wire: `codec.tagKey()`, a tagged
+       union's tag member (`@wire(tag:)`, else `type`) or null, and
+       `codec.tagValues()`, each member's source name and tag value in
+       the order declared (a struct's `@wire("...")` else its name in
+       snake_case; a case's JSON name), or none, as `encode` writes them.
     4. Don't build JSON by hand. `lsc check`,
        `lsc run`, `lsc build` and `lsc test` stop, in any file that is no test or fixture, on a `+` chain
-       with a JSON key literal in it (`"{\"id\":" + json.quote(id) + "}"`, or
-       a key built with `+`) and on a template with a key and an
-       interpolation (`f'"id":${id}'`): write a `@wire` struct and
-       `json.encode<T>`. A library may mark its hand-written helpers with
+       or template with a JSON key literal in it where the expression reads
+       as JSON: a literal of it opens with `{` or `[` and a key
+       (`"{\"id\":" + x`, `f'{"id": ${x}}'`), or it calls lsc/json's
+       `quote` (`",\"id\":" + json.quote(id)`) or a quoting helper of the
+       file; a key in prose, a usage
+       line, a shell script or a grep needle is none: write a `@wire` struct and
+       `json.encode<T>`. A key literal may have spaces before its colon
+       (`"\"id\" :"`), and a key whose name is an expression counts as one:
+       a literal that ends with a quote where a key starts, the name, and a
+       literal that opens with the quote and a colon, then what may start a
+       JSON value (`"\"" + name + "\":" + value`, `f'"${name}":${value}'`;
+       not `f'"${subject}": no read queued'`, and not a template that ends
+       with such a colon and is no `+` operand,
+       `f' line ${n}, "${line}":'`). A
+       quoting helper is a function whose body quotes one value by hand
+       (`"\"" + escaped + "\""`, or the template `f'"${escaped}"'`, alone
+       in its expression): a chain with a key literal that calls it reads as
+       JSON, and the helper's own quoting is a site too, unless every such
+       chain that calls it is under a reasoned allow. A helper no JSON chain
+       calls (a source or CSV quoter) is none. A function's value that
+       wraps a join in a lone `{`/`}` or `[`/`]` literal is a site too, with
+       no key literal in it (`"{" + members.join(",") + "}"`, after `return`
+       or as a block's statement, on one line or in fmt's `(` layout), and
+       so is one that wraps a name the function joined by hand before it
+       (`now out = out + "," + item` in a loop, then `"[" + out + "]"`), and
+       so is one that wraps a call's result (`"{" + placeJson(entry) + "}"`,
+       a bare, module-qualified or method call, not inside parentheses, and
+       with no type parameter written in it (`placeJson<E>(e)` is none for
+       now)); and so is an object member built with `+` from a computed key
+       (`json.quote(key) + ":" + value`, the same around the file's quoting
+       helper, and no key literal in the chain). A
+       binding, an argument or a list item so wrapped is none, and so is a
+       name only set from something else. For now a
+       join wrap is found and listed but not counted against a line (the
+       first of two steps; the second counts it once lightscript.pin
+       carries this): a line may hold a file's other sites, or those and
+       its join wraps, and an allow over one is no error. A computed-key
+       member stands the same two steps (`--sites` marks it the same way).
+       A library may mark its hand-written helpers with
        `@prefer("<what to use instead>", rule: "hand-json")` on a function;
        the message names the replacement of the `@prefer` function the
        expression calls, else `json.encode<T> (a @wire struct)`. Left alone: a file under a directory named `tests`, `test`,
@@ -9882,21 +10602,30 @@ check_failed: $.id: expected lowercase hex
        named `test_*.lsc`, `test-*.lsc`, `*_test.lsc` or `*.test.lsc`; a
        literal given to `startsWith`, `endsWith`, `contains`, `indexOf`,
        `stripPrefix`, `stripSuffix` or `json.decode<T>`; a constant JSON
-       literal; a `json.quote` with no key literal in its chain; and a file
+       literal; a `json.quote` with no key literal and no lone `":"` after it
+       in its chain; and a file
        in no checkout (no `lsc-baselines.txt` or `.git` in a folder
        above it), or under a `target` or `node_modules` folder below the
        checkout's root (build output and copies, such as a test's program
        under target/tmp). A deliberate hand writer takes
-       `// allow: hand-json: <reason>` on the line above the expression's
-       first line, at the expression's indentation; the reason is all the
-       text after the colon. A bare allow, an empty reason, `hand-json` in a
-       column-1 `// allow:` list and an allow with no hand-built JSON on
-       the line below are errors. Existing sites are counted in the repo's
+       `// allow: hand-json: <reason>` on the line above the first line of
+       its statement or expression, at that line's indentation; the allow
+       covers that statement or expression across its wrapped lines, and the
+       reason is all the text after the colon. Multi-statement `if` bodies
+       and multi-statement block-lambda bodies are not covered by an allow
+       above their statement; place the allow on the statement inside the
+       body instead. A bare allow, an empty reason,
+       `hand-json` in a column-1 `// allow:` list and an allow with no site
+       or key literal in the statement below it are errors (one over a key
+       literal that does not read as JSON is none until the seed release
+       reads the shape). Existing sites are counted in the repo's
        `lsc-baselines.txt` (a `hand-json <path> <count>` line per file, sorted,
        the path from the file's folder, found by walking up to the first
        folder that holds it, or `.git`; `--baselines <path>` names it instead,
        for the modules under its folder, with no walk): a file with more sites than its line errors at each
-       site, one with fewer errors once ("stale baseline"), so a sweep
+       site (join wraps and computed-key members not among them yet), one
+       whose sites, non-JSON key
+       literals, join wraps and computed-key members together are fewer than its line errors once ("stale baseline"), so a sweep
        lowers its count in the same change. Either is an error only for the
        program's own files (its root module's folders, or for a page build
        each named library's): for a file the
@@ -9904,10 +10633,23 @@ check_failed: $.id: expected lowercase hex
        own folder's check and tests, not every program that imports it.
        `lsc fix --write-baseline hand-json`
        writes the lines, only ever lowering them (`--initial` adds the first
-       lines); `--check`
+       lines; `--raise`, once in the bump that brings a rule's join wraps and
+       computed-key members,
+       may raise a file's line by its join wraps and computed-key members
+       alone, never past its
+       count), and fails, naming each measured file whose sites are over
+       the line it leaves (as `--check` names it); `--check`
        fails on a line for a missing file, a test or fixture, or a count
-       above the tree's, and on a file with more sites than its line (or
-       sites and no line); `--sites` lists each site. `--baselines <path>` and
+       above the tree's, and on a file whose sites and key literals that do
+       not read as JSON together, join wraps and computed-key members not
+       yet among them, are more
+       than its line (or any and no line); `--sites` lists each site, each
+       join wrap or computed-key member marked `(join wrap or computed-key
+       member; not counted against a line until
+       lightscript.pin reads the shape)`, and each such literal marked
+       `(no JSON; counted until the seed release reads the shape)`, or, for
+       a key whose name is an expression, `(no JSON; a key whose name is an
+       expression, counted with no end date)`. `--baselines <path>` and
        `--site-counts <out>` (each file's count written instead of judging)
        are flags of `lsc check`, `run` and `build`; `lsc test` takes
        `--baselines` and refuses `--site-counts`, since each test program
@@ -9917,7 +10659,8 @@ check_failed: $.id: expected lowercase hex
        `LSC_CHECK_CACHE` set to `off`, keeps none. `LSC_HAND_JSON=off` turns the
        check off for a run.
        The same file counts `flag-catch` lines: a `catch` after one of
-       lsc/flags' getters, an error of `lsc check`, `build`, `run` and `test`
+       lsc/flags' getters, or a getter's error swallowed out of sight of it
+       (docs/l8-flags.md), an error of `lsc check`, `build`, `run` and `test`
        unless `LSC_FLAG_CATCH=off` (docs/l8-flags.md); since only the type-check
        finds its sites, `lsc fix --write-baseline flag-catch` counts them
        with its own checks, or writes from `--site-counts` output with
@@ -9986,7 +10729,8 @@ fn main[log]():
     or not (a lenient read of an `absent: reject` struct is tolerant); any other struct (tolerant) refuses a repeat of a key one of
     its fields names, at the second member, and reads no more of that
     object, and ignores a repeat of a key no field names, as any unknown
-    key is ignored; a `Map`, and the objects in a `json.Raw`, refuse
+    key is ignored, unless it has an `@extra` field, which refuses it
+    (item 16); a `Map`, and the objects in a `json.Raw`, refuse
     every repeat. An object nothing reads is not looked at.
     `json.parseStrict` refuses every repeat in the whole text.
     A struct that says `@wire(repeats: reject)` without `unknown: reject`
@@ -10109,7 +10853,9 @@ needs no capability and runs the same on node.
    4. A word chooses a subcommand while no positional has come before;
       a command that takes both shows `(<command> | <file>)` in its
       usage line.
-   5. A flag other than a list flag may be given once.
+   5. A flag other than a list flag may be given once, unless it
+      declares `.lastWins()` (a bool, int or string flag): then each
+      value is checked and the last wins.
    6. A bad declaration is refused before any argument is read: an int
       default outside its `.min`/`.max`, a `.choices` default not among
       them, an empty `.choices([])`, and a default other than `0` or `""`
@@ -10130,6 +10876,37 @@ needs no capability and runs the same on node.
    `"conflict"` (two modes), `"missingArgument"`, `"extraArgument"`,
    `"missingFlag"`, and `"spec"` for a mistake in the declarations, which
    `parse` checks first.
+5. For what fits no flag's help, such as the rules a command follows,
+   `.notes(text)` adds free text that the help prints after the flags
+   (and after any `.example(cmdline, what)`), as written; `--json` help
+   gives it in `notes`. Each command has its own.
+
+```lsc
+// run: lsc run --dev main.lsc
+import lsc/flags
+
+fn main():
+  rules = "
+    A lane rotates when its last worker ended --ended-days ago
+    and no file under it changed in 72 hours.
+  "
+  ended = flags.intFlag("ended-days", 7, "days since the lane ended")
+  rotate = flags.command("rotate", "Archive ended lanes.").flag(ended).notes(rules)
+  print(rotate.help())
+```
+
+```output
+Archive ended lanes.
+
+usage: rotate [<flag>...]
+
+flags:
+  -h, --help            show this help
+      --ended-days <n>  days since the lane ended (default: 7)
+
+A lane rotates when its last worker ended --ended-days ago
+and no file under it changed in 72 hours.
+```
 
 ```lsc-error
 // error: unknown method `getBool` for `lsc/flags.Help | lsc/flags.Parsed`
@@ -10794,7 +11571,7 @@ fn main[env, fs, log, proc]() -> null | IoError | svc.SpecError:
 | --- | --- |
 | `svc.forUser(home, uid)` | `Manager`: `Launchd(dir: home + "/Library/LaunchAgents", uid:)` on macOS, `Systemd(dir: home + "/.config/systemd/user", runtime_dir: "/run/user/<uid>")` on Linux; each also takes `tool:` (for a test's fake) and `timeout_ms:` (each run of the tool, 30 s) |
 | `svc.install(m, spec)` | `null \| IoError \| SpecError`, waits; needs `proc` and `fs.write`: writes the job's file and loads it, replacing a job of the same label (a loaded one is stopped first) |
-| `svc.remove(m, label)` | `null \| IoError \| SpecError`, waits; needs `proc` and `fs.write`: unloads it, which stops it, and deletes its file (on launchd only once launchd no longer lists the job, and an error keeps the plist and names why, a failed bootout's own words included; on systemd once its units are stopped and disabled; a missing units or agents folder is made first, as `install` makes it (item 3), so on a fresh account it deletes nothing and succeeds; and a `<label>.service` or `<label>.timer` masked in the config folder is an `IoError` that says to unmask it, with nothing stopped or deleted; a runtime mask stays and is no refusal: item 3); a job that is not there is fine |
+| `svc.remove(m, label)` | `null \| IoError \| SpecError`, waits; needs `proc` and `fs.write`: unloads it, which stops it, and deletes its file (on launchd only once launchd no longer lists the job, and an error keeps the plist and names why, a failed bootout's own words included; on systemd once its units are stopped and disabled; a missing units or agents folder is made after the unload and before the delete, as `install` makes it (item 3), so on a fresh account it deletes nothing and succeeds; and a `<label>.service` or `<label>.timer` masked in the config folder is an `IoError` that says to unmask it, with nothing stopped or deleted; a runtime mask stays and is no refusal: item 3); a job that is not there is fine |
 | `svc.status(m, label)` | `Status \| IoError \| SpecError`, waits; needs `proc`: `loaded`, `running`, `state`, `pid`, `last_exit`, `runs` (item 4) |
 | `svc.kick(m, label)` | `null \| IoError \| SpecError`, waits; needs `proc`: runs it now (`launchctl kickstart -k`, `systemctl --user --no-block restart`) |
 | `svc.start(m, label, timeout_ms)` | `Status \| IoError \| SpecError`, waits; needs `proc` and `clock`: starts a new run without stopping one already going, and waits until that new run has ended, for at most `timeout_ms` (item 5) |
@@ -10834,7 +11611,7 @@ fn main[env, fs, log, proc]() -> null | IoError | svc.SpecError:
    `calendar`) and `time_zone:` (an IANA name written after each
    `OnCalendar=` time, as `*-*-* 08:00:00 America/New_York`; only with
    `calendar`, not with `run_at_load`; svc reads no tz database:
-   systemd drops an `OnCalendar=` line whose zone it doesn't know, so the timer, which then has no trigger, fails to load and install's `systemctl enable --now` fails; `check` refuses `time_zone` with `run_at_load`, whose `OnBootSec=1s` would keep that timer loading.). A credential's name, never its
+   systemd drops an `OnCalendar=` line whose zone it doesn't know, so the timer, which then has no trigger, fails to load and install's `systemctl enable --now` fails; `check` refuses `time_zone` with `run_at_load`, whose `OnBootSec=1s` would keep that timer loading). A credential's name, never its
    secret, is in the Spec and the unit. A name is imported from this
    user's manager (`user@<uid>.service`), so every unit of the uid can
    import what that manager holds; so no such drop-in belongs on a user
@@ -10906,7 +11683,8 @@ fn main[env, fs, log, proc]() -> null | IoError | svc.SpecError:
    timer's enable: its first run, at install, `run_at_load` or not,
    which anchors `OnUnitActiveSec` (a timer with no run to count from may
    never fire where the user manager reloads often). After a reboot it
-   runs at boot + `every_s`. A calendar job's install starts no run. Every `systemctl` run gets `XDG_RUNTIME_DIR` from
+   runs at boot + `every_s`, or at once (`OnBootSec=1s`) with
+   `run_at_load`. A calendar job's install starts no run. Every `systemctl` run gets `XDG_RUNTIME_DIR` from
    `runtime_dir` and nothing else of this program's environment.
 4. `status` on macOS reads `launchctl print gui/<uid>/<label>`, which
    has no machine format: only the job's own top-level `state`, `pid`,
@@ -11521,8 +12299,8 @@ import lsc/log as logger
 
 fn main[log]() -> null | logger.LogError:
   l = logger.new().level("debug")!.with([logger.field("service", "api")])
-  await l.debug("starting")
-  await l.with([logger.field("port", 8080), logger.field("tls", false)]).info("listening")
+  l.debug("starting")
+  l.with([logger.field("port", 8080), logger.field("tls", false)]).info("listening")
   print(l.jsonLines().line("warn", "slow request")!)
   print(l.line("error", "disk \"full\"")!)
   null
@@ -11554,7 +12332,7 @@ level=info msg=listening service=api port=8080 tls=false
    writes. `logger.field(key, value)` takes a `str`, `int`, `float64`,
    `bool` or `null` value: convert another, as `int(n)` or `x.text()`.
 4. `l.debug(m)`, `l.info(m)`, `l.warn(m)` and `l.error(m)` write one line
-   on stderr, with `log.err`, when the Logger's level writes theirs. They
+   on stderr, with `log.error`, when the Logger's level writes theirs. They
    need `log` (or `log.stderr`), and do not wait. `l.enabled(level)` tells
    whether a level is written, before building costly fields.
    `l.line(level, m)` gives the line as a str, with no capability, for
@@ -12273,17 +13051,20 @@ lsc check main.lsc               # parse and type-check only
 lsc check --lib lib/             # a library: `main` is optional
 lsc doc List.join                # one symbol's doc: fs.readTextStrict, json.parse
 lsc build main.lsc -o app --memory 256_mib --stack 32_mib
+lsc build --target arm64-macos --info-plist Info.plist main.lsc -o app  # embeds __TEXT,__info_plist
 lsc build --stamp commit=$(git rev-parse HEAD) main.lsc -o app  # build.get("commit")
 lsc sources main.lsc             # the files a build reads, with their sha256
+lsc graph --interfaces --json .  # the module graph and each module's interface digests, as JSON
 lsc build --timings main.lsc     # each build phase's time on stderr
 lsc fmt --write main.lsc         # format in place; --check to verify
-lsc fmt a.lsc b.lsc lib/         # several paths or a folder: checks them, as --check; names the --write command if one is not formatted
+lsc fmt a.lsc b.lsc lib/         # several paths or a folder: checks them, as --check; names the --write command if one is not formatted and one can safely be rewritten
 lsc fix main.lsc                 # rewrite old spellings only; --fmt also formats
 lsc migrate                      # check the project and record this lsc, once (no rewrite: `lsc fix`; the migrations were lsc-89a37e35's)
 lsc migrate --from 2026-11 --wait-on-error main.lsc # lsc-89a37e35's migrate also made a block's `!` wait; this lsc names it as due, or says the project is past it
 lsc migrate --bubble-errors main.lsc # lsc-89a37e35's migrate passed a dropped error up with `!` where it could; this lsc only checks the builds
 lsc refactor rename Point Vec2 .  # rename with every use: `lsc doc refactoring`
 lsc schema . -o schemas.lsc      # JSON Schema of each type json.decode<T> reads
+# at run time: json.schema<Reply>(strict: anthropic), a json.Raw for a model's structured outputs
 lsc schema --fingerprint --write .  # wire.lock: each model's wire shape; lsc test checks it
 lsc expand main.lsc --type Config   # the code lsc derives from a model, by target
 lsc run --target node main.lsc   # compile to JavaScript and run with node
@@ -12300,7 +13081,10 @@ lsc test                         # run every test under this folder
 1. `lsc build` takes `--memory <size>` and `--stack <size>`. The native
    heap grows on demand by default; `--memory` opts into a fixed heap cap.
    Hosted task stacks also grow on demand; `--stack` opts into a separate
-   finite budget. Freestanding task stacks retain their 16 MiB default. A
+   finite budget. A build with `--stack` refuses a function the program
+   reaches whose own frame is past that budget, since it could never
+   run; one that nothing reaches is a warning, and the build goes on.
+   Freestanding task stacks retain their 16 MiB default. A
    program reads them with `mem` (see "Memory budgets" under
    Capabilities). A size is bytes, or a number with a byte unit as the
    source writes one: `256_mib` is 256 x 2^20 bytes and `256_mb` is
@@ -12325,13 +13109,21 @@ lsc test                         # run every test under this folder
    and where it can't write that folder builds once, keeping nothing, in
    a fresh folder in `/var/tmp/lsc-<uid>`, which every confined start
    makes and leaves out, refusing where another account owns it, or,
-   where that folder can't be made, in a fresh private folder in
-   `TMPDIR`; a run whose cache takes no new folder builds once, keeping
+   where that folder can't be made or is on a read-only file system,
+   in a fresh private folder in `TMPDIR`; a run whose cache takes no new folder builds once, keeping
    nothing; `lsc doc sandbox`), and `lsc build` keeps its executables, and the
    module checks, lowerings and links it reuses, in `~/.cache/lsc/build/`:
    a build of an unchanged program compiles nothing, and `lsc build` copies
    the kept program to its output. `LSC_RUN_CACHE=off` turns both off and
-   `LSC_RUN_CACHE_LOG=1` says what they did. A release lsc keys both by its semantic digest, which leaves out the comments nothing reads and the spacing within a line of its own sources; `LSC_CACHE_IDENTITY=code` keys them by its code digest instead (the only value it takes, as for the other switches). `LSC_RUN_CACHE_MAX_BYTES` sets
+   `LSC_RUN_CACHE_LOG=1` says what they did (including refused read-layer
+   entries). `LSC_RUN_CACHE_READ=<dir>` names a read-only run-cache layer laid
+   out as `lsc/run/` is (another user's directory, with no group or other write
+   on it, its ancestors unless sticky, its entry folders, meta files, or
+   executables; each executable must have no setuid or setgid bit and must
+   be executable by others): `lsc run` and `lsc test` read it after the
+   private cache misses, execute matching binaries directly without copying,
+   writing, locking, renewing or pruning, and ignore it under `--os-sandbox`
+   or `LSC_RUN_CACHE=off`. A release lsc keys both by its semantic digest, which leaves out the comments nothing reads and the spacing within a line of its own sources; `LSC_CACHE_IDENTITY=code` keys them by its code digest instead (the only value it takes, as for the other switches). `LSC_RUN_CACHE_MAX_BYTES` sets
    `run/`'s size limit (default: 8 GiB); `LSC_BUILD_CACHE_MAX_BYTES`, else
    `LSC_RUN_CACHE_MAX_BYTES`, sets `build/`'s (default: 1 GiB); `build/`'s prune keeps every entry stored or renewed in the last 1,200 s, twice `LSC_CACHE_RENEW_AFTER`'s window, so none used in the last 600 s goes; where those alone pass the limit, `build/` stays over it until they age out. lsc keeps
    no part cache. `LSC_RUN_BUILD_ONLY=1 lsc run <program>` builds the
@@ -12371,7 +13163,12 @@ lsc test                         # run every test under this folder
       writes the new one beside it (from the build cache's entry where
       the program is the entry's own bytes: a block-sharing clone where the
       file system can, else a read-only (0555) hard link of the entry where
-      `LSC_OUTPUT_LINK` is on, else a copy; `LSC_OUTPUT_FROM_ENTRY=off`
+      `LSC_OUTPUT_LINK=on`, else a copy; the link is off by default, as it
+      shares the entry's inode: a write or removal of `-o` makes the
+      entry a miss once, and a confined child with `fs.write` where `-o`
+      is, alive while it is linked, could rewrite what the cache serves
+      in the moment before lsc records the linked entry's identity;
+      `LSC_OUTPUT_FROM_ENTRY=off`
       writes the bytes) and, where a file is
       there, swaps the two in one step (`fs.swap`: `renameat2` with `RENAME_EXCHANGE` on
       Linux, `renameatx_np` with `RENAME_SWAP` on macOS). The old program
@@ -12391,22 +13188,94 @@ lsc test                         # run every test under this folder
       always renames, as before; on ext4 a rename that replaces a file
       first starts writing the new one to disk (`auto_da_alloc`), about
       470 ms for a 197 MB program.
-   2. `lsc sources main.lsc [--tests | --lib] [--dep name=dir]... [--target node|js|dom]`
+   2. `lsc sources main.lsc [--tests | --lib] [--dep name=dir]... [--target <target>] [--info-plist <file>]`
       prints each file on disk that the build reads, as `<sha256>  <path>`
       lines in path order, the format of `sha256sum`: every source file of
-      every module the program imports, and the manifests, lock and
+      every module the program imports, any `--info-plist` file, and the manifests, lock and
       `catalog-read-overrides.toml` it reads. A build is native unless
-      `--target` names another, and reads only the files that build for
-      its target (`x.dom.lsc` for `dom`, `x.js.lsc` for every JS target).
+      `--target` names `node`, `js`, `dom` or `script`, and reads only the
+      files that build for its target (`x.dom.lsc` for `dom`, `x.js.lsc`
+      for every JS target). Native targets (`x86_64-linux`, `arm64-linux`,
+      `arm64-macos`) list the same native files; `--info-plist` requires
+      `arm64-macos` (explicit `--target arm64-macos` or an Apple Silicon
+      macOS host), matching `lsc build`.
       The files of the packages lsc carries are not on disk; lsc's own
       hash pins them. `--tests` lists what `lsc check --tests` reads, a
       folder's test files and the modules only they import too; `--lib`
       lists what `lsc check --lib` reads, the same list.
+      `lsc sources --batch` answers many such queries in one process: each
+      line of standard input is a JSON array of strings, the words after
+      `lsc sources` (`["--tests","ci"]`), and each gets one line on standard
+      output, in input order, `{"exit":0,"stdout":"...","stderr":""}`, with
+      the exit status, standard output and standard error that `lsc sources`
+      with those words gives in the same folder. Blank lines get no answer;
+      a line that is not a JSON array of strings gets exit 2 and its reason,
+      and a line holding `--batch` exit 1, and neither stops the lines after
+      it. The process keeps module texts and learned imports across queries,
+      including immutable carried libraries, in memory only for its own
+      life, and exits 0 once every line has its answer.
+      `lsc graph --interfaces --json [--dep name=dir]... <file.lsc or dir>`
+      prints the program's module graph as one JSON document, reading
+      what `lsc sources` reads and each file's body-free header: no type
+      check and no lowering. `schema` is `"lsc-graph-interfaces-v1"`;
+      `root` is the source's path, normalized; `modules`, sorted by `id`
+      (`.` for the root module, else the module's path, a dependency's
+      under its name), give each module's `dir`, its `files` (each a
+      `path`, a `file_header_sha` and `is_test`: a module's `.test.lsc`
+      files are listed (not the root module's when the source is a file),
+      and enter no module digest), the `deps` its other files import, the
+      `test_deps` its test files import (its own module left out), each
+      import of its test files that names no module the program holds
+      (`test_imports_unresolved`, as written: a module only tests import
+      is not read), and four values. `test_deps` enter no digest and not
+      `topo_order`, so tests may import in a cycle. `lsci_sig_digest`
+      moves only when the module's exported (`pub`, `pub(package)`)
+      surface moves: a signature, a type, a constant, a `waits` or an
+      `@inline` mark; a body, a comment, the formatting, a private item
+      or a test file leaves it. `module_header_sha` moves with any
+      signature, a private one too, and with nothing a body, a comment,
+      the formatting or a test file changes. `inline_template_digest`
+      moves when a body a dependent compiles into its own code moves: an
+      exported `@inline`, block-taking, `Seq` or generic item's, or a
+      private one such a body reaches. `exports_count` counts the
+      exported declarations. `topo_order` lists every id after the ids it
+      imports, the smallest ready id first. A dependent reads a
+      dependency through its `lsci_sig_digest` and
+      `inline_template_digest`; what lowering infers from a body (which
+      parameters a function owns) is in neither, so a dependent's
+      compiled code cannot be reused on these two alone, and any body
+      edit in a module can change what its dependents' tests do. The
+      packages lsc carries and registry releases are neither listed nor
+      deps: lsc's own hash and the lock pin them. Any error (a missing or
+      unknown flag, a source that names nothing, a file that does not
+      parse, an import that names no module, a cycle) prints its error
+      (with the usage line for a command-line error) on standard error,
+      prints nothing on standard output, and exits 2 for a command-line
+      error, else 1. Each file's header digest, imports and header, and
+      each module's four values, are kept in `lsc/graph/` in the cache
+      home (`$XDG_CACHE_HOME/lsc/graph`, else `~/.cache/lsc/graph`), keyed
+      by lsc's identity and the file's path and text (a module's by its
+      non-test files' paths and texts), one entry per file and module, so
+      a rerun parses the files whose text changed (and, in a module that
+      changed, its files that define a generic, `@inline`, block-taking or
+      `Seq` function) and prints the same bytes. `LSC_BUILD_CACHE=off` reads and keeps nothing there;
+      `LSC_BUILD_CACHE_LOG=1` prints how many files and modules it read,
+      parsed and built on standard error.
    3. A build that is not kept goes to a new folder,
       `$TMPDIR/lsc-run-<random>/` (`lsc-build-<random>` for `lsc build`),
       and a `--target node` script to `$TMPDIR/lsc-run-js-<random>/`. Each
       has a random name, mode 0700, and is removed after the run. When
       `TMPDIR` is empty or relative, lsc uses `/tmp`.
+   4. `lsc build --info-plist <file>` embeds `<file>`'s exact bytes as the
+      `__TEXT,__info_plist` Mach-O section (flags 0, `S_REGULAR`) and binds
+      its SHA-256 into the ad-hoc CodeDirectory's special slot `-1`
+      (`cdInfoSlot`) for `--target arm64-macos` (or on an Apple Silicon
+      macOS host). Non-Mach-O targets, missing or unreadable files, empty
+      files, and files larger than 64 MiB are refused before compiling. The
+      file's presence and contents are part of `lsc build`'s cache key, so
+      editing `<file>` invalidates cached builds, and `-o` is refused if it
+      would overwrite `<file>`. Without `--info-plist`, Mach-O output is
+      byte-for-byte unchanged.
 5. `--opt-level` is gone: lsc builds with its own code generator and runs
    no clang, so `lsc build` and `lsc run` refuse it (docs/upgrading).
    Historical: the Rust lsc took `--opt-level 0|1|2`, clang's level,
@@ -12415,7 +13284,11 @@ lsc test                         # run every test under this folder
    on stderr, one line each, as `lsc timing: lower 1140 ms`. `lsc build`
    prints `load` and `cache` (the key and the lookup), then on a miss
    `parse`, `typecheck`, `prepare`, `instantiate`, `bind`, `units`,
-   `lower`, `encode`, `link` and `store`, and last `build`, the whole command; with the
+   `lower`, `encode`, `link` and `store`, and last `build`, the whole command; on a miss it also prints the
+   `parse` phase's sections before its `parse` line, as
+   `lsc link times: <section> <ms> ms`, and the `lower` phase's sections
+   before its `lower` line, as `lsc lower times: <section> <ms> ms`, each
+   group then `remainder` and `total`; with the
    cache off or unusable, no `cache` or `store`. `lsc run`
    prints `build` (or `parse`, on a hit) and `run`. A build the cache
    holds compiles nothing.
@@ -12452,7 +13325,7 @@ lsc test                         # run every test under this folder
    call's list passes and the callee does not need (Capabilities, item
    1). `--check` writes nothing: no source, log, provenance pointer or notice.
    It prints the files and edits it would change and exits 3 if there are any.
-   `--prod` also rewrites each named-root `print` to `log.out`;
+   `--prod` also rewrites each named-root `print` to `log(x)`;
    `--fmt` also formats named-root files it writes, as `lsc fmt --write` does;
    `--fluent` makes only the opt-in rewrites of loops onto `flatMap`,
    `map`, `minBy` and `maxBy` (item 9.14); `--saturate` makes only the
@@ -12477,9 +13350,9 @@ lsc test                         # run every test under this folder
    as a respelled literal, moves the column: a `c'x'` before the error
    puts it 3 columns to the right of where it is in the file on disk. A
    declared local dependency's files (`--dep util=../util`, or an entry in
-   the initiating root's `deps.lsc`) are repaired by ordinary fix too, in
-   the invoking program's load context. Only loaded files are eligible;
-   dependency folders' own `deps.lsc` files are not traversed. Canonical
+   the initiating root's or a transitive local dependency's `deps.lsc`) are
+   repaired by ordinary fix too, in the invoking program's load context.
+   Only loaded files are eligible. Canonical
    aliases are counted once. A declared sibling or vendored folder is
    eligible, including a symlinked dependency root, but a source symlink
    is never replaced and no source may escape its declared folder.
@@ -12498,7 +13371,7 @@ lsc test                         # run every test under this folder
    reloaded and verified; a changed lock set is released and reacquired
    for at most three attempts, then fails without source writes. Ordinary
    `--root-only`, `--errors-only` and `--saturate` share this protocol;
-   dedicated `--str`, `--log-lines`, `--docstrings` and `--fluent` keep
+   dedicated `--str`, `--docstrings` and `--fluent` keep
    existing locking.
    This serializes writers, not unlocked input readers.
    Failure to lock writes no source. This is not
@@ -12519,7 +13392,7 @@ lsc test                         # run every test under this folder
    found, the build behaves as with `--no-fix` and says so.
    `--fix-root-only` is accepted and says what the default does;
    `--no-fix` or `LSC_FIX=off` disables the repair. `lsc test` never
-   runs automatic repair. Dedicated `--fluent`, `--str`, `--log-lines`,
+   runs automatic repair. Dedicated `--fluent`, `--str`,
    `--docstrings` and `--saturate` transforms keep their prior scope, as do the opt-in
    `--prod` and `--fmt` effects on named roots.
    A package with no `main` is fixed as a library, checked as a program
@@ -12663,7 +13536,7 @@ lsc test                         # run every test under this folder
          line break, a capability never used that the fix drops, an old
          Map literal's pairs; nor does a line of one package's rewrite
          where `lsc fix` rewrites calls of two different packages lsc
-         removed, nor `--fluent`'s, `--str`'s or `--log-lines`' formatting
+         removed, nor `--fluent`'s or `--str`'s formatting
          after their rewrites.
       5. `--check` says `would fix` and `would make`, and prints each
          file's line, `<file>: would fix`, on the terminal too, as it did
@@ -12795,14 +13668,14 @@ lsc test                         # run every test under this folder
        such a call, as `let x = f()`, keeps its error), `if x := f():` becomes
        `if x <:= f():`, a statement `f()` or `f()!` becomes `await f()` or
        `await f()!`, `return f()` becomes `return await f()`, and a call
-       inside a line takes `.await`, so `log.out(f(x))` becomes
-       `log.out(f(x).await)` and the order of the line's calls stays.
+       inside a line takes `.await`, so `log(f(x))` becomes
+       `log(f(x).await)` and the order of the line's calls stays.
        `now c.bump()` as a statement or a block's last line becomes
        `await now c.bump()`, and one inside a line takes its wait
-       around the `now`: `log.out(now c.take())` becomes
-       `log.out((now c.take()).await)`. It adds no `!`, and it drops a
-       needless `.await` inside a line: `log.out(pure().await)` becomes
-       `log.out(pure())`.
+       around the `now`: `log(now c.take())` becomes
+       `log((now c.take()).await)`. It adds no `!`, and it drops a
+       needless `.await` inside a line: `log(pure().await)` becomes
+       `log(pure())`.
    12. A call of an interface requirement that lists `task`, through an
        interface value or a generic bound, written without its wait (a
        JS object's method may meet it with a promise), takes its wait as
@@ -12844,7 +13717,7 @@ lsc test                         # run every test under this folder
        twice. The receiver must be a List, and each method call a rule
        writes must reach the built-in method. `min-by` and `max-by` also
        leave a loop that binds anything before its test but `b = best`
-       and the key the test reads, as a `_ <= log.out(...)` line, which
+       and the key the test reads, as a `log(...)` line, which
        the rewrite would drop; one that stores a key other than the one
        it tests; one whose `best is T` test does not cover every element;
        and one where the first
@@ -12980,43 +13853,251 @@ lsc test                         # run every test under this folder
        the name, so no line is added. A parameter, a `for` head, a `:=`
        name, a second declaration with a keyword or a type of its own,
        and a service's field keep their error.
-   18. `lsc fix --log-lines <file or folder>...` makes only the opt-in
-       `log-lines` rewrite, step A's move of log lines to calls that never
-       fail or wait: each log line that drops its result becomes the plain
-       call.
-       `_ <= log.out(x)`, a statement `await log.out(x)` or
-       `log.out(x).await`, and `_ = log.out(x).await` become `log(x)`;
-       the same forms of `log.err(x)` become `log.error(x)`, and of
-       `log.debug(x)` become `log.debug(x)`. It reads each file's syntax
-       and scopes, not its types, so it needs no check of the program:
-       - where a file of the folder (one namespace) has a top-level item
-         named `log`, an info line becomes `log.info(x)`, since `log(x)`
-         there calls that item;
-       - a top-level item where a local or parameter is named `log` is
-         left as written: that name hides the capability;
-       - a form that acts on the result stays: `w <= log.out(x)`,
-         `x = log.out(x).await`, a `!` or a `catch`, a log line inside
-         another expression, and a statement `await log.out(x)` whose
-         value is its function's result, as the last statement of a
-         function with a return type or of a test, or of an `if` or a
-         `case` arm that is;
-       - the byte and secret writes stay, and so does an `await f()` on a
-         function that only logged: their rows come with step A's
-         standard-output and standard-error pieces and the typer's wait
-         entry for `log`.
-       A line with a comment or a line break between its start and the
-       call's `(`, or a comment before its `.await`, stays; a call whose
-       arguments span lines is rewritten. It makes none of the
-       other fixes, so it does not mix with `--prod`, `--fmt`, `--fluent`,
-       `--flag-catch`, `--docstrings`, `--str`, `--saturate` or
-       `--errors-only`. A file in `lsc fmt` form stays in it. `--check`
-       writes nothing and exits 3 where it would rewrite; otherwise it
-       writes the rewrites, logs each edit, prints a summary line, and
-       exits 0, or 3 with `--exit-changed` where it changed a file. A file
-       that does not parse is not written, and the run exits 1. Its
-       `log(x)`, `log.info(x)` and `log.error(x)` build only with an lsc
-       that has step A's plain log calls, so run it once your builders
-       have that release.
+   18. `lsc fix --log-lines`, step A's opt-in rewrite of log lines, is
+       gone: plain `lsc fix`, and a failed build's own fix, make the same
+       repairs from the errors of the old writes and of a wait on a log
+       line (docs/upgrading/next/old-log-writes-and-waited-log-lines-are-errors.md).
+       Each old write that drops its result becomes the plain log line,
+       `log(x)` (`log.info(x)` where the program has a `log` of its own)
+       or `log.error(x)`, a byte write becomes `_ <= stdio.output.write(b)`
+       or `_ <= stdio.error.write(b)`, and a wait on a log line goes; that
+       note's table has each form. A `!`, a bound or used result and the
+       old secret write keep their errors, for a hand edit.
+   19. `lsc fix --hand-json [--check] [--prove] <source>...` makes only the
+       opt-in rewrite of hand-built JSON into typed encode (the bulk
+       hand-JSON codemod's first slice: patterns A, A-cond and J). It reads the checked
+       program at each site of the hand-json check (a site under `// allow:
+       hand-json: <reason>` is none) and rewrites one where the site is a
+       single `+` chain whose text is one compact JSON object: literal keys,
+       and values that are `json.quote(x)` of a `str`, `x.text()` of an `int`
+       or a `bool` with no options, a nested object of the same kind, or a
+       string with no escape, an integer, `true` or `false` written in the
+       text. The site becomes `json.encode<T>(T(...))`, with the text after
+       the object (such as `"\n"`) still joined on, and `T` a struct after
+       the item that holds the site, named for its function (`send` gives
+       `SendJson`, as does `sendJson`; a nested object `SendJsonReq`), or for
+       its tag where it has one: a member written in the text as a string
+       that can name a type, under `kind`, `type`, `state`, `status`,
+       `event`, `outcome`, `result` or `code`, or else under a key the
+       function's other shapes write with another such string, gives the
+       function's first word and the value, or the value alone where its
+       first word is the function's (`chatDrive` writing
+       `"state":"cancelled"` gives `ChatCancelledJson`, `snapshot` writing
+       `"kind":"snapshot"` gives `SnapshotJson`; up to 24 characters, else
+       the function's name). A shape whose name is taken, such as a second shape in
+       `send`, takes its keys after the name, as `SendIdAtJson`, up to four
+       keys and 24 characters, else is numbered. Each struct has a field for each key in
+       key order, `@wire("key")` where the key is no snake_case field name
+       (`userId` gives `user_id`; a keyword is a field name but `fn` and
+       `in`, which take `_value`, and `End`, which gives `end`), and a member written in the text as
+       a field with that default. Sites of one file that would declare the
+       same struct share it, and its comment names each function that writes
+       it. The bytes are the same by
+       construction: encode writes the fields in order, compactly, a `str`
+       through `json.quote` and an `int` or a `bool` as `.text()` does; each
+       value is evaluated once, in the order of the text. A member written
+       only under a condition (`A-cond`) is rewritten where it is one
+       operand, `(if v != "": ",\"k\":" + json.quote(v) else: "")` or
+       the flipped `(if v == "": "" else: ...)`, of a `str` `v`: it becomes
+       a `str` field with default `""` and `@wire(omit: default)` (`@wire("k",
+       omit: default)` where the key is no field name), which encode leaves
+       out as the text did. The same under a test against null (`v != null`,
+       `v == null`, `v is null`, `v is not null`) of a `T | null` `v`, with
+       the member `json.quote(v)` of a `str`, or `v.text()` of an `int` or a
+       `bool`, becomes a `T | null` field with `@wire(omit: null)`. Either
+       test may put the value second (`"" != v`, `null == v`). The
+       member's comma leads it and a member of its object comes before it,
+       since encode writes no comma for a member it leaves out; `v` is a
+       local name or a field read of one, since the old text reads it twice
+       and the new one once. Any other conditional member is left as
+       `A-cond`, its note saying which condition failed. A list joined
+       into a member (`J`) is rewritten where the member's value is `[`,
+       one operand `xs.map(x => json.quote(x)).join(",")` of a `List<str>`
+       `xs` (or `xs.map(x => x.text()).join(",")` of a `List<int>` or a
+       `List<bool>`), and `]`, with `xs` a local name or a field read of
+       one: it becomes a `List<str>` (`List<int>`, `List<bool>`) field set
+       to `xs`, which encode writes with `,` between items and as `[]` when
+       empty, as the text did. Any other list is left as `J`, its note
+       saying which condition failed (a map through another function, a
+       separator other than `","`, a list built before the site and joined
+       in as a `str`, a list of objects, a call or other expression as
+       `xs`). The program is
+       checked again with the rewrite, and a struct whose sites do not check
+       as before (an error or a new warning) is left. Every other site is
+       left with a note naming its pattern and why: `A-cond`
+       (a member under a condition this rule does not take), `J` (a list
+       this rule does not take), `A-frag` (part of an
+       object, or more joined after it), `A-spaced`, `A-float`, `C` (a value
+       joined in raw), `U` (between quotes, unescaped), `D` (a key joined
+       in), `template` (an `f'...'`, left for a later slice), or `A` with why
+       (such as a file that does not import lsc/json yet, or a rewrite that
+       does not check). The notes are the queue for the sites a person
+       moves. `--check` writes nothing, prints the notes and each file's
+       `N would be rewritten, M left`, and exits 3 where it would rewrite.
+       `--prove` first writes, for each file it would rewrite, a program of
+       each site's old expression and its new one as two functions of the
+       site's leaf operands (the `x` of `json.quote(x)` and of `x.text()`, the
+       tested value of a conditional member, and the `xs` of a list joined
+       in), runs it with this lsc on
+       generated inputs (empty and ASCII strings,
+       `"` and `\`, every control byte, U+2028, non-ASCII and an emoji; 0,
+       1, -1 and the smallest and largest `int`; both bools; null as well for
+       a tested value that may be null, so each conditional member runs
+       written and left out; for a list, the empty list, each input alone,
+       each two in a row and all of them), and prints a receipt, `<file>: N sites, C cases, D differences`, and the total
+       (`0 sites` where it would rewrite none). Where any file's proof
+       differs or does not run, no file is written, since a difference means
+       a rewrite is wrong somewhere, and the run exits 1. The proof runs
+       natively, whatever the target. It runs no site's calls: a field read or a call is one
+       parameter. It does not mix with another mode of `lsc fix`, and plain
+       `lsc fix` never runs it. After it writes, run `lsc fix
+       --write-baseline hand-json` to lower the file's baseline line. The
+       rewritten code builds with any lsc whose `json.encode<T>` of such a
+       struct gives `str` (docs/l1-json.md, "Which encodes can fail").
+   20. `lsc fix --waits [--calls] [--tests | --runtime] [--check] [--exit-changed] <source>...`
+       is an opt-in codemod in preparation for explicit `waits` contracts
+       (contextual `waits` is accepted by the parser and formatter but not
+       yet required by `lsc check` or `lsc build`). By default it annotates
+       signatures only. Pass `--calls` to also rewrite plain calls to newly
+       waiting callees to `<=` or `.await` (for PR 2 migration). It checks the target program or
+       library (using a package folder's `package.lsc` `targets` when neither
+       `--target node` nor a file suffix selects a non-native target, and
+       including colocated `*.test.lsc` files when `--tests` is given on a
+       non-`dom` target), runs
+       the compiler's wait-inference fixpoint (including
+       transitive callers and interface methods whose implementations wait
+       or whose capability list makes every call wait, while leaving
+       `gpu fn`, non-waiting functions, and already-`waits` signatures
+       untouched), and inserts `waits` immediately after the parameter
+       list's closing `)` on each waiting function, struct method, service
+       method, and interface method in owned files. Formatted files stay
+       formatted (`lsc fmt --check`), and a second run makes no edits.
+       With `--check` it writes nothing, notes each signature that would
+       gain `waits`, names each waiting declaration it cannot place, prints
+       `lsc fix --waits: N would be annotated`, and exits 1 when any
+       declaration cannot be placed, else 3 when `N > 0` and 0 otherwise.
+       Without `--check` it writes what it can and exits 1 when any
+       declaration cannot be placed or a file cannot be written, else 3
+       with `--exit-changed` when it changed a file, else 0. It does not
+       mix with another mode of `lsc fix`, and plain `lsc fix` never runs
+       it. `lsc fix --waits --runtime --check <file>...` checks the
+       runtime's own units (`runtime/*.lsc`), whose `rt.*` and `@extern` a
+       program refuses, so the check above can't take them: it parses each
+       file as `lsc --ast` does, with no check, writes nothing, and names
+       each function that waits directly (a `<=`, an `await`, a `.await`, a
+       `<:=`, a list wait or a `tasks.all:` or `tasks.settle:` block, as the
+       compiler's wait inference finds it) or declares `waits`, one error
+       line each with its file, line, column and name, then prints
+       `lsc fix --waits --runtime: N waiting functions in M files`. It
+       exits 1 when any function waits or declares `waits`, or a file
+       can't be read or parsed, else 0. It takes no `--tests`, `--calls`,
+       `--exit-changed`, `--root-only`, `--target` or `--dep`, and
+       `--runtime` without `--waits --check` is refused.
+   21. `lsc fix --inline-contracts [--hot-leaves <file>] [--check] [--exit-changed] <source>...`
+       is an opt-in codemod for explicit cross-module `@inline` contracts
+       (`@inline` changes nothing in `lsc check`; in `lsc build`, with
+       `LSC_INLINE_INTRA_FILE` and `LSC_NO_INSTANCE_FIND_LEAVES` on by default,
+       it is what lets a leaf be inlined across a `.lsc` file boundary or
+       inside a generic instance). It checks the program or
+       library and annotates cross-module visible declarations (`pub`,
+       `pub(package)`, and methods on `pub` or `pub(package)` structs) in owned
+       files that do not already carry `@inline` when they are: (a) exported
+       block functions (whose last parameter is a block type), (b) exported
+       generators (returning `Seq<T>` with a `yield` outside nested closures),
+       or (c) when `--hot-leaves <file>` is given (native targets only),
+       profiled hot leaves listed one name per line in `<file>` (ignoring blank
+       lines and `#`/`//` comments) that qualify in the native `inlineLeaves`
+       leaf set (`LinkedUnits.leaves`, computed for the host target under
+       default dev budgets, matching both concrete names and generic instance
+       base names `name<...>` -> `name`). Any `--hot-leaves` entry that matches
+       an owned declaration without qualifying is noted on standard error with
+       its reason (for example `private` or `not a leaf under native lowering
+       for <target>`), and entries matching no owned declaration are reported
+       as a single summary count. Ordinary exported leaves not listed
+       in `--hot-leaves`, private functions, service methods, non-leaf
+       functions, `gpu fn`, and already-annotated declarations are left
+       untouched. It inserts `@inline` immediately before each declaration's
+       `pub`, `pub(package)`, or `fn` header while preserving leading comments,
+       docstrings, existing annotations, and indentation. Formatted files stay
+       formatted (`lsc fmt --check`), and a second run makes no edits. With
+       `--check` it writes nothing, notes each function that would gain
+       `@inline`, names each eligible declaration it cannot place, prints
+       `lsc fix --inline-contracts: N would be annotated`, and exits 1 when any
+       declaration cannot be placed, else 3 when `N > 0` and 0 otherwise.
+       Without `--check` it writes what it can and exits 1 when any declaration
+       cannot be placed or a file cannot be written, else 3 with
+       `--exit-changed` when it changed a file, else 0. It does not mix with
+       another mode of `lsc fix`, `--hot-leaves` requires `--inline-contracts`
+       and a native target, and plain `lsc fix` never runs it.
+   22. `lsc fix --tighten-exports [--include-kept] [--check] [--exit-changed] <source>...`
+       is an opt-in codemod that shrinks each owned directory's exported surface
+       by demoting `pub` and `pub(package)` declarations with zero
+       cross-directory callers to directory-private (removing `pub ` /
+       `pub(package) `), and narrowing `pub` declarations used only by sibling
+       directories in the same package to `pub(package)`. It requires a
+       `lightscript.package-uses` file (via `LSC_PACKAGE_USES` or found upward
+       to the repository's `.git` root) and refuses to run with exit 1 when none
+       is found. It checks the program (including root `.test.lsc` files) and
+       combines cross-module references via the shared `fxCollectUses` collector
+       (renaming-link `Linked.pub_uses` plus typer-resolved `Typed.calls` and
+       `Typed.methods`, covering free-function method calls through receiver
+       types) with optional `sibling` entries in `lightscript.package-uses` and
+       a conservative identifier scan over unchecked `.lsc` files in the
+       enclosing package (covering sibling entry-point programs in the same
+       package and `.test.lsc` files in imported sub-directories); external-package
+       callers outside the checked program are protected to the extent listed in
+       `lightscript.package-uses`. Items listed in `foreign` stay `pub`, and
+       owned directories outside `list.root` stay untouched. By default,
+       directories listed in `keep` and directories containing an `exports.lsc`
+       file are skipped untouched (with a stderr note); passing `--include-kept`
+       tightens inside those directories too (still honoring `foreign` entries
+       and all callers). A monotone signature-reachability fixed point over
+       `{private, pub(package), pub}` keeps every type referenced in a remaining
+       exported item's signature, fields, cases, generic bounds, `impl` clauses,
+       or typed constant at least as visible as its referrer (never widening).
+       `main`, `@export`-annotated declarations, bare-metal entry hooks, and
+       root exports on `node`/`js`/`dom`/`script` targets are preserved.
+       `LSC_TIGHTEN_EXPORTS=off` is the dedicated per-run kill switch
+       (independent of `LSC_PACKAGE_ONLY`): with it off, `--tighten-exports`
+       edits nothing and exits 0. When `LSC_PACKAGE_ONLY=off`, `--tighten-exports`
+       still demotes unused `pub` / `pub(package)` declarations to
+       directory-private while keeping sibling-called `pub` declarations as
+       `pub` instead of writing `pub(package)`. Formatted files stay formatted
+       (`lsc fmt --check`), and a second run makes no edits. It prints a
+       deterministic per-directory export summary
+       (`<dir>: <before> -> <after> exported (-<removed>)`) and a final
+       tightening count. With `--check` it writes nothing and exits 1 when any
+       declaration cannot be placed, else 3 when edits are planned and 0
+       otherwise; without `--check` it writes what it can and exits 1 on failure
+       or unplaced edits, else 3 with `--exit-changed` when a file changed, else
+       0. It does not mix with another mode of `lsc fix`, `--include-kept`
+       requires `--tighten-exports`, and plain `lsc fix` never runs it.
+   23. `lsc fix --generic-bounds [--check] [--exit-changed] <source>...` is an
+       opt-in rewrite in preparation for explicit generic bounds. It checks the program and adds to each of its
+       own generic functions the bounds its type parameters need: `: Key`
+       where a map key or set element holds the parameter, in the function
+       or in a generic function it calls (`fn count<T: Key>(xs: List<T>)`),
+       and `: Affine` where a call makes the parameter hold a `Seq`, directly
+       or through the generic functions the body calls
+       (`fn first<T: Affine>(x: T) -> T`). A parameter with no bounds gains
+       `: Key`, one with bounds gains ` + Key` after its last, `:` and
+       `fits` alike, and both bounds are written `: Key + Affine`. A
+       parameter that a struct or an interface declares rather than the
+       function is reported as not repaired, and so is a `Key` bound that a
+       call would refuse because the caller passes it such a parameter,
+       or one that gets no `Key` bound itself; the rest are still written.
+       It checks the program with
+       every bound written in before it writes or notes any, and where
+       that check fails it writes nothing and exits 1. Formatted
+       files stay formatted, and a second run makes no edits. With `--check`
+       it writes nothing, notes each bound it would add, and exits 1 when
+       one cannot be placed, else 3 when it would add any and 0 otherwise;
+       without `--check` it writes what it can and exits 1 on failure or
+       unplaced bounds, else 3 with `--exit-changed` when a file changed,
+       else 0. It does not mix with another mode of `lsc fix`, and plain
+       `lsc fix` never runs it. Release 1 checks a parameter without these
+       bounds as before, and a `Key` bound takes every type a map key
+       does, so a program it rewrites checks and runs as it did.
 10. `lsc migrate` moves a project to this lsc. This lsc makes no
     rewrite itself: the migrations, rewrites that keep what code written
     for an older lsc meant, which on code written today would be a guess,
@@ -13217,14 +14298,20 @@ lsc test                         # run every test under this folder
     and the final line endings are missing or multiple, that the file
     must end in exactly one newline, or that it holds only white space;
     a single final LF changing to CRLF is shown as a line difference), and `lsc fmt --write <file>`,
-    the command that fixes it.
+    the command that fixes it, then a line for each other place the file
+    differs, up to 20 places in all and then `and N more places; lsc fmt
+    --write <file> fixes them all`, or past the diff's bounds the first place,
+    a missing final newline if there is one, and `and more places past this
+    one; ...` (docs/m6-formatter.md, item 3). When the formatted text would
+    have another syntax tree, `--check` prints the refusal `--write` gives
+    instead, with no command to fix it.
     `--write` rewrites each one
     whose formatted text has the same syntax tree, and goes on past a
     file it cannot format, as one that does not parse. Either exits 1
     when any file failed. With neither flag, one file named alone prints
     its formatted text; several paths, or a folder, are checked as `--check`
-    checks them, and when one is not formatted a last line names the
-    `--write` command for the same paths.
+    checks them, and when one is not formatted and at least one can safely
+    be rewritten, a last line names the `--write` command for the same paths.
 16. `--stamp name=value` gives the build a stamp, as a commit or a build
     date, which `build.get("name")` reads: `lsc build --stamp
     commit=$(git rev-parse HEAD) main.lsc -o app`. `check`, `ir`, `build`
@@ -13388,9 +14475,9 @@ version unversioned
     `LSC_FIX` says. A build that passes
     never runs it. A prod build's "`print` is for dev builds" runs it too,
     with `--prod-prints`: each `print` of a number, a bool or a string
-    becomes `_ <= log.out(x)`, as `lsc fix --prod` writes it, which writes
+    becomes `log(x)`, as `lsc fix --prod` writes it, which writes
     the same bytes on standard output (tests/fix_prod_prints.rs runs both),
-    with the waits and the `log` capability the change needs; a `print` of
+    with the `log` capability the change needs; a `print` of
     any other value stays the build's error, and where the rewritten
     program does not check, every `print` does. `--prod-prints` goes only
     with `--errors-only`. Every native prod build's, check's and run's fix
@@ -13403,8 +14490,8 @@ version unversioned
     ran with `--prod-prints` and those errors remain, so the fix took its
     rewrite back, the `--dev` check's errors come first, then the
     refusal, then "once the errors above are fixed, the build's fix
-    rewrites each `print` of a number, a bool or a string in the program's own folder as `_ <=
-    log.out(x)`"; where the `--dev` check passes, as for a `print` of a
+    rewrites each `print` of a number, a bool or a string in the program's own folder as
+    `log(x)`"; where the `--dev` check passes, as for a `print` of a
     List, the refusal still comes first.
     `LSC_PRINT_NEXT=off` turns both off.
     `--errors-only` makes only the edits an
@@ -13474,6 +14561,113 @@ version unversioned
     a `<dir>` that exists and is not an empty folder, and a name lsc does
     not carry, listing the ones it does. `lsc carried export --help` says
     more.
+21. A failed `lsc build` or `lsc check` of one named `.lsc` file, in a
+    folder with no `package.lsc` or `deps.lsc`, that fails on a plain
+    `'...'` also prints the first error of the same text with each plain
+    `'...'` written as `"..."`, at the file's line and column, or says
+    that the rest of the program checks. Its imports outside `lsc/` may be
+    capabilities, packages lsc carries or names lsc has help for; a
+    program of its own modules or packages gets the quote's error alone.
+    The quote's error stays the error and the exit status, and nothing is
+    written. `LSC_QUOTE_NEXT=off` turns it off (compiler/lsc/quote_next.lsc).
+22. A native `lsc build` (bare metal's too) and a prod `lsc run` lower,
+    encode and link only the functions the program reaches from `main`,
+    its `@export` and `@extern` functions and the other roots, so a
+    program's size, memory and build time follow what it calls, not what
+    it imports. The check still checks every body, so every type error and
+    warning reports, and every service is kept. `--reached-only` means the
+    same build. `lsc build --all-functions main.lsc -o app` lowers every
+    function, as every build did before: it reports a lowering-only error
+    (a "no X yet" gap, a closure bind refuses) and the frame and
+    parameter-count warnings in a function nothing calls, which a cut build
+    drops with the function. `LSC_BUILD_REACHED=off`, the default's kill
+    switch, gives back the build of before where it is set: a plain `lsc
+    build` and a prod `lsc run` lower every function, and an explicit
+    `--reached-only` takes the `auto` check and the services cut again.
+    `LSC_REACHED_ONLY=off` lowers every function in every build and test.
+    `lsc test` and `lsc run --dev` cut too, with the `auto` check and the
+    services cut unless `LSC_REACHED_CHECK` and `LSC_REACHED_SERVICES` say
+    otherwise (Switches, below; compiler/lsc/reach.lsc).
+23. `lsc build --checked-bounds main.lsc -o app` is a diagnostic build;
+    `lsc run --checked-bounds` and `lsc test --checked-bounds` take it too.
+    A release build is proof-only: where the checker proved an index in
+    bounds, a `+`, `-` or `*` within its type, or a `/` or `%` divisor
+    not 0 (nor `-1` under a signed type's least value), the program holds
+    no check. This build puts each of those checks back at run time, from
+    what the program actually holds, never from the checker's facts: an
+    index is below the list's or `Bytes`' length, its buffer is live and
+    the element ends within the buffer, and the arithmetic does not
+    overflow or divide by 0. A check that fails writes one line, `lsc:
+    checked bounds: <file>:<line>:<col>: <check>: ...`, and stops the
+    program with SIGKILL, as any stop does (design goal 7). Since the
+    checker proved that site safe, any such stop is a compiler (prover)
+    bug, not the program's: file it with that line. The mode is for
+    finding prover bugs, and CI runs tests/programs, the scheduled
+    programs and lsc's own build with it
+    (tests/compiler_lsc_checked_bounds.rs). Only a native target takes
+    it; `--target node`, `js`, `dom`, `script` and `wasm32` refuse it.
+
+    It is on by default in dev and test builds for x86_64 Linux, arm64
+    Linux and arm64 macOS: `lsc test`, `lsc build --tests`, `lsc build
+    --dev` and `lsc run --dev`, and the build of a test program's file
+    named as the source (`test_*.lsc`, `test-*.lsc`, `*.test.lsc`), whose
+    code never ships. CI runs the arm64 lowering under qemu-user and
+    cross-builds arm64 macOS's (tests/compiler_lsc_checked_bounds.rs). A
+    bare-metal image (`--target aarch64-none`) takes the checks only as
+    given. On a target with no
+    checks the default leaves them out and says nothing. Release builds stay
+    proof-only: `lsc build` and `lsc run` without `--dev` of any other
+    program hold no check, and their cache keys are what they were, so a
+    test that stops on a bad index says nothing about a release binary,
+    which would not stop there. `--no-checked-bounds` leaves the checks out of a build that has
+    them by default, for a benchmark or a timing; it and
+    `--checked-bounds` together are refused. lsc's raw form, `lsc
+    <source> -o <out>`, which builds lsc itself, takes only
+    `--checked-bounds` as given (compiler/lsc/checked_bounds.lsc,
+    `boundsWanted`). Not checked yet: 128-bit
+    integers' arithmetic, a unary `-`, and the operands of methods that
+    prove their own, such as `remEuclid` (compiler/lsc/checked_bounds.lsc).
+24. `lsc cache prune [--build] [--run] [--all] [--max-bytes <size>] [--min-age <duration>] [--dry-run] [--json]`
+    prunes `lsc/build/` and `lsc/run/` under
+    `${XDG_CACHE_HOME:-$HOME/.cache}/lsc/` on demand without compiling
+    (default `--all`; other subcaches such as `test-facts/`, `hand-json/`,
+    and `tmp/` are untouched). `--max-bytes <size>` sets the target byte cap
+    (`0`, plain bytes, or LightScript byte units such as `512_mib`, `2_gib`,
+    `500_mb`), defaulting to each cache's configured limit
+    (`LSC_BUILD_CACHE_MAX_BYTES`, else `LSC_RUN_CACHE_MAX_BYTES`, else 1 GiB
+    for `build`; `LSC_RUN_CACHE_MAX_BYTES`, else 8 GiB for `run`).
+    `--min-age <duration>` accepts `0` or `<int>s`, `<int>m`, `<int>h`,
+    `<int>d` (e.g. `30m`, `24h`, `7d`; `0` or `0s` disables the age filter)
+    and protects entries, Rust `objects/`, `outputs/`, and stale `.build-*`
+    / `.write-*` temporaries younger than `<duration>` from eviction even
+    when the cache exceeds `--max-bytes`. **Freshness rule:** an entry's
+    effective age is measured from the newest `mtime` across the entry
+    directory itself and all descendant files/directories and companion
+    files (never following symlinks), so an older directory holding a fresh
+    child file is never pruned as old. `--build` also preserves its renew
+    window (`2 * LSC_CACHE_RENEW_AFTER`, default 20m) and `--run` preserves
+    entries held under an active `cacheLease` reader flock. **Verified
+    removal accounting:** `--json` reports `removed_entries` (and
+    backwards-compatible `entries_removed`) for entries completely removed,
+    `failed_entries` for items whose walk, ownership or device check, or
+    unlink/rmdir failed or partially failed (walk and check failures are
+    counted in `--dry-run` too),
+    `protected_entries`, `objects_removed`, `outputs_removed`,
+    `temps_removed`, `unlinked_bytes` (and `freed_bytes`, equal to
+    `unlinked_bytes`), `remaining_bytes`, and `errors`. `unlinked_bytes` and
+    `freed_bytes` count ONLY bytes of files and links whose unlink actually
+    succeeded
+    (candidate bytes under `--dry-run`), never failed unlinks, and are
+    distinct from measured filesystem free-space change. On partial failure
+    (`failed_entries > 0`), pruning continues best-effort on remaining
+    entries, skips updating `.prune-ledger`, reports the failures in text
+    and JSON output, and exits 1 (also under `--dry-run`; exit 0 on clean
+    success, 2 on invalid arguments). **Dry-run scope parity:** `--dry-run` evaluates the exact
+    same scope as a real run (`entries/` with `--min-age` and `--max-bytes`,
+    unreferenced `outputs/` including records whose entries are planned for
+    eviction, `objects/`, and stale temporaries) using read-only directory
+    opens while performing zero writes, zero unlinks, and zero directory
+    creations (compiler/lsc/cache_cli.lsc, compiler/lsc/cache.lsc).
 
 ### Host settings
 
@@ -13491,8 +14685,12 @@ itself stays: it is the neutral name for running under a host reservation.
 | `LSC_STRICT_RUNNER=1` (users `pr-run` and `pr-gate`, `MAC_CI_SANDBOX`) | a runner of others' code as committed: a failed build fixes nothing, as in CI, and no resident server starts |
 | `LSC_LOAD_WARNING_HINT=<text>` (a `pick-host` on PATH) | turns the busy-host warning on and is the advice it prints (Commands, item 18) |
 | the file `/etc/lsc/no-server` (`/etc/pr-exec/state`) | its presence forbids a resident build server on the host |
+| `LSC_CHECK_CLOSURE_STORE=<dir>` | a test runner's per-run closure store, used by `lsc build` and `lsc check` alone: a real folder of this account with no permission bits for its group or others (as 0700), not a symlink, named by its real path, with no folder above it that is another account's (each must be root's or this account's) or that its group or others may write to unless that folder is sticky (as `/tmp` is), whose `build` and `check` folders, where they are there, are as it is, and whose `owner` file names a live ancestor of the lsc that is this account's process (`<pid> <start time>`, the start time as `/proc/<pid>/stat` field 22 gives it). Each kept job there ends with its sha256, and one that does not match is not read. The builds of one run keep their check jobs there by each module's import closure and merge each other's, with each job's reads of the rest of the program checked; their executables and units go there too, never to the cache home, and nothing a closure hit made is kept in the cache home. Hits are checked again as a sample: 1 in 50 by the closure key, within a budget of a 50th of the check's functions and at least 64, and of 250 ms of checking again, unless `LSC_CHECK_CLOSURE_SAMPLE=all`; every one under `LSC_CHECK_CACHE=verify`; a difference prints an `LSC_CLOSURE_MISMATCH` line, writes `<dir>/closure-off`, which turns the store off for the rest of the run, and exits 6. Where any condition fails, one `closure store not used` line says why and the build is a build without it; `lsc run`, `lsc test` and `lsc fix` take no closure store and print that line too. Unset, nothing changes. `LSC_CHECK_ACROSS` set to `on`, `off` or `count`, or `LSC_CHECK_RELOCATE=off`, turns it off (compiler/lsc/check_closure.lsc) |
+| the file `/etc/lsc/closure-store.off` | its presence, or any error but "not found" when lsc looks for it (a folder on its path lsc may not search, for one), turns every closure store on the host off, whatever `LSC_CHECK_CLOSURE_STORE` says, so a host's operators can turn closure reuse off without a change to lsc or to the runner; a runner that makes stores looks for it too |
+| `LSC_CHECK_DIGEST_RECORD=<file>` | the record of digest differences across programs (`LSC_CHECK_DIGEST_ACROSS`): each difference a build finds, under `count` or `closure`, adds one line (its key version, time, mode, lsc, module, group and store), and while it holds a line of the current key version, or is there but cannot be read, a build under a closure store refuses `closure` and runs as `count`, saying so. Unset, it is `check-digest-across.log` in `$XDG_STATE_HOME/lightscript` or `~/.local/state/lightscript`, beside the timings log: one record for each `XDG_STATE_HOME` (or home folder) builds run under, so a CI that gives each lane or checkout its own `XDG_STATE_HOME` keeps one for each, unless it sets this to one file for the host. A line that cannot be added leaves `<file>.unwritten` beside it, holding the line and a `# ` line saying why (as the build's error line does), which refuses `closure` the same way until it is removed. A build that asks for `closure` under a closure store reads the whole record before its check, and only lines of the current key version count; a record over 64 MiB refuses unread. `off` keeps and reads none, for the repo's own tests (.cargo/config.toml). lsc removes no line: a new key version leaves the old lines unread, and an operator who has read them may remove the file |
+| `LSC_PACKAGE_USES=<list>` | `lsc fix` reads it: the consumer's list of package uses for `--rule package-only` |
 | `LSC_PKG_MIRRORS=<base>,<base>` | the by-hash package mirror's base URLs, tried in order: `http://`, `https://` and `file://` only, such as `https://mirror.example/pkg-mirror`. Plain `http://` is fine, because deps.lock's `tar` and `tree` hashes pin the tars' bytes and the registry's log is checked against its signed checkpoint. `lsc pkg fetch <dir>` reads it, and then reads no registry; `lsc pkg lock --check <dir>` for a deps.lsc folder reads the releases and the registry's log through it, and reads the registry only where no base serves the log (deps.lsc, item 5.6); `lsc check`, `build`, `test` and `run` stay offline and name `lsc pkg fetch <dir>` on a cache miss (deps.lsc, item 5.6) |
-| `LSC_CACHE=<dir>` | the package cache: where `lsc pkg lock` and `lsc pkg fetch` put each release by its tree hash, and where `lsc check`, `build`, `test` and `run` read it. Unset, it is `$HOME/.cache/lsc/pkg`; with `HOME` unset too, a command that needs the cache fails and names `LSC_CACHE`. `XDG_CACHE_HOME` does not move it. A fetch and the build that reads it must see the same value (deps.lsc, item 3) |
+| `LSC_CACHE=<dir>` | the package cache: where `lsc pkg lock` and `lsc pkg fetch` put each release by its tree hash, and where `lsc check`, `build`, `test` and `run` read it (a `package.lsc` program with a `vendor/` folder reads that instead). Unset, it is `$HOME/.cache/lsc/pkg`; with `HOME` unset too, a command that needs the cache fails and names `LSC_CACHE`. `XDG_CACHE_HOME` does not move it. A fetch and the build that reads it must see the same value (deps.lsc, items 4.2 and 4.3) |
 
 ### Switches
 
@@ -13518,28 +14716,37 @@ here.
 | `LSC_BORROW_CHAINED` | `on`, `off`, `check` | on, check in CI | Whether an element read through a list held in a plain local borrows the element rather than copying it; `off` copies as before, and `check` copies and traps if the element changed. |
 | `LSC_BORROW_ELEMENTS` | `on`, `off`, `check` | `on` | Whether `x = r.get(i) ?: fallback` borrows the list element rather than copying it, where nothing in scope can write the list; `off` copies as before, and `check` copies and traps at the scope's end if the element changed. |
 | `LSC_BORROW_FIELDS` | `on`, `off`, `check` | `on` | Whether `x = p.f` borrows the field rather than copying it, where nothing in scope can write the field; `off` copies as before, and `check` copies and traps at the scope's end if the field changed. |
+| `LSC_BORROW_FIELDS_INTRA_FILE` | `on`, `off` | `on` | Whether `borrow_fields.lsc` (`FlatWrites`/`joinedFrom`) restricts field-write summaries strictly to intra-file calls so any cross-file call passing `mut p` (across modules or between sibling `.lsc` files) falls back to `["*"]`; `off` restores whole-program cross-file summaries, the kill switch. |
 | `LSC_BRANCH_EQUAL` | `on`, `off` | `on` | Whether a string `==` or `!=` that a branch tests compares the bytes in place rather than calling the equality helper; `off` calls the helper as before, the kill switch. |
 | `LSC_BRANCH_VALUES` | `on`, `off` | `on` | Whether an `and` or `or` that gives a value, or a bool binding the next `if` tests, lowers as direct branches; `off` makes the separate 1 or 0 value as before, the kill switch. |
-| `LSC_BUILD_CACHE` | `on`, `off` | `on` | The build cache: a build reuses a kept executable and keeps its own; `off` builds without the cache, looking up and storing nothing. |
-| `LSC_BUILD_CACHE_LOG` | `1`, `0` | `0` | The build cache's log on standard error: `1` prints each hit or miss, why a store was skipped and the step times; `0` prints none of it. |
+| `LSC_BUILD_CACHE` | `on`, `off` | `on` | The build cache: a build reuses a kept executable and keeps its own; `off` builds without the cache, looking up and storing nothing, as a build with no cache home (no absolute `XDG_CACHE_HOME` or `HOME`) does. `off` also keeps `lsc graph` from reading or writing its cache, `lsc/graph/`. Such a build still checks function bodies in parallel jobs, as `lsc check` does without a store, at most 2 unless `LSC_CHECK_JOBS=<n>`, `LSC_JOBS` or a host reservation's `LSC_RESERVED_JOBS` (else the older `PICK_JOBS`) gives a count, since each job adds memory. `LSC_CHECK_JOBS=1` checks them one after another, as before, the kill switch. |
+| `LSC_BUILD_CACHE_LOG` | `1`, `0` | `0` | The build cache's log on standard error: `1` prints each hit or miss, why a store was skipped and the step times, and for `lsc graph` one line of the files and modules it read, parsed and built; `0` prints none of it. |
+| `LSC_BUILD_REACHED` | `on`, `off` | `on` | Whether a native `lsc build` and a prod `lsc run` lower only the functions reached from `main` and the other roots, with the full check and every service whole, where neither `--reached-only` nor `--all-functions` says; `off` lowers every function, as before, and gives an explicit `--reached-only` its earlier form (the `auto` check and the services cut), the kill switch (`lsc test` and `lsc run --dev` cut either way). |
 | `LSC_BUILD_SUMMARY` | `on`, `off` | its default | A build's one-line summary of what it checked, lowered and took from caches: `on` always prints it and `off` never does; unset prints it when the build took a second or more and standard error is a terminal. |
 | `LSC_CACHE_IDENTITY` | `code` | the semantic digest | What the run and build caches key the compiler by: unset, its semantic digest, which leaves out comments and spacing nothing reads; `code` keys by its full code digest instead, the way back where a hit is in doubt. |
-| `LSC_CHECK_ACROSS` | `off`, `on`, `count` | `on` | Whether one program's kept check jobs serve another program: `on` shares them; `off` keys them by the whole first digest, so none are shared; `count` shares them and also prints each loaded module's closure digest. |
+| `LSC_CHECK_ACROSS` | `off`, `on`, `count`, `closure` | `on` | Whether one program's kept check jobs serve another program: `on` shares them where the programs' whole start state is the same; `off` keys them by the whole first digest, so none are shared; `count` shares them as `on` does and also prints each loaded module's closure digest. Unset or `closure`, a build given a per-run closure store (`LSC_CHECK_CLOSURE_STORE`) also shares them by each module's import closure, within that store; `on`, `off` and `count` are each the kill switch of that closure reuse: with any of them no build takes a closure hit, whatever the store. Without a store, `closure` is `on`. |
+| `LSC_CHECK_PLACE_TYPES` | `off`, `on` | `on` | Whether a kept check run's or job's entry leaves out the types noted at a field changed in place (`now b.items.push(x)`) from the nodes of other modules it must find where they sat, so a library's kept run is read under a root of another size or in another program; `off` counts them as nodes, as before, keys every kept run and job apart and takes no kept executable or run, the kill switch. |
 | `LSC_CHECK_CACHE` | `off`, `verify`, `on` | `on` | The check cache: the checker replays kept results for unchanged runs; `off` checks everything afresh, and `verify` also checks every run again and fails the build, naming the module, where a kept result differs. |
 | `LSC_CHECK_CUTOFF` | `off`, `on`, `verify`, `keys` | on, its sample in CI and on our runners alone | Whether check keys take the checker's own code digest rather than the whole compiler's: `off` keys by the whole compiler, the kill switch; `on` checks about one kept run in 50 again, `verify` every one, `keys` none; unset samples only in CI and on our runners. |
 | `LSC_CHECK_DECL_KEYS` | `off`, `on` | `on` | Whether each checked run is keyed by only the structs its module can reach, leaving struct fields out of its first digest; `off` keys every run by all of them, as before. |
 | `LSC_CHECK_OWNERS` | `off`, `verify`, `on` | on, verify in CI | How the check lists the nodes each module owns: `on` makes the lists in one pass over the nodes; `off` scans every node for each module, as before; `verify` does both and fails on a difference. |
 | `LSC_CHECK_DIGEST_REUSE` | `off`, `verify`, `on` | `on` | Whether the check reuses the last build's slot digests for a group of unchanged modules: `on` reuses them and works out about one in 32 again to compare; `verify` works out every one and fails on a difference; `off` reuses none. |
+| `LSC_CHECK_DIGEST_ACROSS` | `off`, `count`, `closure` | `off` | Under a closure store (`LSC_CHECK_CLOSURE_STORE`), whether the check takes the slot digests another program of the run kept there for a group of a module whose link the store served or kept: `closure` takes them and works out about one in 32 again (drawn by the key salted with the store's name; every one under `LSC_CHECK_CACHE=verify`) to compare; `count` takes none, works out every group and compares each it would have taken; `off` reads and keeps none, as does `LSC_CHECK_DIGEST_REUSE=off`. A difference prints an `LSC_CLOSURE_MISMATCH` line with `kind=digest`, trips the store and adds a line to the record of digest differences (`LSC_CHECK_DIGEST_RECORD`; one for each `XDG_STATE_HOME` unless that names one file); under `closure` it also fails the build with exit status 6, while under `count`, which took nothing, the line ends `mode=count (nothing reused)` and the build keeps its own result. While the record holds a difference under the current key version, or a line could not be added to it, `closure` is refused and the check runs as `count`. |
+| `LSC_CHECK_REUSE_REASONS` | `off`, `count`, `items` | `off` | Whether the build cache's log (`LSC_BUILD_CACHE_LOG=1`) says why the check digest reuse and the rest list reuse reuse nothing for a group or a module: `count` prints one line of each reason's count for each reuse; `items` also prints each group's and module's reason; `off` says nothing and works out no reason. |
 | `LSC_CHECK_REPLAY` | `serial`, `verify`, `on` | `on` | How the check replays the largest tables of a kept run: `on` applies them at the next barrier, one task a table; `verify` also applies them one after another and fails on a difference; `serial` applies each at its run, as before, the kill switch. |
+| `LSC_CHECK_MERGE_DECODE` | `once`, `twice` | `once` | How the check merges a kept job's delta: `once` decodes its six largest tables in the read that checks it against the state and adds the entries that read kept; `twice` decodes them again in the read that adds them, as before, the kill switch. |
+| `LSC_CHECK_CLOSURE_SAMPLE` | `bounded`, `all` | `bounded` | How many of the closure store's hits the check's sample (one in 50) checks again: `bounded` checks a drawn hit only within a budget of a 50th of the check's functions and the cutoff's time cap, and counts the rest as skipped or capped; `all` checks every drawn hit, as before, the kill switch. |
 | `LSC_CHECK_RELOCATE` | `off`, `on` | `on` | Whether kept check runs are keyed by node position and replayed at this build's node ids, so code that moves keeps its runs; `off` keys and replays exact ids, the kill switch. |
 | `LSC_CHECK_END_KEPT` | `off`, `verify`, `on` | `on` | Whether the check's last step reads and keeps its facts by module: `off` makes every function's facts afresh, and `verify` makes them afresh too and fails where a kept fact differs. |
 | `LSC_CHECK_END_PACK` | `off`, `on` | `on` | Whether the check's last step also reads and keeps its facts as one pack of every module, beside the per-module entries; `off` reads and keeps no pack. |
 | `LSC_CHECK_CODEC_UNIT` | `off`, `on` | `on` | Whether the check keeps the json codecs' check as a unit of its own, keyed from the codecs' start; `off` checks them again every build with the other functions past the modules, the kill switch. |
 | `LSC_CHECK_FILE_GROUPS` | `off`, `on` | `on` | Whether a large module's check runs are cut at its files into groups, each keyed by its own nodes, so an edit to one file keeps the other groups; `off` keys each run by its whole module, the kill switch. |
+| `LSC_CODEC_PER_MODULE` | `off`, `on` | `on` | Whether each module's typed JSON calls name codec entries of its own, by its tag and its own count, so a library's linked and checked code is the same in every program that holds it; `off` numbers them across the program and joins a later module's call to an earlier module's entry of the same type, as before, the kill switch. It reaches `lsc check`, `lsc build`, `lsc expand` and `lsc fix`. |
+| `LSC_CODEC_NAMES` | `count`, `type` | `type` | How the json codecs' bodies and aliases are named: `type` by a hash of their type, as `typedDecodeH0123456789abcdef`, so a body has the same name and text in every program that holds its type, and the bodies are written in the order of their names; `count` by the order the program met their types, as `typedDecode3`, as before, the kill switch. `LSC_CODEC_PER_MODULE=off` names them by count too. It reaches `lsc check`, `lsc build`, `lsc expand` and `lsc fix`. |
 | `LSC_CODEC_TREE` | `off`, `verify`, `on` | `on` | Whether a build reuses the kept parse tree of the JSON codecs: `off` parses them every build, and `verify` parses them too and fails where the kept tree differs; `LSC_SOURCES_CACHE=off` also turns it off. |
 | `LSC_CODEC_TREE_EARLY` | `on`, `off` | `on` | Whether the codecs' kept tree is read in a task started with the build, beside other work, where the build has enough CPU workers; `off` reads it later on the build's own thread, with the same result. |
-| `LSC_COMPILER` | `lsc`, `lsc2`, `rust` | lsc, where a stand-aside is an error | Which compiler `lsc` runs: there is only one. Unset or `lsc` runs it; `rust` stops with an error, since the Rust lsc is gone; `lsc2`, its old name, reads as `LSC_FRONT_DOOR=off` until its last callers move. |
-| `LSC_CONFINE_MACOS` | `on`, `refuse` | this host's default | Whether a confined start on macOS (`--os-sandbox`, `proc.start(confine:)`) runs the program under a Seatbelt profile built from its grants: `on` does; `refuse`, the kill switch, refuses such a start as before, or runs it unconfined under `best_effort`. |
+| `LSC_COMPILER` | `lsc`, `rust` | lsc, where a stand-aside is an error | Which compiler `lsc` runs: there is only one. Unset or `lsc` runs it; `rust` stops with an error, since the Rust lsc is gone. |
+| `LSC_COMPUTED_SUMMARY` | `off`, `verify`, `on` | `on` | Whether the check of computed constants' cycles, `print`, try forms and traces reads each function's call summary, made once from its callees' own; `off` walks the call graph from each constant as before, the kill switch, and `verify` does both and fails the check, naming the constant, where they differ. Read by `lsc build` (`--page` too), `check`, `test`, `run`, `fix`, `pkg publish` and the catalog dump; `lsc refactor`'s re-checks run `on`. The errors are the same either way. |
 | `LSC_DENSE_TYPES` | `on`, `off` | `on` | Whether the reached-only cut reads node types from a list indexed by node id rather than from a map; `off` reads the map as before, the kill switch, and both reach the same nodes. |
 | `LSC_EARLY_CUTOFF` | `off`, `on`, `verify` | `on` | Whether the encode cache keys units by the encoder's own code digest rather than the whole compiler's: `off` keys by the whole compiler, and `verify` encodes every kept unit again and compares, as about one build in 50 does under `on`. |
 | `LSC_EMBEDDED_UNITS` | `off`, `verify` | `on` | Whether a build takes the runtime units the `lsc` executable carries already checked: `off` checks every unit as the build runs, and `verify` checks each one too and refuses the build where a carried unit differs. |
@@ -13559,32 +14766,54 @@ here.
 | `LSC_FIX_TRANSITIVE_DROP` | `on`, `off` | `on` | Whether the fix's removal of unused capabilities also removes those that only calls to functions losing one still needed; `off` removes only the direct ones, as before. |
 | `LSC_FIX_TRANSITIVE_DROP_TEST` | `trust-callers` | `off` | For tests: `trust-callers` makes the transitive removal of capabilities take one whatever its callees still record; unset leaves that off. |
 | `LSC_FIX_VERIFY` | `on`, `off` | `on` | Whether a failed build or check whose own fix is off makes a dry run of `lsc fix` to confirm the fix it promises; `off` skips the dry run and leaves the promise as the check gave it. |
-| `LSC_FLAG_CATCH` | `off`, `on` | `on` | Whether `check`, `build`, `run` and `test` flag a `catch` placed after an `lsc/flags` getter, beyond the repo's baseline; `off` skips the check for one run, the kill switch. |
+| `LSC_FLAG_CATCH` | `off`, `on` | `on` | Whether `check`, `build`, `run` and `test` flag a `catch` placed after an `lsc/flags` getter, and a getter's error swallowed out of sight of its own `catch` (through a bound name, an `is` test's branch that never reads it, a helper's calls, or `flags.values(...) catch G()`), beyond the repo's baseline; `off` skips the check for one run, the kill switch. |
 | `LSC_FREE_OFF_PATH` | `on`, `off` | `on` | Whether the compiler frees its large dying values in a separate task, off the critical path; `off` frees each where its last reference goes, as before. |
 | `LSC_FRONT_DOOR` | `on`, `off` | `on` | Whether `lsc` runs its front door: a stand-aside is lsc's error (status 1), `LSC_COMPILER=rust` or a set `LSC_RUST` stops with an error, and `lsc build` may go to the build server; `off` does the command in this process, with no server, and gives the raw stand-aside report (its line, status 2), as lsc's own children and the compare tests ask. |
 | `LSC_FUNC_ALIGN` | `on`, `off` | `on` | Whether every x86_64 function starts on a 64-byte line; `off` starts them on 32 bytes, as before, the kill switch. |
 | `LSC_INSTANTIATE_QUIET` | `on`, `off`, `verify` | on, verify in CI and on our runners | Whether instantiation skips the function bodies the reached-only cut found quiet: `off` walks every body, and `verify`, which CI and the project's own runners take when unset, also fails where a skipped body makes an instance. |
 | `LSC_JOB_DATA` | `on`, `off`, `verify` | on, verify in CI | Whether each job of a multi-job lowering stage starts with no data items of its own: `off` starts each with the stage's items, as before, and `verify` fails where the output differs. |
 | `LSC_JSON_HOST_PARSE` | `on`, `off` | `on` | Whether a `--target node`, `js` or `dom` build's `json.decode<T>` first tries the engine's `JSON.parse`, guarded, with lib/json's own parse and decode as the fallback for every text the guard can't prove reads the same; `off` takes lib/json's path everywhere: slower, with the same outputs. It is the way back: anyone who traces a decode on JS that differs from native, or a JS regression, to this path sets it `off` for the builds affected, and says so on the issue. A program built with the path keeps it until it is rebuilt. The switch is to be removed no sooner than Mon Dec 21, 2026, and no sooner than 14 days after the first lsc release that carries the path, once that release's benchmark rerun and 14 nights of the parity fuzz have passed, unless a difference traced to the path shows up first. |
-| `LSC_JS_NUMBER_INTS` | `on`, `off` | `on` | Whether `--target node` holds an int whose range fits within ±(2^53 - 1) as a JS `number` in parameters, return values and struct fields, and an `add`, `sub` or `mul` step with a mode (`saturate`, `wrap`) as a `number` when its result fits, and writes an `int` fallback of `?:` or `catch` in the value's own representation, converting the result once; `off` keeps them `bigint`s and coerces a `?:` or `catch` result as a whole, as before. When `off`, JS goes back to BigInt arithmetic: slower, with the same outputs. It is the way back: anyone who traces a JS regression to this lowering sets it `off`, and says so on the regression's issue. The switch is to be removed no sooner than Mon Dec 14, 2026, and no sooner than 14 days after the first lsc release that carries lib/json's number-represented offsets, once that release's benchmark rerun has passed, unless a JS regression traced to this lowering shows up first. |
+| `LSC_JS_NUMBER_INTS` | `on`, `off` | `on` | Whether `--target node` holds an int whose range fits within ±(2^53 - 1) as a JS `number` in parameters, return values and struct fields, and an `add`, `sub` or `mul` step with a mode (`saturate`, `wrap`) as a `number` when its result fits, and writes an `int` fallback of `?:` or `catch` in the value's own representation, converting the result once; `off` keeps them `bigint`s and coerces a `?:` or `catch` result as a whole, as before. When `off`, JS goes back to BigInt arithmetic: slower, with the same outputs. It is the way back: anyone who traces a JS regression to this lowering sets it `off`, and says so on the regression's issue. The switch is to be removed no sooner than Mon Dec 14, 2026, and no sooner than 14 days after the first lsc release that carries lib/json's number-represented offsets and its typed decode on numbers, once that release's benchmark rerun has passed, unless a JS regression traced to this lowering shows up first. |
 | `LSC_KEEP_FACTS_STATIC` | `off`, `on` | `on` | Whether lowering marks its type facts static before its parallel jobs start; `off` leaves them as before, the kill switch. |
 | `LSC_KEY_PRESENCE` | `on`, `off`, `verify` | on, verify in CI and on our runners | How the lowering keys read sparse per-node maps: `on` through a view of which nodes have entries; `off` reads every map; `verify`, which CI and the project's own runners take when unset, uses the view and fails where it is wrong. |
+| `LSC_LINK_ACROSS` | `off`, `closure` | `closure` | Whether one program's link work serves another program's build: unset or `closure`, a build whose own kept tree of the JSON codecs is missing takes the tree the last build of any program in the same cache home kept, where that tree was parsed from the very codec source this build wrote; and, with `LSC_CHECK_CLOSURE_STORE` set, a module's link entry is kept in the store's `link` directory under its import closure and the names its link read that no module owns, so another program's build whose closure and reads agree takes it; `off` takes only the program's own, as before, the kill switch, and turns off the JSON codecs' walk kept by content too (`LSC_CODEC_WALK_ACROSS`). The output is the same either way. |
 | `LSC_LINK_CACHE` | `off`, `verify`, `on` | `on` | The link cache: a build reuses kept per-module links; `off` links every module, and `verify` links every module too and fails where a kept entry differs. |
+| `LSC_LIBRARY_SCAN` | `receivers`, `bare` | `receivers` | Which names of a library namespace (`hash`, `hmac`, `hkdf`, `uuid`, `crypto`) load its module before the link: `receivers` only a name a member is read from, as `uuid.v4()`, so a local or a parameter of the name read any other way loads nothing and the program links once; `bare` any name of it, as before, in every build, check and test (`lsc fix`, refactor, the catalog dump, pages and packages keep `receivers`): the kill switch, where the link then leaves an unreached one out in a second link. |
 | `LSC_LINK_CODECS` | `off`, `verify`, `on` | `on` | Whether a build reuses the kept link of the JSON codecs: `off` links them every build and keeps none, and `verify` links them too and fails where the kept link differs. |
+| `LSC_CODEC_WALK_ACROSS` | `off`, `verify`, `on` | `on` | Whether the kept walk of the JSON codecs is kept by what it reads, so another program in the same cache home takes it, and kept, with the codecs' tree, after a closure hit (only where the closure store is on and `LSC_LINK_ACROSS` is `closure`): `off` keeps it by the program's path, as before, and `verify` takes it, walks again and fails with LSC_CLOSURE_MISMATCH (exit status 6) where they differ. |
 | `LSC_LINK_JOIN_REUSE` | `on`, `off` | `on` | Whether the link's join puts a module's node that has no kids into the program as it is: `off` copies every node of a module whose ids move, as before, in an `lsc build` or `lsc run` link. |
-| `LSC_LINK_PATCH` | `off`, `verify`, `on` | `on` | Whether a rebuild where one module changed patches the last link rather than linking again in full: `off` always links in full, and `verify` does both and fails on a difference. |
-| `LSC_LINK_TIMES` | `off`, `on` | `off` | Whether a build prints a line on standard error for each section of the module link inside the `parse` phase, as `lsc link times: <section> <ms> ms`, then a total that matches the phase; it reads the clock only and changes no output byte. |
+| `LSC_LINK_ROUTES_KEPT` | `on`, `off` | `on` | Whether a module that touched a typed route keeps its link-cache entry (with the routes it appended): `off` links such a module every build and stores none, as before. |
+| `LSC_LINK_PATCH` | `off`, `verify`, `on` | `on` | Whether a rebuild, or an `lsc fix` reread, where up to 16 modules' text alone changed patches the last link rather than linking again in full: `off` always links in full, and `verify` does both and fails on a difference. |
 | `LSC_HAND_JSON` | `off`, `on` | `on` | Whether checks flag JSON built by hand (by concatenation or templates) beyond the repo's baseline; `off` skips the check for one run, the kill switch. |
+| `LSC_HAND_JSON_PROVE` | `on`, `skew` | `on` | For lsc's own tests: `skew` makes `lsc fix --hand-json --prove` add a byte to each rewrite in its proof alone, so the proof must report a difference; unset proves the rewrite as written. |
 | `LSC_CACHE_RENEW_AFTER` | `600`, `0` | `600` | Seconds a cache hit leaves an entry's last-used time as it is before it rewrites it; the prune keeps every entry rewritten within twice that, so none used within it goes. `0` rewrites it on every hit, as before, the kill switch. |
-| `LSC_LOAD_DIRS` | `on`, `off` | `on` | Whether the loader, and the build cache's store, hold each folder open and read its files through it; `off` opens each file by its whole path, as before, the kill switch. |
+| `LSC_LOAD_DIRS` | `on`, `off` | `on` | Whether the loader, the build cache's store, and the cache prune hold each folder open and access its files through it; `off` opens each file by its whole path, as before, the kill switch. |
 | `LSC_LOAD_WARNING` | `on`, `off` | `on` | Whether lsc warns on standard error when the host's load is above twice its CPUs; `off` keeps quiet. |
-| `LSC_LOWER_CACHE` | `off`, `verify`, `on` | `on` | The lowering cache: a build reuses kept lowering results; `off` builds without it, and `verify` also lowers every module afresh and fails where a kept entry differs. |
+| `LSC_LOWER_CACHE` | `off`, `verify`, `on` | `on` | The lowering cache: a build reuses kept lowering results; `off` builds without it, and `verify` also lowers every module afresh and fails where a kept entry differs. A build with no store (no cache home, or `LSC_BUILD_CACHE=off`) still lowers each module's runs as a job of its own, keeping none; there `off` lowers in jobs of equal size, as before, the kill switch. |
 | `LSC_LOWER_FORMS` | `off`, `verify`, `on` | off, verify in LightScript's CI | Whether each build checks that the walk over kept facts finds the leaves, stubs and bodies the walk over every function's ops finds: `verify` and `on` check and fail the build on a difference; `off` skips the check. Neither changes the output. |
-| `LSC_LOWER_FREE` | `on`, `off` | `on` | Whether the lowering cache's decoded hits are freed once the program is lowered, before inlining; `off` keeps them to the process's end, as before, the kill switch. |
+| `LSC_CUT_DENSE` | `on`, `off` | `on` | Whether the reached-only cut keeps its sets of nodes (the nodes only dropped functions hold, and the walks that find them) as one bool per node in a list rather than maps of node ids; `off` keeps the maps, as before, the kill switch. |
+| `LSC_INSTANTIATE_TAKING` | `on`, `off` | `on` | Whether a large cut build's instantiate takes the native program's node list and adds the instances in place, rather than copying the whole list on its first push (a whole build and lsc's own build copy it); `off` copies it, as before, the kill switch. |
+| `LSC_LOWER_JOIN_LATE` | `on`, `off` | `on` | Whether a large build that frees the lowering's inputs early places the program's ops, once those inputs are freed, in function-aligned chunks that the drop table and the leaf inlining work on in parallel, joining them into one list only for `--no-traps`, `--plant-trap`, `--symbols`, bare metal, `--inline off`, `LSC_RUNTIME_FIRST=on`, `LSC_INLINE_RUNS=off` or `LSC_INLINE_RUNS_FROM_END=off`; `off` joins them in the lowering, as before, the kill switch. |
+| `LSC_INSTANTIATE_MAPS` | `on`, `off` | `on` | Whether a large cut build whose instantiate takes the native program's node list has it take the typed maps it adds the instances' entries to, and the program's names by node, rather than copying each on its first write while the check's copy is still held; `off` copies them, as before, the kill switch. |
+| `LSC_INLINE_INTRA_FILE` | `on`, `off` | `on` | Whether `codegen/inline.lsc` (`findLeaves`) restricts heuristic leaf/stub inlining strictly to intra-file callees while keeping explicit `@inline` functions, block functions, and generators allowed across files; `off` restores whole-program cross-file leaf/stub inlining, the kill switch. |
+| `LSC_INLINE_RUNS` | `on`, `off` | `on` | Whether the inlining cuts the program's ops into one list per run and frees the whole list before it inlines them, so each run's list is freed as its run is inlined (not with the runtime-first layout); `off` reads every run from the one list, as before, the kill switch. With `LSC_LOWER_JOIN_LATE` on, the chunks go to the run tasks with no one list (`inlinedRunsChunks`), and `off` also joins them into one list first. |
+| `LSC_INLINE_RUNS_FROM_END` | `on`, `off` | `on` | Whether the inlining's cut into one list per run goes from the list's end, truncating the list behind each run it copies out, so a large list gives its tail back as it goes (on x86_64 Linux, while the list is still 1 MiB or more) and the list and its runs are not both held; `off` copies every run out first and then frees the list, as before, the kill switch. With `LSC_LOWER_JOIN_LATE` on, the chunks go to the run tasks with no one list (`inlinedRunsChunks`), and `off` also joins them into one list first. |
+| `LSC_CASE_IN_PLACE` | `on`, `off` | `on` | Whether a large cut build whose instantiate takes the typed maps writes the case literals' types and ranges into them in place, once nothing else holds them, rather than in a task beside the cut that copies both maps whole; `off` copies them, as before, the kill switch. |
+| `LSC_TIMINGS_AT` | `on`, `off` | `off` | Whether `--timings` also prints each phase's end on the build's clock, as `lsc timing at: <phase> @<ms>` after the phase's own line, so a tool that samples the build's memory can tell which phase each sample fell in; `off` prints `--timings`' lines alone, as before. |
+| `LSC_CHECK_KEEP_BATCHES` | `on`, `off` | `on` | Whether the check stores its runs' entries in the check cache at most 32 at a time, rather than all at once, so they aren't all held as bytes together; `off` starts them all at once, as before, the kill switch. |
+| `LSC_CHECK_CLOSURE_LEAN` | `on`, `off` | `on` | Whether a check under `LSC_CHECK_CLOSURE_STORE` keeps each closure-store entry it reads ahead for the job workers, so the run's closure lookup uses it as read then rather than reading and decoding it again, and, once a closure job has merged, makes no cache-home delta for a run it checks, which the check would not keep, other than the codec unit's and one `LSC_MODULE_KEYS=verify` compares; `off` reads each entry again at its run's turn and makes every such delta, as before, the kill switch. |
+| `LSC_CHECK_JOB_PIECES` | `on`, `off` | `on` | Whether a check with a store, once its job loop has started (a cold check, or two missed runs in a row), checks the long run of a module whose files are in a row (the root module of a folder program, a `#!` module), which its file groups cannot cut, in pieces of `LSC_CHECK_RUN_MAX` functions on the same workers at its turn, as an edit's long missed run is, rather than as one job that bounds the loop; the run stays one cache entry under the same key, and, as for an edit's pieced run, no kept job of it is stored. `off` checks it as one job, as before, the kill switch. |
+| `LSC_FRONT_EARLY` | `on`, `off` | `on` | Whether a large build frees its front end as soon as nothing reads it: the link's per-module programs and the check's start once the check is done, and the rest before bind; a served fork child with an inherited tree snapshot and `LSC_SERVER_TREES` enabled frees them with the rest before bind; `off` holds them all to the end of units, as before, the kill switch. |
+| `LSC_REGIONS_ACCESSORS` | `on`, `off` | `on` | Whether a native build makes a program with accessors in its own node list, writing each accessor as its closure in place, rather than the steps' way, which copies the whole node list four times; `off` is the kill switch, as before. |
+| `LSC_LOWER_FREE` | `on`, `off` | `on` | Whether the lowering cache's decoded hits are freed once the program is lowered: in a task beside the inlining, or on the build's thread before it under `LSC_FREE_OFF_PATH=off`; `off` keeps them to the process's end, as before, the kill switch. A build the resident server runs under `LSC_SERVER_LOWER=on` keeps them for the server's next build instead. |
+| `LSC_LOWER_KEEP_EARLY` | `on`, `off` | `on` | Whether the lowering cache keeps the fresh runs once the program is lowered, in a task the inlining waits for, so they are not held beside the inlined copy; `off` keeps them after the lowering, as before, the kill switch. |
+| `LSC_LOWER_INPUTS_EARLY` | `on`, `off` | `on` | Whether a build of a large program lets go of the lowering's inputs (the instantiated program but for its functions, the bindings and the lowering's start) once the program is lowered, before the leaves are inlined, in a task; `off` holds them to the end of the build, as before, the kill switch. |
+| `LSC_ENCODE_LEAN` | `on`, `off` | `on` | Whether the native encode holds each stage's data only as long as the next stage reads it: the encode cache's pack is written in pieces once the parts are encoded, the parts and the units they stored go once the image is joined, a large x86_64 build's entered runs are freed in tasks beside the join and the link, and the link patches the image's code and labels in place; `off` keeps them to the link's end, with the pack written whole beside it, as before, the kill switch. |
 | `LSC_LOWER_INSTANCES_IN_G` | `on`, `off` | `off` | Whether the lowering cache's shared part holds generic instances: unset or `off` leaves them out, so an edit to a generic body keeps other modules' runs; `on` holds them, as before. |
 | `LSC_LOWER_KEY_MEMO` | `on`, `off`, `verify` | on, verify in LightScript's CI | Whether lowering run keys reuse kept memos of their own part: `off` works out every key whole, and `verify` works them out too and fails where a memo differs. |
+| `LSC_LOWER_TAINTED_KEYS` | `skip`, `on` | `skip` | Whether a build whose check or link took a closure hit (under `LSC_CHECK_CLOSURE_STORE`), which keeps nothing in the cache home and whose keys read no memo, works out the lowering cache's G alone first and, where the cache home holds no run under it (no G marker, or module-key G marker under `LSC_MODULE_KEYS=on`), skips the runs' keys and lowers every run afresh, which loses no hit; `on` works every key out and looks the runs up, as before, the kill switch; a build that works the keys out, `on` or not, also stores or renews G's marker, an entry of its own (`lsc2-lower-g-marker 1`). `LSC_LOWER_CACHE=verify`, `LSC_MODULE_KEYS=verify`, and a served build holding the last build's runs work them out either way. |
 | `LSC_LOWER_INSTANCE_RUNS` | `off`, `on` | `on` | Whether generic instances get kept lowering runs of their own; `off` lowers them afresh in every build, the kill switch. |
-| `LSC_MODULE_KEYS` | `off`, `verify`, `on` | `off` | Whether per-module keys decide the lowering cache's and the check cache's reuse: `on` uses them; `off` keeps the older keys; `verify` works out both and fails on a difference. |
+| `LSC_MODULE_KEYS` | `off`, `verify`, `on` | on, verify in CI and on our runners | Whether per-module keys decide the lowering cache's and the check cache's reuse: `on` uses them (the default outside CI and our runners); `off` keeps the older keys, the kill switch; `verify` (the default in CI and on our runners) works out both and fails on a difference. |
 | `LSC_LOWER_KEY` | `slot`, `reach` | `reach` | How a kept lowering run is keyed: `reach` by the nodes its functions reach, cutting runs at file edges; `slot` by its module's whole slot, as before. |
 | `LSC_LOWER_RELOCATE` | `off`, `on` | `on` | Whether kept lowering runs are placed at this build's callees and node ids; `off` merges them at the kept indices, as before, the kill switch. |
 | `LSC_LOWER_TYPES` | `names`, `ids` | `names` | How the lowering cache writes types: `names` writes each by what it is, so an edit that adds a type keeps unrelated runs; `ids` writes type ids, as before, the kill switch. |
@@ -13592,14 +14821,20 @@ here.
 | `LSC_MODULE_KEYS_SAMPLE` | `16`, `all` | `16` | Under the check's module keys' verify, which hits' unchained keys are made again and compared with the pack's: `all` every one, as the nightly verify build sets it; `16` one in 16. It enters no key and changes no output. |
 | `LSC_MODULE_INTERFACES` | `off`, `verify` | off, verify in CI and on our runners | Whether a build also works out what each module reads of its imports and logs each place that disagrees with the check's module stamp; it keys nothing and changes no output; `off` works out nothing, the kill switch. |
 | `LSC_NODE_GAPS` | `on`, `off` | `on` | Whether a native `lsc check` or `lsc run` of a program whose `// targets:` line names node warns of constructs `--target node` cannot build; `off` keeps quiet. |
+| `LSC_NO_INSTANCE_FIND_LEAVES` | `on`, `off` | `on` | Whether `codegen/inline.lsc` disables heuristic `findLeaves` inside generic instances (both plain callees and non-`@inline` bound methods) while still allowing explicit `@inline` items; `off` restores heuristic leaf inlining inside generic instances, the kill switch. |
+| `LSC_OBJECT_LINK` | `on`, `off` | `on` | Whether a native x86_64 Linux, arm64 Linux or arm64 macOS build writes a `.lsco` object for its start and one for each part it encodes, and links them with lsc's own linker (on macOS laying out the Mach-O the build then signs); `off` joins the parts and links them within the code generator, as before, the kill switch. The file is the same either way. |
+| `LSC_OBJECT_V2` | `off`, `verify`, `on` | `off` | Whether a native x86_64 Linux build emits `.lsco` v2 canonical-symbol objects and links them with `lsc_link` v2 (`on`), runs both v1 and v2 links verifying parity (`verify`), or keeps `.lsco` v1 (`off`, default). Transitional limitation: current codegen still embeds some whole-program immediates (marker sites, call locations, drop words, TLS offsets); full cross-build cacheability requires value/TPOFF relocations in lowering. |
+| `LSC_OBJECT_V2_LOG` | `off`, `on` | `off` | Whether a `.lsco` v2 link (`LSC_OBJECT_V2=on` or `verify`) prints its phase breakdown and structural counts line to stderr. |
+| `LSC_OBJECT_V2_PROFILE` | `off`, `on` | `off` | Whether a `.lsco` v2 link (`LSC_OBJECT_V2=on` or `verify`) enables Pass 1 probe/equality profiling counters instead of leaving them at `-1`. |
 | `LSC_OUTPUT_EXCHANGE` | `on`, `off` | `on` | How a native build puts its program at `-o`: `on` swaps it with the old file in one step; `off` renames it over the old one, as before, the kill switch. |
-| `LSC_OUTPUT_FROM_ENTRY` | `on`, `off` | `on` | Whether a native build makes `-o` from the build cache's entry (a block-sharing clone where the file system has one, or, where `LSC_OUTPUT_LINK` is on and no clone can be made, a read-only hard link, else a copy) rather than writing the program a second time; `off` writes the bytes again, as before, the kill switch. |
-| `LSC_OUTPUT_LINK` | `on`, `off` | `on` | Whether a native build may make `-o` a hard link of the build cache's entry, made read-only (0555), where no clone can be made (ext4), so the program is written once; the cache serves the entry only while its recorded size, inode and mtime hold. `off` leaves the link out (clone, copy, then write), the kill switch. |
+| `LSC_OUTPUT_FROM_ENTRY` | `on`, `off` | `on` | Whether a native build makes `-o` from the build cache's entry (a block-sharing clone where the file system has one, or, where `LSC_OUTPUT_LINK=on` and no clone can be made, a read-only hard link, else a copy) rather than writing the program a second time; `off` writes the bytes again, as before, the kill switch. |
+| `LSC_OUTPUT_LINK` | `on`, `off` | `off` | Whether a native build may make `-o` a hard link of the build cache's entry, made read-only (0555), where no clone can be made (ext4) and the entry has no other name, so the program is written once; the cache serves the entry only while its recorded size, inode, mtime, status change time and mode hold, and lsc records them again after the link. Unset or `off` leaves the link out (clone, copy, then write). `on` shares the entry's inode with `-o`: a write, chmod or removal of `-o` makes the next build of those sources a miss, and a confined child with `fs.write` where `-o` is, alive when the link is made, could change the bytes a later hit serves in the moment before lsc records them. |
+| `LSC_OWNED_PARAMS_DECLARED_ONLY` | `on`, `off` | `on` | Whether `lower_moves.lsc:ownedParameters` treats unannotated cross-file parameters as borrowed across every `.lsc` file boundary while keeping intra-file inference intact; `off` restores whole-program cross-file ownership inference, the kill switch. |
 | `LSC_PACKAGE_ONLY` | `on`, `off` | `on` | Whether `lsc fix` writes `pub(package)`, narrowing, under `--rule package-only`, the `pub` items that only their package's modules use (from the repo's `lightscript.package-uses`) and declaring a new sibling use `pub(package)`; `off` writes `pub` as before and narrows nothing, the kill switch. |
 | `LSC_QUOTE_NEXT` | `on`, `off` | `on` | Whether a one-file build or check stopped by a single-quoted string also shows the first error the quote hides; `off` shows only the quote's error, the kill switch. |
-| `LSC_REACHED_CHECK` | `auto`, `reached`, `full` | `auto` | Which type check a reached-only build (`lsc test`, `lsc run --dev`) runs: `auto` takes the kept full check where most library bodies are reached; `reached` always checks only the reached bodies; `full` always takes the full check. |
-| `LSC_REACHED_ONLY` | `off`, `verify`, `on` | `on` | Whether `lsc test` and `lsc run --dev` lower only the functions reached from `main`: `off` lowers every function, and `verify` cuts again walking every kept function and fails where the two differ. |
-| `LSC_REACHED_SERVICES` | `on`, `off` | `on` | Whether a reached-only build drops the services no reached node names; `off` keeps every service whole, as before, the kill switch. |
+| `LSC_REACHED_CHECK` | `auto`, `reached`, `full` | full, auto in lsc test, lsc run --dev and under LSC_BUILD_REACHED=off | Which type check a build cut to what it reaches runs: `full` always takes the full check and reports what it reports, as a whole build does, the default of `lsc build`, a prod `lsc run` and `--reached-only`; `auto`, the default of `lsc test` and `lsc run --dev`, takes the kept full check where most library bodies are reached, and the reached check where that refuses; `reached` always checks only the reached bodies. |
+| `LSC_REACHED_ONLY` | `off`, `verify`, `on` | `on` | Whether `lsc test`, `lsc run`, a native `lsc build` and `--reached-only` lower only the functions reached from `main`: `off` lowers every function in all of them, and `verify` cuts again walking every kept function and fails where the two differ, and, in a cut whose check is not `full` (`LSC_REACHED_CHECK`), also compares the reached check with the full check: `lsc test` and `lsc run --dev` by default, a native `lsc build`, a prod `lsc run` or `--reached-only` only under `LSC_REACHED_CHECK=auto` or `reached`. |
+| `LSC_REACHED_SERVICES` | `on`, `off` | off, on in lsc test, lsc run --dev and under LSC_BUILD_REACHED=off | Whether a build cut to what it reaches drops the services no reached node names: `on`, the default of `lsc test` and `lsc run --dev`, drops them; `off`, the default of `lsc build`, a prod `lsc run` and `--reached-only`, keeps every service whole. |
 | `LSC_REACHED_SKIP` | `on`, `off` | `on` | Whether a reached-only build finds the dropped functions by walking only their nodes and the kept ones that may share them; `off` walks every kept function, as before, the kill switch. |
 | `LSC_REACHED_TASKS` | `off`, `verify`, `on` | on, verify in CI | How the reached-only cut walks the call graph: `on` in waves of parallel tasks; `off` one function at a time, as before; `verify` does both and fails on a difference. |
 | `LSC_REACHED_WALK` | `on`, `off` | `on` | How the reached check finds which library bodies to check: `on` by a walk of the call graph; `off` by the older discovery pass, as before, the kill switch. |
@@ -13610,16 +14845,107 @@ here.
 | `LSC_RUNTIME_FIRST` | `on`, `off` | `off` | The text layout of an x86_64 Linux build: `on` lays the heap helpers, the functions lsc makes and the runtime units before the program, so an edit to the program moves none of them; unset or `off` lays the program first. |
 | `LSC_RUN_CACHE` | `off`, `verify`, `on` | `on` | The run cache of built programs that `lsc run` and `lsc test` reuse: `off` builds every time without it, and `verify` keeps it but still loads and keys the sources on every run, so a stale entry shows. |
 | `LSC_RUN_CACHE_LOG` | `1`, `2`, `0` | `0` | The run cache's log on standard error: `1` prints each hit, miss or off and each prune that drops programs; `2` also prints what the manifest did; `0` prints none of it. |
+| `LSC_COMPILER_SELF_COVERAGE` | `on`, `off` | `on` | Runtime opt-out for the experimental compiler-selfcoverage collector and measured startup: `off` refuses the collector command and activation before CLAIM, leaving an instrumented process unarmed and without successful counts. Unset or `on` permits explicit enrollment. Ordinary compilers keep the participant hooks inert; this switch does not remove their declared capabilities. |
+| `LSC_SELF_COVERAGE_BUILD` | `off`, `on` | `off` | Selects the enrolled compiler-selfcoverage build variant alongside LSC_COVERAGE_PREFIX and LSC_COVERAGE_ROOT: `on` replaces only the compiler participant helpers and requires runtime enrollment before post-join output; ordinary unit coverage is unchanged. Unset this build switch and the coverage prefix/root during measured commands so emitted programs remain uninstrumented. |
 | `LSC_SERVER` | `off`, `verify`, `on` | on in a git checkout on Linux; off in CI, on our runners and PR hosts, under LSC_FIX=off and on macOS | The resident build server that serves builds in a git checkout: `on` asks for one even where it would not start by default, `off` never starts one, and `verify` asks for one and also checks every build it serves against a plain build. |
-| `LSC_START_SIGNATURES` | `off`, `verify`, `on` | on; verify in CI until Dec 11, 2026 | Whether the checker's start step checks signatures in parallel tasks: `off` checks them one after another, and `verify` does both and fails on a difference. |
+| `LSC_SERVER_FORK` | `on`, `off` | `on` | Whether the resident build server serves a warm build, one with its kept build's words, in a disposable forked child that inherits the kept build and exits after its reply, so the server's own memory stays flat and it needs no reset or recycle after it (a build's peak, the server's and its child's together, is about the same): `on`, the default, forks; `off`, the kill switch, builds every request in the server's own process, as before. A forked warm build of compiler/lsc takes about as long as an in-process one on an idle host. Where the fork is refused, as on macOS, the build runs in the server's process and its log says why. A server reads it as it starts (a client with another value names another server); with `LSC_SERVER_DAEMON_SHADOW_EVERY` set, a server never forks. Once 10 modules have changed since the build the children fork from, the next warm build runs in the server's process and becomes the build the later ones fork from. |
+| `LSC_SERVER_TREES` | `off`, `verify`, `on` | `on` | Whether a served build retains one bounded raw parsed-tree snapshot and fills missing loader trees from it only at the same index with whole ModuleUnit and effective per-file FilePart equality. `off` reads/decodes/parses as before; `verify` compares every reused raw tree against a fresh parse, including map order, and fails closed on any difference. Sources-cache off/verify and tree-store off keep their ordinary paths. Renewal, cache-store and pruning-key accounting still run. Structural bounds: 16000000 nodes, 268435456 total source/part string-length units, 8192 modules and 65536 file/part entries; larger programs fall back. Fork children construct no replacement snapshot. |
+| `LSC_PATCH_RELOC` | `off`, `verify`, `on` | `on` | Whether a patched frontend link returns a renamed-node map unchanged for an empty relocation range or zero delta. `off` rebuilds it as before; `verify` also runs the full reference link and fails closed on any difference. |
+| `LSC_SERVER_LOWER` | `on`, `off` | `on` | Whether a build the resident build server runs takes the lowering cache's entries the server's last build read or kept from its memory, not from disk: `off` reads and decodes each from the cache, as a build outside the server does. |
+| `LSC_CHECK_RESIDENT` | `off`, `verify`, `on` | `on` | Whether a build the resident build server runs keeps its check for the server's next build, which then checks again only the runs whose key moved and splices them into the kept check: `off` checks every build from the cache, as before, the kill switch; `verify` also runs today's check after each splice and fails the build on a difference. A server reads it as it starts. |
+| `LSC_CHECK_DAEMON` | `off`, `verify`, `on`, `auto` | `auto` | Whether the resident build server serves `lsc check` (2CNVAS Track B W1c): `on` sends a check to the server, which checks it cold the first time and, while that check's words passed, answers the next one from the files its watch says changed, checked by the per-file checker, falling back to the exact cold check on anything it cannot vouch for (a new, deleted or unparsed file, a package change, a changed baseline file, a guard, a changed declaration, a function the per-file checker leaves to the typer where the edit changed its lines or moved a wait, any diagnostic); `verify` does the same and also runs the cold check after each warm pass, giving its output and status and logging a mismatch in `daemon-check.log`; `auto` is `on` only on Linux with `LSC_SERVER_FORK` on, where each cold check runs in a forked child, and `off` elsewhere (macOS, or the fork switched off): a cold check whose fork is refused at run time then primes nothing and the server exits after its reply, so no cold check's heap stays resident, and on a host whose forks are always refused `auto` costs a server's start for every check; unset is `auto`, the default; `off` never serves a check, the kill switch. A warm pass says the cold check's warnings again, and an edit to a file that held one checks cold. A server reads it as it starts (a client with another value names another server). |
+| `LSC_SPREAD_REUSE` | `off`, `on`, `verify` | on, verify in CI and on our runners | Whether the checker and native build keep each module's spread expansions and stripped-meta ids between builds: `on` reuses untouched modules (the default outside CI and our runners); `off` scans and expands every module afresh, the kill switch; `verify` (the default in CI and on our runners) reuses them, expands afresh too and fails on a difference. |
+| `LSC_START_SIGNATURES` | `off`, `verify`, `on` | `on` | Whether the checker's start step checks signatures in parallel tasks: `off` checks them one after another, and `verify` does both and fails on a difference. |
 | `LSC_START_TASKS` | `off`, `verify`, `on` | `on` | Whether the checker's start step runs its per-item checks (functions, structs, aliases and the rest) in parallel tasks: `off` runs them one after another, and `verify` does both and fails on a difference. |
 | `LSC_TEST_FILES` | `parallel`, `serial` | parallel where a folder asks | Whether `lsc test` runs the test files of a folder whose package.lsc or deps.lsc has the `lsc test: parallel` line at once, each in its own TMPDIR; `serial` runs every test build as without that line, the kill switch. |
+| `LSC_TEST_TMPDIR` | `own`, `inherit` | `own` | Whether each `lsc test` run gets a fresh TMPDIR of its own that goes when the run ends, so a test's temporary folders never outlive it; `inherit` runs a test that is not one of a parallel folder's files with lsc's own TMPDIR, the kill switch. |
+| `LSC_TIGHTEN_EXPORTS` | `on`, `off` | `on` | Whether `lsc fix --tighten-exports` tightens unused exports (`pub` / `pub(package)` declarations with zero cross-directory callers); `off` skips tightening and edits nothing, the kill switch independent of `LSC_PACKAGE_ONLY` (when `LSC_PACKAGE_ONLY=off`, `--tighten-exports` still demotes unused items to directory-private while keeping sibling-called `pub` items as `pub`). |
 | `LSC_SOURCES_CACHE` | `off`, `verify`, `on` | `on` | The tree cache of parsed modules that a build reads rather than parsing again: `off` reads and writes no entries, and `verify` parses every module and fails unless each kept tree matches byte for byte. |
+| `LSC_SOURCES_PROJECTION` | `on`, `off` | `on` | Whether `lsc sources` lists directory sources from an imports-only projection rather than building a root syntax tree, and projects dependency imports for file, multisource and package-file listings; `off` uses the full source loader for every source shape, as before, the kill switch. |
 | `LSC_TREE_STORE` | `on`, `off` | `on` | Whether the tree cache also keeps the trees of modules the loader parsed itself, so the next program that imports them reads a kept tree; `off` keeps only the trees the imports memo supplied. |
 | `LSC_TREE_MOVE` | `tasks`, `serial`, `verify` | `tasks` | Where each kept tree is re-keyed to its module's first line: `tasks` in the task that read it; `serial` on the build's thread, one module at a time, the kill switch; `verify` does both and fails on a difference. |
+| `LSC_WAITS_DECLARED_ONLY` | `off`, `verify`, `on` | `off` | Whether `lsc` derives waiting strictly from declared `waits` annotations rather than whole-program fixed-point walks (`waitingFunctions`, `stopWaitingOf`, `ifaceWaitsOf`): `off` keeps legacy whole-program inference; `on` enforces `waits` locally per function and interface and bypasses whole-program wait inference; `verify` runs both and compares checker and stop sets, lowering's `Waiting` set, and module interface sets in builds that verify module interfaces (`verifying and cache.check.stamp_inputs != null`), failing closed wherever legacy finds a wait that declared-only misses (over-declared `waits` on a non-waiting function is allowed). |
 | `LSC_ZERO_AREAS` | `on`, `off` | `off` | Whether lowering zeroes every frame area first: unset or `off` skips an area the ops after it write whole; `on` zeroes every area, as before, the kill switch. |
 
 <!-- /switch-docs: table -->
+
+## Query: read-only checked source (`lsc doc query`)
+
+`lsc query` uses the compiler frontend and checked symbol index without code
+generation, execution of the queried program, a daemon, network access or writes
+under the selected root. The safety flags `--read-only`, `--no-daemon` and
+`--offline` are enabled by default and accepted explicitly.
+
+```
+lsc query def --root . --json --symbol geometry.Point --entry app
+lsc query refs --root . --json --at app/main.lsc:12:7 --limit 20
+lsc query type --root . --json --at app/main.lsc:12:7
+lsc query outline --root . --json --file app/main.lsc
+lsc query symbols --root . --json --query Point --entry app --limit 20
+lsc query --stdio --root . --entry app --read-only --no-daemon --offline
+```
+
+All file selectors and entries are root-relative. Absolute file paths, parent
+traversal and symlinks escaping the root are errors. Without `--entry`, a file
+selector discovers its nearest `package.lsc` within the root; a symbols query
+without an entry selects the root. Lines and character columns start at one;
+range ends are exclusive. Short symbol names must resolve uniquely. Defaults
+are 200 results for refs (limit 1..200) and 100 for symbols (limit 1..100).
+`--help` gives selectors and limit bounds.
+
+Each one-shot command emits one JSON object with `ok`; failures exit nonzero
+with an `error` and `code`, and ambiguous names include `candidates`. See
+[the query contract](query.md) for fields, reference roles and error codes.
+
+### Warm persistent mode (`--stdio`)
+
+Startup accepts only `--stdio`, required `--root`, optional `--entry`, `--json`
+and the three safety flags. `--json` is accepted but not required. Selectors and
+limits belong in requests, not startup flags. `--help` or `-h` prints usage and
+exits 0 without a root. A duplicate `--stdio`, unknown/disallowed flag or invalid
+root gives a startup error and exits 1 before reading any requests.
+
+Send NDJSON on stdin: one UTF-8 JSON object per line, at most 1 MiB per line.
+Blank lines are skipped. Each nonblank request gets exactly one single-line
+JSON response on stdout, followed by a newline and written immediately through
+unbuffered standard output, with no banners or warnings. EOF exits 0, including empty input and a complete final
+request without a newline.
+
+```json
+{"id":"find","op":"def","symbol":"geometry.Point","entry":"app"}
+{"id":2,"op":"refs","at":"app/main.lsc:12:7","limit":20}
+{"id":3,"op":"type","at":"app/main.lsc:12:7"}
+{"id":4,"op":"outline","file":"app/main.lsc"}
+{"id":5,"op":"symbols","query":"Point","limit":20}
+```
+
+Fields are `op`, `at`, `symbol`, `entry`, `file`, `query`, `limit` and optional
+`id`, with the same selector combinations and limits as one-shot mode. JSON
+strings are literal values, including names beginning with `--`; `limit` must
+be an integer. Startup `--entry` supplies the default unless a request has its
+own entry. Outline selects its program from `file`, accepts no request entry
+and ignores the startup default. Responses use the one-shot payload, echoing
+`id` exactly when supplied, even for errors; any JSON value is a valid ID.
+
+Malformed JSON, invalid UTF-8 and lines over 1 MiB return `invalid_json`;
+unknown operations or invalid fields return `usage`. Frontend/selection errors
+retain `not_found`, `ambiguous`, `parse_error`, `type_error` and `outside_root`.
+Each error has `ok: false`, `error`, `code` and `candidates`. A malformed JSON
+line has no usable ID. These are per-request failures: the next valid request
+is still processed, not a reason to terminate the session.
+
+The in-memory cache holds at most four checked frontend contexts with
+least-recently-used eviction (a four-context LRU), keyed by resolved entry or
+package selection. Requests 2..N that hit the same context reuse the loaded,
+parsed, linked and typechecked program and symbol index. The fifth distinct
+context evicts the least recently used; evicted contexts reload on demand.
+There is no disk cache, daemon or listener.
+
+Sessions are immutable review snapshots, not file watchers: cached frontend
+contexts are not refreshed after source, manifest or dependency changes. Path
+and confinement checks still run; they are not a freshness check. After editing
+any source, manifest, dependency or symlink, restart the process for a coherent
+new snapshot. See [the full query contract](query.md) for lifecycle details.
 
 ## Refactoring: `lsc refactor` (`lsc doc refactoring`)
 
@@ -13632,6 +14958,10 @@ lsc refactor rename geometry.Point.x left .       # a field
 lsc refactor rename Counter.add bump main.lsc     # a method
 lsc refactor rename main.lsc:12:5 total .         # by a place, any use
 lsc refactor rename main.lsc:30:7 limit .         # a local or parameter, by place
+lsc refactor rename --also tests/smoke.lsc geometry.dot dotProduct main.lsc
+                                                  # owning program + standalone importer
+lsc refactor rename --own geometry --also tests/other.lsc geometry.dot dotProduct tests/smoke.lsc
+                                                  # rename a local path dep from a caller root
 lsc refactor rename --check --json Point Vec2 .   # plan and prove; write nothing
 ```
 
@@ -13639,7 +14969,7 @@ lsc refactor rename --check --json Point Vec2 .   # plan and prove; write nothin
 geometry/point.lsc: renamed
 geometry/point.lsc:8: `pub fn dot(a: Point, b: Point) -> int:` -> `pub fn dotProduct(a: Point, b: Point) -> int:`
 main.lsc: renamed
-main.lsc:6: `_ <= log.out(geometry.dot(p, p))` -> `_ <= log.out(geometry.dotProduct(p, p))`
+main.lsc:6: `log(geometry.dot(p, p))` -> `log(geometry.dotProduct(p, p))`
 lsc refactor: renamed function `geometry.dot` to `dotProduct`: made 2 edits in 2 files
 ```
 
@@ -13680,12 +15010,23 @@ lsc refactor: renamed function `geometry.dot` to `dotProduct`: made 2 edits in 2
    planned.
 6. It reads the files and folders given (`.` by default), each folder's
    test files with it as `lsc build --tests` reads them, and what they
-   import, and writes only the program's own files, never a `--dep`'s.
+   import, and writes only the program's own files, never a dependency's
+   unless `--own` names it.
    So a rename reaches the tests that use the name, and those tests must
    check before and after it too. Each file is
    read again before it is written; a file that changed since the rename
    was planned stops it, and nothing is written. A `pub` name's report
    notes that packages that import it must rename their uses too.
+   Pass `--also <file | dir>` (repeatable) to rename the same symbol in
+   another program — such as a standalone `fn main` test or sibling
+   importer that loads the same module via `deps.lsc`, `package.lsc`, or
+   `--dep` — atomically with the primary program; every program must check
+   before and after and agree on every shared file, or nothing is written.
+   Pass `--own <dep>` (repeatable) to treat a local path dependency (from
+   `--dep`, `deps.lsc`, or `package.lsc`) as owned for this rename when
+   invoking `lsc refactor rename` from a caller or test root instead of the
+   owning program. Built-in `lsc` and registry dependencies are never
+   written.
 7. `--check` prints the edits as "would rename" and writes nothing. It
    exits 0 when the rename would work and 1 when it is refused.
    `--json` prints one object instead: `symbol`, `kind`, `new`,
@@ -13776,6 +15117,108 @@ it "reads its fixture" [fs.read]:
    exits 0, 1 when a test failed, or 2. `lsc check --tests <dir>` checks
    it. Bazel's `lsc_test`, in bazel/lightscript.bzl, builds and runs it
    (docs/l10-test-tool.md, "Bazel").
+9. For compile-once, shard-many runs on Linux (such as sharded CI sandboxes
+   without the `.lsc` source tree), `lsc test --build-only -o <file>
+   [<dir-or-file>]` compiles one native Linux test binary (`x86_64-linux`
+   or `arm64-linux`; a single test folder or test program), embeds its
+   discovery metadata in a non-loaded `.lsc_test` ELF section, and writes
+   it atomically to `<file>` (mode `0755`) without running any tests. It
+   accepts build and discovery flags (`--no-recurse`, `--dep`, `--target <x86_64-linux|arm64-linux>`,
+   `--dev`, `--checked-bounds`, `--no-checked-bounds`, `--baselines`,
+   `--jobs`, `--verbose`), refuses overwriting a source file, and fails
+   closed on `--target node`, non-Linux targets (including `arm64-macos`
+   until Mach-O embedding for dynamic-import binaries and macOS test runs
+   are wired), `--coverage`, runner flags, skipped/unbuildable entries,
+   test programs that name other programs on a `# lsc runs:` line or that
+   start `lsc run` with no such line, as `lsc test` detects it (a `# lsc
+   runs: -` test, which runs only programs it writes itself, is built and
+   still runs `lsc run` at test time), or multi-binary suites (pass
+   `--no-recurse` when a target folder's direct level holds one test build
+   and its other tests are in nested subdirectories). The written binary also runs
+   directly (`./<file>`, `./<file> --name <name>`).
+   `lsc test --prebuilt <bin>` runs that binary on a matching native Linux
+   host through `lsc test`'s exact runner (`--shard <k>/<n>`,
+   `--shard-times <file>`, `--filter <text>`, `--name <name>`, `--list`,
+   `--timeout <time>`, `--memory <size>`, `--file-times`, `--jobs <n>`,
+   `--verbose`, including `// lsc test: parallel` folders) with zero
+   compilation and without reading any `.lsc` source files or opening the
+   build cache; it fails closed on source paths, build and discovery flags
+   (`--build-only`, `-o`, `--no-recurse`, `--dep`, `--target`, `--dev`, `--checked-bounds`,
+   `--no-checked-bounds`, `--baselines`, `--coverage`), target mismatches,
+   or missing, non-executable, or invalid binaries. Unlike `lsc build
+   --tests <dir> -o <file>` (item 8), which writes a plain executable for a
+   folder's `.test.lsc` files with no `lsc test` metadata, `--build-only`
+   carries the discovery metadata so `--prebuilt` can shard and filter
+   without sources.
+
+### Execution coverage (native Linux x86_64)
+
+`lsc test --coverage <paths>` freshly builds and executes each selected test
+program once and writes `coverage/lcov.info`. `--coverage-out <path>` implies
+coverage and selects another output, including an absolute Bazel output path.
+The artifact path is relative to the invocation directory; `SF` source paths are
+relative to the nearest repository/worktree `.git` ancestor. In a source tree
+without `.git`, give `--coverage-root <path>` explicitly. An explicit
+`--coverage-root` replaces the `.git` lookup; a nearer `.git` does not narrow it.
+Loaded dependencies outside that source root are currently an error, not
+silently dropped.
+
+This is **loaded-source statement-line coverage and explicit `if`/`while` edge
+coverage**, not whole-repository coverage. Uncalled loaded functions/modules
+retain zero-hit sites; wholly unimported packages, generated code, separately
+compiled runtime units, and execution of compiler subprocesses are unmeasured.
+Short-circuit subconditions, `for`, case alternatives and error propagation are
+not in this first edge metric. Generic instances share source identities.
+Statements on the same source line become one LCOV line, covered if any executes
+(the count is their maximum after merging test participants). Package summaries
+use the same LCOV entries, grouped by the nearest `package.lsc`; a zero branch
+or line denominator is `n/a`, never 100%.
+
+Carried standard-library imports (`lsc/json`, `lsc/testing`, etc.) are included.
+Their matching source snapshot must be present under the selected source root
+as `lib/...`; coverage verifies it against the actual compiled text and fails
+explicitly if it is missing or different. Other unmappable logical package
+sources are not silently omitted.
+
+Use the **same compiler binary** for `carried export` and the test run. The
+existing exporter writes the binary's verified carried sources, with a
+`lightscript.carried` SHA-256 stamp; `--with-deps` includes their transitive
+carried-library imports. For a consumer importing `lsc/json`, `lsc/time` and
+`lsc/testing`, this complete example keeps the consumer's own `lib/` untouched:
+
+```sh
+# Start in a fresh workspace containing your consumer checkout at ./consumer.
+# lsc must resolve to the same pinned compiler throughout these commands.
+lsc carried export --with-deps json time testing ./lib
+(cd lib && sha256sum -c lightscript.carried)
+cd consumer
+lsc test --coverage --coverage-root .. tools/regenepochs
+```
+
+Replace the package names and test path with your actual imports and tests.
+The export destination must be missing or empty; the exporter refuses a
+nonempty folder rather than overwriting it. If the consumer has no `lib/`,
+you can instead export directly to its `lib/` and select the consumer itself
+as `--coverage-root`. Otherwise use the enclosing workspace layout above;
+all measured source, including any local dependencies, must remain inside
+that root. Artifact output is still `coverage/lcov.info` relative to the
+invocation directory (`consumer/coverage/lcov.info` in the workspace), while
+`SF` entries are `consumer/...` and `lib/...`, relative to the selected root.
+Keep that layout when displaying the report. These exported copies do not override imports or replace the
+compiler's compiled text; coverage compares them against that text. Export
+again into a fresh workspace when changing the compiler pin. Extra exported
+but wholly unimported packages do not enter the loaded-source denominator;
+loaded but uncalled library code retains its zero-hit entries.
+
+Coverage bypasses test executable/compiler caches and file-parallel splitting;
+`--file-times`, `--list`, Node and other native platforms are not supported in
+coverage mode. Filters/names/shards narrow the measured universe. Every selected
+executable must pass and supply a complete, matching-source receipt; a skipped,
+killed, failed or missing participant cannot masquerade as zero execution.
+The selected old artifact is invalidated before discovery; only a complete
+successful run publishes a staged, atomically renamed LCOV report. Empty shards
+and empty source denominators fail without publishing a successful report.
+Concurrent runs must use distinct output paths.
 
 A test program, the older form, is a program whose `main` returns `null`
 or `0` when it passes. `lsc/testing` holds the checks: each gives `null`
@@ -13851,7 +15294,11 @@ lsc test app --name 'Store saves a row'   # one test, by its name
 lsc test --filter store --timeout 30s
 lsc test --target node           # build and run each test with node
 lsc test --list                  # the tests it finds, without running them
+lsc test --no-recurse app        # direct tests in app only, without nested subdirectories
 lsc test --shard 0/4 tools       # the first of 4 shares of the tests under tools
+lsc test --build-only -o app.test app   # compile once without running tests
+lsc test --build-only --no-recurse -o app.test app   # compile direct suite even with nested test subdirs
+lsc test --prebuilt app.test --shard 0/4 --shard-times part_times.tsv   # run shard with no sources
 ```
 
 1. A test is an `it` block of a test file, and each folder whose test
@@ -13870,7 +15317,10 @@ lsc test --shard 0/4 tools       # the first of 4 shares of the tests under tool
    another test runner drives, with what it sets up) and any folder with
    a `CACHEDIR.TAG` file, such as cargo's `target/`. It searches such a
    folder when it is named on the command line. It does not follow a
-   symbolic link to a folder. A subfolder it cannot read prints as
+   symbolic link to a folder. Pass `--no-recurse` to discover only the
+   direct tests in each directory argument without descending into
+   subdirectories (for a file argument it is a no-op; works with both
+   normal `lsc test` and `lsc test --build-only`). A subfolder it cannot read prints as
    `SKIP` with the reason, and the other tests still run.
 3. Each test is a dev build (`print` works), kept in the `lsc run` cache:
    an unchanged test is not built again. A program test (`main` and no
@@ -13899,22 +15349,42 @@ lsc test --shard 0/4 tools       # the first of 4 shares of the tests under tool
    its path.
 5. Each test runs in a process group of its own, with a limit that starts
    once it is built: `--timeout 30s` (or `500ms`, `5m`, `1h`; default
-   `5m`). At the limit lsc kills the group, and the test fails. When a
-   test ends, lsc kills whatever it left running in its group. On Linux,
-   where the system gives lsc a cgroup it can write (as `proc.start`'s
-   `contain: true` needs), each test also runs in a cgroup of its own,
-   and both kills reach everything it started, by any route: a process
-   it starts in a group or session of its own (`group: true`,
-   `session: true` or `detach: true`, `setsid` or a double fork) ends
-   with it too. Elsewhere (no such cgroup, or macOS) such a process is
-   not in the test's group, so it outlives both kills: the test must stop
-   it. If it holds the test's output open, lsc stops reading 2 s after
-   the test ends and says so under its output. A contained test that
-   reads its own cgroup (`/proc/self/cgroup`, `cpu.max`, `memory.*`,
-   `cgroup.procs`) sees a cgroup of its own, `lsc-<pid>-<n>`, with no
-   controller files, not the cgroup `lsc test` runs in.
-   `LSC_TEST_CONTAIN=off` runs every test in its process group alone, as
-   where no cgroup is given.
+   `5m`). At the limit, and when the test ends, lsc kills the test's tree
+   before its process group, then waits up to 5 s for containment to
+   settle. A real kill error or unsettled tree is reported, not silently
+   treated as clean settlement.
+   1. On Linux, where a delegated writable cgroup is available (as
+      `proc.start`'s `contain: true` needs), each test has its own cgroup.
+      Cleanup reaches everything it started, even in a new group or
+      session (`group: true`, `session: true`, `detach: true`, `setsid`,
+      or a double fork). A test reading its own `/proc/self/cgroup`,
+      `cpu.max`, `memory.*` or `cgroup.procs` sees `lsc-<pid>-<n>` with no
+      controller files, not the cgroup running `lsc test` itself.
+   2. On native macOS, a top-level invocation uses `contain: .tracked`
+      per test, with that mode's documented best-effort limits. One
+      dormant Mach slot remains for a test's own containment. If either
+      slot in `lsc test`'s task already holds a live send right (including
+      an outer contained runner or third-party handler), per-test cleanup
+      falls back to process groups, preserving the remaining slot. One
+      note appears at suite start on standard error, never per test or
+      on standard output:
+      `lsc test: macOS containment slot already occupied (mask 0x...); using process-group cleanup per test so tests keep the remaining slot`.
+      Null and dead-name slots count as free. A failed inspection also
+      falls back with a visible diagnostic; an unsupported tracked start
+      falls back to a process group.
+   3. `LSC_TEST_CONTAIN=off` immediately selects process groups alone on
+      both systems and suppresses the macOS slot-inspection/fallback note.
+      Depth-zero macOS tests otherwise inherit `__LSC_CONTAIN`, which
+      LightScript forwards even through `env: []` and `inherit: false`.
+      For exact-environment tests or whole-environment cache keys, use
+      the kill switch or exclude this runtime-owned name. An outer
+      tracked runner may still supply its token when the switch is off.
+   4. Without per-test containment (no Linux delegation, an occupied
+      macOS slot, or the kill switch), escaped processes can outlive an
+      individual test and interfere with later tests until their owner
+      or outer runner ends them. A test must stop them itself. If one
+      holds output open, lsc stops reading 2 s after the test ends and
+      reports it. Tracking is not a security/isolation boundary.
 6. A test's standard output and error are kept together, in order: their
    first and last 512 KB. lsc prints them only for a failed test, or for
    every test with `--verbose`.
@@ -13963,6 +15433,16 @@ lsc test --shard 0/4 tools       # the first of 4 shares of the tests under tool
    accepted but not yet read; don't write them until a release that
    accepts them is the one in use, since older releases refuse them.
    Then `lsc test` reads them in place of the line.
+   Every other test run gets a fresh `TMPDIR` of its own too, a folder in
+   lsc's own TMPDIR (else /tmp; on macOS, /tmp), named `lt-` and 12 hex
+   digits, that lsc removes when the run ends. Native Linux can resolve a
+   deep Unix socket path through its parent directory descriptor; on macOS
+   a socket path still needs to fit 103 bytes, so use a short TMPDIR.
+   The test directory is removed whether the test passes or fails, so a
+   folder a test makes with `fs.makeTempDir` and
+   never removes does not outlive it. `LSC_TEST_TMPDIR=inherit` in `lsc
+   test`'s environment, the kill switch, runs those tests with lsc's own
+   TMPDIR instead.
 10. One line prints as each test ends: `PASS app/test_store.lsc (40 ms)`,
    `FAIL test_bad.lsc (exit 1, 12 ms)` or `SKIP ...`, with `built in` when
    it was built; a test program that skipped prints `SKIP test_x.lsc
@@ -14001,7 +15481,8 @@ fn main(): pass
    state may take a keyword. A field may, where it is declared and where
    a struct literal or a read names it (`now: int`,
    `Timer(now: 3)`, `t.now`), and so may a method (`fn type(self)`,
-   called as `x.type()`). A keyword where a name goes is an error that
+   called as `x.type()`), except `fn`, `in` and `End`, which no field
+   may be named. A keyword where a name goes is an error that
    names the keyword and a name to use instead: `now_ms` for `now`,
    `job` for `task`, `failure` for `error`, `kind` for `type`, `input`
    for `in`.
@@ -14038,7 +15519,7 @@ Each block fails `lsc check` with the message on its `// error:` line. Its
 
 ```lsc-error
 // error: cannot prove that `b[i]` is in bounds
-// fix: guard it (`if i >= 0 and i < b.length(): b[i]`), loop with `while i < b.length():`, or write `int(b.get(i) ?: 0)`. The same holds for `xs[i]` and for `xs[0]`. The list must be a local name: for a field, bind it first, `xs = self.xs`.
+// fix: guard it (`if i >= 0 and i < b.length(): b[i]`), loop with `while i < b.length():`, or write `int(b.get(i) ?: 0)`. The same holds for `xs[i]` and for `xs[0]`. The list may be a local name, a field path (`self.xs`), or an indexed list (`grid[r]`); for any other expression, bind it first (`xs = itemsOf(s)`).
 fn first(b: Bytes, i: int) -> int: b[i]
 fn main(): pass
 ```
@@ -14171,10 +15652,10 @@ fn main[log]():
 ```
 
 ```lsc-error
-// error: `log.out` needs `log`; `main` does not hold it
-// fix: `fn main[log]():`. A helper that calls `log.out` needs `[log]` too, as in `fn show[log](x: int)`.
+// error: `log.info` needs `log`; `main` does not hold it
+// fix: `fn main[log]():`. A helper that writes a log line needs `[log]` too, as in `fn show[log](x: int)`.
 fn main():
-  _ <= log.out(1)
+  log.info(1)
 ```
 
 ```lsc-error

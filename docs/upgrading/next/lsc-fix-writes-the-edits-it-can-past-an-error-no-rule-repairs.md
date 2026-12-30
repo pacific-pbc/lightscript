@@ -9,7 +9,7 @@ pr: 25466
 1. What changed.
    1. In a program with one file of its own, when `lsc fix` stops at an error that no rule repairs and that is in no function body, it now writes the edits it made before that error, then still prints the error and exits 1. A `mut` parameter of a `str` is one such error. Before, it wrote nothing. It writes nothing where one of those edits wrote a byte of the error's line, or where that line no longer reads as the same text at its place in the file as read, nothing for a program of several files of its own, and nothing under `lsc fix --saturate`.
    2. An error in a function body whose help says "`lsc fix` leaves that choice to you" now sets that function aside, and the rest of the program is fixed. An optional capability's error is one. Before, the whole run stopped.
-   3. `main`'s `int` becomes `int in 0..255` where it is a member of `main`'s return type at its top level, as in `-> E | int`, and the check's help says `lsc fix` writes it.
+   3. `main`'s plain `int`, with no range of its own, becomes `int in 0..255` where it is a member of `main`'s return type at its top level, as in `-> E | int`, and every other member is one `main` may return; the check's help says `lsc fix` writes it there.
    4. A build's or a check's own fix run (`lsc build` and `lsc check` with the fix on, which run `lsc fix --errors-only`) takes the same path: it writes those edits to the file and still fails with the error.
 2. What to do: nothing. Run `lsc fix` again after fixing the error it reports by hand.
 

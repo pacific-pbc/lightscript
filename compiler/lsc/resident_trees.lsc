@@ -1,0 +1,189 @@
+// Raw parse trees, before linkEachModule or any link/check rewrite. The server
+// retains one bounded snapshot from its in-process prime, never a front end.
+// Forked builds inherit it read-only; their result dies with the child.
+struct ResidentTrees:
+  units: List<ModuleUnit>
+  programs: Map<int, Program>
+  parts: List<List<FilePart>> = []
+
+// Whole-struct equality deliberately includes every ModuleUnit field, including
+// future fields. The index and all raw locations must match, not just the text.
+// Never replace a loader-parsed tree or inject the separately parsed root.
+fn residentTreeAt(
+  prior: ResidentTrees
+  units: List<ModuleUnit>
+  at: int
+  parts: List<List<FilePart>> = []
+) -> Program | null:
+  if at <= 0: return null
+  unit = units.get(at) ?: return null
+  was = prior.units.get(at) ?: return null
+  if unit != was or unit.text.startsWith("#!"): return null
+  // treesFilled parses per-file parts only where the whole list is present.
+  // Joined unit.text alone need not describe a per-file parse boundary.
+  old_parts = if prior.parts.length() == prior.units.length(): prior.parts.get(at) else: null
+  new_parts = if parts.length() == units.length(): parts.get(at) else: null
+  if old_parts != new_parts: return null
+  prior.programs.get(at)
+
+// Ordered codec bytes also see map insertion order, which structural == does
+// not. Verify compares raw trees at their actual module/file line slots.
+fn residentTreeChecked(got: Program, reference: Program, name: str) -> Program | CompileError:
+  if encodeTree(got) != encodeTree(reference):
+    return CompileError(
+      message: f'error: LSC_SERVER_TREES=verify: the resident tree of module `${name}` differs from its parse'
+    )
+  got
+
+// Only one bounded snapshot is retained, not a history of edited trees. These
+// are structural bounds, not an assertion that Node has a fixed byte size;
+// qualify actual parent/child RSS and PSS. Keep limits explicit alongside exact
+// retained counts: cache-directory totals can include obsolete entries and do
+// not establish the size of this particular Loaded snapshot.
+struct ResidentTreeCounts:
+  chars: int = 0
+  nodes: int = 0
+  units: int = 0
+  files: int = 0
+
+fn residentTreeLimits() -> ResidentTreeCounts:
+  ResidentTreeCounts(chars: 268435456, nodes: 16000000, units: 8192, files: 65536)
+
+// Count everything this snapshot actually retains, even the root and #! trees
+// that reuse excludes. Both joined unit text/files and per-file parts are held:
+// count both conservatively rather than assume their backing storage aliases.
+// Sum all four dimensions before checking, so a fallback receipt names every
+// exceeded bound. This walks unit/part metadata, never the nodes themselves.
+fn residentTreeCounts(loaded: Loaded) -> ResidentTreeCounts:
+  let chars = 0
+  let files = 0
+  let nodes = 0
+  for unit in loaded.units:
+    now chars = chars.add(unit.text.length(), saturate)
+    now files = files.add(unit.files.length(), saturate)
+  for parts in loaded.parts:
+    for part in parts:
+      now chars = chars.add(part.text.length(), saturate)
+      now files = files.add(1, saturate)
+  for _, program in loaded.programs:
+    now nodes = nodes.add(program.nodes.length(), saturate)
+  ResidentTreeCounts(chars: chars, nodes: nodes, units: loaded.units.length(), files: files)
+
+fn residentTreeWithin(counts: ResidentTreeCounts, limits: ResidentTreeCounts) -> bool:
+  (
+    counts.chars <= limits.chars
+    and counts.nodes <= limits.nodes
+    and counts.units <= limits.units
+    and counts.files <= limits.files
+  )
+
+fn residentTreeBudget(chars: int, nodes: int, units: int, files: int) -> bool:
+  residentTreeWithin(
+    ResidentTreeCounts(chars: chars, nodes: nodes, units: units, files: files)
+    residentTreeLimits()
+  )
+
+fn residentTreeBudgetWhy(counts: ResidentTreeCounts, limits: ResidentTreeCounts) -> str:
+  mut why: List<str> = []
+  if counts.chars > limits.chars: now why.push("chars")
+  if counts.nodes > limits.nodes: now why.push("nodes")
+  if counts.units > limits.units: now why.push("units")
+  if counts.files > limits.files: now why.push("files")
+  why.join(",")
+
+fn residentTreeCountText(counts: ResidentTreeCounts) -> str:
+  f'chars=${counts.chars},nodes=${counts.nodes},units=${counts.units},files=${counts.files}'
+
+fn residentTreesCounted(
+  loaded: Loaded
+  counts: ResidentTreeCounts
+  limits: ResidentTreeCounts
+) -> ResidentTrees | null:
+  if not residentTreeWithin(counts, limits): return null
+  ResidentTrees(units: loaded.units, programs: loaded.programs, parts: loaded.parts)
+
+// Injectable smaller bounds let tests exercise the actual builder, not merely
+// its predicate, without constructing millions of nodes. Production uses the
+// fixed structural limits above, with no environment-controlled enlargement.
+fn residentTreesFor(
+  loaded: Loaded
+  limits: ResidentTreeCounts | null = null
+) -> ResidentTrees | null:
+  residentTreesCounted(loaded, residentTreeCounts(loaded), limits ?: residentTreeLimits())
+
+// Opt-in cache receipts expose the actual in-process/fork route and all budget
+// dimensions. A fork child or off route does not count or construct a snapshot.
+fn residentTreesRetained[env, log](
+  loaded: Loaded
+  keep: bool
+  limits: ResidentTreeCounts | null = null
+) -> ResidentTrees | null:
+  if not keep:
+    buildCacheLog("resident trees snapshot: skipped: retention not requested")
+    return null
+  budget = limits ?: residentTreeLimits()
+  counts = residentTreeCounts(loaded)
+  snapshot = residentTreesCounted(loaded, counts, budget)
+  status = if snapshot is null: "bounded fallback" else: "retained"
+  why = residentTreeBudgetWhy(counts, budget)
+  buildCacheLog(
+    f'resident trees snapshot: ${status}: ${residentTreeCountText(counts)}; limits=${residentTreeCountText(budget)}; exceeded=${if why == "": "none" else: why}'
+  )
+  snapshot
+
+// Route reused raw trees through treesFilledFrom's existing freshening, source
+// digests, renewal/store and pruning-key accounting, just like loader parses.
+// Sources-cache off/verify retains its original full parse/cache verification.
+fn residentTreesFilled[fs.read, fs.write, task, clock, env, log](
+  dir: str
+  own: str
+  mode: str
+  sources: BuildSources
+  layer: str
+  move: str
+  fresh: str
+  resident_mode: str
+  prior: ResidentTrees | null
+) waits -> TreesFilled | CompileError:
+  // With TREE_STORE off, injecting a parsed tree would suppress the disk
+  // read's source digest and keep-key accounting. Preserve that exact path.
+  bypass = (
+    if resident_mode == "off":
+      "resident switch off"
+    elif mode != "on":
+      f'sources cache mode ${mode}'
+    elif fresh != "on":
+      f'tree store mode ${fresh}'
+    else:
+      ""
+  )
+  if bypass != "":
+    buildCacheLog(f'resident trees bypass: ${bypass}')
+    return await treesFilledFrom(dir, own, mode, sources, layer, move, fresh)
+  if prior is null:
+    buildCacheLog("resident trees bypass: no inherited snapshot")
+    return await treesFilledFrom(dir, own, mode, sources, layer, move, fresh)
+  mut programs = sources.loaded.programs
+  mut injected: List<int> = []
+  let at = 1
+  while at < sources.loaded.units.length():
+    if not programs.has(at):
+      if tree := residentTreeAt(prior, sources.loaded.units, at, sources.loaded.parts):
+        now programs[at] = tree
+        now injected.push(at)
+    now at = at.add(1, saturate)
+  if resident_mode == "verify" and injected.length() > 0:
+    reference = sourcesFilled(sources)
+    for index in injected:
+      tree = programs.get(index) ?: return CompileError(message: "error: missing resident tree")
+      parsed = (
+        reference.loaded.programs.get(index)
+        ?: return CompileError(
+          message: "error: LSC_SERVER_TREES=verify: the reference parse failed"
+        )
+      )
+      _ = residentTreeChecked(tree, parsed, f'#${index}')!
+  buildCacheLog(
+    f'resident trees: ${injected.length()} reused${if resident_mode == "verify": ", compared" else: ""}'
+  )
+  await treesFilledFrom(dir, own, mode, withPrograms(sources, programs), layer, move, fresh)

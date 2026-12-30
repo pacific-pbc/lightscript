@@ -744,7 +744,8 @@ fn lsc_fix_gives_a_bound_tuple_literal_its_parts() {
 /// a call's list of 3-tuples, read only as `t.0` and `t.1`, is left; the
 /// control, a loop over a list literal of the same tuples, is fixed with
 /// three names. A loop over a name is left where any declaration of that
-/// name in the file, in any function, shows no size or another one.
+/// name in the file, in any function, shows no size or another one, or is a statement that
+/// uses it whole.
 #[test]
 fn lsc_fix_leaves_a_tuple_whose_size_the_file_does_not_show() {
     refuses(
@@ -754,7 +755,7 @@ fn lsc_fix_leaves_a_tuple_whose_size_the_file_does_not_show() {
         "fn main[log]():\n  rows = [(\"a\", 1, true)]\n  for t in rows:\n    log(f'${t.0} ${t.1}')\n",
     );
     // Here `main` declares `rows: List<(str, int)>`, and another function
-    // declares a `rows` in each way that shows no size (`fxNameSizes`):
+    // declares or uses whole a `rows` in each way that shows no size (`fxNameSizes`):
     // the declarations of `main` alone show the size. (Before this branch
     // every declaration of the name in the file counted, and each of these
     // kept the error; the same function's two declarations still do, below.)
@@ -902,7 +903,7 @@ fn lsc_fix_reads_a_calls_label_as_no_declaration() {
             "show(1, [(\"a\", 1, true)])",
         ),
     ] {
-        let main = format!("fn main[log]():\n  await {call}\n");
+        let main = format!("fn main[log]():\n  {call}\n");
         fixes(
             &format!("label-{name}"),
             "tuple-var-parts",

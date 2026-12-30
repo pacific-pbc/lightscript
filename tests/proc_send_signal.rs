@@ -45,12 +45,18 @@
 //! gives that error as the system's (`osFailure`, after `sendSignalCall`
 //! in runtime/processes.lsc's `processSendSignal`).
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
 #[path = "support/strace_tool.rs"]
 mod strace_tool;
+#[path = "support/waitid.rs"]
+#[allow(clippy::duplicate_mod)]
+mod waitid;
 
+use ci::node_available;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -141,7 +147,7 @@ fn run(mut command: Command) -> Output {
         let _ = child.wait();
         panic!("{why}");
     }
-    while ended_pid(child.id()) == 0 {
+    while waitid::waited_pid(child.id()) == 0 {
         if Instant::now() >= deadline {
             stop(&mut child, "took longer than 30 seconds");
         }
@@ -158,52 +164,6 @@ fn run(mut command: Command) -> Output {
     };
     let status = child.wait().unwrap();
     Output { status, stdout: out, stderr: err }
-}
-
-/// Linux's siginfo_t on 64-bit machines, 128 bytes, as tests/cpu_limit
-/// and tests/proc_parent_pid.rs declare it.
-#[cfg(target_os = "linux")]
-#[repr(C, align(8))]
-#[derive(Default)]
-struct SigInfo {
-    signal: i32,
-    error: i32,
-    code: i32,
-    padding: i32,
-    pid: i32,
-    rest: [i32; 27],
-}
-
-#[cfg(target_os = "linux")]
-const _: () = assert!(std::mem::size_of::<SigInfo>() == 128);
-
-#[cfg(target_os = "linux")]
-unsafe extern "C" {
-    fn waitid(idtype: i32, id: u32, info: *mut SigInfo, options: i32) -> i32;
-}
-
-/// The pid of `pid`'s exit, still unreaped, or 0 while it runs: waitid
-/// with P_PID (1), WEXITED (4), WNOHANG (1) and WNOWAIT.
-#[cfg(target_os = "linux")]
-fn ended_pid(pid: u32) -> i32 {
-    let mut info = SigInfo::default();
-    // SAFETY: waitid writes at most a siginfo_t into `info`.
-    let r = unsafe { waitid(1, pid, &mut info, 4 | 1 | 0x0100_0000) };
-    if r == 0 { info.pid } else { 0 }
-}
-
-#[cfg(target_os = "macos")]
-unsafe extern "C" {
-    fn waitid(idtype: i32, id: u32, info: *mut u8, options: i32) -> i32;
-}
-
-/// macOS's: the same call, its siginfo's si_pid at byte 12, WNOWAIT 0x20.
-#[cfg(target_os = "macos")]
-fn ended_pid(pid: u32) -> i32 {
-    let mut info = [0u8; 128];
-    // SAFETY: waitid writes at most a siginfo_t into `info`, 128 bytes.
-    let r = unsafe { waitid(1, pid, info.as_mut_ptr(), 4 | 1 | 0x20) };
-    if r == 0 { i32::from_ne_bytes([info[12], info[13], info[14], info[15]]) } else { 0 }
 }
 
 /// Part 1's program: a narrowed `proc` refused, a running child ended by
@@ -481,15 +441,6 @@ fn send_signal_needs_proc_a_process_and_a_literal_name() {
         "int",
         "fn f[proc](p: Process) -> int in 0..255:\n  if proc.sendSignal(p, \"int\") is IoError: return 1\n  0\nfn main(): pass\n",
     );
-}
-
-/// Whether `node` runs here. On CI it must: a missing `node` fails rather
-/// than skips, as in tests/node_proc.rs.
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 /// `source` built with `lsc build --dev --target node --main` into `dir`.

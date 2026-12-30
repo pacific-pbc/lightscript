@@ -670,7 +670,7 @@ fn a_read_beside_a_rescued_write_on_one_socket_still_wakes() {
 #[test]
 fn print_and_stream_writes_to_a_pipe_all_arrive() {
     let executable = build_mix_reporting("mix-pipe");
-    // It runs in about 1 s. Harm the limit prevents: a hang like it
+    // It runs in about 1 s. Harm the limit prevents: a hang like that one
     // held its CI slice until nextest's 20-minute limit and a rerun.
     // When it is hit: the child is killed and the test fails at once,
     // naming the hang, with no retry here.

@@ -22,7 +22,7 @@ pr: 23543
    type-argument list that can't fit on any line still breaks.
 2. What they see. `lsc fmt --check` flags files it passed before: each
    type-argument list the old release broke across lines. In this repo,
-   519 files changed (the reformat commit).
+   about 500 files changed (the reformat).
 3. Who it hits. Any repo whose `lsc fmt --check` runs in CI, at its first
    pin bump to a release built from this change.
 4. What to do. Reformat in a commit of its own, with the new release:

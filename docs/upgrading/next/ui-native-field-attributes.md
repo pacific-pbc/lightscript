@@ -30,7 +30,7 @@ pr: 29248
    one-time code or a passkey, as the browser membrane does: what a
    credential field holds never reaches the app's loop (a UI design
    decision). It now takes the rest of
-   item 1 and the other autofill values (ui-native-attrs-mounted.md). When lsc/page mounts over a server's first paint, the
+   item 1 and the other autofill values (docs/upgrading/next/ui-native-attrs-mounted.md). When lsc/page mounts over a server's first paint, the
    membrane no longer carries text typed into a field whose autocomplete
    asks for a card, a password or a one-time code into the mounted page:
    it is dropped, not queued as an input record. So a sign-in or card

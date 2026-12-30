@@ -20,19 +20,14 @@
 //!    run while `Promise.prototype.then`, `Promise.reject`, `setTimeout`
 //!    and `setImmediate` stay poisoned.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 fn lsc() -> Command {
     Command::new(lsc_test_compiler::path())
@@ -355,7 +350,7 @@ fn run_host(built: &Built, mode: &str) -> (String, String) {
 #[test]
 fn a_js_method_may_return_a_promise_that_the_task_waits_for() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let built = build("node_host_promises");

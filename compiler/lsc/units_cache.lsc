@@ -41,10 +41,17 @@ struct UnitCache:
   // cache of the build reads it after a miss in `dir`, and stores only in
   // `dir`.
   read: str = ""
+  // Where the units entry is kept instead of `dir`, or "" for `dir`: a
+  // build with a closure store's `build` folder (build_cache.lsc,
+  // `closureBuildDir`), which reads no read layer (`unitsDirOf`).
+  units_dir: str = ""
   log: bool
   // The command its log lines name (`unitsCacheLog`): `lsc check`'s link
   // (link_cache.lsc, `checkLinkCache`) logs as `check`.
   log_as: str = "build"
+  // Accumulator for store failures from sub-caches during `lsc build`,
+  // so `buildCommand` (driver.lsc) can emit a single summary warning on stderr.
+  store_failed: CacheStoreFailures | null = null
   used: str
   check: CheckCache
   lower: str
@@ -88,6 +95,9 @@ struct UnitCache:
   // For tests alone, whether a split lowering fails and lowers again as one
   // job (`LSC_TEST_LOWER_SPLIT_FAIL`, lower.lsc, `lowerSplitTestFail`).
   test_split_fail: bool = false
+  // The same for the runtime units' lowerings alone
+  // (`LSC_TEST_LOWER_SPLIT_FAIL=units`, lower.lsc, `lowerUnitSplitTestFail`).
+  test_unit_split_fail: bool = false
   // Whether the link kept each module's entry this build, by module
   // (link_cache.lsc, `keepLinks`), for the keys' memo
   // (lower_key_memo.lsc, `moduleKeyDigest`).
@@ -101,6 +111,12 @@ struct UnitCache:
   prior_link: List<LinkPrior> = []
   keep_link_prior: bool = false
   link_patch_verify: bool = false
+  // The last served build's decoded lowering entries, by key
+  // (`KeptBuild.lowered_by_key`), which `reuseFor` takes in place of
+  // reading and decoding them (`LSC_SERVER_LOWER`); and whether this build
+  // keeps its own for the next (`BuildFlags.keep_lowered`).
+  prior_lowered: Map<str, JobDone> = Map<str, JobDone>()
+  keep_lowered: bool = false
   // The join's shortcuts (link_cache.lsc, `LinkFast`).
   link_fast: LinkFast = LinkFast()
   // `LSC_LINK_CACHE`'s mode (link_cache.lsc, `linkCacheMode`), and the
@@ -122,11 +138,19 @@ struct UnitCache:
   // the prune keeps.
   sources: str = "off"
   trees: List<str> = []
-  // `LSC_CODEC_TREE`'s mode, "off" where `sources` is (tree_cache.lsc,
-  // `codecTreeMode`).
+  // The codecs' tree's mode (tree_cache.lsc, `codecTreeModeWith`):
+  // `LSC_CODEC_TREE`'s, with `LSC_SOURCES_CACHE` over it.
   codecs: str = "off"
   // `LSC_LINK_CODECS`'s mode (codec_kept.lsc, `codecLinkMode`).
   codec_link: str = "off"
+  // `LSC_CODEC_WALK_ACROSS`'s mode where the closure store is on and
+  // `LSC_LINK_ACROSS` is `closure`, else "off" (tree_cache.lsc,
+  // `codecWalkAcrossMode`).
+  codec_walk: str = "off"
+  // `LSC_LINK_ACROSS`'s mode (tree_cache.lsc, `linkAcrossMode`): under
+  // `closure` the link may take the codecs' tree another program's build
+  // kept in this cache.
+  link_across: str = "off"
   // What the build made, for `main` to hold to its end (build.lsc,
   // `KeptBuild`).
   kept: KeptBuild = KeptBuild()
@@ -165,16 +189,18 @@ fn unitsMagic() -> str:
 // `stable` after `signed`. 13: `Code.frame_region` after the names. 14:
 // `Code.lse_flag` after `Code.first` (arm64 Linux's LSE flag). 15: an `EqualBytes`
 // op, tag 35 (codegen/ops.lsc); 34 is an unzeroed `FrameAddr`. 16:
-// `Code.func_align` after `Code.frame_region`.
+// `Code.func_align` after `Code.frame_region`. 17: a `DropIndex` op, tag
+// 36, and the heap's shared data items with `badDropIndex`'s line
+// (heap.lsc, `heapData`).
 fn unitsFormat() -> int:
-  16
+  17
 
 // The key of the units' ops for `ask`, built for `target` with `budgets`
 // by the lsc `cache` names. Each unit file is entered by its path and the
 // sha256 of its text (`unitFileDigests`), which names the text as well as
 // the text itself does: hashing all 2.3 MB of them as one buffer took
 // about 24 ms of an edit build of a large program.
-fn unitsKey[task](cache: UnitCache, ask: UnitAsk, target: str, budgets: Budgets) -> str:
+fn unitsKey[task](cache: UnitCache, ask: UnitAsk, target: str, budgets: Budgets) waits -> str:
   digests <= unitFileDigests(ask)
   mut key = Bytes.withCapacity(65536)
   keyText(mut key, unitsKeyVersion())
@@ -215,33 +241,13 @@ fn unitsKey[task](cache: UnitCache, ask: UnitAsk, target: str, budgets: Budgets)
     keyText(mut key, "test resolver")
     keyText(mut key, budgets.resolv_conf)
     keyCount(mut key, budgets.dns_port)
-  // `LSC_REUSE_VALUES=off` lowers the units' functions to other ops
-  // (lower.lsc, `reuseValuesWanted`): only where it is set, so every other
-  // key stays, and an off build never takes units lowered with it on.
-  for word in reuseValuesKeyWords(budgets.reuse_values):
+  // Every output-affecting lowering switch in `lscSwitches()`
+  // (lsc_switches.lsc, `loweringKeyWords`): only where off its default, so
+  // every other key stays and a build never reuses units lowered under
+  // another lowering mode.
+  for word in loweringKeyWords(budgets):
     keyText(mut key, word)
-  for word in branchValuesKeyWords(budgets.branch_values):
-    keyText(mut key, word)
-  for word in branchEqualKeyWords(budgets.branch_equal):
-    keyText(mut key, word)
-  // `LSC_ZERO_AREAS=on` lowers the units' functions to other ops
-  // (lower.lsc, `zeroAreasWanted`): only where it is set, so every other
-  // key stays, and such a build never takes units lowered without it.
-  for word in zeroAreasKeyWords(budgets.zero_areas):
-    keyText(mut key, word)
-  // `LSC_APPEND_CHAINS=off` lowers the units' functions to other ops
-  // (lower.lsc, `appendChainsWanted`): only where it is set, so every other
-  // key stays.
-  for word in appendChainsKeyWords(budgets.append_chains):
-    keyText(mut key, word)
-  // `LSC_BORROW_FIELDS` other than `on` (lower.lsc, `borrowFieldsWanted`).
-  for word in borrowFieldsKeyWords(budgets.borrow_fields):
-    keyText(mut key, word)
-  // `LSC_BORROW_ELEMENTS` other than `on` (lower.lsc, `borrowElementsWanted`).
-  for word in borrowElementsKeyWords(budgets.borrow_elements):
-    keyText(mut key, word)
-  // `LSC_BORROW_CHAINED` other than `on` (lower.lsc, `borrowChainedWanted`).
-  for word in borrowChainedKeyWords(budgets.borrow_chained):
+  for word in waitsDeclaredOnlyKeyWords(budgets.waits_declared_only):
     keyText(mut key, word)
   keyText(mut key, if ask.scheduled: "scheduled" else: "not scheduled")
   keyCount(mut key, ask.units.length())
@@ -264,7 +270,7 @@ fn unitsKey[task](cache: UnitCache, ask: UnitAsk, target: str, budgets: Budgets)
 // task of its own. A carried build hashes only lsc's own unit
 // (units_read.lsc, `ownUnit`); a build that reads runtime/ from the disk
 // hashes every file.
-fn unitFileDigests[task](ask: UnitAsk) -> List<str>:
+fn unitFileDigests[task](ask: UnitAsk) waits -> List<str>:
   mut handles: List<Task<str>> = []
   for unit in ask.units:
     for file in unit.files:
@@ -297,6 +303,24 @@ struct CachedUnits:
   done: List<UnitDone>
   key: str
   hit: bool
+  coverage: CoveragePlan | null = null
+
+// Whether a build keeps lowering, link and encode entries in its cache
+// home (`dir`): not once its link or check took a closure hit
+// (check_cache.lsc, `CheckCache.closure_tainted`, which link_cache.lsc's
+// `keepLinks` sets for a link entry taken from the store), whose linked or
+// typed state is in part another program's work from the run's closure
+// store. Such a build still reads the
+// cache home, and its executable and units go to the store (`units_dir`),
+// so nothing a closure hit made is kept outside the store (144RTW
+// Amendment 1, R2).
+fn unitsKeeps(cache: UnitCache) -> bool:
+  not cache.check.closure_tainted
+
+// The folder `cache`'s units entry is read from and kept in: `units_dir`
+// where it is set, else `dir`.
+fn unitsDirOf(cache: UnitCache) -> str:
+  if cache.units_dir != "": cache.units_dir else: cache.dir
 
 // The first half of `linkWithUnits`, as `planUnits` does it, but with
 // the units' ops from the unit cache `cache` where it has them for what
@@ -310,8 +334,21 @@ fn cachedPlanUnits[args, clock, env, fs.read, fs.write, log, task](
   read: List<Unit>
   schedule: bool
   budgets: Budgets
-) -> CachedUnits | codegen.CodegenError:
+) waits -> CachedUnits | codegen.CodegenError:
   ask <= askUnits(program, bindings, target, read, schedule)!
+  if root := budgets.coverage:
+    // Even cache.dir == "" normally decodes embedded CheckedUnit objects.
+    // Coverage requires whole source inventory from these exact unit bytes.
+    planned <= planAsked(ask, target, budgets, noEmbeddedUnits())!
+    prepared <= coverageRuntimePrepared(root, planned, ask.units)!
+    now cache.used = ""
+    return CachedUnits(
+      scheduled: ask.scheduled
+      done: unitsDone(prepared.units)
+      key: ""
+      hit: false
+      coverage: prepared.root
+    )
   if cache.dir == "":
     embedded <= ownEmbeddedUnits(target)
     if embedded is CompileError: return codegen.CodegenError(message: embedded.message)
@@ -322,9 +359,14 @@ fn cachedPlanUnits[args, clock, env, fs.read, fs.write, log, task](
   now cache.used = key
   keyed = clock.monoMs()
   let kept: List<UnitDone> | null = null
-  hit <= cacheHit(cache.dir, key, unitsCacheVersion(), read: cache.read)
+  hit <= cacheHit(
+    unitsDirOf(cache)
+    key
+    unitsCacheVersion()
+    read: if cache.units_dir != "": "" else: cache.read
+  )
   if found := hit:
-    bytes <= fs.readBytes(found.program)
+    bytes <= cacheHitBytes(found)
     if bytes is Bytes: now kept = decodeUnits(bytes)
   if done := kept:
     unitsCacheLog(
@@ -348,11 +390,15 @@ fn cachedPlanUnits[args, clock, env, fs.read, fs.write, log, task](
 // `cache.lowered`.
 fn cachedLowerPlanned[clock, fs.read, fs.write, log, task, env](
   mut cache: UnitCache
-  program: Program
-  bindings: Bindings
+  // The program, its bindings and the lowering's start, which this and
+  // `lowerDone` alone hold, so that `lowerDone` can free them once the
+  // program is lowered (units.lsc, `LowerInputs`). With `free_inputs` it
+  // leaves them freed (the program but for its functions); else as it found
+  // them, but for the lowering's start, which `reuseFor` made.
+  mut inputs: LowerInputs
   planned: CachedUnits | codegen.CodegenError
   target: str
-  budgets: Budgets
+  original_budgets: Budgets
   places: SourcePlaces
   inline: bool
   split: bool
@@ -371,30 +417,65 @@ fn cachedLowerPlanned[clock, fs.read, fs.write, log, task, env](
   // about 15M ops on a warm edit of a large program, which nothing reads
   // after `lowerProgramInto` joins them into the program's one list.
   free_kept: bool = false
-) -> codegen.Code | EnteredCode | codegen.CodegenError:
+  // Whether the build prints `--timings` lines: the `lower` phase's sections
+  // then print as `lsc lower times:` lines (timings.lsc, `probeIf`).
+  timed: bool = false
+  // Whether `lowerDone` lets go of `inputs` once the program is lowered
+  // (`LSC_LOWER_INPUTS_EARLY`, drop_later.lsc's `lowerInputsEarlyOn`).
+  free_inputs: bool = false
+  // Whether `lowerDone` populates `LinkedUnits.b4_owns` from lowering's own
+  // `Lowered.owns` (`LSC_MODULE_INTERFACES=verify`).
+  want_b4_owns: bool = false
+) waits -> codegen.Code | EnteredCode | codegen.CodegenError:
   if planned is codegen.CodegenError: return planned
   units = planned
-  keep = cache.dir != "" and not units.hit
+  budgets = Budgets(...original_budgets, coverage: units.coverage ?: original_budgets.coverage)
+  let lower_times = probeIf(timed, timingsAtOn())
+  keep = cache.dir != "" and not units.hit and budgets.coverage == null
   let prepared: Reusing | codegen.CodegenError = noReusing()
-  now prepared <= reuseFor(cache, program, bindings, units.done, target, budgets, places)
+  now prepared <= reuseFor(
+    cache,
+    (inputs.program ?: return codegen.missing("the program")),
+    (inputs.bindings ?: return codegen.missing("the program's bindings"))
+    units.done
+    target
+    budgets
+    places
+  )
   let reusing = prepared!
+  // The lowering's start goes to `inputs`, which `lowerDone` reads it from.
+  // With `free_inputs`, `lowerDone` lets go of it once the program is
+  // lowered, and no binding here holds it: `reusing` keeps only the type
+  // names `keepRuns` reads. Without it, `reusing` keeps the start too, as
+  // before.
+  now inputs.start = reusing.start
+  if free_inputs:
+    now reusing = Reusing(...reusing, start: null)
+    now prepared = reusing
   // The keys' memo's entries too (lower_key_memo.lsc), which the prune
   // keeps with the lowering's.
   // And the module keys' under `LSC_MODULE_KEYS=verify`
-  // (lower_cache.lsc, `moduleAliasVersion`).
+  // (lower_cache.lsc, `moduleAliasVersion`), and G's marker
+  // (lower_cache.lsc, `lowerGMarkKeep`).
   now cache.lowered = reusing.reuse.keys.concat(
     reusing.memo_keys.filter(k => k != "")
-  ).concat(reusing.module_check.keys.map(k => moduleAliasKey(k)))
+  ).concat(
+    reusing.module_check.keys.map(k => moduleAliasKey(k))
+  ).concat([reusing.g_mark, reusing.module_g_mark].filter(k => k != ""))
   now cache.lower_runs = reusing.had.length()
   now cache.lower_kept = reusing.had.count(h => h)
   // With `free_kept`, the decoded hits go to `lowerDone` through a channel
   // alone, and no binding here keeps them: `reusing` and `prepared` keep
   // the rest, which `keepRuns` and `KeptBuild` read, with `kept` empty
   // (`keepRuns` reads the entries' bytes under verify, never `kept`). So
-  // the last reference is `lowerProgramFrom`'s, and they are freed as it
-  // returns, before the inlining, whose lists then reuse their blocks.
+  // `lowerDone` holds the last reference once `lowerProgramFrom` hands them
+  // back on `spent`: it frees them in its units' dropping task beside the
+  // inlining, or on its own thread before it under `LSC_FREE_OFF_PATH=off`.
   // Without it, `reusing` holds them through lowering and encoding, and
   // `KeptBuild` to the process's end, as before.
+  // A served build under `LSC_SERVER_LOWER` also keeps them in
+  // `reusing.by_key` (`KeptBuild.lowered_by_key`), so they outlive the
+  // build for the server's next one.
   let lower_reuse = reusing.reuse
   reuse_box = Channel<LowerReuse>(capacity: 1)
   if free_kept and reusing.reuse.kept.length() > 0:
@@ -402,15 +483,38 @@ fn cachedLowerPlanned[clock, fs.read, fs.write, log, task, env](
     _ <= reuse_box.send(lower_reuse)
     unitsCacheLog(
       cache
-      f'lowering cache: ${reusing.reuse.kept.length()} decoded hits go to the lowering alone, freed once it is done (LSC_LOWER_FREE)'
+      f'lowering cache: ${reusing.reuse.kept.length()} decoded hits go to the lowering alone, freed once it is done (LSC_LOWER_FREE)${if cache.keep_lowered: ", except those a served build keeps for the next (LSC_SERVER_LOWER)" else: ""}'
     )
     now lower_reuse = LowerReuse(...lower_reuse, kept: no_kept)
     now reusing = Reusing(...reusing, reuse: lower_reuse)
     now prepared = reusing
   now reuse_box.close()
-  linked <= lowerDone(
-    program
-    bindings
+  now lower_times = linkProbeTick(lower_times, "reuseFor and the cache setup")
+  // The fresh runs are kept by a task once the program is lowered, before
+  // the inlining, which waits for it (`lowerDone`'s `runs_out`): held to
+  // the end of the lowering, they sat under the build's peak beside the
+  // old ops and the inlined copy: keeping them here cut that peak 0.24 to
+  // 0.31 GiB on a cold build of a large program's test (Dec 5 2026). A
+  // served build under `LSC_SERVER_LOWER` holds them instead, to the
+  // build's end and in `KeptBuild.lowered_by_key` for the server's next
+  // build (`keepRuns`).
+  runs_box = Channel<List<JobDone | null>>(capacity: 1)
+  runs_kept = Channel<bool>(capacity: 1)
+  // A build with no store lowers in runs too, and keeps none of them
+  // (lower_cache.lsc, `runsWithoutStore`); nor does a closure-tainted build
+  // whose cache home holds no run under its G, which skipped the keys
+  // (lower_cache.lsc, `taintedKeysSkip`).
+  keep_runs = reusing.reuse.on and cache.dir != "" and not reusing.keys_skipped
+  early = keep_runs and keepEarlyOn()
+  let keeping: Task<Map<str, JobDone> | codegen.CodegenError> | null = null
+  if early:
+    unitsCacheLog(
+      cache
+      "lowering cache: fresh runs kept before the inlining (LSC_LOWER_KEEP_EARLY)"
+    )
+    now keeping = task keepRunsFrom(cache, reusing, runs_box, runs_kept)
+  lowered_got <= lowerDone(
+    mut inputs
     units.scheduled
     units.done
     target
@@ -419,19 +523,54 @@ fn cachedLowerPlanned[clock, fs.read, fs.write, log, task, env](
     inline
     keep
     lower_reuse
-    reusing.start
     split
     off_path
     unreached
     reuse_box
-  )!
+    lower_times
+    if early: runs_box else: null
+    if early: runs_kept else: null
+    free_inputs
+    want_b4_owns
+  )
+  now runs_box.close()
+  let kept_runs: Map<str, JobDone> | codegen.CodegenError = Map<str, JobDone>()
+  if k := keeping: now kept_runs <= k
+  linked = lowered_got!
+  let tail = linked.times
   if linked.held < 0:
     unitsCacheLog(cache, "lowerDone: not counted on this path")
   else:
     unitsCacheLog(cache, f'lowerDone: ${linked.held} ops left for the join thread to free')
+  cut_note = if linked.runs_from_end: ", cut from the end" else: ""
+  taken_line = if linked.runs_taken > 0:
+    f'inline: ${linked.runs_taken} runs, each in a list of its own${cut_note}'
+  else:
+    "inline: the runs read one list"
+  unitsCacheLog(cache, taken_line)
+  unitsCacheLog(
+    cache
+    f'lowerDone: ${linked.hits_received} decoded hits received, ${linked.hits_at_wait} held at the units wait, ${linked.hits_held} held at the inlining'
+  )
+  // A split lowering that failed and ran again as one job (lower.lsc,
+  // `retryAsOneJob`), the program's or a runtime unit's, with a store or
+  // without one, whose cache logs nothing. A build that comes here and
+  // finishes without these lines had no split fail; one whose one-job
+  // lowering failed too does not come here (lower.lsc,
+  // `Lowered.split_retried`).
+  if linked.split_retried:
+    buildCacheLog("lowering: the split lsc picked failed, so the program lowered again as one job")
+  if linked.units_split_retried.length() > 0:
+    unit_names = linked.units_split_retried.join(", ")
+    buildCacheLog(
+      f'lowering: the split lsc picked failed for runtime units ${unit_names}, so each lowered again as one job'
+    )
   for w in linked.warnings:
     now warnings.push(w)
-  if reusing.reuse.on: await keepRuns(cache, program, reusing, linked.runs)!
+  if kept_runs is codegen.CodegenError: return kept_runs
+  let fresh_by_key = kept_runs
+  if keep_runs and not early: now fresh_by_key <= keepRuns(cache, reusing, linked.runs)!
+  now tail = linkProbeTick(tail, "keepRuns (lowering cache store) and cache logs")
   // Under `verify`, how often an accessor's parameter took the joined
   // program's line, so a run over the nightly's programs says whether
   // lowering's names ever depend on the program.
@@ -447,12 +586,32 @@ fn cachedLowerPlanned[clock, fs.read, fs.write, log, task, env](
   // here cost a build of a large program a median 18.5 ms (paired, a bench host),
   // with no rise in lsc's peak building itself.
   code = codeOfLinked(linked)
-  now cache.kept = KeptBuild(...cache.kept, lowering: reusing, lowered: linked)
-  if not keep: return code
+  let lowered_by_key = reusing.by_key
+  if cache.keep_lowered and fresh_by_key.length() > 0:
+    mut merged = lowered_by_key
+    for k, done in fresh_by_key:
+      now merged[k] = done
+    now lowered_by_key = merged
+  now cache.kept = KeptBuild(
+    ...cache.kept
+    lowering: reusing
+    lowered: linked
+    lowered_by_key: lowered_by_key
+  )
+  if not keep:
+    linkProbeEnd(tail, "lsc lower times")
+    return code
   started = clock.monoMs()
   bytes = encodeUnits(linked.units)
   no_warnings: List<str> = []
-  stored <= cacheStore(cache.dir, units.key, bytes, no_warnings, unitsCacheVersion())
+  stored <= cacheStore(
+    unitsDirOf(cache)
+    units.key
+    bytes
+    no_warnings
+    unitsCacheVersion()
+    failures: cache.store_failed
+  )
   if stored is IoError:
     unitsCacheLog(cache, f'units not stored: ${stored.message}')
   else:
@@ -460,6 +619,8 @@ fn cachedLowerPlanned[clock, fs.read, fs.write, log, task, env](
       cache
       f'units cache store of ${bytes.length()} bytes ${clock.monoMs().sub(started, saturate)} ms'
     )
+  now tail = linkProbeTick(tail, "units cache store (encodeUnits, cacheStore)")
+  linkProbeEnd(tail, "lsc lower times")
   code
 
 // The native build's code with its ops kept as entered runs (`lowerDone`'s
@@ -846,6 +1007,10 @@ fn putOp(mut out: Bytes, at: Map<str, int>, op: codegen.Op):
       now out.push(uint8(24))
       putInt(mut out, op.dst)
       putInt(mut out, op.callee)
+    | is codegen.DropIndex:
+      now out.push(uint8(36))
+      putInt(mut out, op.dst)
+      putInt(mut out, op.callee)
     | is codegen.CallAddr:
       now out.push(uint8(25))
       putInt(mut out, op.dst)
@@ -915,6 +1080,15 @@ struct UnitReader:
   // reader's but a remapping replay's: every id reads as it is.
   types_from: int
   type_map: List<int>
+  // A closure-keyed kept job's start types (check_cache.lsc,
+  // `checkClosureStartMap`): where `start_on` holds, a type id under
+  // `types_from` reads as the id `start_map` holds for it, and one it has
+  // not stops the entry making sense. Where `start_collect` holds, each
+  // such id read is gathered in `start_seen` instead, and reads as it is.
+  start_on: bool = false
+  start_map: Map<int, int> = Map<int, int>()
+  start_collect: bool = false
+  start_seen: Map<int, bool> = Map<int, bool>()
   // The check cache's remap of node ids (check_state.lsc, `csMapNode`):
   // where the entry's regions moved since it was stored. Off, every id
   // reads as it is.
@@ -929,6 +1103,14 @@ struct UnitReader:
   defer_big: bool = false
   deferred_at: List<int> = []
   deferred_end: List<int> = []
+  // A merge's reads of its delta's six largest tables (check_cache.lsc,
+  // `checkMerge`, `LSC_CHECK_MERGE_DECODE`): 0 reads them as every other
+  // read does; 1, its first read, which adds nothing, also keeps each
+  // entry as read in `staged`; 2, the read that adds the delta, jumps
+  // over each and adds `staged`'s entries instead (check_state.lsc,
+  // `CsStaged`).
+  stage: int = 0
+  staged: CsStaged = csNoStaged()
 
 fn unitsBad(mut r: UnitReader) -> int:
   now r.bad = true
@@ -1188,6 +1370,9 @@ fn takeOp(mut r: UnitReader) -> codegen.Op:
   if tag == 24:
     dst = takeInt(mut r)
     return codegen.FuncAddr(dst: dst, callee: takeInt(mut r))
+  if tag == 36:
+    dst = takeInt(mut r)
+    return codegen.DropIndex(dst: dst, callee: takeInt(mut r))
   if tag == 25:
     dst = takeInt(mut r)
     target = takeOperand(mut r)
@@ -1409,9 +1594,20 @@ fn decodeUnits(data: Bytes) -> List<UnitDone> | null:
 // that `putOp` does not write would come back as the default `takeOp`
 // gives it, so a build that read the entry would quietly differ from one
 // that lowered its units; here it is a failure.
-fn unitsRoundTrip[args, fs.read, log, task](target: str) -> int in 0..255 | null | CompileError:
+fn unitsRoundTrip[args, fs.read, log, task](
+  target: str
+) waits -> int in 0..255 | null | CompileError:
   read <= readUnits(".")
   units = read!
+  // The default lowering, never the environment's switches
+  // (lsc_switches.lsc, `withLoweringSwitchesFromEnv`): this command tests
+  // that an entry gives back each op it was written with, and no build
+  // reads what it lowers, so its ops are the same on every host, CI's
+  // implicit modes (`LSC_BORROW_CHAINED=check`) and a developer's
+  // `LSC_*=off` included, and a failure reproduces anywhere.
+  // tests/compiler_lsc_build_cache.rs holds it to that, in CI and with
+  // each output-changing lowering switch of `lscSwitches()` at each value
+  // other than its default.
   budgets = defaultBudgets()
   mut planned: List<UnitDone> = []
   for name in unitNames():

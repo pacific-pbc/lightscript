@@ -1,0 +1,417 @@
+// lsc/web's two-phase read (`Connection.nextHead`, then `readBody` or
+// `answerHead`), with the second phase in another task, as a server
+// that decides on a request from its head with its own capabilities
+// would hand it on:
+// 1. A body read in another task, 300 ms after the head: `100 Continue`
+//    goes out only then, and the task's `HeadAdmit` lets 40 bytes past
+//    the connection's 16.
+// 2. An answer from the head in another task: exactly the answer, no
+//    `100 Continue`, no body byte read.
+// 3. `readBody(null)` keeps the connection's limit (413, limit 16), and a
+//    `HeadAdmit(body_bytes: 4)` bounds a chunked body (413, limit 4).
+// 4. A body deadline counts from the end of the head, not from
+//    `readBody`: a body task that starts 300 ms late with 400 ms gets its
+//    408 about 100 ms in.
+// 5. Out of turn: `nextHead` while a head waits, `readBody` or
+//    `answerHead` a second time, after each other, or with no head read,
+//    each give `OutOfTurn` at once and change nothing; `next` while a
+//    head waits closes the connection and says so in `ended`.
+// 6. A hand-off, a close or a lingering close between the phases: the
+//    head no longer waits, so `readBody` and `answerHead` then give
+//    `OutOfTurn` and write nothing, and a hand-off's `rest` holds the
+//    body bytes read with the head.
+//
+// lsc test lib/web/deadline/test_two_phase.lsc
+// targets: native
+
+import http
+import web
+
+error struct PhaseFailure:
+  message: str
+
+fn phaseCheck(ok: bool, what: str) -> null | PhaseFailure:
+  if ok: null else: PhaseFailure(message: what)
+
+fn refusalReply() -> web.Reply:
+  web.Reply(
+    status: 403
+    headers: [
+      http.Header(name: "Content-Type", value: "application/json")
+      http.Header(name: "Connection", value: "close")
+      http.Header(name: "Cache-Control", value: "no-store")
+    ]
+    body: "{\"error\":\"no\"}".bytes()
+  )
+
+fn refusalBytes() -> str:
+  "HTTP/1.1 403 Response\r\nContent-Type: application/json\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: 14\r\n\r\n{\"error\":\"no\"}"
+
+fn refusal() -> web.HeadAnswer:
+  web.HeadAnswer(reply: refusalReply(), reason: "Response", linger: false)
+
+struct Pair:
+  server: Stream
+  client: Stream
+
+fn loopbackPair[net, listen]() waits -> Pair | IoError:
+  listener <= listen.tcp(Port(0))
+  l = listener!
+  connected <= net.connect("127.0.0.1", l.port(), timeout_ms: 5000)
+  if connected is IoError:
+    now l.close()
+    return connected
+  accepted <= l.accept(timeout_ms: 5000)
+  now l.close()
+  if accepted is IoError:
+    now connected.close()
+    return accepted
+  Pair(server: accepted, client: connected)
+
+// What the client read, and for a client that waits for `100 Continue`,
+// whether any byte came in its first 150 ms (before the body task ran).
+struct Answer:
+  bytes: Bytes
+  early: bool = false
+
+fn readToEnd(s: Stream, first: Bytes) waits -> Bytes:
+  mut answer = first
+  while true:
+    got <= s.read(max: 65536, timeout_ms: 5000)
+    if got is Bytes: now answer.append(got) else: return answer
+  answer
+
+// Writes `sent` and reads to the end.
+fn plainClient(s: Stream, sent: Bytes) waits -> Answer:
+  _ <= s.write(sent, timeout_ms: 5000)
+  got <= readToEnd(s, Bytes())
+  Answer(bytes: got)
+
+// Writes `head`, which waits for `100 Continue`; notes whether anything
+// comes in 150 ms; sends `body` once the `100 Continue` comes, and reads
+// to the end.
+fn continueClient(s: Stream, head: Bytes, body: Bytes) waits -> Answer:
+  _ <= s.write(head, timeout_ms: 5000)
+  early <= s.read(max: 65536, timeout_ms: 150)
+  let first = Bytes()
+  if early is Bytes:
+    now first = early
+  else:
+    later <= s.read(max: 65536, timeout_ms: 5000)
+    if later is Bytes: now first = later
+  if first.textLossy() == "HTTP/1.1 100 Continue\r\n\r\n": _ <= s.write(body, timeout_ms: 5000)
+  got <= readToEnd(s, first)
+  Answer(bytes: got, early: early is Bytes)
+
+// What the second phase saw: whether `readBody` gave a request (answered
+// 200 `got <body>`), `ended` after it, how long its call took, and
+// whether a second `readBody` and a second `answerHead` were each out of
+// turn.
+struct Phase:
+  request: bool
+  ended: str
+  ms: int
+  first_turn: str = ""
+  again_out: bool
+
+// The second phase, in its own task with the connection `nextHead` left:
+// waits `wait_ms`, then answers the head (`HeadAnswer`) or reads its body
+// (`HeadAdmit` or null); then calls both once more.
+fn secondPhase[clock](
+  conn: web.Connection
+  verdict: web.HeadAnswer | web.HeadAdmit | null
+  wait_ms: int
+) waits -> Phase:
+  mut c = conn
+  if wait_ms > 0: await clock.sleepMs(wait_ms)
+  began = clock.monoMs()
+  let served = false
+  let turn = ""
+  if verdict is web.HeadAnswer:
+    answered <= now c.answerHead(verdict)
+    if answered is web.OutOfTurn: now turn = answered.message
+  else:
+    got <= now c.readBody(verdict)
+    if got is web.OutOfTurn: now turn = got.message
+    if got is web.Request:
+      now served = true
+      _ <= now c.send(got, web.textReply(200, "got " + got.body.textLossy()))
+  ms = clock.monoMs().sub(began, saturate)
+  ended = c.ended
+  body_again <= now c.readBody(null)
+  answer_again <= now c.answerHead(refusal())
+  now c.close()
+  Phase(
+    request: served
+    ended: ended
+    ms: ms
+    first_turn: turn
+    again_out: body_again is web.OutOfTurn and answer_again is web.OutOfTurn
+  )
+
+// One case: the head's target, whether a second `nextHead` was out of
+// turn, the second phase, and what the client read.
+struct Outcome:
+  target: str
+  twice_out: bool
+  phase: Phase
+  answer: Answer
+
+// A connection with a 16-byte body limit and a 1 s per-read timeout (and
+// `body_ms` as its body deadline): `nextHead` here, then the connection
+// goes to another task for `verdict`, after `wait_ms`. The client
+// "continue" sends `sent`, then `body` after the `100 Continue`; "plain"
+// sends `sent` and `body` at once.
+fn twoPhaseCase[net, listen, clock, task](
+  body_ms: int in 1..86400000 | null
+  verdict: web.HeadAnswer | web.HeadAdmit | null
+  wait_ms: int
+  kind: str
+  sent: str
+  body: str
+) waits -> Outcome | IoError:
+  pair <= loopbackPair()!
+  limits = http.RequestLimits(...http.requestLimits(), body_bytes: 16, read_timeout_ms: 1000)
+  mut conn = web.connectionWith(pair.server, limits, body_timeout_ms: body_ms)
+  client = if kind == "continue":
+    task continueClient(pair.client, sent.bytes(), body.bytes())
+  else:
+    task plainClient(pair.client, (sent + body).bytes())
+  head <= now conn.nextHead()
+  target = if head is http.RequestHead: head.target else: ""
+  twice <= now conn.nextHead()
+  // The connection is the second task's from here: this copy is not used
+  // again.
+  second = task secondPhase(conn, verdict, wait_ms)
+  phase <= second
+  answer <= client
+  now pair.client.close()
+  Outcome(target: target, twice_out: twice is web.OutOfTurn, phase: phase, answer: answer)
+
+// `readBody` and `answerHead` with no head read, each at once and with
+// no byte read: then `nextHead` reads the head the client sent all the
+// while, and `next` with that head waiting closes the connection. Gives
+// `ended` after that `next`, or what went wrong.
+fn freshCase[net, listen, clock, task]() waits -> str | IoError | PhaseFailure:
+  pair <= loopbackPair()!
+  limits = http.RequestLimits(...http.requestLimits(), body_bytes: 16, read_timeout_ms: 1000)
+  mut conn = web.connectionWith(pair.server, limits)
+  client = task plainClient(pair.client, "GET /x HTTP/1.1\r\nHost: a\r\n\r\n".bytes())
+  began = clock.monoMs()
+  body <= now conn.readBody(null)
+  answered <= now conn.answerHead(refusal())
+  ms = clock.monoMs().sub(began, saturate)
+  open_after = conn.open
+  head <= now conn.nextHead()
+  got <= now conn.next()
+  open_at_end = conn.open
+  ended = conn.ended
+  // The client is waited before any check can return.
+  answer <= client
+  now pair.client.close()
+  phaseCheck(body is web.OutOfTurn, "readBody with no head read was not out of turn")!
+  phaseCheck(answered is web.OutOfTurn, "answerHead with no head read was not out of turn")!
+  phaseCheck(ms < 200, f'readBody and answerHead with no head read took ${ms} ms')!
+  phaseCheck(open_after, "an out-of-turn call closed the connection")!
+  phaseCheck(
+    head is http.RequestHead and head.target == "/x"
+    "nextHead after the out-of-turn calls did not read the head"
+  )!
+  phaseCheck(got == null, "next with a head waiting gave a request")!
+  phaseCheck(not open_at_end, "next with a head waiting left the connection open")!
+  phaseCheck(
+    answer.bytes.length() == 0
+    f'next with a head waiting wrote "${answer.bytes.textLossy()}"'
+  )!
+  ended
+
+// `nextHead` on a request whose body came with its head, then `how`
+// ("handOff", "close" or "lingerClose"), then `readBody` and
+// `answerHead`: each out of turn, nothing written, and for a hand-off
+// the body bytes in `rest`. The server's stream is closed after the
+// calls (the route's, after a hand-off), so the client reads its end.
+fn betweenCase[net, listen, clock, task](how: str) waits -> null | IoError | PhaseFailure:
+  pair <= loopbackPair()!
+  limits = http.RequestLimits(...http.requestLimits(), body_bytes: 16, read_timeout_ms: 1000)
+  mut conn = web.connectionWith(pair.server, limits)
+  client = task plainClient(
+    pair.client
+    "POST /h HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".bytes()
+  )
+  head <= now conn.nextHead()
+  let rest = ""
+  if how == "handOff":
+    handed = now conn.handOff()
+    now rest = handed.rest.textLossy()
+  elif how == "close":
+    now conn.close()
+  else:
+    await now conn.lingerClose()
+  body <= now conn.readBody(null)
+  answered <= now conn.answerHead(refusal())
+  open_after = conn.open
+  now pair.server.close()
+  // The client is waited before any check can return.
+  answer <= client
+  now pair.client.close()
+  target = if head is http.RequestHead: head.target else: ""
+  phaseCheck(target == "/h", f'${how}: nextHead read the target "${target}"')!
+  phaseCheck(body is web.OutOfTurn, f'readBody after ${how} was not out of turn')!
+  phaseCheck(answered is web.OutOfTurn, f'answerHead after ${how} was not out of turn')!
+  phaseCheck(not open_after, f'the connection was open after ${how}')!
+  phaseCheck(answer.bytes.length() == 0, f'after ${how} the client read "${shown(answer.bytes)}"')!
+  if how == "handOff":
+    phaseCheck(rest == "hello", f'handOff gave rest "${rest}", not the body read with the head')!
+  null
+
+fn shown(b: Bytes) -> str:
+  b.textLossy().replace("\r", "\\r").replace("\n", "\\n").takeChars(300)
+
+fn main[net, listen, clock, task]() waits -> null | IoError | PhaseFailure:
+  waits = "Expect: 100-continue\r\nConnection: close\r\n"
+  chunks = "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+  later = task twoPhaseCase(
+    null
+    web.HeadAdmit(body_bytes: 64)
+    300
+    "continue"
+    "POST /large HTTP/1.1\r\nHost: a\r\nContent-Length: 40\r\n" + waits + "\r\n"
+    "x".repeat(40)
+  )
+  answered = task twoPhaseCase(
+    null
+    refusal()
+    100
+    "plain"
+    "POST /refuse HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n" + waits + "\r\n"
+    ""
+  )
+  kept = task twoPhaseCase(
+    null
+    null
+    0
+    "plain"
+    "POST /other HTTP/1.1\r\nHost: a\r\nContent-Length: 40\r\nConnection: close\r\n\r\n"
+    "x".repeat(40)
+  )
+  chunked = task twoPhaseCase(
+    null
+    web.HeadAdmit(body_bytes: 4)
+    0
+    "plain"
+    "POST /small HTTP/1.1\r\nHost: a\r\n" + chunks
+    "5\r\nhello\r\n0\r\n\r\n"
+  )
+  late = task twoPhaseCase(
+    null
+    web.HeadAdmit(body_timeout_ms: 400)
+    300
+    "plain"
+    "POST /slow HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\nConnection: close\r\n\r\n"
+    ""
+  )
+  late_own = task twoPhaseCase(
+    400
+    null
+    300
+    "plain"
+    "POST /slow HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\nConnection: close\r\n\r\n"
+    ""
+  )
+  fresh = task freshCase()
+  handed_off = task betweenCase("handOff")
+  closed = task betweenCase("close")
+  lingered = task betweenCase("lingerClose")
+
+  a <= later
+  b <= answered
+  c <= kept
+  d <= chunked
+  e <= late
+  f <= late_own
+  g <= fresh
+  h <= handed_off
+  i <= closed
+  j <= lingered
+
+  // (1) The body, read in another task 300 ms after the head: no byte in
+  // the client's first 150 ms, then `100 Continue`, then the reply; the
+  // task's limit of 64 takes the 40 bytes.
+  one = a!
+  phaseCheck(one.target == "/large", f'nextHead read the target "${one.target}"')!
+  phaseCheck(one.twice_out, "a second nextHead while the head waited was not out of turn")!
+  phaseCheck(not one.answer.early, "`100 Continue` went out before readBody")!
+  phaseCheck(
+    (
+      one.phase.request
+      and one.answer.bytes.textLossy()
+      == "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: 44\r\n\r\ngot "
+      + "x".repeat(40)
+    )
+    f'the body read in another task gave "${shown(one.answer.bytes)}", ended "${one.phase.ended}", turn "${one.phase.first_turn}"'
+  )!
+  phaseCheck(one.phase.again_out, "readBody or answerHead after readBody was not out of turn")!
+
+  // (2) The answer from the head, written by another task: exactly its
+  // bytes, with no `100 Continue`.
+  two = b!
+  phaseCheck(
+    not two.phase.request and two.answer.bytes.textLossy() == refusalBytes()
+    f'the answer from another task read "${shown(two.answer.bytes)}", turn "${two.phase.first_turn}"'
+  )!
+  phaseCheck(
+    two.phase.ended == "answered from the head: 403"
+    f'the answer from another task ended "${two.phase.ended}"'
+  )!
+  phaseCheck(two.phase.again_out, "readBody or answerHead after answerHead was not out of turn")!
+
+  // (3) readBody(null) keeps the connection's 16 bytes; HeadAdmit's 4
+  // bounds a chunked body.
+  three = c!
+  ctext = three.answer.bytes.textLossy()
+  phaseCheck(
+    not three.phase.request and ctext.startsWith("HTTP/1.1 413 ") and ctext.contains("\"limit\":16")
+    f'readBody(null) past the limit read "${shown(three.answer.bytes)}"'
+  )!
+  phaseCheck(
+    three.phase.ended == "refused: 413 the body is longer than 16 bytes"
+    f'readBody(null) past the limit ended "${three.phase.ended}"'
+  )!
+  four = d!
+  dtext = four.answer.bytes.textLossy()
+  phaseCheck(
+    not four.phase.request and dtext.startsWith("HTTP/1.1 413 ") and dtext.contains("\"limit\":4")
+    f'the chunked body past HeadAdmit\'s 4 read "${shown(four.answer.bytes)}"'
+  )!
+
+  // (4) A body deadline counts from the end of the head: started 300 ms
+  // late with 400 ms, readBody answers 408 about 100 ms in, not 400; the
+  // same for the connection's own `body_timeout_ms`.
+  five = e!
+  phaseCheck(
+    five.phase.ended == "refused: 408 the request body did not arrive within 400 ms"
+    f'the late body ended "${five.phase.ended}"'
+  )!
+  phaseCheck(
+    five.phase.ms < 280
+    f'readBody took ${five.phase.ms} ms: the deadline counted from readBody, not the head'
+  )!
+  phaseCheck(five.answer.bytes.textLossy().startsWith("HTTP/1.1 408 "), "the late body got no 408")!
+  six = f!
+  phaseCheck(
+    (
+      six.phase.ended == "refused: 408 the request body did not arrive within 400 ms"
+      and six.phase.ms < 280
+    )
+    f'the connection\'s body deadline ended "${six.phase.ended}" after ${six.phase.ms} ms'
+  )!
+
+  // (5) Out of turn with no head read, and `next` with a head waiting.
+  seven = g!
+  phaseCheck(seven.startsWith("out of turn: "), f'next with a head waiting ended "${seven}"')!
+
+  // (6) A hand-off, a close and a lingering close between the phases.
+  h!
+  i!
+  j!
+  null

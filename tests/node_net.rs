@@ -9,6 +9,8 @@
 //! is node only: it swaps node's resolver for a fixed one, and node refuses
 //! where native would connect (a recorded deviation).
 
+#[path = "support/ci.rs"]
+mod ci;
 mod port_lock;
 
 #[path = "support/lsc_test_compiler.rs"]
@@ -20,6 +22,7 @@ mod socket_link;
 #[path = "support/syscall_numbers.rs"]
 mod syscall_numbers;
 
+use ci::node_available;
 use port_lock::free_port;
 use socket_link::lsc_literal;
 use std::os::unix::process::ExitStatusExt;
@@ -27,14 +30,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 /// node's full path: each run clears the environment, `PATH` included.
 fn node() -> PathBuf {
@@ -524,7 +519,8 @@ fn main[listen, net, log, task, clock]():
     let stdout = text(&out.stdout);
     // A path longer than `sun_path` takes says its length and the limit, the longest path that fits.
     let limit = if cfg!(target_os = "macos") { 103 } else { 107 };
-    let too_long = format!("unix socket path is {} bytes; the limit is {limit}", long.len());
+    let hint = if cfg!(target_os = "macos") { "; try a shorter TMPDIR" } else { "" };
+    let too_long = format!("unix socket path is {} bytes; the limit is {limit}{hint}", long.len());
     assert_eq!(
         stdout,
         format!(
@@ -1560,23 +1556,41 @@ fn the_copied_option_names_were_read_from_this_node() {
     );
 }
 
-/// A program build's runtime, in the order compiler/lsc/js.lsc's
-/// `jsProgramRuntimeFiles` carries it, with no program after it.
-const PROGRAM_RUNTIME: [&str; 13] = [
-    include_str!("../compiler/lsc/carried/jsgen-runtime.js"),
-    include_str!("../compiler/lsc/carried/jsgen-runtime-values.js"),
-    include_str!("../compiler/lsc/carried/jsgen-runtime-bytes.js"),
-    include_str!("../compiler/lsc/carried/jsgen-runtime-strings.js"),
-    include_str!("../compiler/lsc/carried/jsgen-runtime-tasks.js"),
-    include_str!("../compiler/lsc/carried/jsgen-runtime-timers.js"),
-    include_str!("../compiler/lsc/carried/jsgen-runtime-host.js"),
-    include_str!("../compiler/lsc/carried/jsgen-runtime-caps.js"),
-    include_str!("../compiler/lsc/carried/jsgen-runtime-fs.js"),
-    include_str!("../compiler/lsc/carried/jsgen-runtime-net.js"),
-    include_str!("../compiler/lsc/carried/jsgen-runtime-watch.js"),
-    include_str!("../compiler/lsc/carried/jsgen-runtime-proc.js"),
-    include_str!("../compiler/lsc/carried/jsgen-runtime-freeze.js"),
-];
+/// A program build's unshaken runtime, emitted directly by
+/// `lsc --node-program-runtime` through `node_build.lsc`'s shared
+/// `assembleJsRuntime` helper (the exact file order and generated I/O error
+/// and errno table splices of `lsc build --target node --main`).
+fn program_runtime() -> String {
+    static RUNTIME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            let out = lsc(&["--node-program-runtime"]);
+            assert!(out.status.success(), "--node-program-runtime: {}", text(&out.stderr));
+            String::from_utf8(out.stdout).expect("--node-program-runtime emitted valid UTF-8")
+        })
+        .clone()
+}
+
+#[test]
+fn node_program_runtime_command_emits_assembled_tables_and_rejects_extra_args() {
+    let runtime = program_runtime();
+    for needle in [
+        "const $ioMemberOfKind = $ObjectFreeze({",
+        "const $ioKindTexts = $ObjectFreeze([",
+        "const $ioKindByText = (() => {",
+        "const $errnoWords = $ObjectFreeze({",
+        "function $sockFailedError(",
+    ] {
+        assert!(runtime.contains(needle), "--node-program-runtime output missing `{needle}`");
+    }
+    let bad = lsc(&["--node-program-runtime", "extra"]);
+    assert!(!bad.status.success(), "extra arg should be refused");
+    assert!(
+        text(&bad.stderr).contains("usage: lsc --node-program-runtime"),
+        "unexpected stderr: {}",
+        text(&bad.stderr)
+    );
+}
 
 /// A socket write whose peer has gone is a broken pipe (EPIPE, so a
 /// `ClosedError`) on node, as on native, however node reports it: a socket
@@ -1596,7 +1610,7 @@ fn a_write_to_a_gone_peer_is_a_broken_pipe_and_other_errors_keep_theirs() {
     if !node_available() {
         return;
     }
-    let mut script = PROGRAM_RUNTIME.join("\n");
+    let mut script = program_runtime();
     script.push_str(
         r#"
 ;{
@@ -1693,7 +1707,7 @@ fn a_failed_kill_names_its_errno_on_node() {
     if !node_available() {
         return;
     }
-    let mut script = PROGRAM_RUNTIME.join("\n");
+    let mut script = program_runtime();
     script.push_str(
         r#"
 ;{
@@ -1728,7 +1742,7 @@ fn an_fs_error_node_has_no_name_for_is_named_by_its_errno() {
     if !node_available() {
         return;
     }
-    let mut script = PROGRAM_RUNTIME.join("\n");
+    let mut script = program_runtime();
     script.push_str(
         r#"
 ;{
@@ -1770,7 +1784,7 @@ fn a_pending_write_cancelled_by_a_socket_error_gives_that_error() {
     if !node_available() {
         return;
     }
-    let mut script = PROGRAM_RUNTIME.join("\n");
+    let mut script = program_runtime();
     script.push_str(
         r#"
 ;{
@@ -2029,7 +2043,7 @@ fn a_name_gone_before_its_lstat_keeps_its_record_and_is_listed_again() {
     }
     let dir = fresh("watch-vanished");
     std::fs::write(dir.join("file"), "x").unwrap();
-    let mut script = PROGRAM_RUNTIME.join("\n");
+    let mut script = program_runtime();
     script.push_str(&format!("\n;const watchDir = {:?};\n", dir.display().to_string()));
     script.push_str(
         r#"
@@ -2112,7 +2126,7 @@ fn fails_inside_counts_the_prefixs_links_on_node() {
         let target = if i == 39 { dir.join("file") } else { dir.join("real").join(format!("f{}", i + 1)) };
         std::os::unix::fs::symlink(target, dir.join("real").join(format!("f{i}"))).unwrap();
     }
-    let mut script = PROGRAM_RUNTIME.join("\n");
+    let mut script = program_runtime();
     script.push_str(&format!("\n;const root = {:?};\n", dir.display().to_string()));
     script.push_str(
         r#"
@@ -2295,7 +2309,7 @@ fn close_write_on_a_standard_stream_is_refused_at_compile_time() {
     }
 }
 
-/// The bridge's first use: one process opens a
+/// The case a Unix-to-TCP bridge needs: one process opens a
 /// Unix listener and a TCP backend. A client of each sends a request and
 /// half-closes it with `closeWrite`; the server reads the request to its
 /// end, waits 200 ms, then replies with 65,792 bytes (systemd's

@@ -33,6 +33,8 @@
 //!
 //! Eighteen tests: seventeen run on Linux, and the Mac's one only on macOS.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 #[path = "support/syscall_numbers.rs"]
@@ -839,7 +841,7 @@ mod tracer {
 
     /// The program at `exe` run under the tracer with `fault`, as a
     /// `Traced`; `None` where this machine refuses
-    /// ptrace (EPERM, as a sandbox may) and `CI` is not set. On CI that
+    /// ptrace (EPERM, as a sandbox may) and neither `CI` nor `LSC_CI_HOME` is set and non-empty. On CI that
     /// fails the test instead.
     pub fn run(exe: &Path, fault: Fault) -> Option<Traced> {
         let mut command = Command::new(exe);
@@ -858,7 +860,7 @@ mod tracer {
             Ok(child) => child,
             Err(error) => {
                 assert!(
-                    error.raw_os_error() == Some(1) && std::env::var_os("CI").is_none(),
+                    error.raw_os_error() == Some(1) && !crate::ci::on_ci(),
                     "ptrace(PTRACE_TRACEME): {error}"
                 );
                 eprintln!("this machine refuses ptrace ({error}): the fault is not put in");
@@ -1199,7 +1201,7 @@ fn has_walk(what: &str) -> bool {
     if own_cgroup_dir().is_some() && membership_path().is_some() {
         return true;
     }
-    assert!(std::env::var_os("CI").is_none(), "CI has cgroup v2: {what}");
+    assert!(!ci::on_ci(), "CI has cgroup v2: {what}");
     eprintln!("no cgroup v2 here: {what} is not staged");
     false
 }
@@ -1225,7 +1227,7 @@ fn a_level_that_fails_is_an_error_and_one_absent_is_none() {
     let Some(watched) = traced(&exe, tracer::Fault::None) else { return };
     assert!(!watched.contains("limits error"), "{watched}");
     if own_cgroup_dir().is_none() {
-        assert!(std::env::var_os("CI").is_none(), "CI has cgroup v2:\n{watched}");
+        assert!(!ci::on_ci(), "CI has cgroup v2:\n{watched}");
         eprintln!("no cgroup v2 here: the walk opens no level's file");
         return;
     }
@@ -1249,7 +1251,7 @@ fn a_move_during_the_walk_is_an_error() {
     let Some(watched) = traced(&exe, tracer::Fault::None) else { return };
     assert!(!watched.contains("limits error"), "{watched}");
     if own_cgroup_dir().is_none() {
-        assert!(std::env::var_os("CI").is_none(), "CI has cgroup v2:\n{watched}");
+        assert!(!ci::on_ci(), "CI has cgroup v2:\n{watched}");
         eprintln!("no cgroup v2 here: there is no walk to move during");
         return;
     }
@@ -1260,7 +1262,7 @@ fn a_move_during_the_walk_is_an_error() {
     // below the mount's root, whose path has a last byte to change.
     let (own, mount) = own_cgroup_dir().unwrap();
     if own == mount {
-        assert!(std::env::var_os("CI").is_none(), "CI runs below the cgroup root:\n{watched}");
+        assert!(!ci::on_ci(), "CI runs below the cgroup root:\n{watched}");
         eprintln!("this process is in the cgroup root: no same-length move to stage");
         return;
     }
@@ -1322,7 +1324,7 @@ fn a_directory_too_long_is_an_error() {
     // pushes it past.
     let line = |n: usize| 3 + path.len() + usize::from(!path.ends_with('/')) + n + 1;
     if line(4091 - total) > 4096 {
-        assert!(std::env::var_os("CI").is_none(), "CI's membership line fits: {path}");
+        assert!(!ci::on_ci(), "CI's membership line fits: {path}");
         eprintln!("the membership path {path} leaves no room to stage a 4,092-byte directory");
         return;
     }

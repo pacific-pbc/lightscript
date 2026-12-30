@@ -27,4 +27,6 @@ pr: 30594
    means is not known.
 4. A call that compiled before and called the built-in method is now
    this error, and only beside such a function of yours. A call of any
-   other `FileHandle` method is unchanged.
+   other `FileHandle` method is unchanged by this entry; `setModifiedNs`,
+   newer still, is the same error beside your own `setModifiedNs`
+   (docs/upgrading/next/a-file-handles-set-modified-ns-beside-your-own-function.md).

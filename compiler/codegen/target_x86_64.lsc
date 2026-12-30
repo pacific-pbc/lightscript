@@ -446,7 +446,7 @@ fn markerNoted(mut lits: List<int>, code: Bytes, at: int, site: int):
 // After `movRI` loaded `value` for op `at` (-1 for none) as the last
 // bytes of `code`: where its 32-bit immediate went, as `at`, `value` and
 // its offset in `code`, for the encode cache, which writes another value
-// there (keep_x86.lsc, `KeySlots.lits`). A value past 32 bits takes
+// there (keep_x86.lsc, `KeyScratch.lits`). A value past 32 bits takes
 // `movabs`, whose form is another, and is not noted.
 fn litNoted(mut lits: List<int>, code: Bytes, at: int, value: int):
   if at < 0 or value.to(int32, checked) is null: return
@@ -1125,17 +1125,14 @@ fn splitsAt(shape: Shape, at: int) -> bool:
     now i = i.add(1, saturate)
   false
 
-// Whether op `at` needs the function's frame: it calls (a call, a call that keeps, a safe point's stub, a
-// `print`, a syscall), runs an `asm` block, reads or writes a value in its
-// slot, rbp's or the red zone's (`placeOf`), which a frame's push and `sub`
-// would move or overwrite, reaches the frame area (`FrameAddr`), stores or
-// loads a split web (`splitsAt`), clamps out of line (a saturating `+`), or
-// is an `Enter` whose parameters go to slots or come on the stack. Only
-// the kinds below, with every value in a register, a thread-local's
-// address among them (`ThreadAddr`, a load of fs's base and an add, as
-// the scheduled `lsc.own.alloc` takes its thread's chunk first),
-// need none; any other kind does, so a new kind keeps its frame until it is
-// added here.
+// Whether op `at` needs the function's frame: it calls (a call, a call that keeps, a safe point's
+// stub, a `print`, a syscall), runs an `asm` block, reads or writes a value in its slot, rbp's or
+// the red zone's (`placeOf`), which a frame's push and `sub` would move or overwrite, reaches the
+// frame area (`FrameAddr`), stores or loads a split web (`splitsAt`), clamps out of line (a
+// saturating `+`), or is an `Enter` whose parameters go to slots or come on the stack. Only the
+// kinds below, with every value in a register, a thread-local's address among them (`ThreadAddr`, a
+// load of fs's base and an add, as the scheduled `lsc.own.alloc` takes its thread's chunk first),
+// need none; any other kind does, so a new kind keeps its frame until it is added here.
 fn needsFrame(ops: List<Op>, at: int, shape: Shape) -> bool:
   op = ops.get(at) ?: return true
   if splitsAt(shape, at): return true
@@ -2065,6 +2062,7 @@ fn emitOp(
         x86_64.movRFs(mut code, d, 0)
         x86_64.addRI(mut code, d, disp)
         storeResult(mut code, shape, at, 0, op.dst, d)
+    | is DropIndex: return dropIndexLeft(op.callee)
     | is FuncAddr:
       entry = g.entries.get(op.callee) ?: return missingFunction(g.names, op.callee)
       d = resultReg(shape, at, 0)
@@ -2722,6 +2720,7 @@ pub fn x86Clobbers(op: Op) -> int:
     | is DataAddr: a
     | is ThreadAddr: a
     | is FuncAddr: a
+    | is DropIndex: a
     // A constant count up to `unrolledCopy()` moves through rax alone;
     // the loop counts in rcx and rdx.
     | is CopyBytes:
@@ -3698,9 +3697,9 @@ fn storesImmediate(value: Operand, width: int) -> bool:
     return width == 1
   false
 
-// The `width` bytes of `value`, which op `at` reads, stored at `address`
-// (`addressIn`'s, or a folded element address, `elementAddress`): from its register, as an immediate (`storesImmediate`),
-// or else through rax, or rcx where the address is in rax.
+// The `width` bytes of `value`, which op `at` reads, stored at `address` (`addressIn`'s, or a
+// folded element address, `elementAddress`): from its register, as an immediate
+// (`storesImmediate`), or else through rax, or rcx where the address is in rax.
 fn storeTo(
   mut code: Bytes
   shape: Shape
@@ -4328,6 +4327,10 @@ pub struct X86Image:
   // Required, so no path that builds an image can leave it out and fail
   // open (each code path gives it: `x86Image`, `x86Joined`'s callers).
   no_fde: List<int>
+  // Pre-encoded relative CFA instruction bytes stored flat in ascending
+  // function entry-offset order (`unwind_x86.lsc`, `x86UnwindChunk`), spliced
+  // from kept/recorded units so linking skips scanning unchanged functions.
+  pre_fdes: X86PreFdes = X86PreFdes()
 
 // The functions of `runs` (ops in order, as the runs of `EnteredCode`
 // hold them, or one list) whose code with no frame gets no FDE in the
@@ -4445,26 +4448,104 @@ fn x86AsmSigreturn(op: Asm) -> bool:
       return true
   false
 
+// The thread-local storage `tlsMainBlockInto` laid out: the image's
+// PT_TLS, how far below the thread pointer a thread's block starts
+// (`tlsRound` of the image), and where in the data the main thread's
+// pointer is. arm64's (`arm64TlsMainBlockInto`) is the same but for
+// `reach`, which there is how far past the pointer the block's copy of the
+// image starts (its control block, rounded up).
+pub struct TlsMainBlock:
+  tls: elf.Tls
+  reach: int
+  pointer: int
+
+// `data` with an x86_64 Linux program's thread-local `image` added, as
+// its executable carries it: the image, for PT_TLS, on `tlsAlign`; then
+// the main thread's block, a copy of the image whose end, rounded up to
+// `tlsAlign` (`tlsRound`), is the thread pointer, on `tlsBlockAlign`; then
+// the `tlsControl` bytes of its control block, zeros. The code generator's
+// start (`x86StartSited`) and lsc's linker (compiler/lsc/lsc_link.lsc)
+// both lay it out through this.
+pub fn tlsMainBlockInto(mut data: Bytes, image: Bytes) -> TlsMainBlock:
+  while data.length() % tlsAlign() != 0:
+    now data.push(0)
+  tls = elf.Tls(offset: data.length(), size: image.length(), align: tlsAlign())
+  now data.append(image)
+  reach = tlsRound(image.length())
+  while data.length().add(reach, saturate) % tlsBlockAlign() != 0:
+    now data.push(0)
+  pointer = data.length().add(reach, saturate)
+  now data.append(image)
+  while data.length() < pointer:
+    now data.push(0)
+  while data.length() < pointer.add(tlsControl(true), saturate):
+    now data.push(0)
+  TlsMainBlock(tls: tls, reach: reach, pointer: pointer)
+
 // The x86_64 Linux executable of `image`. Every branch is rel32, so the
 // code's size is final before the link, and the data's labels can be
 // placed first. The executable carries unwind tables for the linked code
 // (unwind_x86.lsc), after its data.
 pub fn x86Linked(image: X86Image) -> Bytes | x86_64.LabelError | elf.ElfError:
-  machine = elf.x86Linux()
-  layout = elf.layoutWith(machine, image.code.length(), image.data.length(), image.tls)
-  base = layout.data_addr - layout.text_addr
+  mut code = image.code
   mut labels = image.labels
+  x86LinkedIn(mut code, mut labels, image)
+
+// The ELF layout and function entry offsets of a linked x86_64 image, after
+// `x86LinkCodeIn` patches `code` and frees `labels`, ready for unwind table
+// generation (`x86UnwindPlan`/`x86UnwindChunk`/`x86UnwindAssemble`) and
+// `x86FinishLinked`.
+pub struct X86LinkedPrep:
+  layout: elf.Layout
+  entries: List<int>
+
+// Links `code` and `labels` in place for `image`, reads each function's entry
+// offset, and releases `labels`'s tables so the caller can build unwind tables
+// (possibly in parallel `[task]` chunks) and pass them to `x86FinishLinked`.
+pub fn x86LinkCodeIn(
+  mut code: Bytes
+  mut labels: x86_64.Labels
+  image: X86Image
+) -> X86LinkedPrep | x86_64.LabelError:
+  machine = elf.x86Linux()
+  layout = elf.layoutWith(machine, code.length(), image.data.length(), image.tls)
+  base = layout.data_addr - layout.text_addr
   for label, offset in image.placements:
     placed = now labels.place(label, base.add(offset, saturate))
     placed!
-  mut code = image.code
   x86_64.link(mut code, labels)!
   mut entries: List<int> = []
   while entries.length() < image.funcs:
     now entries.push(labels.offset(x86_64.Label(id: entries.length())) ?: -1)
-  tables = x86UnwindTables(code, layout, entries, image.spans, image.frame_marks, image.no_fde)
+  now labels.fixups = []
+  now labels.placed = []
+  now labels.below = null
+  X86LinkedPrep(layout: layout, entries: entries)
+
+// Emits the final x86_64 ELF executable from `code`, `image`'s data/TLS, and
+// `tables` built by `x86UnwindAssemble` (or `x86UnwindTables`).
+pub fn x86FinishLinked(code: Bytes, image: X86Image, tables: UnwindTables) -> Bytes | elf.ElfError:
+  machine = elf.x86Linux()
   unwind = elf.Unwind(frame: tables.frame, hdr: tables.hdr)
   elf.executableWith(machine, code, image.data, 0, image.tls, unwind)
+
+// `x86Linked` of `image` with its code and labels given as `code` and
+// `labels`, which are what `image.code` and `image.labels` would be: the
+// link patches `code` and places the data's labels in them where they are,
+// and `labels` goes once its offsets are read, so the link holds no copy of
+// either beside the caller's, nor the labels beside the executable. A caller
+// that held `image.code` and `image.labels` too, as `x86Linked` does, gets
+// the copy each patch makes of a shared buffer.
+pub fn x86LinkedIn(
+  mut code: Bytes
+  mut labels: x86_64.Labels
+  image: X86Image
+) -> Bytes | x86_64.LabelError | elf.ElfError:
+  prep = x86LinkCodeIn(mut code, mut labels, image)!
+  fns = x86UnwindPlan(code, prep.entries, image.spans, image.frame_marks, image.no_fde)
+  made = x86UnwindChunk(code, fns, 0, fns.length(), image.pre_fdes)
+  chunk = if made is UnwindChunk: made else: UnwindChunk()
+  x86FinishLinked(code, image, x86UnwindAssemble(prep.layout, fns, [chunk]))
 
 // The code and data of `c` for x86_64 Linux (`X86Image`), its ops encoded
 // one after another, with values in registers where `regalloc` holds, as
@@ -4528,6 +4609,9 @@ pub struct X86Part:
   phase: int in 0..63 = 0
   // Its frame regions' marks in `code` (`X86Image.frame_marks`).
   frame_marks: List<int> = []
+  // Pre-encoded relative CFA instruction bytes for framed functions in `code`,
+  // stored flat in ascending entry-offset order (`X86Image.pre_fdes`).
+  pre_fdes: X86PreFdes = X86PreFdes()
 
 // Ops `first` to `end` of `c` as one part. `first` is 0 or the place of an
 // `Enter`, so the part starts where the serial walk would start a frame
@@ -4568,20 +4652,288 @@ pub fn x86Part(
 // starts a part too, for any `jobs`,
 // so that `x86Joined` can put it there. It depends only on `c` and `jobs`.
 pub fn x86Parts(c: Code, jobs: int) -> List<int>:
-  total = c.ops.length()
+  x86ScanRun(c.ops, jobs, false).cuts
+
+// Single small-loop walk used everywhere a loop is judged small: the top's
+// padding (`functionLabels`), its unit's boundary (`startAlign`/`unitAlign`,
+// keep_x86.lsc's `unitKeyInto`), and the part cuts (`x86ScanRun`,
+// `x86ScanChunk`, `smallLoopUnitsRange`). A `Place` records its offset, and
+// a `Jump` or `Branch` to a label placed before it records its last back edge.
+// Keeps up to 24 `Place` labels in parallel lists reused across units via
+// `truncate(0)`, spilling to maps only for units with > 24 places.
+pub struct SmallLoopTracker:
+  place_labels: List<int>
+  place_at: List<int>
+  last_at: List<int>
+  places_map: Map<int, int> | null
+  lasts_map: Map<int, int> | null
+
+pub fn newSmallLoopTracker() -> SmallLoopTracker:
+  SmallLoopTracker(place_labels: [], place_at: [], last_at: [], places_map: null, lasts_map: null)
+
+fn resetSmallLoopTracker(mut t: SmallLoopTracker):
+  if t.place_labels.length() > 0:
+    mut ls = t.place_labels
+    now t.place_labels = []
+    _ = now ls.truncate(0)
+    now t.place_labels = ls
+  if t.place_at.length() > 0:
+    mut pa = t.place_at
+    now t.place_at = []
+    _ = now pa.truncate(0)
+    now t.place_at = pa
+  if t.last_at.length() > 0:
+    mut la = t.last_at
+    now t.last_at = []
+    _ = now la.truncate(0)
+    now t.last_at = la
+  if t.places_map != null: now t.places_map = null
+  if t.lasts_map != null: now t.lasts_map = null
+
+pub fn smallLoopStep(mut t: SmallLoopTracker, op: Op, at: int):
+  if op is Place:
+    label = op.label
+    if t.places_map != null:
+      mut pm = t.places_map ?: Map<int, int>()
+      now t.places_map = null
+      now pm[label] = at
+      now t.places_map = pm
+      return
+    mut ls = t.place_labels
+    now t.place_labels = []
+    len = ls.length()
+    let i = 0
+    while i < len:
+      if ls[i] == label:
+        now t.place_labels = ls
+        mut pa = t.place_at
+        now t.place_at = []
+        if i < pa.length(): now pa[i] = at
+        now t.place_at = pa
+        return
+      now i = i.add(1, saturate)
+    if len < 24:
+      now ls.push(label)
+      now t.place_labels = ls
+      mut pa = t.place_at
+      now t.place_at = []
+      now pa.push(at)
+      now t.place_at = pa
+      mut la = t.last_at
+      now t.last_at = []
+      now la.push(-1)
+      now t.last_at = la
+      return
+    mut pm = Map<int, int>()
+    mut lm = Map<int, int>()
+    now pm.reserve(48)
+    let j = 0
+    while j < len:
+      k = ls[j]
+      now pm[k] = t.place_at.get(j) ?: 0
+      last = t.last_at.get(j) ?: -1
+      if last >= 0: now lm[k] = last
+      now j = j.add(1, saturate)
+    now t.place_labels = ls
+    now pm[label] = at
+    now t.places_map = pm
+    now t.lasts_map = lm
+    return
+  let target = -1
+  if op is Jump: now target = op.label elif op is Branch: now target = op.label else: return
+  if target < 0: return
+  if t.places_map != null:
+    if pm := t.places_map:
+      if pm.has(target):
+        mut lm = t.lasts_map ?: Map<int, int>()
+        now t.lasts_map = null
+        now lm[target] = at
+        now t.lasts_map = lm
+    return
+  len = t.place_labels.length()
+  if len == 0: return
+  let i = 0
+  while i < len:
+    if (t.place_labels.get(i) ?: -1) == target:
+      mut la = t.last_at
+      now t.last_at = []
+      if i < la.length(): now la[i] = at
+      now t.last_at = la
+      return
+    now i = i.add(1, saturate)
+
+fn isSmallLoopSpan(top: int, last: int) -> bool:
+  last.sub(top, saturate) <= smallLoopOps()
+
+fn hasSmallLoop(t: SmallLoopTracker) -> bool:
+  if pm := t.places_map:
+    if lm := t.lasts_map:
+      for label, last in lm:
+        top = pm.get(label) ?: continue
+        if isSmallLoopSpan(top, last): return true
+    return false
+  len = t.place_labels.length()
+  let i = 0
+  while i < len:
+    last = t.last_at.get(i) ?: -1
+    if last >= 0:
+      top = t.place_at.get(i) ?: 0
+      if isSmallLoopSpan(top, last): return true
+    now i = i.add(1, saturate)
+  false
+
+// The tops of the small loops `t` found (`smallLoopStep`): those whose last
+// back edge is at most `smallLoopOps()` ops after the top, so that the
+// whole loop is that short. A long loop with a short `continue` is not one.
+pub fn smallLoopTops(t: SmallLoopTracker) -> Map<int, bool>:
+  mut small = Map<int, bool>()
+  if pm := t.places_map:
+    if lm := t.lasts_map:
+      for label, last in lm:
+        top = pm.get(label) ?: continue
+        if isSmallLoopSpan(top, last): now small[label] = true
+    return small
+  len = t.place_labels.length()
+  let i = 0
+  while i < len:
+    last = t.last_at.get(i) ?: -1
+    if last >= 0:
+      top = t.place_at.get(i) ?: 0
+      if isSmallLoopSpan(top, last):
+        if label := t.place_labels.get(i): now small[label] = true
+    now i = i.add(1, saturate)
+  small
+
+// Fused per-run x86_64 pre-encode scan: computes part cuts (`x86Parts`),
+// `StackCheck` (current_func, body_func) pairs for `markerSitesFromRunScans`,
+// and frameless rsp-moving / sigreturn functions for `noFdeFromRunScans`
+// in a single pass over `ops`.
+pub struct X86RunScan:
+  cuts: List<int>
+  site_pairs: List<int>
+  last_enter: int
+  no_fde: List<int>
+  leading_no_fde: bool
+
+pub fn x86ScanRun(ops: List<Op>, jobs: int, need_sites: bool) -> X86RunScan:
+  n = ops.length()
+  if n == 0:
+    return X86RunScan(
+      cuts: [0, 0]
+      site_pairs: []
+      last_enter: -1
+      no_fde: []
+      leading_no_fde: false
+    )
+  mut enters: List<int> = []
+  mut small = Map<int, bool>()
+  mut wide_at: List<int> = []
+  mut wide_from: List<int> = []
+  mut site_pairs: List<int> = []
+  mut no_fde: List<int> = []
+  mut tracker = newSmallLoopTracker()
+  let unit = 0
+  let wide_unit = -1
+  let current = -1
+  let noted = -1
+  let leading_no_fde = false
+  let i = 0
+  while i < n:
+    op = ops[i]
+    if op is Enter:
+      now enters.push(i)
+      now current = op.index
+      if not fallsIntoEnter(ops, i, op.index):
+        if i > 0:
+          if hasSmallLoop(tracker): now small[unit] = true
+          now unit = i
+          resetSmallLoopTracker(mut tracker)
+        now wide_unit = i
+    elif op is StackCheck:
+      if need_sites:
+        now site_pairs.push(current)
+        now site_pairs.push(op.body)
+    elif op is Place or op is Jump or op is Branch:
+      smallLoopStep(mut tracker, op, i)
+    elif op is Asm:
+      if isWideAsmOp(op):
+        now wide_at.push(i)
+        now wide_from.push(wide_unit)
+      if current >= 0:
+        if current != noted and (x86AsmMovesRsp(op) or x86AsmSigreturn(op)):
+          now no_fde.push(current)
+          now noted = current
+      elif not leading_no_fde and (x86AsmMovesRsp(op) or x86AsmSigreturn(op)):
+        now leading_no_fde = true
+    now i = i.add(1, saturate)
+  if hasSmallLoop(tracker): now small[unit] = true
+  cuts = x86PartsFromEnters(enters, n, jobs, WideAsms(at: wide_at, from: wide_from), small)
+  X86RunScan(
+    cuts: cuts
+    site_pairs: site_pairs
+    last_enter: current
+    no_fde: no_fde
+    leading_no_fde: leading_no_fde
+  )
+
+// Reconstructs `markerSitesOfRuns(c, runs)` from per-run `X86RunScan`s in run
+// order, producing the exact same site list without re-walking the ops.
+pub fn markerSitesFromRunScans(c: Code, scans: List<X86RunScan>) -> List<int>:
+  if c.sites.length() == 0: return []
+  mut sites: List<int> = []
+  now sites.reserve(c.funcs)
+  let k = 0
+  while k < c.funcs:
+    now sites.push(c.sites.get(k) ?: 0)
+    now k = k.add(1, saturate)
+  let carry = -1
+  for scan in scans:
+    let i = 0
+    while i.add(1, saturate) < scan.site_pairs.length():
+      raw_cur = scan.site_pairs.get(i) ?: -1
+      body = scan.site_pairs.get(i.add(1, saturate)) ?: -1
+      cur = if raw_cur >= 0: raw_cur else: carry
+      site = sites.get(cur) ?: 0
+      if body >= 0 and body < sites.length(): now sites[body] = site
+      now i = i.add(2, saturate)
+    if scan.last_enter >= 0: now carry = scan.last_enter
+  sites
+
+// Reconstructs `x86NoFdeOfRuns(runs)` from per-run `X86RunScan`s in run order.
+pub fn noFdeFromRunScans(scans: List<X86RunScan>) -> List<int>:
+  mut out: List<int> = []
+  let carry = -1
+  let noted = -1
+  for scan in scans:
+    if scan.leading_no_fde and carry >= 0 and carry != noted:
+      now out.push(carry)
+      now noted = carry
+    for idx in scan.no_fde:
+      if idx != noted:
+        now out.push(idx)
+        now noted = idx
+    if scan.last_enter >= 0: now carry = scan.last_enter
+  out
+
+// Cut offsets from sorted `Enter` offsets `enters` across `total` ops,
+// given `wide` and `small`; shared by `x86PartsOf` and `x86PartsOfChunkScans`.
+fn x86PartsFromEnters(
+  enters: List<int>
+  total: int
+  jobs: int
+  wide: WideAsms
+  small: Map<int, bool>
+) -> List<int>:
   mut cuts = [0]
-  if total == 0: return [0, total]
+  if total == 0: return [0, 0]
   split = jobs > 1
   quotient = if jobs > 1: total / jobs else: total
   size = if quotient < 1: 1 else: quotient
-  wide = wideAsms(c.ops)
-  small = smallLoopUnits(c.ops)
   let w = 0
   let next = size
-  let at = 0
-  for op in c.ops:
-    if op is Enter and at > 0:
-      // `unitAlign(c.ops, at) > codeAlign()`, without its walk of the
+  for at in enters:
+    if at > 0:
+      // `unitAlign(ops, at) > codeAlign()`, without its walk of the
       // unit (`wideAsms`, `smallLoopUnits`).
       while w < wide.at.length() and (wide.at.get(w) ?: 0) < at:
         now w = w.add(1, saturate)
@@ -4589,31 +4941,170 @@ pub fn x86Parts(c: Code, jobs: int) -> List<int>:
       if (split and at >= next) or aligned:
         now cuts.push(at)
         now next = at.add(size, saturate)
-    now at = at.add(1, saturate)
   now cuts.push(total)
   cuts
 
+// `x86Parts`, given its two walks of the ops (`wideAsms`,
+// `smallLoopUnits`), which a caller with tasks may work out in chunks
+// (`unitChunks`, `wideAsmsRange`, `smallLoopUnitsRange`).
+pub fn x86PartsOf(c: Code, jobs: int, wide: WideAsms, small: Map<int, bool>) -> List<int>:
+  mut enters: List<int> = []
+  let at = 0
+  for op in c.ops:
+    if op is Enter: now enters.push(at)
+    now at = at.add(1, saturate)
+  x86PartsFromEnters(enters, c.ops.length(), jobs, wide, small)
+
+// Whether `op` is an `Asm` with a `.balign` wider than `codeAlign()`,
+// shared by `wideAsmsRange` and `x86ScanChunk`.
+fn isWideAsmOp(op: Op) -> bool:
+  if op is Asm:
+    for line in op.lines:
+      if align := asmAlign(line):
+        if align > codeAlign(): return true
+  false
+
+// One chunk's scan for `x86PartsOfChunkScans`: its op count, every
+// `Enter`'s local offset, its small-loop unit starts, and its wide
+// `.balign` asms, all in one walk of the chunk.
+pub struct ChunkX86Scan:
+  len: int
+  enters: List<int>
+  small: Map<int, bool>
+  wide: WideAsms
+
+// Scans one chunk of whole functions (`ops`, each chunk after the first
+// starting at a unit-start `Enter`) in a single walk for
+// `x86PartsOfChunkScans`.
+pub fn x86ScanChunk(ops: List<Op>) -> ChunkX86Scan:
+  n = ops.length()
+  mut enters: List<int> = []
+  mut small = Map<int, bool>()
+  mut wide_at: List<int> = []
+  mut wide_from: List<int> = []
+  mut tracker = newSmallLoopTracker()
+  let unit = 0
+  let wide_unit = -1
+  let i = 0
+  while i < n:
+    op = ops[i]
+    if op is Enter:
+      now enters.push(i)
+      if not fallsIntoEnter(ops, i, op.index):
+        if i > 0:
+          if hasSmallLoop(tracker): now small[unit] = true
+          now unit = i
+          resetSmallLoopTracker(mut tracker)
+        now wide_unit = i
+    elif op is Place or op is Jump or op is Branch:
+      smallLoopStep(mut tracker, op, i)
+    elif isWideAsmOp(op):
+      now wide_at.push(i)
+      now wide_from.push(wide_unit)
+    now i = i.add(1, saturate)
+  if n > 0 and hasSmallLoop(tracker): now small[unit] = true
+  ChunkX86Scan(len: n, enters: enters, small: small, wide: WideAsms(at: wide_at, from: wide_from))
+
+// `x86Parts` from per-chunk `x86ScanChunk` results, matching `x86Parts` on
+// the concatenated ops without flattening or re-walking all ops.
+pub fn x86PartsOfChunkScans(scans: List<ChunkX86Scan>, jobs: int) -> List<int>:
+  let total = 0
+  let total_enters = 0
+  for s in scans:
+    now total_enters = total_enters.add(s.enters.length(), saturate)
+  mut enters: List<int> = []
+  now enters.reserve(total_enters)
+  mut small = Map<int, bool>()
+  mut wide_at: List<int> = []
+  mut wide_from: List<int> = []
+  for s in scans:
+    base = total
+    for local_at in s.enters:
+      now enters.push(local_at.add(base, saturate))
+    for k, _ in s.small:
+      now small[k.add(base, saturate)] = true
+    for a in s.wide.at:
+      now wide_at.push(a.add(base, saturate))
+    for f in s.wide.from:
+      now wide_from.push(if f >= 0: f.add(base, saturate) else: f)
+    now total = total.add(s.len, saturate)
+  x86PartsFromEnters(enters, total, jobs, WideAsms(at: wide_at, from: wide_from), small)
+
+// `x86Parts` of `c` from the chunks' walks (`unitChunks`): `smalls` the
+// `smallLoopUnitsRange` maps and `wides` the `wideAsmsRange` lists, each in
+// chunk order. The small maps, keyed by unit start, join without overlap,
+// and the wide lists join in order, as the serial walks' results.
+pub fn x86PartsOfChunks(
+  c: Code
+  jobs: int
+  smalls: List<Map<int, bool>>
+  wides: List<WideAsms>
+) -> List<int>:
+  mut small = Map<int, bool>()
+  for part in smalls:
+    for at, _ in part:
+      now small[at] = true
+  mut at: List<int> = []
+  mut from: List<int> = []
+  for part in wides:
+    for a in part.at:
+      now at.push(a)
+    for f in part.from:
+      now from.push(f)
+  x86PartsOf(c, jobs, WideAsms(at: at, from: from), small)
+
 // The ops that start a unit (an `Enter` nothing falls into) whose unit
-// has a small loop (`loopStep`, `smallTops`), and so starts on 64
+// has a small loop (`SmallLoopTracker`), and so starts on 64
 // (`unitAlign`), in one walk of the ops: `x86Parts` starts a part at
 // each, so that `x86Joined` puts it there, as for a wide `asm`
 // (`wideAsms`).
 fn smallLoopUnits(ops: List<Op>) -> Map<int, bool>:
+  smallLoopUnitsRange(ops, 0, ops.length())
+
+// `smallLoopUnits` over ops `lo` to `hi` alone, where `lo` is 0 or a unit
+// start (`unitChunks`) and `hi` the ops' count or a unit start: the walk
+// resets at a unit start, so each such chunk's units are the whole walk's
+// there, and the chunks' maps, keyed by unit start, join without overlap.
+pub fn smallLoopUnitsRange(ops: List<Op>, lo: int, hi: int) -> Map<int, bool>:
   mut units = Map<int, bool>()
-  let mut places = Map<int, int>()
-  let mut lasts = Map<int, int>()
-  let unit = 0
-  let i = 0
-  for op in ops:
-    if op is Enter and i > 0 and not fallsInto(ops, i):
-      if smallTops(places, lasts).length() > 0: now units[unit] = true
+  mut tracker = newSmallLoopTracker()
+  let unit = lo
+  let i = if lo > 0: lo else: 0
+  while i < hi and i < ops.length():
+    op = ops[i]
+    if op is Enter and not fallsInto(ops, i) and i > 0:
+      if hasSmallLoop(tracker): now units[unit] = true
       now unit = i
-      now places = Map<int, int>()
-      now lasts = Map<int, int>()
-    loopStep(mut places, mut lasts, op, i)
+      resetSmallLoopTracker(mut tracker)
+    elif op is Place or op is Jump or op is Branch:
+      smallLoopStep(mut tracker, op, i)
     now i = i.add(1, saturate)
-  if smallTops(places, lasts).length() > 0: now units[unit] = true
+  if hasSmallLoop(tracker): now units[unit] = true
   units
+
+// Where `ops` split into about `n` chunks of about equal op counts for
+// `smallLoopUnitsRange` and `wideAsmsRange`: each chunk's first op, then
+// the ops' count. Every start but the first is a unit start (an `Enter`
+// nothing falls into, `fallsInto`), so no chunk starts where a unit falls
+// in from the one before.
+pub fn unitChunks(ops: List<Op>, n: int) -> List<int>:
+  total = ops.length()
+  mut cuts = [0]
+  if n > 1:
+    size = total / n
+    let k = 1
+    while k < n:
+      let at = size.mul(k, saturate)
+      last = cuts.get(cuts.length().sub(1, saturate)) ?: 0
+      if at <= last: now at = last.add(1, saturate)
+      while at < total:
+        op = ops.get(at) ?: break
+        if op is Enter and not fallsInto(ops, at): break
+        now at = at.add(1, saturate)
+      if at < total: now cuts.push(at)
+      now k = k.add(1, saturate)
+  now cuts.push(total)
+  cuts
 
 // The `Asm` ops with a line `.balign` that asks for more than
 // `codeAlign()` (`asmAlign`), in order (`at`), and for each the last op
@@ -4624,28 +5115,30 @@ fn smallLoopUnits(ops: List<Op>) -> Map<int, bool>:
 // reaches that op, and stops before any later one. `x86Parts` asks this
 // at each `Enter` with one walk of the ops in all, where a walk of each
 // unit took about 100 ms of a serial encode (a bench host, Nov 24).
-struct WideAsms:
+pub struct WideAsms:
   at: List<int>
   from: List<int>
 
 fn wideAsms(ops: List<Op>) -> WideAsms:
+  wideAsmsRange(ops, 0, ops.length())
+
+// `wideAsms` for the `Asm` ops from `lo` to `hi`; the walk back to a
+// unit's start reads all of `ops`, so chunks' lists, joined in order
+// (`x86PartsOfChunks`), are the whole walk's.
+pub fn wideAsmsRange(ops: List<Op>, lo: int, hi: int) -> WideAsms:
   mut at: List<int> = []
   mut from: List<int> = []
-  let i = 0
-  for op in ops:
-    if op is Asm:
-      let wide = false
-      for line in op.lines:
-        if align := asmAlign(line):
-          if align > codeAlign(): now wide = true
-      if wide:
-        let j = i
-        while j >= 0:
-          o = ops.get(j) ?: break
-          if o is Enter and not fallsInto(ops, j): break
-          now j = j.sub(1, saturate)
-        now at.push(i)
-        now from.push(j)
+  let i = lo
+  while i < hi:
+    op = ops.get(i) ?: break
+    if isWideAsmOp(op):
+      let j = i
+      while j >= 0:
+        o = ops.get(j) ?: break
+        if o is Enter and not fallsInto(ops, j): break
+        now j = j.sub(1, saturate)
+      now at.push(i)
+      now from.push(j)
     now i = i.add(1, saturate)
   WideAsms(at: at, from: from)
 
@@ -4662,17 +5155,62 @@ pub fn x86Joined(
   parts: List<X86Part>
   no_fde: List<int>
 ) -> X86Image | x86_64.LabelError:
-  mut code = start.code
-  mut labels = start.labels
+  mut own = parts
+  x86JoinedTaking(start, mut own, no_fde)
+
+// `x86Joined` of `parts`, each of which it lets go of as it is joined: the
+// slot is left holding an empty part, so a caller that holds no other
+// reference to the parts has each one freed as its code is copied into the
+// image, not all of them whole beside the whole image (about 360 MB more at
+// the join's peak for a large program's test, Dec 5 2026). A caller that
+// holds the parts too frees none, as with `x86Joined`.
+pub fn x86JoinedTaking(
+  start: X86Start
+  mut parts: List<X86Part>
+  no_fde: List<int>
+) -> X86Image | x86_64.LabelError:
+  // Room for the parts' code, each after at most 126 bytes of padding
+  // (`alignPhase`: a boundary of at most 64 and a phase under 64), and for
+  // their fixups, labels, and frame marks, so the join's lists grow by no copies.
   shared = x86_64.labelCount(start.labels)
+  let room = start.code.length()
+  let fixups = 0
+  let total_labels = shared
+  let total_marks = 0
+  let total_pre_fdes = 0
+  let total_pre_fde_bytes = 0
+  for part in parts:
+    now room = room.add(part.code.length(), saturate).add(126, saturate)
+    now fixups = fixups.add(part.labels.fixups.length(), saturate)
+    now total_labels = total_labels.add(
+      x86_64.labelCount(part.labels).sub(shared, saturate)
+      saturate
+    )
+    now total_marks = total_marks.add(part.frame_marks.length(), saturate)
+    now total_pre_fdes = total_pre_fdes.add(part.pre_fdes.entries.length(), saturate)
+    now total_pre_fde_bytes = total_pre_fde_bytes.add(part.pre_fdes.data.length(), saturate)
+  mut code = Bytes.withCapacity(room)
+  now code.append(start.code)
+  mut labels = start.labels
+  x86_64.reserveFixups(mut labels, fixups)
+  x86_64.reservePlaced(mut labels, total_labels)
   base = elf.textOffset(start.tls)
   mut frame_marks: List<int> = []
-  for part in parts:
-    alignPhase(mut code, base, part.align, part.phase)
-    x86_64.joinLabels(mut labels, part.labels, code.length(), shared)!
-    for p in part.frame_marks:
-      now frame_marks.push(p.add(code.length(), saturate))
-    now code.append(part.code)
+  if total_marks > 0: now frame_marks.reserve(total_marks)
+  mut pre_entries: List<int> = []
+  mut pre_ends: List<int> = []
+  if total_pre_fdes > 0:
+    now pre_entries.reserve(total_pre_fdes)
+    now pre_ends.reserve(total_pre_fdes)
+  mut pre_fdes = X86PreFdes(
+    entries: pre_entries
+    ends: pre_ends
+    data: Bytes.withCapacity(total_pre_fde_bytes)
+  )
+  let at = 0
+  while at < parts.length():
+    joinPart(mut parts, at, shared, base, mut code, mut labels, mut frame_marks, mut pre_fdes)!
+    now at = at.add(1, saturate)
   X86Image(
     code: code
     data: start.data
@@ -4683,7 +5221,32 @@ pub fn x86Joined(
     funcs: start.g.entries.length()
     frame_marks: frame_marks
     no_fde: no_fde
+    pre_fdes: pre_fdes
   )
+
+// Part `at` of `parts` joined after `code`'s end, which it frees from `parts`
+// once its code and labels are copied (`x86JoinedTaking`).
+fn joinPart(
+  mut parts: List<X86Part>
+  at: int
+  shared: int
+  base: int
+  mut code: Bytes
+  mut labels: x86_64.Labels
+  mut frame_marks: List<int>
+  mut pre_fdes: X86PreFdes
+) -> null | x86_64.LabelError:
+  part = parts.get(at) ?: return null
+  alignPhase(mut code, base, part.align, part.phase)
+  part_base = code.length()
+  x86_64.joinLabels(mut labels, part.labels, part_base, shared)!
+  for p in part.frame_marks:
+    now frame_marks.push(p.add(part_base, saturate))
+  appendPreFdes(mut pre_fdes, part.pre_fdes, part_base)
+  now code.append(part.code)
+  if at >= 0 and at < parts.length():
+    now parts[at] = X86Part(code: Bytes(), labels: x86_64.labels())
+  null
 
 // The symbols of `image`'s text (`textSymbols`), where `image` is `c`'s
 // (`x86Image`, or `x86Joined` of its parts): `x86Start` makes each
@@ -4692,8 +5255,19 @@ pub fn x86Symbols(c: Code, image: X86Image) -> List<elf.Symbol> | CodegenError:
   mut entries: List<int> = []
   while entries.length() < c.funcs:
     now entries.push(image.labels.offset(x86_64.Label(id: entries.length())) ?: -1)
-  symbols = (textSymbols(c, entries, image.code.length(), true))!
-  preambleSymbols(symbols, image.spans)
+  x86SymbolsAt(c, entries, image.code.length(), image.spans)
+
+// `x86Symbols` of a text of `size` bytes whose functions' entries are
+// `entries` (-1 for one not placed) and whose preamble's routines are
+// `spans`, as lsc's linker lays it out (compiler/lsc/lsc_link.lsc).
+pub fn x86SymbolsAt(
+  c: Code
+  entries: List<int>
+  size: int
+  spans: List<UnwindSpan>
+) -> List<elf.Symbol> | CodegenError:
+  symbols = (textSymbols(c, entries, size, true))!
+  preambleSymbols(symbols, spans)
 
 // `symbols` with its first, `_start` over the whole preamble, split into
 // one symbol for each of the preamble's routines (`X86Start.spans`:
@@ -4779,7 +5353,7 @@ fn emitRange(
 // (compiler/lsc/stacks.lsc), or ops before a range's first `Enter`; its
 // code and its out-of-line code (`emitColdStubs`, `emitKeepStub`) depend
 // on its own ops alone, and on what `X86` gives for the numbers they name
-// (keep_x86.lsc, `unitKey`).
+// (keep_x86.lsc, `unitKeyInto`).
 fn unitEnd(ops: List<Op>, at: int, end: int) -> int:
   let i = at.add(1, saturate)
   while i < end:
@@ -5231,11 +5805,19 @@ fn alignTo(mut code: Bytes, base: int, align: int in 1..64):
   alignPhase(mut code, base, align, 0)
 
 // NOPs at the end of `code` until the address of its end (`alignCode`) is
-// `phase` past a multiple of `align`, a power of two above `phase`.
-fn alignPhase(mut code: Bytes, base: int, align: int in 1..64, phase: int in 0..63):
-  past = base.add(code.length(), saturate) % align
+// `phase` past a multiple of `align`, a power of two above `phase`
+// (`alignPad` of them). lsc's linker places each object's text so too
+// (compiler/lsc/lsc_link.lsc).
+pub fn alignPhase(mut code: Bytes, base: int, align: int in 1..64, phase: int in 0..63):
+  pad = alignPad(base.add(code.length(), saturate), align, phase)
+  if pad > 0: x86_64.nops(mut code, pad)
+
+// How many bytes `alignPhase` pads with at `at`, an address less the
+// load address: to `phase` past a multiple of `align`.
+pub fn alignPad(at: int, align: int in 1..64, phase: int in 0..63) -> int:
+  past = at % align
   want = phase % align
-  if past != want: x86_64.nops(mut code, (want.sub(past, saturate).add(align, saturate)) % align)
+  (want.sub(past, saturate).add(align, saturate)) % align
 
 // How far past its boundary (`startAlign`) the code from op `at` starts:
 // 0 where the boundary is `codeAlign()`; else the bytes the first wide
@@ -5289,7 +5871,7 @@ pub fn startPhase(
 // `LSC_FUNC_ALIGN=off`), or the wider of it
 // and what the unit's own code asks for (`unitAlign`): `codeAlign()`, or 64 where its unit
 // (`unitEnd`: up to the next `Enter` that nothing falls into) has a small
-// loop (`smallTops`), or more where an `asm` block in it has a line
+// loop (`SmallLoopTracker`), or more where an `asm` block in it has a line
 // `.balign` that asks for more (`asmAlign`), as
 // runtime/strings.lsc's scan loops ask for 64, a cache line. `asmLines`
 // pads such a line from the address, but a part's code is encoded before
@@ -5311,19 +5893,19 @@ pub fn startAlign(g: X86, ops: List<Op>, at: int) -> int in 1..64:
 // `codeAlign()`, as it did before every start went on `funcAlign`.
 pub fn unitAlign(ops: List<Op>, at: int) -> int in 1..64:
   let most: int in 1..64 = codeAlign()
-  mut places = Map<int, int>()
-  mut lasts = Map<int, int>()
+  mut tracker = newSmallLoopTracker()
   let i = at
-  while i < ops.length():
-    op = ops.get(i) ?: break
-    if op is Enter and i > at and not fallsInto(ops, i): break
+  while i >= 0 and i < ops.length():
+    op = ops[i]
+    if op is Enter and i > at and not fallsIntoEnter(ops, i, op.index): break
     if op is Asm:
       for line in op.lines:
         if align := asmAlign(line):
           if align > most: now most = align
-    loopStep(mut places, mut lasts, op, i)
+    elif op is Place or op is Jump or op is Branch:
+      smallLoopStep(mut tracker, op, i)
     now i = i.add(1, saturate)
-  if most < 64 and smallTops(places, lasts).length() > 0: return 64
+  if most < 64 and hasSmallLoop(tracker): return 64
   most
 
 // `unitAlign`'s `asm` boundary alone: `codeAlign()`, or the widest `.balign`
@@ -5331,43 +5913,15 @@ pub fn unitAlign(ops: List<Op>, at: int) -> int in 1..64:
 fn asmAlignIn(ops: List<Op>, at: int) -> int in 1..64:
   let most: int in 1..64 = codeAlign()
   let i = at
-  while i < ops.length():
-    op = ops.get(i) ?: break
-    if op is Enter and i > at and not fallsInto(ops, i): break
+  while i >= 0 and i < ops.length():
+    op = ops[i]
+    if op is Enter and i > at and not fallsIntoEnter(ops, i, op.index): break
     if op is Asm:
       for line in op.lines:
         if align := asmAlign(line):
           if align > most: now most = align
     now i = i.add(1, saturate)
   most
-
-// One op `op`, at `at`, of a walk that finds the small loops: a `Place`
-// goes in `places`, and a `Jump` or `Branch` to a label placed before it,
-// a loop's back edge, in `lasts`, so that each top's entry ends as its
-// last back edge (`smallTops`). Every decision that a loop is small
-// walks this way: the top's padding (`functionLabels`), its unit's
-// boundary (`startAlign`, keep_x86.lsc's `unitKey`) and the part cuts
-// (`smallLoopUnits`).
-pub fn loopStep(mut places: Map<int, int>, mut lasts: Map<int, int>, op: Op, at: int):
-  if op is Place:
-    now places[op.label] = at
-    return
-  let label = -1
-  if op is Jump: now label = op.label
-  if op is Branch: now label = op.label
-  if label < 0: return
-  if places.has(label): now lasts[label] = at
-
-// The tops of the small loops a walk found (`loopStep`): those whose last
-// back edge is at most `smallLoopOps()` ops after the top, so that the
-// whole loop is that short. A long loop with a short `continue` is not
-// one.
-pub fn smallTops(places: Map<int, int>, lasts: Map<int, int>) -> Map<int, bool>:
-  mut small = Map<int, bool>()
-  for label, last in lasts:
-    top = places.get(label) ?: continue
-    if last.sub(top, saturate) <= smallLoopOps(): now small[label] = true
-  small
 
 // The labels of the function whose ops start at `from`, just after its
 // `Enter` (`functionLabels`): `tops`, those that a `Jump` or `Branch`
@@ -5386,26 +5940,28 @@ struct FunctionLabels:
 fn functionLabels(ops: List<Op>, from: int) -> FunctionLabels:
   mut places = Map<int, int>()
   mut tops = Map<int, bool>()
-  // `loopStep`'s walk, so that a top is small here exactly where the
-  // unit's walks (`unitAlign`, `smallLoopUnits`, `unitKey`) count it.
-  mut seen = Map<int, int>()
-  mut lasts = Map<int, int>()
+  // `smallLoopStep`'s walk, so that a top is small here exactly where the
+  // unit's walks (`unitAlign`, `smallLoopUnits`, `unitKeyInto`, `x86ScanRun`,
+  // `x86ScanChunk`) count it.
+  mut tracker = newSmallLoopTracker()
   let i = from
-  while i < ops.length():
-    op = ops.get(i) ?: break
+  while i >= 0 and i < ops.length():
+    op = ops[i]
     if op is Enter: break
-    loopStep(mut seen, mut lasts, op, i)
     if op is Place:
+      smallLoopStep(mut tracker, op, i)
       now places[op.label] = i
     elif op is Jump:
+      smallLoopStep(mut tracker, op, i)
       if places.get(op.label) is int: now tops[op.label] = true
     elif op is Branch:
+      smallLoopStep(mut tracker, op, i)
       if places.get(op.label) is int: now tops[op.label] = true
     now i = i.add(1, saturate)
-  FunctionLabels(tops: tops, places: places, small: smallTops(seen, lasts))
+  FunctionLabels(tops: tops, places: places, small: smallLoopTops(tracker))
 
 // The most ops from a loop's top to its last back edge for its head to go
-// on a 64-byte line (`alignLoopTop`, `smallTops`): 12, about 60 bytes of code at the
+// on a 64-byte line (`alignLoopTop`, `smallLoopTops`): 12, about 60 bytes of code at the
 // ops' usual 3 to 6. A loop that small runs its body many times for each
 // entry, and on a 32-byte head its body crosses a 64-byte line or not by
 // where the code before it ends: value_copy's call loops, 0x26 bytes,
@@ -5453,19 +6009,31 @@ pub fn x86StartSited(c: Code, sites: List<int>) -> X86Start | CodegenError | x86
   _ = macosImports(c, false, [])!
   mut labels = x86_64.labels()
   mut entries: List<x86_64.Label> = []
+  if c.funcs > 0: now entries.reserve(c.funcs)
   while entries.length() < c.funcs:
     now entries.push(now labels.fresh())
   mut marks: List<x86_64.Label> = []
+  if c.labels > 0: now marks.reserve(c.labels)
   while marks.length() < c.labels:
     now marks.push(now labels.fresh())
   // The data: each of `Code.data` on a 16-byte boundary, then each string
   // `print` prints, then `true` and `false`, each with its line feed. The
   // data segment starts on a page.
-  mut data = Bytes.withCapacity(64)
+  let data_cap = 64
+  for item in c.data:
+    now data_cap = data_cap.add(item.length(), saturate).add(16, saturate)
+  for text in c.strings:
+    now data_cap = data_cap.add(text.length(), saturate)
+  mut data = Bytes.withCapacity(data_cap)
   mut items: List<x86_64.Label> = []
+  if c.data.length() > 0: now items.reserve(c.data.length())
   mut strings: List<x86_64.Label> = []
   mut sizes: List<int> = []
+  if c.strings.length() > 0:
+    now strings.reserve(c.strings.length())
+    now sizes.reserve(c.strings.length())
   mut placements: List<(x86_64.Label, int)> = []
+  now placements.reserve(c.data.length().add(c.strings.length(), saturate).add(4, saturate))
   for item in c.data:
     while data.length() % 16 != 0:
       now data.push(0)
@@ -5494,24 +6062,13 @@ pub fn x86StartSited(c: Code, sites: List<int>) -> X86Start | CodegenError | x86
   mut threads: List<int> = []
   let tcb: x86_64.Label | null = null
   if c.tls.length() > 0:
-    while data.length() % 16 != 0:
-      now data.push(0)
-    now tls = elf.Tls(offset: data.length(), size: image.bytes.length(), align: tlsAlign())
-    now data.append(image.bytes)
-    reach = tlsRound(image.bytes.length())
-    while data.length().add(reach, saturate) % 64 != 0:
-      now data.push(0)
-    pointer = data.length().add(reach, saturate)
-    now data.append(image.bytes)
-    while data.length() < pointer:
-      now data.push(0)
+    block = tlsMainBlockInto(mut data, image.bytes)
+    now tls = block.tls
     label = now labels.fresh()
-    now placements.push((label, pointer))
+    now placements.push((label, block.pointer))
     now tcb = label
-    while data.length() < pointer.add(tlsControl(true), saturate):
-      now data.push(0)
     for offset in image.offsets:
-      now threads.push(offset.sub(reach, saturate))
+      now threads.push(offset.sub(block.reach, saturate))
   print_int = now labels.fresh()
   print_bool = now labels.fresh()
   print_line = now labels.fresh()

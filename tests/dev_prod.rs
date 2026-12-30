@@ -152,9 +152,10 @@ fn log_out_writes_what_print_writes() {
     assert_eq!(text(&printed.stdout), text(&logged.stdout));
 }
 
-/// `lsc fix --prod` rewrites each `print` to `log.out`, and a call of a
-/// function that then waits takes its wait (S9); plain `lsc fix` leaves
-/// `print` alone, since it is right in dev code.
+/// `lsc fix --prod` rewrites each `print` to a log line, `log(x)`, which
+/// never waits, so a call of a function that then logs takes no wait (step
+/// B of the infallible-log-writes design); plain `lsc fix` leaves `print`
+/// alone, since it is right in dev code.
 #[test]
 fn fix_prod_rewrites_print_to_log_out() {
     let dir = workspace("fix");
@@ -170,21 +171,21 @@ fn fix_prod_rewrites_print_to_log_out() {
     assert!(fixed.status.success(), "{}", text(&fixed.stderr));
     assert_eq!(
         std::fs::read_to_string(dir.join("main.lsc")).unwrap(),
-        "fn show[log](n: int):\n  _ <= log.out(n)\n\nfn main[log]():\n  await show(1)\n  _ <= log.out(\"print\")\n"
+        "fn show[log](n: int):\n  log(n)\n\nfn main[log]():\n  show(1)\n  log(\"print\")\n"
     );
     let run = lsc(&dir, &["run", "main.lsc"]);
     assert_eq!(text(&run.stdout), "1\nprint\n", "{}", text(&run.stderr));
 }
 
 /// What `lsc fix --prod` cannot rewrite, it names, and writes nothing: a
-/// value `log.out` does not take. (A function that does not hold `log`
+/// value a log line does not take. (A function that does not hold `log`
 /// gets it: tests/prod_log_fix.rs.)
 #[test]
 fn fix_prod_names_what_it_cannot_rewrite() {
     let dir = workspace("fix-refused");
     let cases = [(
         "fn main[log]():\n  print([1, 2])\n",
-        "main.lsc:2:9: error: cannot rewrite `print` of a `List<int>` value: `log.out` takes a number, a bool or a string; write its text, then run `lsc fix --prod` again\n",
+        "main.lsc:2:9: error: cannot rewrite `print` of a `List<int>` value: a log line takes a number, a bool or a string; write its text, then run `lsc fix --prod` again\n",
     )];
     for (source, message) in cases {
         std::fs::write(dir.join("main.lsc"), source).unwrap();

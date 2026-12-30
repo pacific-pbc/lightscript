@@ -13,9 +13,9 @@ use ot::reference::{
     RotationForkProof, Server, ServerForkProof, SharedSide, Side, SignedOp, Step, Tail, Tree, Unit, Value,
     apply, apply_charged, author_fork_json, block_json, body_json, canonical_bytes, check_author_fork,
     check_tp1, clip, digest, entry_hash, genesis_head, head_json, is_rotation_fork, is_server_fork,
-    json_depth, mark_key, markdown, measure_transform, number, object, op_bytes, op_json, parse_logged_op,
-    parse_op, read_author_fork, read_block, read_body, read_message, read_shared_proof, read_tree,
-    record_from_chain, replica_key, reply_json, rotation_json, run, runs, shared_proof_json,
+    json_depth, mark_key, markdown, measure_transform, number, object, op_bytes, op_json, parse_local_op,
+    parse_logged_op, parse_op, read_author_fork, read_block, read_body, read_message, read_shared_proof,
+    read_tree, record_from_chain, replica_key, reply_json, rotation_json, run, runs, shared_proof_json,
     signed_rotation_json, step_cost, string, substitute_tokens, transform, transform_component, tree_bytes,
     tree_json, valid_name, verify_author_fork, verify_fork_proof, verify_head, verify_log, verify_log_keys,
     verify_rotation, verify_shared_proof,
@@ -39,6 +39,7 @@ const CASES: &[&str] = &[
     "client-keeps-prov-across-refusals",
     "client-rebases-on-revision-expired",
     "client-splits-a-batch-after-repeated-refusals",
+    "client-splits-op-over-component-cap",
     "comment-across-blocks",
     "concurrent-insert-a-first",
     "concurrent-insert-b-first",
@@ -158,7 +159,7 @@ fn keys(json: &Json) -> Vec<&str> {
 }
 
 fn op(json: &Json, context: &str) -> Op {
-    parse_op(json).unwrap_or_else(|e| panic!("{context}: {e}"))
+    parse_local_op(json).unwrap_or_else(|e| panic!("{context}: {e}"))
 }
 
 fn tree(json: &Json, context: &str) -> Tree {
@@ -562,6 +563,116 @@ fn a_changed_prov_breaks_the_batch_chain() {
         canonical_bytes(OP_PREFIX, &body_json(&signed_body)),
         canonical_bytes(OP_PREFIX, &body_json(&changed_body))
     );
+}
+
+/// The reference client applies `docs/ot.md` The client, item 2.1's body byte
+/// cap: a multi-component op whose single-op body passes 256 KiB is split into
+/// consecutive ops within `MAX_BODY_BYTES`, each keeping the original `time`
+/// and `prov`.
+#[test]
+fn reference_client_splits_op_over_body_cap() {
+    let initial =
+        Tree { meta: BTreeMap::from([("k".to_string(), string(""))]), body: vec![paragraph("p1", "abc")] };
+    let mut big_op = Vec::with_capacity(17);
+    for i in 0..17 {
+        let ch = if i == 16 { "b" } else { "a" };
+        big_op.push(Component::Replace {
+            at: Addr { block: Vec::new(), tail: Tail::Meta("k".to_string()) },
+            value: string(&ch.repeat(16_000)),
+        });
+    }
+    let prov = object(vec![("merge", string("mrg_01"))]);
+    let steps = vec![
+        Step::Edit { client: "a".to_string(), op: big_op, prov: Some(prov.clone()), time: 1000 },
+        Step::Receive { client: "a".to_string(), sig_valid: true, rule: None },
+        Step::Deliver { client: "a".to_string(), count: 1 },
+        Step::Receive { client: "a".to_string(), sig_valid: true, rule: None },
+        Step::Deliver { client: "a".to_string(), count: 1 },
+        Step::Deliver { client: "b".to_string(), count: 2 },
+    ];
+    let clients = vec!["a".to_string(), "b".to_string()];
+    let out = run("note-1", KEY, &initial, &clients, &steps).unwrap();
+    let sent = &out.sent["a"];
+    assert_eq!(sent.len(), 2, "expected 2 split batches, got {}", sent.len());
+    assert_eq!(sent[0].ops.len(), 1);
+    assert_eq!(sent[0].ops[0].id, "a-1");
+    assert_eq!(sent[0].ops[0].op.len(), 16);
+    assert_eq!(sent[0].ops[0].time, 1000);
+    assert_eq!(sent[0].ops[0].prov.as_ref(), Some(&prov));
+    assert_eq!(sent[1].ops.len(), 1);
+    assert_eq!(sent[1].ops[0].id, "a-2");
+    assert_eq!(sent[1].ops[0].op.len(), 1);
+    assert_eq!(sent[1].ops[0].time, 1000);
+    assert_eq!(sent[1].ops[0].prov.as_ref(), Some(&prov));
+    assert_eq!(out.states.last().unwrap().meta.get("k"), Some(&string(&"b".repeat(16_000))));
+}
+
+/// The reference client applies `docs/ot.md` The client, items 2.1 and 2.4:
+/// a batch ends before an op whose body passes 256 KiB, and when a single-
+/// component op passes 256 KiB on its own at the front of the buffer, it and
+/// the edits buffered behind it are dropped unsent and the client shows its
+/// known tree.
+#[test]
+fn reference_client_drops_unsendable_single_component_and_buffer() {
+    let initial = one_paragraph("p1", "");
+    let steps = vec![
+        Step::Edit { client: "a".to_string(), op: vec![ti(&[0], 0, "x")], prov: None, time: 1 },
+        Step::Edit { client: "a".to_string(), op: vec![ti(&[0], 1, "y")], prov: None, time: 2 },
+        Step::Edit {
+            client: "a".to_string(),
+            op: vec![ti(&[0], 2, &"😀".repeat(MAX_INSERT_UNITS))],
+            prov: None,
+            time: 3,
+        },
+        Step::Edit { client: "a".to_string(), op: vec![ti(&[0], 2, "z")], prov: None, time: 4 },
+        Step::Receive { client: "a".to_string(), sig_valid: true, rule: None },
+        Step::Deliver { client: "a".to_string(), count: 1 },
+        Step::Receive { client: "a".to_string(), sig_valid: true, rule: None },
+        Step::Deliver { client: "a".to_string(), count: 1 },
+        Step::Edit { client: "a".to_string(), op: vec![ti(&[0], 2, "w")], prov: None, time: 5 },
+        Step::Receive { client: "a".to_string(), sig_valid: true, rule: None },
+        Step::Deliver { client: "a".to_string(), count: 1 },
+        Step::Deliver { client: "b".to_string(), count: 3 },
+    ];
+    let clients = vec!["a".to_string(), "b".to_string()];
+    let out = run("note-1", KEY, &initial, &clients, &steps).unwrap();
+    let sent_ids: Vec<Vec<&str>> =
+        out.sent["a"].iter().map(|m| m.ops.iter().map(|b| b.id.as_str()).collect()).collect();
+    assert_eq!(sent_ids, vec![vec!["a-1"], vec!["a-2"], vec!["a-5"]]);
+    assert_eq!(out.states.last().unwrap().body[0].text(), "xyw");
+}
+
+/// The reference client applies `docs/ot.md` The client, items 2.1 and 2.2:
+/// a multi-op batch ends before the first op whose signed op (measured with a
+/// 128-hex-digit signature) would take the wire message past 1 MiB, leaving
+/// that op and later buffered ops for the next batch.
+#[test]
+fn reference_client_ends_batch_at_message_cap() {
+    let initial = one_paragraph("p1", "");
+    let emoji = "😀".repeat(60_000);
+    let mut steps = vec![Step::Disconnect("a".to_string())];
+    for k in 1..=6u64 {
+        steps.push(Step::Edit {
+            client: "a".to_string(),
+            op: vec![ti(&[0], 0, &emoji)],
+            prov: None,
+            time: k,
+        });
+    }
+    steps.extend([
+        Step::Reconnect("a".to_string()),
+        Step::Receive { client: "a".to_string(), sig_valid: true, rule: None },
+        Step::Deliver { client: "a".to_string(), count: 1 },
+        Step::Receive { client: "a".to_string(), sig_valid: true, rule: None },
+        Step::Deliver { client: "a".to_string(), count: 1 },
+        Step::Deliver { client: "b".to_string(), count: 6 },
+    ]);
+    let clients = vec!["a".to_string(), "b".to_string()];
+    let out = run("note-1", KEY, &initial, &clients, &steps).unwrap();
+    let sent_ids: Vec<Vec<&str>> =
+        out.sent["a"].iter().map(|m| m.ops.iter().map(|b| b.id.as_str()).collect()).collect();
+    assert_eq!(sent_ids, vec![vec!["a-1", "a-2", "a-3", "a-4"], vec!["a-5", "a-6"]]);
+    assert_eq!(out.log.len(), 6);
 }
 
 #[test]

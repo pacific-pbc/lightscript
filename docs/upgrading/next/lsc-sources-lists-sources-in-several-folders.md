@@ -30,7 +30,7 @@ From `fu-sources-multifolder`.
 3. Who it hits. A dependency-bump tool, which split its `sources` calls
    by folder. A script that read the stand-aside line from lsc2's own
    standard output in `sources` (a binary started as `lsc2`,
-   `LSC_COMPILER=lsc2` or `LSC_TEST_COMPILER`; item 3 of
+   `LSC_FRONT_DOOR=off` or `LSC_TEST_COMPILER`; item 3 of
    docs/upgrading/next/a-stand-aside-is-an-error-on-standard-error.md) now finds it on standard
    error. The `lsc` front door is unchanged: its error comes from the same
    line, read on either stream (tests/compiler_lsc_front.rs,

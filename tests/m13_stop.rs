@@ -2,6 +2,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 

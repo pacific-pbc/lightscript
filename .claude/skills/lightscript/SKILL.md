@@ -61,9 +61,9 @@ wins. Breaking changes are in the lightscript repo's docs/upgrading/.
 
 ## Waiting
 
-A call that waits (a file, socket, process, task, channel, log write or
-random draw, `clock.sleepMs`, or your own function that waits or holds
-`fs` or `signals`) shows its wait where it is called:
+A call that waits (a file, socket, process, task, channel, Stream write
+or random draw, `clock.sleepMs`, or your own function that waits or
+holds `fs` or `signals`) shows its wait where it is called:
 
 1. On its own line: `x <= f()` binds the result, `await f()` drops it
    and `return await f()` returns it. A line `name <= ...` waits; to
@@ -183,30 +183,31 @@ fn main[log]():
    no longer reaches `fs`.
 3. No top-level type or function, in any module, may reuse one of
    these built-in names:
-   `AddressInUseError` `bool` `Budget` `BufferTooLong` `Bytes`
+   `AddressInUseError` `Affine` `bool` `Budget` `BufferTooLong` `Bytes`
    `callerLocation` `Camera` `CameraBudget` `CameraError`
    `CameraFormat` `CameraFrame` `CameraInfo` `CancelledError`
    `Channel` `ChannelClosed` `Cleanup` `ClosedError`
    `CrossDeviceError` `crypto` `debugText` `DirEntry` `DirHandle` `DiskSpace` `ed25519`
-   `Ed25519Error` `Ed25519Key` `Equal` `ExistsError` `FileHandle`
+   `Ed25519Error` `Ed25519Key` `End` `Equal` `ExistsError` `FileHandle`
    `FileInfo` `FileLock` `float32` `float64` `FsAclEntry` `GpuBudget` `GpuBuffer`
    `GpuError` `GpuFault` `GpuFaultKind` `hash` `Hasher` `hkdf` `hmac`
    `HostLimits` `HostMemory` `HostNotFoundError` `int` `int128` `int16` `int32` `int64` `int8`
    `InvalidDataError` `InvalidError` `IoError` `IsDirError`
    `IsLinkError` `Iterator` `Key` `List` `Listener` `LoadAverages` `Map` `math`
-   `Money` `never` `NotDirError` `NotEmptyError` `NotFinite`
-   `NotFoundError` `Order` `Ordering` `OtherIoError` `OutOfMemory`
+   `Money` `never` `None` `NotDirError` `NotEmptyError` `NotFinite`
+   `NotFoundError` `null` `Order` `Ordering` `OtherIoError` `OutOfMemory`
    `OutOfRange` `ParseError` `PermissionError` `Port` `print`
-   `Process` `ProcessIds` `ProcessOutput` `ProcInfo` `Reader` `RefusedError`
+   `Process` `ProcessIds` `ProcessOutput` `ProcFile` `ProcInfo` `Reader` `RefusedError`
    `ResidentMemory` `Rng`
    `SandboxError` `ScalarOutOfRange` `Secret` `SecretInOutputError`
    `Semaphore` `Seq` `Set`
-   `str` `Stream` `StreamPeer` `String` `Task` `Text` `Ticker` `TimedOutError`
+   `str` `Stream` `StreamPeer` `String` `Task` `TcpPeer` `Text` `Ticker` `TimedOutError`
    `TooLargeError` `TreeError` `uint128` `uint16` `uint32` `uint64`
    `uint8` `UncertainError` `unit` `UnreachableError` `UnsupportedError` `Utf8Error`
    `uuid` `Watch` `WatchEvent` `within` `WritePastEnd` `Writer`.
-   A local, parameter or method may take one (not item 4's); `lsc fix`
-   renames yours and its uses (`MyWatch`).
+   A local or parameter may take one, except item 1's keywords and
+   item 4's names. A method may take one except `End`. `lsc fix`
+   renames your top-level declarations and their uses (`MyWatch`).
 4. No variable or parameter may be called `print` or `debugText`.
 5. Words with a meaning only in their place: `await` (`await x`,
    `x.await`), `.then`, `import`, `pub`, `as`, and `catch` after a value
@@ -275,12 +276,28 @@ says so on the line above its errors, with the command to run, as "`lsc
 fix main.lsc` repairs 2 of these 3 errors": run it before editing by
 hand.
 
-From the release after Nov 24, 2026, a failed `lsc build`, `check` or
-`run` outside CI runs that `lsc fix --errors-only` itself (`lsc test`
-never fixes),
-lists each edit (and logs it whole to `.lightscript/fix.log`), and runs
-again; the command exits as the second run does. Read the listed edits:
-your source changed. It makes only the edits an error asked for, in the
+Outside CI, a failed `lsc build`, `check` or `run` runs that
+`lsc fix --errors-only` itself when its errors have repairs, lists each
+edit and tries again. `lsc test` never fixes.
+
+The copy default for `lsc run` is in release `lsc-e4594da0` (Nov 29,
+2026) and later. An older pin may still fix sources in place; check
+which compiler your project pins before relying on a scratch copy.
+
+1. `lsc build` and `lsc check` fix in place and log each edit whole to
+   `.lightscript/fix.log`. A command that passes only after its fix
+   edited the source exits 3, not 0; the next run of the edited source
+   exits 0 if it passes as written. A repaired build still writes its
+   binary. Read the edits before running the command again.
+2. `lsc run` fixes a scratch copy, runs from it and removes it when the
+   program ends. It keeps the program's exit status and leaves the
+   sources unchanged, with no fix log, lock or one-time note in the
+   checkout. It says "fixed in a copy" and names the `lsc fix` command
+   to keep the edits. `LSC_FIX_RUN_WRITES=on` makes `lsc run` fix in place
+   instead, logging the edits as a build does; it still keeps the
+   program's exit status.
+
+The automatic fix makes only the edits an error asked for, in the
 named program's own sources: `--automatic` implies `--root-only`, so it
 never writes a `--dep` or `deps.lsc` dependency source. Where one of its
 edits falls in a folder of another Git checkout (an own module whose folder
@@ -310,7 +327,8 @@ as an alias; choose the local default or `--root-only` explicitly.
    it"), listed in its declaration and in each caller's up to `main`,
    with a note at `main`, and a missing wait in some places (where it
    cannot, it says it stands aside). `--prod` also rewrites `print` to
-   `_ <= log.out`; `--fmt` formats. These optional transforms affect only
+   `log(x)` (`log.info(x)` where the program has a `log` of its own);
+   `--fmt` formats. These optional transforms affect only
    the named/root sources; ordinary repairs still include declared local
    dependencies unless `--root-only` is given. The old `--deps --fmt`
    could format dependency files too: use `lsc fmt --write <folder>` for
@@ -332,7 +350,9 @@ as an alias; choose the local default or `--root-only` explicitly.
 ## lsc fmt
 
 `<file>: not formatted` (from `lsc fmt --check`) is fixed by
-`lsc fmt --write <file>`; the line under it shows the first difference.
+`lsc fmt --write <file>`; the lines under it show each place the file
+differs (the first 20; for a file far from formatted, the first place and a
+line saying there are more), so fix them all in one go.
 Plain `lsc fmt <file>` only prints the formatted text; with several
 paths or a folder it checks them as `--check` does.
 
@@ -447,9 +467,13 @@ hi
     and reads them with `flags.read`, not a loop over `args.list()`:
     `--help`, did-you-mean and the exit codes come with it (`lsc doc
     flags`), and its values with one `flags.values` struct, never a
-    getter's `catch` (the flag-catch check). `flags.read` is in lsc from
-    release lsc-6a696670 (Nov 24 2026) on; under an older
-    `lightscript.pin`, use `flags.parse`.
+    getter's `catch` or `flags.values(...) catch G()` with the struct's
+    defaults (the flag-catch check): a FlagError of kind `"spec"` from
+    either is the program's own bug, so report it as an internal error,
+    and one of kind `"invalidValue"` is the user's, so give
+    `flags.refusal(e)`.
+    `flags.read` is in lsc from release lsc-6a696670 (Nov 24 2026) on;
+    under an older `lightscript.pin`, use `flags.parse`.
 
 ```lsc-check
 import lsc/flags
@@ -465,8 +489,12 @@ fn main[args, log]() -> int in 0..255:
     if read.stdout != "": log(read.stdout)
     if read.stderr != "": log.error(read.stderr)
     return read.code
-  // unreachable: every flag read here is declared as its field's kind
-  given = flags.values(read, json.codec<MainGiven>()) catch MainGiven()
+  // MainGiven's fields are plain kinds, so its only FlagError is "spec",
+  // this program's own bug: say so, never run with defaults.
+  given = flags.values(read, json.codec<MainGiven>())
+  if given is flags.FlagError:
+    log.error("tool: internal: " + given.message)
+    return 1
   if given.verbose: log("say more")
   0
 ```
@@ -476,7 +504,10 @@ fn main[args, log]() -> int in 0..255:
     `effect: Effect = .read`, a test `if op.effect:` with an arm
     `| == .read:` for each case or an `| else:`, and `x.text()` for its
     name. `.read` alone works where the type is expected; elsewhere write
-    `Effect.read` (`lsc doc cases`).
+    `Effect.read`. For a closed case-only type `T`, `T.values()` returns
+    all cases in declaration order (`List<T>`) and `T.parse(s)` parses a
+    canonical case name (`x.text()`, ignoring `@wire`) to
+    `T | ParseError` (`catch null` for optionality) (`lsc doc cases`).
 
 When the compiler refuses something, fix the code, not the rule: read
 the `help:` line, run `lsc fix`, or read the `lsc doc` topic it names.

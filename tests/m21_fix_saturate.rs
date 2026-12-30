@@ -9,19 +9,14 @@
 //! Each fixed program runs natively and, where node is on PATH, on node,
 //! and the two print the same.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
+use std::process::{Command, Output};
 
 /// A project of its own: its `.git` makes it the root `lsc fix` logs in
 /// (`.lightscript/fix.log`), not the checkout that holds the test's folder.

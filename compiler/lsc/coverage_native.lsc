@@ -1,0 +1,322 @@
+// Native execution coverage. Inventory precedes reachability cutting; lowering
+// looks up source identities, so generic copies increment the same cells.
+import codegen
+
+struct CoveragePlan:
+  prefix: str
+  self_build: bool = false
+  generated_texts: Set<str> = Set<str>()
+  self_places: SourcePlaces = SourcePlaces(files: [], starts: [])
+  ids: Map<str, int>
+  source_ids: Map<str, int>
+  rows: List<str>
+  digests: List<str>
+
+fn coveragePrefix[env]() -> str:
+  env.getRaw("LSC_COVERAGE_PREFIX")?.textLossy() ?: ""
+
+fn coverageKey(node: Node, kind: str, arm: int) -> str:
+  f'${node.line}:${node.col}:${kind}:${arm}'
+
+fn coverageAdd(mut plan: CoveragePlan, places: SourcePlaces, node: Node, kind: str, arm: int):
+  if node.line < 1 or node.line >= writtenLines() or node.col < 1: return
+  file_index = placeIndexOf(places, node.line)
+  file = places.files.get(file_index) ?: return
+  if file == "" or file.startsWith("/") or file.startsWith("../") or file == "..": return
+  if file.contains("\t") or file.contains("\n") or file.contains("\r"): return
+  key = coverageKey(node, kind, arm)
+  if plan.ids.has(key): return
+  line = node.line.sub(places.starts.get(file_index) ?: 1, saturate).add(1, saturate)
+  digest = plan.digests.get(file_index) ?: ""
+  // A carried logical module and its physical source can both be loaded.
+  // Their global node lines differ, but both must hit the same source cell.
+  // Include the digest: conflicting compiled revisions must still fail the
+  // strict reader rather than silently share a counter.
+  source_key = f'${file}\t${kind}\t${line}\t${node.col}\t${arm}\t${digest}'
+  index = plan.source_ids.get(source_key) ?: plan.rows.length()
+  mut ids = plan.ids
+  now ids[key] = index
+  now plan.ids = ids
+  if plan.source_ids.has(source_key): return
+  mut source_ids = plan.source_ids
+  now source_ids[source_key] = index
+  now plan.source_ids = source_ids
+  now plan.rows.push(f'${index}\t${kind}\t${file}\t${line}\t${node.col}\t${arm}\t${digest}\n')
+
+fn coverageInventory(
+  program: Program
+  places: SourcePlaces
+  prefix: str
+  texts: List<str>
+) -> CoveragePlan:
+  empty = CoveragePlan(
+    prefix: prefix
+    ids: Map<str, int>()
+    source_ids: Map<str, int>()
+    rows: []
+    digests: []
+  )
+  coverageInventoryExtending(empty, program, places, texts)
+
+// Extend only global source identities. Node keys are local to this program:
+// sharing them across runtime units would alias unrelated line/column pairs.
+fn coverageInventoryExtending(
+  global: CoveragePlan
+  program: Program
+  places: SourcePlaces
+  texts: List<str>
+) -> CoveragePlan:
+  mut plan = CoveragePlan(
+    ...global
+    self_places: places
+    ids: Map<str, int>()
+    digests: [for text in texts: hash.sha256(text.bytes()).finish().hex()]
+  )
+  codecs = Set(program.codec_functions)
+  // Case-holder Text bodies are parsed at the alias's line, but their
+  // statements are generated text, not source statements. Use the actual
+  // holder metadata, not coordinates or the user-writable method name.
+  mut holder_texts = Set<str>()
+  for holder, _ in caseTypes(program):
+    now holder_texts.add(holder + ".text")
+  now plan.generated_texts = holder_texts
+  mut seen = Set<int>()
+  // Linked `funcs` deliberately holds only the root module's subset.
+  // `functions` contains every linked module's source function nodes;
+  // inventory those before nativeSpread rewrites their original bodies.
+  for fid in program.functions:
+    func = funcOf(program.nodes, program.more, fid)
+    name = tracedNameIn(program, codecs, func.name)
+    if func.line >= writtenLines() or name == "" or coverageGeneratedText(plan, program, func.name):
+      continue
+    body = program.nodes.get(func.body) ?: continue
+    if body.line >= writtenLines(): continue
+    mut todo = [func.body]
+    while todo.length() > 0:
+      id = now todo.pop() ?: break
+      if seen.has(id): continue
+      now seen.add(id)
+      node = program.nodes.get(id) ?: continue
+      if node.kind == "block":
+        for kid in node.kids:
+          stmt = program.nodes.get(kid) ?: continue
+          if stmt.kind != "unit": coverageAdd(mut plan, places, stmt, "L", 0)
+      if node.kind == "if" or node.kind == "while":
+        coverageAdd(mut plan, places, node, "B", 0)
+        coverageAdd(mut plan, places, node, "B", 1)
+      for kid in node.kids:
+        now todo.push(kid)
+  plan
+
+// Inventory and lowering must use the same origin decision, including the
+// trace normalizer's built-in, codec, computed-constant and generic rules.
+fn coverageGeneratedText(plan: CoveragePlan, program: Program, name: str) -> bool:
+  plan.generated_texts.has(tracedName(program, name))
+
+fn coverageMetadata[fs.write](plan: CoveragePlan) waits -> null | IoError:
+  wrote <= fs.writeAtomic(plan.prefix + ".sites", coverageSitesText(plan), mode: 0o600)
+  wrote!
+  null
+
+fn coverageSymbol() -> str:
+  "lsc2 coverage counters"
+
+fn coverageStart(mut l: Lowering):
+  plan = l.budgets.coverage ?: return
+  at = dataIndex(l)
+  mut bytes = Bytes()
+  let i = 0
+  while i < plan.rows.length().add(1, saturate).mul(8, saturate):
+    now bytes.push(0)
+    now i = i.add(1, saturate)
+  now l.data.push(bytes)
+  mut named = l.named
+  now named[coverageSymbol()] = at
+  now l.named = named
+  coverageSelfStart(mut l, plan)
+
+fn coverageHit(mut l: Lowering, id: int, kind: str, arm: int):
+  if l.coverage_generated: return
+  plan = l.budgets.coverage ?: return
+  node = l.nodes.get(id) ?: return
+  index = plan.ids.get(coverageKey(node, kind, arm)) ?: return
+  data = l.named.get(coverageSymbol()) ?: return
+  mark = l.values
+  addr = now l.value()
+  old = now l.value()
+  check = now l.value()
+  done = now l.fresh()
+  for op in coverageIncrementOps(data, index, plan.rows.length(), addr, old, check, done):
+    now l.add(op)
+  now l.release(mark)
+
+// Kept pure so native fixtures can seed a counter at UINT64_MAX and
+// execute exactly the same overflow path, without a production env escape.
+fn coverageIncrementOps(
+  data: int
+  index: int
+  count: int
+  addr: int
+  old: int
+  check: int
+  done: int
+) -> List<codegen.Op>:
+  [
+    codegen.DataAddr(dst: addr, index: data)
+    codegen.Arith(dst: addr, op: "+", a: addr, b: word(index.mul(8, saturate)))
+    codegen.AtomicUpdate(dst: old, op: "+", addr: addr, value: word(1), width: 8)
+    codegen.Compare(dst: check, op: "==", a: old, b: word(-1))
+    codegen.Branch(cond: check, label: done, when: false)
+    codegen.DataAddr(dst: addr, index: data)
+    codegen.Arith(dst: addr, op: "+", a: addr, b: word(count.mul(8, saturate)))
+    codegen.AtomicUpdate(dst: old, op: "swap", addr: addr, value: word(1), width: 8)
+    codegen.Place(label: done)
+  ]
+
+// The entry wrapper is outside the scheduler, so all tasks have joined before
+// the dump. Unit mode never dumps nonzero results. The separate enrolled
+// compiler mode retains normal logical negatives with an explicit raw terminal
+// classification, which the collector must reconcile against actual wait.
+fn coverageEntry(mut l: Lowering, index: int, main: int, status: bool, scheduled: bool) -> int:
+  plan = l.budgets.coverage ?: return main
+  data = l.named.get(coverageSymbol()) ?: return main
+  if plan.self_build: return coverageSelfEntry(mut l, index, main, status, scheduled, data, plan)
+  path = dataIndex(l)
+  mut path_bytes = (plan.prefix + ".counts").bytes()
+  now path_bytes.push(0)
+  now l.data.push(path_bytes)
+  dump = index
+  wrapper = index.add(1, saturate)
+  label = l.labels
+  // coverageDumpOps uses the first 5 labels; 3 spare labels are unused.
+  // The wrapper's done label is allocated separately by fresh below.
+  now l.labels = l.labels.add(8, saturate)
+  for op in coverageDumpOps(dump, data, path, plan.rows.length().mul(8, saturate), label):
+    now l.add(op)
+  done = now l.fresh()
+  now l.add(
+    codegen.Enter(
+      index: wrapper
+      params: if scheduled: 1 else: 0
+      values: 2
+      kept: 2
+      noinline: true
+    )
+  )
+  now l.add(codegen.Call(dst: 1, callee: main, args: if scheduled: [0] else: []))
+  if not status: now l.add(codegen.Copy(dst: 1, src: word(0)))
+  now l.add(codegen.Branch(cond: 1, label: done, when: true))
+  now l.add(codegen.DataAddr(dst: 0, index: data))
+  now l.add(
+    codegen.Load(
+      dst: 0
+      addr: 0
+      offset: plan.rows.length().mul(8, saturate)
+      width: 8
+      signed: false
+    )
+  )
+  now l.add(codegen.Copy(dst: 1, src: word(1)))
+  now l.add(codegen.Branch(cond: 0, label: done, when: true))
+  now l.add(codegen.Call(dst: 1, callee: dump, args: []))
+  now l.add(codegen.Place(label: done))
+  now l.add(codegen.Return(value: 1))
+  wrapper
+
+// Logical loader names are not paths in the invocation cwd. Only carried
+// library files have an in-root physical counterpart; registry snapshots and
+// hidden logical modules need a future exported-source contract.
+fn coverageLogicalSources(loaded: Loaded) -> Map<str, str>:
+  mut out = Map<str, str>()
+  for unit in loaded.units:
+    if not unit.logical: continue
+    package = packageAt(loaded.packages, unit.package)
+    for file in unit.files:
+      now out[file] = if package is PackageAt and package.carried and file.startsWith("lsc/"):
+        libSource(file)
+      else:
+        ""
+  out
+
+fn coveragePrepared[env, fs.read](
+  program: Program
+  places: SourcePlaces
+  target: str
+  texts: List<str>
+  logical: Map<str, str> = Map<str, str>()
+  global: CoveragePlan | null = null
+) waits -> CoveragePlan | null | codegen.CodegenError:
+  named <= coverageSourcesPrepared(program, places, target, texts, logical)!
+  if named == null: return null
+  if seed := global: return coverageInventoryExtending(seed, program, named, texts)
+  plan = coverageInventory(program, named, coveragePrefix(), texts)
+  CoveragePlan(...plan, self_build: coverageSelfBuild(), self_places: named)
+
+// Resolve and validate source identity before any global table is extended.
+fn coverageSourcesPrepared[env, fs.read](
+  program: Program
+  places: SourcePlaces
+  target: str
+  texts: List<str>
+  logical: Map<str, str> = Map<str, str>()
+) waits -> SourcePlaces | null | codegen.CodegenError:
+  prefix = coveragePrefix()
+  if prefix == "" and coverageSelfBuild():
+    return codegen.missing("LSC_SELF_COVERAGE_BUILD=on requires LSC_COVERAGE_PREFIX/ROOT")
+  if prefix == "": return null
+  if target != "x86_64-linux":
+    return codegen.missing("execution coverage currently requires x86_64-linux")
+  if (
+    not prefix.startsWith("/")
+    or prefix.contains("\u{0}")
+    or prefix.contains("\n")
+    or prefix.contains("\t")
+    or prefix.contains("\r")
+  ):
+    return codegen.missing(
+      "LSC_COVERAGE_PREFIX must be an absolute path without NUL, tabs or newlines"
+    )
+  if texts.length() != places.files.length():
+    return codegen.missing("coverage source text inventory is incomplete")
+  cwd = env.cwd()
+  if cwd is IoError: return codegen.missing("coverage cannot resolve invocation working directory")
+  root = env.getRaw("LSC_COVERAGE_ROOT")?.textLossy() ?: ""
+  if not root.startsWith("/"):
+    return codegen.missing("LSC_COVERAGE_ROOT must name the absolute source root")
+  base <= fs.realPath(root)
+  if base is IoError: return codegen.missing("coverage cannot resolve LSC_COVERAGE_ROOT")
+  mut files: List<str> = []
+  let file_index = 0
+  for file in places.files:
+    let source = if file.startsWith("/"): file else: cwd + "/" + file
+    if mapped := logical.get(file):
+      if mapped == "":
+        return codegen.missing(
+          f'coverage cannot map logical source inside LSC_COVERAGE_ROOT: ${file}'
+        )
+      now source = under(base, mapped)
+      copied <= fs.readTextStrict(source)
+      if copied is IoError:
+        return codegen.missing(
+          f'coverage logical source requires matching ${mapped} inside LSC_COVERAGE_ROOT: ${file}'
+        )
+      normalized = if program.runtime_unit and not copied.endsWith("\n"):
+        copied + "\n"
+      else:
+        endedSource(copied)
+      if normalized != (texts.get(file_index) ?: ""):
+        return codegen.missing(f'coverage logical source differs from compiled text: ${file}')
+    now file_index = file_index.add(1, saturate)
+    absolute <= fs.realPath(source)
+    if absolute is IoError: return codegen.missing(f'coverage cannot resolve source: ${file}')
+    relative = programPlace(absolute, base)
+    if relative == "" or relative.startsWith("/"):
+      return codegen.missing(f'coverage source outside LSC_COVERAGE_ROOT: ${file}')
+    for part in relative.split("/"):
+      if part == "" or part == "." or part == "..":
+        return codegen.missing("coverage source path has an invalid component")
+    for byte in relative.bytes():
+      if byte < 32 or byte == 127 or byte == 92 or byte == 58:
+        return codegen.missing("coverage source path contains unsupported characters")
+    now files.push(relative)
+  SourcePlaces(...places, files: files)

@@ -191,7 +191,7 @@ belongs to no compile request.
 7. `outcome`: `error`, `warning`, `ok` or `edit`.
 8. `kind`: the message with each backtick span replaced by `` `_` `` and
    each run of digits by `N`, so that
-   ``unknown method `toUpperCase` for `String` `` is
+   ``unknown method `toUpperCase` for `str` `` is
    ``unknown method `_` for `_` ``. Most diagnostics have no code, and
    the kind stands in for one.
 9. `code`: on an error record whose diagnostic carries a code, the code,

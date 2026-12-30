@@ -1,0 +1,167 @@
+// Real CFA instructions, a winning COMDAT frame and its losing duplicate.
+// Unlike a count of linker records, reading .eh_frame verifies what was
+// actually written; gdb then walks the resulting executable's live stack.
+// This requires gdb and working ptrace on x86_64 Linux; it fails rather than
+// skipping when unavailable. tests/compiler_lsc_unwind.rs documents gdb as a
+// CI/PR-host prerequisite for the existing native unwind integration test.
+import codegen
+import elf
+
+fn v2FramedObject(code: Bytes, inst: Bytes) -> Bytes | LscoError:
+  v2PartBytes(
+    code
+    Bytes()
+    Bytes(),
+    [
+      LscoV2Sym(
+        name: "shared_frame"
+        binding: lscoBindComdat()
+        is_func: true
+        section: lscoSecText()
+        offset: 0
+        size: code.length()
+        payload_hash: lscoV2Hash(code, 0, code.length())
+      )
+      LscoV2Sym(
+        name: "leaf"
+        binding: lscoBindUndef()
+        section: lscoSecNone()
+        offset: 0
+        size: 0
+        payload_hash: uint64(0)
+      )
+    ],
+    [LscoV2Fde(entry: 0, sym_idx: 0, bytes: inst)],
+    [v2Pc32(5, 9, 1)]
+  )
+
+fn v2TraceAt[fs.write, proc](path: str, image: Bytes) waits -> null | V2TestFail | IoError:
+  _ <= fs.writeBytes(path, image, createNew: true, mode: 0o700)!
+  trace <= proc.output(
+    "gdb"
+    args: ["-batch", "-nx", "-ex", "run", "-ex", "bt", path]
+    env: ["PATH=/usr/bin:/bin"]
+    timeout_ms: 10000
+  )!
+  if trace.status != 0: return v2Fail(f'gdb failed with status ${trace.status}')
+  if not trace.stdout.contains("leaf".bytes()) or not trace.stdout.contains("shared_frame".bytes()):
+    return v2Fail("gdb backtrace did not cross leaf and winning shared_frame")
+  if not trace.stdout.contains("_start".bytes()):
+    return v2Fail("gdb backtrace did not reach _start")
+  null
+
+describe "lsco v2 COMDAT unwind":
+  it "emits exactly one real FDE and unwinds through the winner" [task, fs.write, proc, env]:
+    if env.platform != "linux" or env.machine != "x86_64": return null
+    // push rbp; mov rbp,rsp; call leaf; nops; mov rsp,rbp; pop rbp; ret.
+    framed = Bytes(
+      [
+        0x55
+        0x48
+        0x89
+        0xe5
+        0xe8
+        0
+        0
+        0
+        0
+        0x90
+        0x90
+        0x90
+        0x90
+        0x90
+        0x90
+        0x90
+        0x90
+        0x48
+        0x89
+        0xec
+        0x5d
+        0xc3
+      ]
+    )
+    instructions = codegen.x86UnitFdeInstructions(framed, [0], [], [5])
+    inst = instructions.get(0) ?: Bytes()
+    if inst.length() == 0: return v2Fail("fixture did not produce real CFA instructions")!
+    root = v2RootBytes(
+      "_start"
+      v2CallAndExitCode(),
+      [
+        LscoV2Sym(
+          name: "_start"
+          binding: lscoBindStrong()
+          is_func: true
+          section: lscoSecText()
+          offset: 0
+          size: 14
+          payload_hash: uint64(0)
+        )
+        LscoV2Sym(
+          name: "shared_frame"
+          binding: lscoBindUndef()
+          section: lscoSecNone()
+          offset: 0
+          size: 0
+          payload_hash: uint64(0)
+        )
+      ],
+      [v2Pc32(1, 5, 1)]
+    )!
+    winner = v2FramedObject(framed, inst)!
+    loser = v2FramedObject(framed, inst)!
+    leaf = v2PartBytes(
+      Bytes([0xcc, 0xc3])
+      Bytes()
+      Bytes(),
+      [
+        LscoV2Sym(
+          name: "leaf"
+          binding: lscoBindStrong()
+          is_func: true
+          section: lscoSecText()
+          offset: 0
+          size: 2
+          payload_hash: uint64(0)
+        )
+      ],
+      [],
+      []
+    )!
+    result <= lscLinkX86V2([root, winner, loser, leaf])
+    linked = result!
+    frame_off = linked.resolved_addrs.get("shared_frame") ?: return v2Fail("missing shared frame")!
+    leaf_off = linked.resolved_addrs.get("leaf") ?: return v2Fail("missing leaf")!
+    start_off = linked.resolved_addrs.get("_start") ?: return v2Fail("missing _start")!
+    made <= lscWriteX86(linked.linked, 1, true)
+    image = made!
+    frame_section = unwindSection(image, ".eh_frame") ?: return v2Fail("no .eh_frame")!
+    frame = frame_section.offset
+    frame_bytes = image.slice(frame, frame.add(frame_section.size, saturate)) ?: Bytes()
+    fdes = unwindFdes(frame_bytes, frame_section.addr)!
+    if fdes.length() != 3:
+      return v2Fail(f'expected FDEs only for _start, winner and leaf; found ${fdes.length()}')!
+    frame_addr = linked.linked.layout.text_addr.add(frame_off, saturate)
+    let found = 0
+    for fde in fdes:
+      if fde.begin == frame_addr:
+        now found = found.add(1, saturate)
+        states = unwindStates(fde.instructions, fde.begin)!
+        state = (
+          unwindStateAt(states, frame_addr.add(4, saturate))
+          ?: return v2Fail("no framed CFA state")!
+        )
+        if state.reg != 6 or state.off != 16 or not state.saved:
+          return v2Fail("winning frame has wrong CFA after prologue")!
+    if found != 1: return v2Fail(f'expected one emitted FDE for winner, found ${found}')!
+    named = elf.withSymbols(
+      image,
+      [
+        elf.Symbol(name: "_start", offset: start_off, size: 14)
+        elf.Symbol(name: "shared_frame", offset: frame_off, size: framed.length())
+        elf.Symbol(name: "leaf", offset: leaf_off, size: 2)
+      ]
+    )!
+    dir <= fs.makeTempDir("lsco-v2-unwind-")!
+    traced <= v2TraceAt(dir + "/trace", named)
+    _ <= fs.removeTree(dir)!
+    traced!

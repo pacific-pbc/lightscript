@@ -382,8 +382,8 @@ fn the_deadline_kills_the_test_and_everything_it_started() {
     assert!(stdout.lines().any(|l| l.starts_with("FAIL test_late.lsc (timed out after 5000ms")), "{stdout}");
     assert!(stdout.lines().last().unwrap().starts_with("1 passed, 2 failed ("), "{stdout}");
     assert!(gone_if_started(&dir, "hang.pid"), "the hung test's child still runs");
-    // lsc test returns at about the limit plus the drain, so the late child,
-    // were it alive, would write its file within 2 s more.
+    // lsc test returns once test_late's 5 s limit has passed; the late child,
+    // were it alive, would write its file at 7 s, about 2 s later.
     std::thread::sleep(Duration::from_secs(4));
     assert!(!dir.join("tree").join("late.pid").exists(), "the late child wrote its file after the kill");
     assert!(gone_if_started(&dir, "late.pid"), "the late child counts as gone");
@@ -586,7 +586,8 @@ fn output_held_open_by_a_process_outside_the_group_is_noted() {
 /// A timed-out test whose children hold its standard output: lsc ends it at its
 /// limit and does not wait for the holders' end (Nov 26 2026, after a report
 /// that a killed test's `/bin/sleep` held the pipe; that report was a timing
-/// error, and this test keeps it so). One holder is in the test's process
+/// error, and this test keeps lsc ending such a test at its limit). One
+/// holder is in the test's process
 /// group, and the kill at the limit ends it. The other left the group (`group:
 /// true`, as `setsid` would): it lives on, lsc stops reading 2 s after the kill
 /// (tester.lsc, `drainMs`) and says a process outside the group holds the
@@ -594,7 +595,8 @@ fn output_held_open_by_a_process_outside_the_group_is_noted() {
 /// kill at the limit ends it too, and nothing holds the output. A loaded host
 /// may not have started the inside holder before the kill (on macOS no line
 /// says it is ready); its pid file then never comes, and `gone_if_started`
-/// counts it gone. The limit is the neighbour test's 5 s. The first run builds
+/// counts it gone. The limit is 5 s, as in
+/// `the_deadline_kills_the_test_and_everything_it_started`. The first run builds
 /// both tests; the second, from the cache, is timed: both holders sleep 600 s,
 /// and the run ends within 30 s.
 #[test]

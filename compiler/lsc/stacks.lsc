@@ -67,7 +67,8 @@ struct UnitFunction:
 //    and the channels unit's `selectTry` calls them.
 // 5. The core unit's `stopWake`, which the tasks unit's `stopNudge` calls
 //    after each stop request (`h.cancel()`, a failed sibling's stop, a
-//    failure's exit): it takes the core lock, may make the wake pipe and
+//    failure's exit): it takes the core lock, or writes the wake byte
+//    without it while another thread holds it, may make the wake pipe and
 //    writes to it.
 //
 // A name can repeat across units, so each is named with its unit.
@@ -87,6 +88,7 @@ fn checkedCallbacks() -> List<UnitFunction>:
     UnitFunction(unit: "services", name: "packetDrop")
     UnitFunction(unit: "core", name: "handleDrop")
     UnitFunction(unit: "core", name: "processDrop")
+    UnitFunction(unit: "core", name: "extraPipesDrop")
     UnitFunction(unit: "core", name: "signalsNextTimeout")
     UnitFunction(unit: "core", name: "stopWake")
     UnitFunction(unit: "io", name: "dropNames")
@@ -156,27 +158,37 @@ struct CheckedEntries:
 // `funcs` + 3k, its adapter the one after and its slow path the one after that. Each entry comes
 // just before its body, and the adapters and slow paths after every function (`enteredRuns`). Each
 // run is a run of whole functions (`lowerDone`): where there is more than one, each run's facts are
-// found in a task of its own (`runsFacts`). The facts go when this returns, before the runs are
+// found in a task of its own, or past `factsGroups` runs in a task shared with its neighbours
+// (`runsFacts`). The facts go when this returns, before the runs are
 // joined.
 fn checkedEntries[task](
   runs: List<List<codegen.Op>>
   funcs: int
   plan: StackPlan
   stack: int = 0
-) -> CheckedEntries:
+) waits -> CheckedEntries:
   facts <= runsFacts(runs, funcs)
   functions = facts.functions
   leaf = leaves(facts, plan.checked)
   mut checked = Map<int, int>()
+  // The functions' indexes are dense, so what the walk below asks of them (`is_checked`, `deep`) is
+  // read from lists, not maps (`denseUncheckedCalls`).
+  let top = 0
+  for key in functions.keys():
+    if key > top: now top = key
+  mut is_checked = noFlags(top.add(1, saturate))
   let k = 0
   for index in plan.checked:
     if functions.has(index) and not checked.has(index) and not leaf.has(index):
       now checked[index] = funcs.add(k.mul(3, saturate), saturate)
+      if index >= 0 and index < is_checked.length(): now is_checked[index] = true
       now k = k.add(1, saturate)
   // Each entry and its body's `Enter`, by the function's index, and the
   // adapters and slow paths; in the order of `plan.checked`, in which
   // `deep` fills.
-  mut deep = Map<int, int>()
+  mut deep: List<int> = []
+  while deep.length() < is_checked.length():
+    now deep.push(-1)
   mut entries = Map<int, List<codegen.Op>>()
   mut after: List<codegen.Op> = []
   mut too_big: List<(int, int)> = []
@@ -193,7 +205,7 @@ fn checkedEntries[task](
     need = slowFrameBytes(f.enter.params).add(stackCallReserve(), saturate)
     if need > stackReserve(): now too_wide.push((index, f.enter.params))
     own = frameBytes(f)
-    below = uncheckedCalls(functions, checked, f, mut deep)
+    below = denseUncheckedCalls(functions, is_checked, f, mut deep)
     bound = roundUp16(own.add(below, saturate))
     now entries[index] = entryOps(f.enter, body, bound, plan)
     adapter = body.add(1, saturate)
@@ -342,30 +354,85 @@ fn enteredRun(
     now i = i.add(1, saturate)
   out
 
-// `opsFacts` of `runs` joined in order, each run's in a task of its own
-// where there is more than one, then joined: a run is whole functions, so
+// `opsFacts` of `runs` joined in order. Where there is more than one run, each
+// run's is in a task of its own up to `factsGroups` runs, and past that
+// neighbouring runs share a task; the facts are then joined: a run is whole functions, so
 // a later function of an index stands, as it does in one walk, and a
 // function is called or taken where any run calls or takes it.
-fn runsFacts[task](runs: List<List<codegen.Op>>, indexes: int) -> OpsFacts:
+fn runsFacts[task](runs: List<List<codegen.Op>>, indexes: int) waits -> OpsFacts:
   if runs.length() <= 1: return opsFacts(runs.get(0) ?: [], indexes)
+  // Past `factsGroups` runs, neighbouring runs go to a task together, walked as one list of ops (a
+  // walk of the runs' ops one after the other is what the join of their facts stands for): a task
+  // and a list of flags as long as `indexes` for each run cost about a fifth to a third of the
+  // facts' wall time on a large warm build.
   mut handles: List<Task<OpsFacts>> = []
-  for run in runs:
-    now handles.push(task opsFacts(run, indexes))
+  if runs.length() <= factsGroups:
+    for run in runs:
+      now handles.push(task opsFacts(run, indexes))
+  else:
+    size = runs.length().add(factsGroups.sub(1, saturate), saturate) / factsGroups
+    let at = 0
+    while at < runs.length():
+      group = runs.slice(at, at.add(size, saturate).min(runs.length())) ?: []
+      now handles.push(task runsOpsFacts(group, indexes))
+      now at = at.add(size, saturate)
   each <= handles
-  mut functions = Map<int, FunctionOps>()
-  mut called = noFlags(indexes)
-  mut called_beyond = Map<int, bool>()
-  mut taken = noFlags(indexes)
-  mut taken_beyond = Map<int, bool>()
+  // The runs' facts are joined pairwise in tasks, neighbours first, so the later of two runs still
+  // wins an index and no one thread ORs every run's whole flag list (`orFlags` over runs times
+  // functions was nearly half of this thread's time on a large warm build).
+  let mut level: List<OpsFacts> = []
   for facts in each:
-    for index, f in facts.functions:
-      now functions[index] = f
-    orFlags(mut called, facts.called.below)
-    orFlags(mut taken, facts.taken.below)
-    for index, yes in facts.called.beyond:
-      if yes: now called_beyond[index] = true
-    for index, yes in facts.taken.beyond:
-      if yes: now taken_beyond[index] = true
+    now level.push(facts)
+  while level.length() > 1:
+    mut joins: List<Task<OpsFacts>> = []
+    let at = 0
+    while at.add(1, saturate) < level.length():
+      first = level.get(at) ?: noOpsFacts()
+      second = level.get(at.add(1, saturate)) ?: noOpsFacts()
+      now joins.push(task joinFacts(first, second))
+      now at = at.add(2, saturate)
+    let odd: OpsFacts = noOpsFacts()
+    let has_odd = level.length().bitAnd(1) == 1
+    if has_odd: now odd = level.get(level.length().sub(1, saturate)) ?: noOpsFacts()
+    joined <= joins
+    mut next: List<OpsFacts> = []
+    for facts in joined:
+      now next.push(facts)
+    if has_odd: now next.push(odd)
+    now level = next
+  level.get(0) ?: opsFacts([], indexes)
+
+// How many tasks at most walk the runs' ops (`runsFacts`): twice the workers a large build has on
+// a 16-core host, so a task of one group is short and the groups still balance.
+const factsGroups = 32
+
+// No functions and no flags: the facts of no run, as a place to start from.
+fn noOpsFacts() -> OpsFacts:
+  no_below: List<bool> = []
+  OpsFacts(
+    functions: Map<int, FunctionOps>()
+    called: Flags(below: no_below, beyond: Map<int, bool>())
+    taken: Flags(below: no_below, beyond: Map<int, bool>())
+  )
+
+// `earlier`'s facts and then `later`'s, as the runs they came from joined in order: a function of
+// `later` stands over one of the same index in `earlier`, and an index is called or taken where
+// either calls or takes it. Both lists of flags are as long as `indexes` (`runsFacts`). The
+// first's lists and maps are built on.
+fn joinFacts(earlier: OpsFacts, later: OpsFacts) -> OpsFacts:
+  mut functions = earlier.functions
+  mut called = earlier.called.below
+  mut called_beyond = earlier.called.beyond
+  mut taken = earlier.taken.below
+  mut taken_beyond = earlier.taken.beyond
+  for index, f in later.functions:
+    now functions[index] = f
+  orFlags(mut called, later.called.below)
+  orFlags(mut taken, later.taken.below)
+  for index, yes in later.called.beyond:
+    if yes: now called_beyond[index] = true
+  for index, yes in later.taken.beyond:
+    if yes: now taken_beyond[index] = true
   OpsFacts(
     functions: functions
     called: Flags(below: called, beyond: called_beyond)
@@ -373,7 +440,7 @@ fn runsFacts[task](runs: List<List<codegen.Op>>, indexes: int) -> OpsFacts:
   )
 
 // Each index that `more` flags flagged in `flags` too, which has a place
-// for it: every run's facts hold a list as long (`runsFacts`). A `for`
+// for it: every task's facts (a run's, or a group's) hold a list as long (`runsFacts`). A `for`
 // walk, as `get` costs about 110 ns an item at stage 2.
 fn orFlags(mut flags: List<bool>, more: List<bool>):
   let i = 0
@@ -408,14 +475,9 @@ fn slowFrameBytes(params: int) -> int:
 fn workerLimit() -> int:
   104
 
-// The functions of `candidates` that keep no entry: each of at most
-// `leafOps` ops, called directly at least once and never by address, that
-// calls through no address and calls only functions with no entry and the
-// leaves found before it, with a bound of at most
-// `leafBytes`. So no function on a cycle of calls
-// is a leaf. Each round tests every candidate
-// against the leaves the rounds before it found.
-fn leaves(facts: OpsFacts, candidates: List<int>) -> Map<int, bool>:
+// Reference map-based `leaves` implementation, also used as fallback if any
+// synthetic input contains a negative function index.
+fn leavesMap(facts: OpsFacts, candidates: List<int>) -> Map<int, bool>:
   mut found = Map<int, bool>()
   let changed = true
   while changed:
@@ -435,6 +497,99 @@ fn leaves(facts: OpsFacts, candidates: List<int>) -> Map<int, bool>:
       now found[index] = true
       now changed = true
   found
+
+// The functions of `candidates` that keep no entry: each of at most
+// `leafOps` ops, called directly at least once and never by address, that
+// calls through no address and calls only functions with no entry and the
+// leaves found before it, with a bound of at most
+// `leafBytes`. So no function on a cycle of calls
+// is a leaf. Each round tests every remaining statically eligible candidate
+// against the leaves the rounds before it found, using dense index tables
+// and per-candidate touched-entry clearing for exact cycle equivalence with
+// `leavesMap`.
+fn leaves(facts: OpsFacts, candidates: List<int>) -> Map<int, bool>:
+  if candidates.length() == 0: return Map<int, bool>()
+  let top = 0
+  for key in facts.functions.keys():
+    if key < 0: return leavesMap(facts, candidates)
+    if key > top: now top = key
+  for index in candidates:
+    if index < 0: return leavesMap(facts, candidates)
+    if index > top: now top = index
+  size = top.add(1, saturate)
+  if size > 1048576 and size > facts.functions.length().mul(16, saturate):
+    return leavesMap(facts, candidates)
+  mut is_checked = [false].repeat(size)
+  mut seen_active = [false].repeat(size)
+  let mut active: List<int> = []
+  limit_ops = leafOps()
+  limit_bytes = leafBytes()
+  for index in candidates:
+    if index >= 0 and index < is_checked.length(): now is_checked[index] = true
+    if index < 0 or index >= seen_active.length() or seen_active[index]: continue
+    if flagged(facts.taken, index) or not flagged(facts.called, index): continue
+    f = facts.functions.get(index) ?: continue
+    if f.count > limit_ops or f.through or frameBytes(f) > limit_bytes: continue
+    now seen_active[index] = true
+    now active.push(index)
+  mut found = Map<int, bool>()
+  if active.length() == 0: return found
+  mut deep = [-1].repeat(size)
+  let mut touched: List<int> = []
+  let changed = true
+  while changed and active.length() > 0:
+    now changed = false
+    mut next_active: List<int> = []
+    mut round_leaves: List<int> = []
+    for index in active:
+      f = facts.functions.get(index) ?: continue
+      if not callsNoCheckedDense(f, is_checked):
+        now next_active.push(index)
+        continue
+      below = denseUncheckedCallsTracked(facts.functions, is_checked, f, mut deep, mut touched)
+      for t in touched:
+        if t >= 0 and t < deep.length(): now deep[t] = -1
+      now touched = []
+      if frameBytes(f).add(below, saturate) > limit_bytes:
+        now next_active.push(index)
+        continue
+      now found[index] = true
+      now round_leaves.push(index)
+      now changed = true
+    for leaf in round_leaves:
+      if leaf >= 0 and leaf < is_checked.length(): now is_checked[leaf] = false
+    now active = next_active
+  found
+
+fn callsNoCheckedDense(f: FunctionOps, is_checked: List<bool>) -> bool:
+  if f.through: return false
+  n = is_checked.length()
+  for callee in f.calls:
+    if callee >= 0 and callee < n and is_checked[callee]: return false
+  true
+
+fn denseUncheckedCallsTracked(
+  functions: Map<int, FunctionOps>
+  is_checked: List<bool>
+  f: FunctionOps
+  mut deep: List<int>
+  mut touched: List<int>
+) -> int:
+  let most = 0
+  for index in f.calls:
+    if index < 0 or index >= deep.length(): continue
+    if index < is_checked.length() and is_checked[index]: continue
+    let chain = deep[index]
+    if chain < 0:
+      now deep[index] = 0
+      now touched.push(index)
+      now chain = 0
+      if callee := functions.get(index):
+        below = denseUncheckedCallsTracked(functions, is_checked, callee, mut deep, mut touched)
+        now chain = frameBytes(callee).add(below, saturate)
+        if index < deep.length(): now deep[index] = chain
+    if chain > most: now most = chain
+  most
 
 // The most ops a leaf has: the Rust lsc's `LEAF_INSTRUCTIONS`.
 fn leafOps() -> int:
@@ -478,6 +633,10 @@ fn noFlags(n: int) -> List<bool>:
 // from one walk. Ops before the first `Enter` belong to no function, but
 // their calls and addresses count.
 fn opsFacts(ops: List<codegen.Op>, indexes: int) -> OpsFacts:
+  runsOpsFacts([ops], indexes)
+
+// `opsFacts` of the ops of `runs` one after the other, walked without joining or copying them.
+fn runsOpsFacts(runs: List<List<codegen.Op>>, indexes: int) -> OpsFacts:
   mut functions = Map<int, FunctionOps>()
   mut called = noFlags(indexes)
   mut called_beyond = Map<int, bool>()
@@ -492,50 +651,51 @@ fn opsFacts(ops: List<codegen.Op>, indexes: int) -> OpsFacts:
   let line = false
   let through = false
   let mut calls: List<int> = []
-  for op in ops:
-    if op is codegen.Enter:
+  for run in runs:
+    for op in run:
+      if op is codegen.Enter:
+        if open:
+          done = FunctionOps(
+            enter: enter
+            count: count
+            area: area
+            args: args
+            asm: asm
+            line: line
+            through: through
+            calls: calls
+          )
+          now functions[enter.index] = done
+        now open = true
+        now enter = op
+        now count = 0
+        now area = 0
+        now args = 0
+        now asm = false
+        now line = false
+        now through = false
+        now calls = []
+      if op is codegen.Call:
+        setFlag(mut called, mut called_beyond, op.callee)
+        if open:
+          now calls.push(op.callee)
+          if op.args.length() > args: now args = op.args.length()
+          // A call that keeps runs through a stub that saves up to 20
+          // registers and its return address below the frame (codegen's
+          // `Call.keeps`): 21 words, counted as the words of a wide call.
+          if op.keeps and args < 21:
+            now args = 21
+      if op is codegen.FuncAddr: setFlag(mut taken, mut taken_beyond, op.callee)
       if open:
-        done = FunctionOps(
-          enter: enter
-          count: count
-          area: area
-          args: args
-          asm: asm
-          line: line
-          through: through
-          calls: calls
-        )
-        now functions[enter.index] = done
-      now open = true
-      now enter = op
-      now count = 0
-      now area = 0
-      now args = 0
-      now asm = false
-      now line = false
-      now through = false
-      now calls = []
-    if op is codegen.Call:
-      setFlag(mut called, mut called_beyond, op.callee)
-      if open:
-        now calls.push(op.callee)
-        if op.args.length() > args: now args = op.args.length()
-        // A call that keeps runs through a stub that saves up to 20
-        // registers and its return address below the frame (codegen's
-        // `Call.keeps`): 21 words, counted as the words of a wide call.
-        if op.keeps and args < 21:
-          now args = 21
-    if op is codegen.FuncAddr: setFlag(mut taken, mut taken_beyond, op.callee)
-    if open:
-      now count = count.add(1, saturate)
-      if op is codegen.FrameAddr:
-        end = op.at.add(op.words, saturate)
-        if end > area: now area = end
-      if op is codegen.CallAddr:
-        now through = true
-        if op.args.length() > args: now args = op.args.length()
-      if op is codegen.Asm: now asm = true
-      if op is codegen.PrintBytes: now line = true
+        now count = count.add(1, saturate)
+        if op is codegen.FrameAddr:
+          end = op.at.add(op.words, saturate)
+          if end > area: now area = end
+        if op is codegen.CallAddr:
+          now through = true
+          if op.args.length() > args: now args = op.args.length()
+        if op is codegen.Asm: now asm = true
+        if op is codegen.PrintBytes: now line = true
   if open:
     done = FunctionOps(
       enter: enter
@@ -571,10 +731,11 @@ fn frameBytes(f: FunctionOps) -> int:
   if f.line: now bytes = bytes.add(codegen.printLineStack(), saturate)
   bytes
 
-// The fewest bytes function `f`'s own frame takes on any target: 8 a
-// value and 8 a word of its area and arguments, where `frameBytes`
-// estimates high. A frame past the stack budget by this count can never
-// run.
+// A low count of function `f`'s frame: 8 bytes a value and 8 a word of
+// its area and of its widest call's arguments. A target may keep some of
+// these in registers, but the bound that its entry, or a leaf's callers,
+// tests (`frameBytes`) is never below it, and a segment must hold that
+// bound: a count past the stack budget can never run.
 fn leastFrameBytes(f: FunctionOps) -> int:
   f.enter.values.add(f.area, saturate).add(f.args, saturate).mul(8, saturate)
 
@@ -600,6 +761,31 @@ fn uncheckedCalls(
           now deep[index] = frameBytes(callee).add(below, saturate)
         chain = deep.get(index) ?: 0
         if chain > most: now most = chain
+  most
+
+// `uncheckedCalls` with the functions that have an entry in `is_checked` and the chains found so
+// far in `deep`, both by index in lists as long as the largest index and one more: -1 in `deep` is
+// a chain not found yet, and 0 a function not in `functions` or whose chain is being walked (a
+// cycle). The same bound, with no map to read or write.
+fn denseUncheckedCalls(
+  functions: Map<int, FunctionOps>
+  is_checked: List<bool>
+  f: FunctionOps
+  mut deep: List<int>
+) -> int:
+  let most = 0
+  for index in f.calls:
+    if index < 0 or index >= deep.length(): continue
+    if is_checked.get(index) ?: false: continue
+    let chain = deep.get(index) ?: 0
+    if chain < 0:
+      now deep[index] = 0
+      now chain = 0
+      if callee := functions.get(index):
+        below = denseUncheckedCalls(functions, is_checked, callee, mut deep)
+        now chain = frameBytes(callee).add(below, saturate)
+        if index < deep.length(): now deep[index] = chain
+    if chain > most: now most = chain
   most
 
 // `n` rounded up to a multiple of 16.

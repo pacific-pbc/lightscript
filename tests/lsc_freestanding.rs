@@ -41,11 +41,20 @@ struct Flags {
     /// `--stack <bytes>`.
     stack: Option<u64>,
     /// `--reached-only`, which lowers only what the program reaches
-    /// (compiler/lsc/reach.lsc).
+    /// (compiler/lsc/reach.lsc), as a plain build now does by default.
     reached: bool,
+    /// `--all-functions`, which lowers every function, as every build did
+    /// before the cut became a native build's default: only where a test
+    /// compares the two forms. Neither flag is the plain build, what a
+    /// bare-metal `lsc build` ships.
+    whole: bool,
+    /// `--checked-bounds`: each proved index, sum and divisor checked
+    /// again at run time, which a bare-metal build takes only as given.
+    checked: bool,
 }
 
-const DEV: Flags = Flags { dev: true, memory: None, stack: None, reached: false };
+const DEV: Flags =
+    Flags { dev: true, memory: None, stack: None, reached: false, whole: false, checked: false };
 
 /// Builds `source` for `--target aarch64-none` into `<dir>/<name>`; returns
 /// the Image's path, or what `lsc` printed on standard error where it
@@ -71,6 +80,12 @@ fn try_build(name: &str, source: &str, flags: Flags) -> Result<PathBuf, String> 
     }
     if flags.reached {
         command.arg("--reached-only");
+    }
+    if flags.whole {
+        command.arg("--all-functions");
+    }
+    if flags.checked {
+        command.arg("--checked-bounds");
     }
     let output = command.arg(&source_path).arg("-o").arg(&image).output().unwrap();
     if output.status.success() {
@@ -358,7 +373,7 @@ fn boots_from_el2_under_qemu() {
 }
 
 /// With `LSC_QEMU_BOOT_LOG` set, each QEMU boot adds one line to the file
-/// it names, and lsc-release-follower's gbox-1 run counts the lines, so a
+/// it names, and a release run counts the lines, so a
 /// run whose boots were all skipped is never a PASS. The append is checked
 /// without QEMU; then this test runs itself again in a child process, with
 /// the variable naming a fresh file and `LSC_QEMU_BOOT_LOG_CHILD` set, and
@@ -1303,8 +1318,10 @@ fn handler_shapes_are_checked() {
 /// `--reached-only` keeps `osMain` and each `[irq]` handler, which only the
 /// boot stub calls: before, the cut dropped them and the
 /// build failed with "lsc found no label for a function". Each handler
-/// writes 0xC0FFEE, whose `movz w.., #0xffee` must be in the image both
-/// ways, and the cut image boots as the whole one does.
+/// writes 0xC0FFEE, whose `movz w.., #0xffee` must be in the image each
+/// way: `--reached-only`, `--all-functions` and the plain build, which
+/// cuts by default; the cut images boot
+/// as the whole one does.
 #[test]
 fn reached_only_keeps_os_main_and_each_handler() {
     let handlers = [
@@ -1318,14 +1335,15 @@ fn reached_only_keeps_os_main_and_each_handler() {
     };
     for (name, head) in handlers {
         let source = format!("{head}:\n  arch.sysreg.writeIccEoir1El1(12648430)\n\n{OS_MAIN_RETURNS_7}");
-        for reached in [false, true] {
-            let label = format!("reached-{name}-{}", if reached { "cut" } else { "whole" });
-            let image = build(&label, &source, Flags { reached, ..Flags::default() });
+        for (form, reached, whole) in [("whole", false, true), ("cut", true, false), ("plain", false, false)]
+        {
+            let label = format!("reached-{name}-{form}");
+            let image = build(&label, &source, Flags { reached, whole, ..Flags::default() });
             assert!(
                 movz_ffee(&std::fs::read(&image).unwrap()),
                 "{label}: no `movz #0xffee` of the handler in the image"
             );
-            if reached && name == "onIrq" && qemu_wanted() {
+            if !whole && name == "onIrq" && qemu_wanted() {
                 let output = boot_image(&image, "virt");
                 assert!(output.contains("bare-metal: exit 7"), "{label}: unexpected QEMU output:\n{output}");
             }
@@ -1769,6 +1787,22 @@ fn an_irq_with_no_on_irq_panics_with_vector_1() {
 #[test]
 fn the_virtual_timer_preempts_a_spinning_task() {
     let image = build("virtual-timer", &timer_program(), DEV);
+    if !qemu_wanted() {
+        return;
+    }
+    let output = boot_image(&image, GIC_V3);
+    assert!(output.contains("tick\nspun\nticks ok\nbare-metal: exit 0"), "unexpected QEMU output:\n{output}");
+}
+
+/// `--checked-bounds` leaves `[irq]` functions out: a check's failure path
+/// calls `lsc.stop_line`, which no `[irq]` code may reach (compiler/lsc/
+/// bare.lsc, `bareIrqCheck`), so before they were left out the build
+/// failed with "internal error: `[irq]` code reaches `lsc.stop_line`". The
+/// rest of the program keeps its checks, and the image boots as a plain
+/// one does.
+#[test]
+fn checked_bounds_leave_irq_functions_out() {
+    let image = build("virtual-timer-checked", &timer_program(), Flags { checked: true, ..DEV });
     if !qemu_wanted() {
         return;
     }

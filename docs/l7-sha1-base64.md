@@ -26,8 +26,8 @@ inside `lib/catalog_server` and `lib/jsonpath`.
       `now h.add(part)` for each part in order, then `h.digest()`, the
       same digest as `sha1Parts` of the parts. `digest` changes nothing,
       so more may be added after it.
-   4. `sha1Hex(message: Bytes) -> String`: the lowercase hex digest.
-   5. `sha1Text(s: String) -> String`: the lowercase hex digest of the
+   4. `sha1Hex(message: Bytes) -> str`: the lowercase hex digest.
+   5. `sha1Text(s: str) -> str`: the lowercase hex digest of the
       string's UTF-8 bytes.
 3. SHA-1 is broken for collision resistance. Use it only where a protocol
    fixes it, such as the WebSocket handshake or a git object id.
@@ -49,12 +49,12 @@ package offered, which the rest of this doc refers to.
    `0.1.0`, no capabilities and no dependencies. Code imported it as
    `base64`.
 2. RFC 4648 section 4, the standard alphabet with `=` padding:
-   1. `encode(data: Bytes) -> String`.
-   2. `decode(text: String) -> Bytes | Base64Error`.
+   1. `encode(data: Bytes) -> str`.
+   2. `decode(text: str) -> Bytes | Base64Error`.
 3. RFC 4648 section 5, the URL-safe alphabet (`-` and `_` for `+` and
    `/`) with no padding, as signed cursors and JWTs use it:
-   1. `encodeUrl(data: Bytes) -> String`.
-   2. `decodeUrl(text: String) -> Bytes | Base64Error`.
+   1. `encodeUrl(data: Bytes) -> str`.
+   2. `decodeUrl(text: str) -> Bytes | Base64Error`.
 4. `Base64Error` has `at`, a byte offset into the text, and `message`, as
    `JsonError` and `RegexError` do. A decoder never crashes; it accepts
    only the one canonical encoding of some bytes and refuses:
@@ -73,9 +73,9 @@ package offered, which the rest of this doc refers to.
       data`. So `Zh==` is refused, and `Zg==` is the only encoding of `f`.
 5. S1-19 adds two lenient decoders, for text from MIME bodies, PEM blocks,
    config files and hand-pasted keys:
-   1. `decodeLenient(text: String) -> Bytes | Base64Error`, the standard
+   1. `decodeLenient(text: str) -> Bytes | Base64Error`, the standard
       alphabet;
-   2. `decodeUrlLenient(text: String) -> Bytes | Base64Error`, the URL-safe
+   2. `decodeUrlLenient(text: str) -> Bytes | Base64Error`, the URL-safe
       alphabet.
 
    They skip white space (space, tab, line feed, form feed, carriage
@@ -90,11 +90,12 @@ package offered, which the rest of this doc refers to.
 6. S2-10 builds base64 into `Bytes` (docs/reference.md, "Bytes", item
    5): `b.base64()`, `b.base64Url()`, `Bytes.fromBase64(s)` and
    `Bytes.fromBase64Url(s)`, with `pad:` and `lenient: true` as labels,
-   which a builtin can take. Each function of this package is now one of
-   those calls, with the built-in `ParseError` turned into a
+   which a builtin can take. Each function of the package then became one
+   of those calls, with the built-in `ParseError` turned into a
    `Base64Error` with the same `at` and `message`; its API, its messages
-   and its own `package.lock` are unchanged. The work runs in
-   runtime/bytes.lsc natively and in src/jsgen-runtime-bytes.js on node.
+   and its own `package.lock` stayed the same until item 7 removed it.
+   The work runs in runtime/bytes.lsc natively and in
+   compiler/lsc/carried/jsgen-runtime-bytes.js on node.
    On a 4 MB value on an Apple M5 Pro (macOS, arm64; best of 5 runs, Nov
    4 2026), this package's calls ran 1.9 to 3.2 times as fast natively
    and 39 to 80 times as fast on node 24 as its LightScript code did:
@@ -112,8 +113,10 @@ package offered, which the rest of this doc refers to.
    functions was one builtin call (docs/upgrading/2026-11.md, "Next
    release"). `import lsc/base64`, and a manifest dependency on a copy
    whose manifest names it `lsc/base64`, are errors that name each
-   replacement (src/retired.rs). `lsc fix` still compiles the package's
-   last text (src/retired/base64.lsc), so that each call resolves, and
+   replacement (compiler/lsc/modules.lsc, `retiredPackages`). `lsc fix`
+   still compiles the package's last text (compiler/lsc/fix_retired.lsc,
+   `fxRetiredBase64`, the same as tests/fixtures/retired/base64.lsc), so
+   that each call resolves, and
    rewrites it: `base64.encode(b)` to `b.base64()`, `encodeUrl` to
    `b.base64Url()`, `decode(s)` to `Bytes.fromBase64(s)`, `decodeUrl` to
    `Bytes.fromBase64Url(s)`, each `Lenient` form with `lenient: true`,
@@ -122,12 +125,13 @@ package offered, which the rest of this doc refers to.
 
 ## Users
 
-1. `lib/catalog_server`'s signed cursors use `encodeUrl` and `decodeUrl`,
-   and since lsc removed the package, `b.base64Url()` and
-   `Bytes.fromBase64Url(s)`. Its private base64url had the same alphabet,
-   no padding, and the same refusals (a 4n + 1 length, any `=`, set
-   trailing bits), as `null`; it is gone.
-2. `lib/jsonpath`'s jq `@base64` uses `encode`, and now `b.base64()`,
+1. `lib/catalog_server`'s signed cursors used the package's `encodeUrl`
+   and `decodeUrl`, and since lsc removed the package use `b.base64Url()`
+   and `Bytes.fromBase64Url(s)`. Its private base64url had the same
+   alphabet, no padding, and the same refusals (a 4n + 1 length, any `=`,
+   set trailing bits), as `null`; it is gone.
+2. `lib/jsonpath`'s jq `@base64` used the package's `encode`, and now
+   `b.base64()`,
    which gives the same text as its private encoder did; that encoder is
    gone. `lib/http`'s WebSocket accept value and key check use
    `b.base64()` and `Bytes.fromBase64(s)`. `lsc fix` moved all three off
@@ -138,8 +142,10 @@ package offered, which the rest of this doc refers to.
    and set bits past the data, which both refuse, and missing padding
    (`YQ`), which `decode` refuses. Moving it to either would change what
    `@base64d` accepts.
-4. Not moved: `tests/lsc_release_follower/fake_forge_hook.lsc` has its own
-   standard decoder. It is a one-file test fixture with no `package.lsc`.
+4. Not moved: `tests/lsc_release_follower/fake_forge_hook.lsc` had its own
+   standard decoder. It was a one-file test fixture with no `package.lsc`,
+   deleted on Nov 10 2026 with the release follower's other tests
+   (commit 0b5599719e0).
 
 ## Tests
 

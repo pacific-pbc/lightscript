@@ -544,7 +544,7 @@ Each part's review left issues; the integration fixed or recorded each.
    lsc/tls-handshake, `connect` takes `random`; now, first, `config`
    takes another module's `tls.Roots`). Until the merge with main,
    lsc's checker stood aside at TlsStream's `tryReceive` (S1-12) before
-   it got that far, so tests/compiler_lsc_n13_tools.rs listed the
+   it got that far, so tests/compiler_lsc_n13_tools.rs (gone from main) listed the
    package in a `STANDS_ASIDE_AS_A_LIBRARY` of its own. A later change on main gave
    lsc S1-12's bounded waits, lsc now refuses the exports with the Rust lsc's
    line, and lib/tls_client left the list. Part 9 listed lib/https
@@ -603,7 +603,7 @@ s_server`, natively and on node. Fuzzing and BoGo are not built (see
    else the first `openssl` on PATH that is one (macOS's /usr/bin/openssl
    is LibreSSL; Homebrew's comes later on the Mac's PATH). Without one,
    or without `node` for the node run, the test prints a line and
-   passes, but fails when `CI` is set. `LSC_TLS_INTEROP_TRACE=1` adds the
+   passes, but fails when `CI` or `LSC_CI_HOME` is set and non-empty. `LSC_TLS_INTEROP_TRACE=1` adds the
    server's trace to a failing case.
 
 ### The matrix
@@ -813,13 +813,13 @@ fuzzing ("Tests", item 6).
     // (part 4)", "Deviations", item 5)
     tls.parseRoots(pem: Bytes | List<Bytes>) -> Roots | TlsError   // lsc/tls, part 7
     tls_client.config(roots: tls.Roots) -> Config
-    cfg.withAlpn(protocols: List<String>) -> Config
+    cfg.withAlpn(protocols: List<str>) -> Config
     cfg.withTimeout(ms: int) -> Config
-    tls_client.connect[random, clock](s: Stream, host: String, cfg: Config) -> TlsStream | tls.TlsError | IoError
+    tls_client.connect[random, clock](s: Stream, host: str, cfg: Config) -> TlsStream | tls.TlsError | IoError
     t.read(max: int, timeout_ms: int | null) -> Bytes | IoError | null
     t.write(bytes: Bytes) -> null | IoError
     t.close()
-    t.alpn                                   // String | null
+    t.alpn                                   // str | null
 
     // package lsc/tls_roots, capabilities: [fs.read, env]
     tls_roots.systemPem[fs.read, env]() -> List<Bytes> | IoError
@@ -828,7 +828,7 @@ fuzzing ("Tests", item 6).
     // "Integration")
     pub error struct TlsError:
       alert: int in 0..255
-      message: String
+      message: str
 
 1. `tls_client.connect` takes a connected `Stream`, as `http.send` does
    (docs/l6-http.md, "Scope", item 1).
@@ -889,13 +889,13 @@ that ran on native and on node with stub bodies in `lsc/tls`, which part
 pub fn systemPem[fs.read, env]() -> Bytes | IoError:
   named = env.get("SSL_CERT_FILE")
   if named is IoError: return named
-  if named is String:
+  if named is str:
     text <= fs.readTextStrict(named)
-    if text is String: return text.bytes()
+    if text is str: return text.bytes()
     return text
   for path in bundlePaths():
     found <= fs.readTextStrict(path)
-    if found is String: return found.bytes()
+    if found is str: return found.bytes()
   IoError(message: "no CA bundle found")
 
 // app/package.lsc
@@ -912,7 +912,7 @@ Package(
 )
 
 // app/main.lsc
-fn client[net, random, fs.read, env, clock](host: String, port: Port) -> int:
+fn client[net, random, fs.read, env, clock](host: str, port: Port) -> int:
   pem <= tls_roots.systemPem()
   if pem is IoError: return -5
   roots = tls.parseRoots(pem)
@@ -1661,7 +1661,7 @@ branch ("Review round 2" below):
 
 ### The interface
 
-    fn verifyServerChain(chain: List<Bytes>, host: String, roots: List<Certificate>, now_ms: int) -> Certificate | TlsError
+    fn verifyServerChain(chain: List<Bytes>, host: str, roots: List<Certificate>, now_ms: int) -> Certificate | TlsError
     fn parseCertificate(der: Bytes) -> Certificate | TlsError
     fn verify(spki: Bytes, algorithm: int in 0..65535, message: Bytes, signature: Bytes) -> null | TlsError
 
@@ -2178,17 +2178,17 @@ for the maintainers:
     // lsc/tls
     pub struct Roots:
       certificates: List<Bytes>   // each root's DER, once: what is trusted
-      skipped: List<String>       // "block 57 at line 3012: <why>", after
+      skipped: List<str>       // "block 57 at line 3012: <why>", after
                                   // "file 2, " when there are several PEMs
       parsed: List<Certificate>   // a cache of `certificates`, parsed
     pub fn parseRoots(pem: Bytes | List<Bytes>) -> Roots | TlsError
     // for part 4's servercert.lsc (round 3): the leaf's key
-    pub fn serverKey(chain: List<Bytes>, host: String, roots: Roots, now_ms: int) -> Bytes | TlsError
+    pub fn serverKey(chain: List<Bytes>, host: str, roots: Roots, now_ms: int) -> Bytes | TlsError
     // internal: the roots `serverKey` trusts
     fn trustedRoots(roots: Roots) -> List<Certificate> | TlsError
 
     // lsc/tls_roots, capabilities [fs.read, env]
-    pub fn bundlePaths() -> List<String>
+    pub fn bundlePaths() -> List<str>
     pub fn systemPem[fs.read, env]() -> List<Bytes> | IoError    // one PEM a file
 
 ### The PEM reader
@@ -2661,7 +2661,7 @@ Results on build host A (Linux x86_64, node v22.23.3, OpenSSL 3.0.13), Nov 5
    (src/doc.rs and compiler/lsc/doc_topics.lsc, the same lines as part
    4's, so the two merge cleanly).
 3. menus.rs: `b.parsePem()`, `s.x509()` and their kin on `Bytes` or
-   `String` name `tls.parseRoots` (tests/help/bytes-pem.lsc and
+   `str` name `tls.parseRoots` (tests/help/bytes-pem.lsc and
    string-pem.lsc).
 4. Native and node give the same output in every test above, and in
    the reference's two examples.
@@ -2991,7 +2991,7 @@ The namespace is `crypto`. The reasons:
 ### The API
 
     pub error struct CryptoError:
-      message: String
+      message: str
 
     crypto.x25519(scalar: Bytes, u: Bytes) -> Bytes | CryptoError
     crypto.x25519PublicKey(scalar: Bytes) -> Bytes | CryptoError
@@ -3232,7 +3232,7 @@ lsc has the namespace, its checks and its engines:
    old buffer too (heap.lsc, `growOps`). The receiver of `hex()`, `text()`,
    `textLossy()`, `varint` or a fixed-width read, and both operands of
    `equalSecret`, are released after the call when they are new, and
-   `textLossy()`'s String owns its reference (lower_frees.lsc,
+   `textLossy()`'s `str` owns its reference (lower_frees.lsc,
    `readsKid`; lower_bytes.lsc, `makesBytes`): lsc kept these, so a
    secret released there was never zeroed. tests/l8_crypto.rs reads a
    running program's memory from outside and finds no released secret,
@@ -3501,7 +3501,7 @@ What they show:
    node modules of tests/l8_crypto/vectors.lsc (504,221 bytes) and of the
    speed probe (503,790 bytes) are the Rust lsc's, byte for byte, and a call of
    `crypto.aes128GcmSeal` with one argument fails with the Rust lsc's first error
-   line. The node parity tests (tests/compiler_lsc_n13.rs) have no
+   line. The node parity tests (tests/compiler_lsc_n13.rs, gone from main) had no
    program that names `crypto`; that check was by hand.
 2. Part 3a's gap held for AES too until lsc built the engines (part
    3a, "lsc", item 2).
@@ -3522,10 +3522,10 @@ decision.
     crypto.p256SignDer(privateKey: Bytes, message: Bytes) -> Bytes | CryptoError
     crypto.p256Verify(publicKey: Bytes, message: Bytes, signature: Bytes) -> bool
     crypto.p256VerifyDer(publicKey: Bytes, message: Bytes, signature: Bytes) -> bool
-    crypto.p256PrivateKeyFromJwk(jwk: String) -> Bytes | CryptoError
+    crypto.p256PrivateKeyFromJwk(jwk: str) -> Bytes | CryptoError
     crypto.p256PrivateKeyFromPkcs8(der: Bytes) -> Bytes | CryptoError
     crypto.p256PrivateKeyFromSec1(der: Bytes) -> Bytes | CryptoError
-    crypto.p256PublicKeyFromJwk(jwk: String) -> Bytes | CryptoError
+    crypto.p256PublicKeyFromJwk(jwk: str) -> Bytes | CryptoError
     crypto.p256PublicKeyFromSpki(der: Bytes) -> Bytes | CryptoError
 
 A private key is its 32-byte scalar and a public key its 65-byte
@@ -3638,10 +3638,10 @@ without a hand-written signer.
 
 ### The API
 
-    crypto.rsaPrivateKeyFromPem(pem: String) -> Bytes | CryptoError
+    crypto.rsaPrivateKeyFromPem(pem: str) -> Bytes | CryptoError
     crypto.rsaPrivateKeyFromPkcs8(der: Bytes) -> Bytes | CryptoError
     crypto.rsaPrivateKeyFromPkcs1(der: Bytes) -> Bytes | CryptoError
-    crypto.rsaPublicKeyFromPem(pem: String) -> Bytes | CryptoError
+    crypto.rsaPublicKeyFromPem(pem: str) -> Bytes | CryptoError
     crypto.rsaPublicKeyFromSpki(der: Bytes) -> Bytes | CryptoError
     crypto.rsaPublicKeyFromPkcs1(der: Bytes) -> Bytes | CryptoError
     crypto.rsaPublicKey(privateKey: Bytes) -> Bytes | CryptoError
@@ -4620,7 +4620,7 @@ on real inputs (a chain's verification up to 37 s of CPU alone).
       ("Part 6b", item 6.3).
 3. Interop with `openssl s_server` on build host A (OpenSSL 3.0.13), in
    tests/l8_tls.rs. Without `openssl` the test prints a line and passes,
-   but fails when `CI` is set, as the node runs do (tests/l8_tls.rs:25-30).
+   but fails when `CI` or `LSC_CI_HOME` is set and non-empty, as the node runs do (tests/support/ci.rs, `node_available`).
    Built in tests/l8_tls_interop.rs ("Interop (part 8)", which lists
    the deviations); every item below holds.
    1. The test makes a throwaway CA in a temporary directory: a P-256
@@ -4641,9 +4641,10 @@ on real inputs (a chain's verification up to 37 s of CPU alone).
          server handshake key;
       6. one flipped byte in a record: bad_record_mac (20).
 4. Live servers, in an ignored test, since they need the network:
-   our forge's port 443 with ALPN, www.google.com:443 and
-   imap.gmail.com:993. Built by the integration for every host of the
-   scout's survey: "Integration", "The live test".
+   www.google.com:443 and imap.gmail.com:993, and our forge's port 443
+   with ALPN where `LSC_TLS_LIVE_EXTRA` adds it. Built by the
+   integration for every host of the scout's survey: "Integration",
+   "The live test".
 5. Certificates: x509-limbo [15] (Apache 2.0) through part 5's checks.
    1. It has `webpki::san::leftmost-wildcard-san`,
       `wildcard-not-in-leftmost-san` and

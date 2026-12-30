@@ -48,9 +48,27 @@
 //    send before it refuses one for room. A failed send stays, with the
 //    text that never reached the server, until the app drops it
 //    (`dismiss(key)`, or `prune`). A dropped send's key stays remembered
-//    (the newest `page_remember_max`, 128), so a replay of it is still
-//    `.same`. A fingerprint is 32 hex digits of the SHA-256 of the path
+//    (`page_remember_max`, 128, of them; past that, the key queued
+//    earliest is forgotten first, `Outbox.forget_by_queued`, so a key
+//    dropped late but queued early can be forgotten at once), so a replay
+//    of it is still `.same`. A fingerprint is 32 hex digits of the SHA-256 of the path
 //    and body, so the body is kept once.
+// 8. Two pages of one site (two tabs) that save one queue merge rather
+//    than write over each other. A queue read back (`restore`) records
+//    the storage value it was read from (`stored`), and lsc/page's
+//    `saveQueue` writes only while storage still holds that value;
+//    otherwise another page saved since, and it writes `merge(q, text)`
+//    over the value it finds, again only while that is still there.
+//    `merge` keeps every send either queue holds, by key, except one the
+//    other dropped (a key it remembers and no longer holds: sent and
+//    tidied, dismissed or pruned); of a send both hold, it keeps the one
+//    further along (sent, then failed, then still to send; then more
+//    attempts; then one attempted, in flight or uncertain, before one
+//    not; this page's on a tie). A key either queue forgot past
+//    `page_remember_max` does not come back from the other: each keeps the
+//    newest `queued_at` it forgot (`forgot_through`), and a send queued
+//    no later than that, which that queue neither holds nor remembers, is
+//    one it dropped. It is pure, so these rules are tested here.
 
 import json
 import retry
@@ -99,11 +117,16 @@ pub struct Saved:
   keep_ms: int in 0..604_800_000 = 600_000
   entries: List<Entry<Post>>
   remembered: List<Remembered> = []
+  // The outbox's `forgot_through`: the newest `queued_at` of the keys it
+  // forgot past `page_remember_max` (8).
+  // Left out at 0, so such a value reads as before this field.
+  @wire(omit: default)
+  forgot_through: int = 0
 
 // `restore` found a queue saved under another owner: it holds `count`
 // sends not sent yet (and `settled` sent or failed ones), none of them
 // ever posted for this owner; `queue` is an empty queue for the owner
-// asked for. lsc/page's `loadQueue` removes the saved value too.
+// asked for. lsc/page's `loadQueue` writes that queue over the saved value.
 pub struct Dropped:
   count: int
   settled: int
@@ -130,6 +153,13 @@ pub fn outcomeOf(status: int) -> Outcome:
     return NoAnswer(maybe: true)
   Refused(status: status, reason: f'refused with status ${status}')
 
+// What a page's storage held under the queue's key when the queue was read
+// from it (`restore`) or last written there (lsc/page's `saveQueue`): its
+// text, or null when nothing was saved. A save writes only while storage
+// still holds it, and merges otherwise (8).
+pub struct Stored:
+  text: str | null
+
 // The text `encode` gave for a queue, with what it encodes (its owner,
 // `keep_ms` and outbox) and its length in UTF-16 units. A queue keeps the
 // last one (`Queue.encoded`) and gives its text again only while it is
@@ -155,6 +185,10 @@ pub struct Queue:
   // The text last encoded for it (6), or null; `encode` reads it only while
   // it is equal to the queue as it is.
   encoded: Encoded | null = null
+  // The storage value it was read from or last saved as (8); null for a
+  // queue that did not come from storage (`emptyQueue`), whose first save
+  // reads storage before it writes.
+  stored: Stored | null = null
 
   // Drops the sent sends that were sent more than `keep_ms` before
   // `now_ms` (all of them for a `keep_ms` under 0), remembering their keys;
@@ -182,12 +216,17 @@ pub struct Queue:
     mut kept: List<Entry<Post>> = []
     for e in self.box.entries:
       if e.key != key: now kept.push(e)
-    all = self.box.remembered.concat(
-      [Remembered(key: held.key, group: held.group, fingerprint: held.fingerprint)]
+    now self.box = Outbox(...self.box, entries: kept)
+    now self.box.remember(
+      [
+        Remembered(
+          key: held.key
+          group: held.group
+          fingerprint: held.fingerprint
+          queued_at: held.queued_at
+        )
+      ]
     )
-    over = all.length() - self.box.remember_max
-    remembered = if over > 0: all.slice(over, all.length()) ?: [] else: all
-    now self.box = Outbox(...self.box, entries: kept, remembered: remembered)
     now self.encoded = null
     true
 
@@ -362,7 +401,13 @@ fn encodeQueue(
 ) -> Encoded | QueueError:
   codec = json.codec<Saved>()
   text = codec.encode(
-    Saved(owner: owner, keep_ms: keep_ms, entries: box.entries, remembered: box.remembered)
+    Saved(
+      owner: owner
+      keep_ms: keep_ms
+      entries: box.entries
+      remembered: box.remembered
+      forgot_through: box.forgot_through
+    )
   )
   if text is json.JsonError:
     return QueueError(message: f'the queue could not be written: ${text.message}')
@@ -381,17 +426,23 @@ pub fn emptyQueue(owner: str, online: bool, policy: Policy) -> Queue | QueueErro
   freshQueue(owner, online, policy)
 
 // Whether `q` is as `restore` leaves a queue it reads: its outbox open,
-// with no group busy, no send marked in flight and the page's
-// `remember_max`.
+// with no group busy, no send marked in flight, and the page's
+// `remember_max` and forgetting order.
 fn readBack(q: Queue) -> bool:
   if not q.box.open or q.box.busy.length() != 0 or q.box.remember_max != page_remember_max:
     return false
+  if not q.box.forget_by_queued: return false
   for e in q.box.entries:
     if e.marked: return false
   true
 
 fn freshQueue(owner: str, online: bool, policy: Policy) -> Queue:
-  Queue(owner: owner, box: Outbox(remember_max: page_remember_max), online: online, policy: policy)
+  Queue(
+    owner: owner
+    box: Outbox(remember_max: page_remember_max, forget_by_queued: true)
+    online: online
+    policy: policy
+  )
 
 fn unknownOwner() -> QueueError:
   QueueError(
@@ -424,11 +475,11 @@ pub fn restore(
   known: Queue | null = null
 ) -> Queue | Dropped | QueueError:
   if owner == "": return unknownOwner()
-  t = text ?: return freshQueue(owner, online, policy)
+  t = text ?: return Queue(...freshQueue(owner, online, policy), stored: Stored(text: null))
   if known is Queue and known.owner == owner and readBack(known):
     mine = known.measured()
     if mine is Encoded and mine.text == t:
-      return Queue(...known, online: online, policy: policy, encoded: mine)
+      return Queue(...known, online: online, policy: policy, encoded: mine, stored: Stored(text: t))
   codec = json.codec<Saved>()
   saved = codec.decode(t)
   if saved is json.DecodeError:
@@ -437,10 +488,12 @@ pub fn restore(
     let waiting = 0
     for e in saved.entries:
       if e.phase == .sending: now waiting = waiting.add(1, saturate)
+    // Storage still holds the other owner's value; lsc/page's `loadQueue`
+    // writes this empty queue over it, while it is still there.
     return Dropped(
       count: waiting
       settled: saved.entries.length() - waiting
-      queue: freshQueue(owner, online, policy)
+      queue: Queue(...freshQueue(owner, online, policy), stored: Stored(text: t))
     )
   let marked = false
   for e in saved.entries:
@@ -456,6 +509,8 @@ pub fn restore(
     entries: if marked: entries else: saved.entries
     remembered: saved.remembered
     remember_max: page_remember_max
+    forget_by_queued: true
+    forgot_through: saved.forgot_through
   )
   // With no send restored unmarked, `t` is this queue's storage value as it
   // is, kept so a save before any change writes it without encoding (6).
@@ -473,4 +528,128 @@ pub fn restore(
     policy: policy
     keep_ms: saved.keep_ms
     encoded: kept
+    stored: Stored(text: t)
   )
+
+// `q` merged with `text`, the storage value another page saved over the
+// one `q` was read from (8): every send of either, by key, but one the
+// other dropped; of a send both hold, the one further along. Its `stored`
+// is `text`, so a save of it writes only while storage still holds that.
+// A send taken from `text` that was in flight there is unmarked and
+// uncertain, as `restore` reads one; this page's own sends in flight stay
+// marked, with their groups busy. A `text` that is no queue of `q`'s owner
+// (another account's, or one that does not decode) gives `q` itself back,
+// to be written over it, as a plain save would.
+pub fn merge(q: Queue, text: str) -> Queue:
+  at = Stored(text: text)
+  codec = json.codec<Saved>()
+  saved = codec.decode(text)
+  if saved is json.DecodeError: return Queue(...q, stored: at)
+  if saved.owner != q.owner: return Queue(...q, stored: at)
+  mut theirs = Map<str, Entry<Post>>()
+  for e in saved.entries:
+    now theirs[e.key] = e
+  mut mine = Map<str, bool>()
+  for e in q.box.entries:
+    now mine[e.key] = true
+  // The keys each side dropped: remembered, and no longer held.
+  mut they_dropped = Map<str, bool>()
+  for r in saved.remembered:
+    if not theirs.has(r.key): now they_dropped[r.key] = true
+  mut i_dropped = Map<str, bool>()
+  for r in q.box.remembered:
+    if not mine.has(r.key): now i_dropped[r.key] = true
+  // A send one side holds and the other neither holds nor remembers, but
+  // queued no later than the newest send the other forgot past
+  // `remember_max` (`forgot_through`), is one the other dropped and then
+  // forgot: dropped here too.
+  mut ours: List<Entry<Post>> = []
+  for e in q.box.entries:
+    other = theirs.get(e.key)
+    if other == null:
+      if not they_dropped.has(e.key) and e.queued_at > saved.forgot_through: now ours.push(e)
+    elif further(other, e):
+      now ours.push(readEntry(other))
+    else:
+      now ours.push(e)
+  mut added: List<Entry<Post>> = []
+  for e in saved.entries:
+    if not mine.has(e.key) and not i_dropped.has(e.key) and e.queued_at > q.box.forgot_through:
+      now added.push(readEntry(e))
+  entries = oldestFirst(ours, added)
+  // Remembered: theirs this queue lacks, then its own; over
+  // `remember_max`, the keys queued earliest are forgotten first
+  // (`Outbox.remember`), so the merged `forgot_through` stays low.
+  mut known = Map<str, bool>()
+  for r in q.box.remembered:
+    now known[r.key] = true
+  let mut all: List<Remembered> = []
+  for r in saved.remembered:
+    if not known.has(r.key): now all.push(r)
+  now all = all.concat(q.box.remembered)
+  // A group stays busy only while one of this page's sends in it is in
+  // flight still.
+  mut busy: List<str> = []
+  for g in q.box.busy:
+    for e in entries:
+      if e.group == g and e.marked and e.phase == .sending:
+        now busy.push(g)
+        break
+  forgot = if saved.forgot_through > q.box.forgot_through:
+    saved.forgot_through
+  else:
+    q.box.forgot_through
+  let mut box = Outbox(
+    ...q.box
+    entries: entries
+    remembered: []
+    busy: busy
+    forgot_through: forgot
+  )
+  now box.remember(all)
+  Queue(...q, box: box, encoded: null, stored: at)
+
+// How far along a send is: still to send, failed, then sent.
+fn phaseRank(p: Phase) -> int:
+  if:
+    | p == .sent: 2
+    | p == .failed: 1
+    | else: 0
+
+// Whether `a` is further along than `b`, the same send: settled before
+// still to send (sent before failed), then more attempts, then attempted
+// (in flight, or uncertain: the server may have it) before not.
+fn further(a: Entry<Post>, b: Entry<Post>) -> bool:
+  ra = phaseRank(a.phase)
+  rb = phaseRank(b.phase)
+  if ra != rb: return ra > rb
+  if a.attempts != b.attempts: return a.attempts > b.attempts
+  tried_a = a.marked or a.uncertain
+  tried_b = b.marked or b.uncertain
+  tried_a and not tried_b
+
+// A send another page saved, as `restore` reads it: one in flight there
+// is unmarked and uncertain here.
+fn readEntry(e: Entry<Post>) -> Entry<Post>:
+  if not e.marked: return e
+  Entry(...e, marked: false, was_uncertain: false, uncertain: true)
+
+// `a` and `b`, each oldest first, as one list oldest first by `queued_at`;
+// `a`'s first on a tie.
+fn oldestFirst(a: List<Entry<Post>>, b: List<Entry<Post>>) -> List<Entry<Post>>:
+  if b.length() == 0: return a
+  mut out: List<Entry<Post>> = []
+  let i = 0
+  let j = 0
+  while i < a.length() or j < b.length():
+    x = a.get(i)
+    y = b.get(j)
+    if x != null and (y == null or x.queued_at <= y.queued_at):
+      now out.push(x)
+      now i = i.add(1, saturate)
+    elif y != null:
+      now out.push(y)
+      now j = j.add(1, saturate)
+    else:
+      break
+  out

@@ -238,8 +238,8 @@ fn each_bundled_package_leads_to_the_libraries_topic() {
     println!("{} packages", packages.len());
 }
 
-/// The words an earlier request named: each prints its topic, after one line, or
-/// since S2-19 an operation's own doc or a package's items.
+/// The words an earlier request named: each prints its topic, after one line,
+/// or since S2-19 an operation's own doc or a package's items.
 #[test]
 fn the_named_words_print_their_topic() {
     for (word, name, heading) in [
@@ -423,8 +423,9 @@ fn a_failed_compile_names_the_topic_of_its_error() {
         ("import lsc/time\n\nfn main():\n  print(time.fromMs(0).format(\"%Y\"))\n", Some("time")),
         ("import lsc/time\n\nfn main():\n  print(time.fromMs(0).format(true))\n", None),
         ("fn main[clock]():\n  print(clock.monoSeconds())\n", Some("capabilities")),
-        // A program's own item may not take a built-in's name, and a built-in method
-        // wins over the program's own function of its name: "Names" explains both.
+        // A program's own item may not take a built-in's name, and a built-in
+        // method wins over the program's own function of its name: "Names"
+        // explains both.
         (
             "struct Watch:\n  path: str\nfn main[fs, log]():\n  w <= fs.watch(\".\")\n  if w is Watch: log(\"yes\") else: log(\"no\")\n",
             Some("names"),
@@ -537,13 +538,9 @@ fn a_symbol_prints_its_own_doc() {
             "## Stream.writer, from `lsc doc capabilities` and `lsc doc streams`",
             "| `s.writer([buffer_bytes: n])` on a Stream |",
         ),
-        // The two ways to write a secret on
-        // purpose, each a capability's own operation, with its table row.
-        (
-            "log.outSecret",
-            "## log.outSecret, from `lsc doc capabilities` and `lsc doc secrets`",
-            "| `log.outSecret(s)` | log.stdout |",
-        ),
+        // The one way to write a secret on purpose, standard output's
+        // own operation, with its table row (`log.outSecret` is gone since
+        // step B of the infallible-log-writes design).
         (
             "stdio.output.writeSecret",
             "## stdio.output.writeSecret, from `lsc doc capabilities` and `lsc doc secrets`",

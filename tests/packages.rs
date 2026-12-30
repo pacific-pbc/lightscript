@@ -1645,11 +1645,15 @@ fn optional_manifest_errors() {
 }
 
 /// `lsc` in `dir` with every cache on and warm, kept in the workspace
-/// (`XDG_CACHE_HOME`), and the build cache's log on.
+/// (`XDG_CACHE_HOME`), and the build cache's log on. The caches' folder is
+/// `lsc-caches`, beside the packages, never in one: `cache/` is the
+/// `cache` package's folder, and a package's tree is every file in it
+/// (`lsc pkg lock` hashes them and refuses a symbolic link, such as an
+/// entry's seal, `<key>.id`).
 fn cached(dir: &Path, args: &[&str]) -> Output {
     Command::new(lsc_test_compiler::path())
         .current_dir(dir)
-        .env("XDG_CACHE_HOME", dir.join("cache"))
+        .env("XDG_CACHE_HOME", dir.join("lsc-caches"))
         .env("LSC_BUILD_CACHE_LOG", "1")
         .env_remove("LSC_BUILD_CACHE")
         .env_remove("LSC_CHECK_CACHE")
@@ -2202,7 +2206,7 @@ fn a_grant_to_a_dependency_that_declares_it_is_a_use() {
     let capl_manifest =
         "Package(\n  name: \"repro/capl\"\n  version: \"0.1.0\"\n  capabilities: [proc?, log?]\n)\n";
     let capl = "pub interface Runner:\n  fn run[proc](self) -> int\n\npub struct Shell impl Runner:\n  prog: str\n\n  fn run[proc](self) -> int:\n    out <= proc.output(self.prog, args: [], timeout_ms: 1000)\n    if out is IoError: return 1\n    0\n\npub fn hello[log]():\n  log(\"hello\")\n";
-    let main = "import capl\n\nfn main[log]() -> int in 0..255:\n  await capl.hello()\n  0\n";
+    let main = "import capl\n\nfn main[log]() -> int in 0..255:\n  capl.hello()\n  0\n";
     let manifest = |caps: &str, grant: &str| {
         format!(
             "Package(\n  name: \"repro/capapp\"\n  version: \"0.1.0\"\n  capabilities: [{caps}]\n  deps: [Dep(name: \"capl\", path: \"../capl\", grant: [{grant}])]\n)\n"
@@ -2252,7 +2256,7 @@ fn a_grant_to_a_dependency_that_declares_it_is_a_use() {
     // unused.
     let logl_manifest = "Package(\n  name: \"repro/logl\"\n  version: \"0.1.0\"\n  capabilities: [log?]\n)\n";
     let logl = "pub fn hello[log]():\n  log(\"hello\")\n";
-    let over_main = "import logl\n\nfn main[log]() -> int in 0..255:\n  await logl.hello()\n  0\n";
+    let over_main = "import logl\n\nfn main[log]() -> int in 0..255:\n  logl.hello()\n  0\n";
     let over_manifest = "Package(\n  name: \"repro/capapp\"\n  version: \"0.1.0\"\n  capabilities: [log, proc]\n  deps: [Dep(name: \"logl\", path: \"../logl\", grant: [log, proc])]\n)\n";
     let over = [
         ("logl/package.lsc", logl_manifest),
@@ -2280,7 +2284,7 @@ fn a_hold_kept_only_for_a_grant_to_a_declaring_dependency_is_unused() {
     let capl_manifest =
         "Package(\n  name: \"repro/capl\"\n  version: \"0.1.0\"\n  capabilities: [proc?, log?]\n)\n";
     let capl = "pub interface Runner:\n  fn run[proc](self) -> int\n\npub struct Shell impl Runner:\n  prog: str\n\n  fn run[proc](self) -> int:\n    out <= proc.output(self.prog, args: [], timeout_ms: 1000)\n    if out is IoError: return 1\n    0\n\npub fn hello[log]():\n  log(\"hello\")\n";
-    let main = "import capl\n\nfn main[log]() -> int in 0..255:\n  await capl.hello()\n  0\n\nfn spare[proc]() -> int:\n  1\n";
+    let main = "import capl\n\nfn main[log]() -> int in 0..255:\n  capl.hello()\n  0\n\nfn spare[proc]() -> int:\n  1\n";
     let manifest = "Package(\n  name: \"repro/capapp\"\n  version: \"0.1.0\"\n  capabilities: [log, proc]\n  deps: [Dep(name: \"capl\", path: \"../capl\", grant: [log, proc])]\n)\n";
     let files = [
         ("capl/package.lsc", capl_manifest),
@@ -2319,7 +2323,7 @@ fn a_hold_kept_only_for_a_grant_to_a_declaring_dependency_is_unused() {
 fn a_hold_for_a_grant_to_a_dependency_that_does_not_declare_it_stays() {
     let logl_manifest = "Package(\n  name: \"repro/logl\"\n  version: \"0.1.0\"\n  capabilities: [log?]\n)\n";
     let logl = "pub fn hello[log]():\n  log(\"hello\")\n";
-    let main = "import logl\n\nfn main[log]() -> int in 0..255:\n  await logl.hello()\n  0\n\nfn spare[proc]() -> int:\n  1\n";
+    let main = "import logl\n\nfn main[log]() -> int in 0..255:\n  logl.hello()\n  0\n\nfn spare[proc]() -> int:\n  1\n";
     let manifest = "Package(\n  name: \"repro/capapp\"\n  version: \"0.1.0\"\n  capabilities: [log, proc]\n  deps: [Dep(name: \"logl\", path: \"../logl\", grant: [log, proc])]\n)\n";
     let files = [
         ("logl/package.lsc", logl_manifest),
@@ -2351,7 +2355,8 @@ fn a_hold_for_a_grant_to_a_dependency_that_does_not_declare_it_stays() {
     let fsl_manifest =
         "Package(\n  name: \"repro/fsl\"\n  version: \"0.1.0\"\n  capabilities: [fs.read?, log?]\n)\n";
     let fsl = "pub fn hello[log]():\n  log(\"hello\")\n\npub fn size[fs.read](path: str) -> int:\n  text <= fs.readTextStrict(path)\n  if text is IoError: return 0\n  text.length()\n";
-    let fs_main = "import fsl\n\nfn main[log]() -> int in 0..255:\n  await fsl.hello()\n  0\n\nfn spare[fs]() -> int:\n  1\n";
+    let fs_main =
+        "import fsl\n\nfn main[log]() -> int in 0..255:\n  fsl.hello()\n  0\n\nfn spare[fs]() -> int:\n  1\n";
     let fs_manifest = "Package(\n  name: \"repro/capapp\"\n  version: \"0.1.0\"\n  capabilities: [log, fs]\n  deps: [Dep(name: \"fsl\", path: \"../fsl\", grant: [log, fs])]\n)\n";
     let fs_files = [
         ("fsl/package.lsc", fsl_manifest),

@@ -22,7 +22,9 @@ From a change's follow-up items 1 and 2.
       is already at that name, as a file a build with the same pid left
       when it was killed before its rename, the build takes the next
       name, `.<name>.lsc-<pid>-1` and on, up to 15 more, and leaves what
-      was there as it was. Before, it truncated and reused a file or a
+      was there as it was. Where all 16 names are taken, the build is
+      refused with `cannot write <out>: <first name> and the 15 names
+      after it are taken; remove those no build is writing`. Before, it truncated and reused a file or a
       hard link there (writing through the hard link), and after a
       failure removed whatever was there, a symbolic link included.
 2. What they see. `lsc build main.lsc -o /dev/null`, which as any user

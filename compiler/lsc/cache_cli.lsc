@@ -1,0 +1,363 @@
+// `lsc cache prune [--build] [--run] [--all] [--max-bytes <size>] [--min-age <duration>]
+// [--dry-run] [--json]`: prunes lsc's disk caches (`lsc/build/` and `lsc/run/` under
+// `${XDG_CACHE_HOME:-$HOME/.cache}/lsc/`) on demand without compiling a program.
+//
+// Unlike the automatic prunes triggered after a build or run miss, an explicit
+// `lsc cache prune` always bypasses `cachePruneDue` and walks the selected
+// cache(s) immediately, updating `.prune-ledger` atomically (`walked <now_ns>\n`)
+// on a clean real prune (`failed_entries == 0`) so subsequent builds and runs
+// know the cache was just walked.
+// It reuses `buildCachePruneWith` (`lsc/build/`, preserving entries within
+// `cacheRenewKeptNs()` and pruning `outputs/`) and `cachePrune(..., true, true)`
+// (`lsc/run/`, honouring `cacheLease` active reader leases and pruning Rust
+// `objects/`). With `--min-age <duration>`, any entry, object, output record,
+// or stale temporary younger than `<duration>`—measured from the newest mtime
+// across the entry directory/files and all descendant files/directories—is
+// protected from eviction even when the cache exceeds `--max-bytes`.
+// With `--dry-run`, it evaluates the exact same scope (`entries/`, unreferenced
+// `outputs/`, `objects/`, and stale `.build-*`/`.write-*` temporaries) using
+// read-only directory opens while performing zero writes, zero unlinks, and
+// zero directory creations.
+//
+// Other small subcaches under `cacheHomeDir` (`test-facts/`, `hand-json/`,
+// `tmp/`) are out of scope and untouched. Like `pin` and `carried`, this
+// command compiles nothing and writes no diagnostics record.
+import json
+
+// The top-level usage `lsc cache` prints for `--help` and unrecognized
+// subcommands.
+fn cacheUsage() -> str:
+  "usage: lsc cache prune [--build] [--run] [--all] [--max-bytes <size>] [--min-age <duration>] [--dry-run] [--json]\n  prune lsc's disk caches (`lsc/build/` and `lsc/run/` under `\${XDG_CACHE_HOME:-$HOME/.cache}/lsc/`)\n  on demand without compiling. Other small subcaches (`test-facts/`, `hand-json/`, `tmp/`)\n  are not touched. Run `lsc cache prune --help` for flags and defaults."
+
+// The usage `lsc cache prune --help` prints.
+fn cachePruneUsage() -> str:
+  "usage: lsc cache prune [--build] [--run] [--all] [--max-bytes <size>] [--min-age <duration>] [--dry-run] [--json]\n  prune lsc/build/ and lsc/run/ under `\${XDG_CACHE_HOME:-$HOME/.cache}/lsc/` on demand\n  without compiling (other subcaches such as `test-facts/`, `hand-json/`, and `tmp/` are\n  not touched).\n\n  targets (default: --all):\n    --build                prune lsc/build/ (preserves renew-window entries; prunes outputs/)\n    --run                  prune lsc/run/ (honours active reader leases and Rust objects/)\n    --all                  prune both lsc/build/ and lsc/run/\n\n  options:\n    --max-bytes <size>     target byte cap (0 or more; plain bytes or LightScript units such\n                           as `512_mib`, `2_gib`, `500_mb`, `0`). Defaults to each cache's\n                           configured limit: `LSC_BUILD_CACHE_MAX_BYTES`, else\n                           `LSC_RUN_CACHE_MAX_BYTES`, else 1 GiB for build; and\n                           `LSC_RUN_CACHE_MAX_BYTES`, else 8 GiB for run.\n    --min-age <duration>   protect entries, objects, outputs/, and stale temporaries younger\n                           than <duration> (`<int>s`, `<int>m`, `<int>h`, `<int>d`, or `0`/`0s`\n                           for no age filter). An entry's effective age is measured from the\n                           newest mtime across the entry directory itself AND all descendant\n                           files/directories and companion files (so an old dir holding a\n                           fresh child is never pruned). Protected items are skipped even\n                           when the cache exceeds --max-bytes.\n    --dry-run              evaluate the exact same scope as a real run (entries, outputs/,\n                           objects/, stale temps, --min-age, --max-bytes, renew-window, and\n                           leases) using read-only directory opens, performing zero writes,\n                           zero unlinks, and zero directory creations\n    --json                 print a JSON object with `dry_run`, `min_age_seconds`, and per-cache\n                           verified removal accounting (`removed_entries`, `failed_entries`,\n                           `protected_entries`, `outputs_removed`, `temps_removed`,\n                           `unlinked_bytes`, `freed_bytes`, `remaining_bytes`, `errors`)\n    -h, --help             print this help\n\n  accounting: `unlinked_bytes` (and `freed_bytes`, equal to `unlinked_bytes`) counts ONLY\n  bytes of files and links whose unlink actually succeeded (candidate bytes in --dry-run), never failed\n  unlinks, and is distinct from measured filesystem free-space change.\n  bypasses the 10-minute .prune-ledger interval and updates .prune-ledger on a clean real prune.\n  missing cache directories succeed with 0 removed and are never created.\n  on partial failure (`failed_entries > 0`), pruning continues best-effort on remaining entries\n  and exits 1.\n  exit 0 on success, 1 on refusal or on any failed walk, check or removal (also under --dry-run), 2 on invalid arguments."
+
+// Parsed arguments to `lsc cache prune`.
+struct CachePruneAsk:
+  help: bool = false
+  build: bool = false
+  run: bool = false
+  max_bytes: int | null = null
+  min_age_ns: int = 0
+  dry_run: bool = false
+  json: bool = false
+
+// Per-cache prune result (also the JSON schema for `caches[*]` under `--json`).
+// `unlinked_bytes` (and `freed_bytes`, equal to `unlinked_bytes`) counts only
+// bytes of files and links whose unlink actually succeeded (candidate bytes in
+// dry-run), distinct from measured filesystem free-space change.
+struct CachePruneItem:
+  name: str
+  dir: str
+  exists: bool
+  max_bytes: int
+  entries_removed: int
+  removed_entries: int = 0
+  failed_entries: int = 0
+  protected_entries: int = 0
+  objects_removed: int = 0
+  outputs_removed: int = 0
+  temps_removed: int = 0
+  unlinked_bytes: int = 0
+  freed_bytes: int = 0
+  remaining_bytes: int = 0
+  errors: List<str> = []
+
+// Top-level JSON report printed by `lsc cache prune --json`.
+struct CachePruneReport:
+  dry_run: bool
+  min_age_seconds: int = 0
+  caches: List<CachePruneItem>
+
+// Parses a `--max-bytes` size value: non-negative integer bytes or a
+// LightScript byte unit (`64_mib`, `2_gib`, `500_mb`, `0`, `0_b`, etc.).
+fn cacheMaxBytesSize(text: str) -> int | str:
+  budgetSize(text, "max-bytes", allow_zero: true)
+
+// Parses a `--min-age` duration: `0` (no age filter), or `<int><unit>` with
+// non-negative ASCII digits and unit `s` (seconds), `m` (minutes), `h`
+// (hours), or `d` (days). Returns nanoseconds or an error message.
+fn cacheMinAgeNs(text: str) -> int | str:
+  invalid = f'invalid min-age duration `${text}`; use 0 or <int>s, <int>m, <int>h, <int>d (e.g. 30m, 24h, 7d)'
+  if text == "": return invalid
+  if text == "0": return 0
+  bytes = text.bytes()
+  n = bytes.length()
+  if n < 2: return invalid
+  last = byteAt(bytes, n.sub(1, saturate))
+  let scale = 0
+  let most = 0
+  if last == 115:
+    now scale = 1000000000
+    now most = 9223372036
+  elif last == 109:
+    now scale = 60000000000
+    now most = 153722867
+  elif last == 104:
+    now scale = 3600000000000
+    now most = 2562047
+  elif last == 100:
+    now scale = 86400000000000
+    now most = 106751
+  else:
+    return invalid
+  let i = 0
+  digits_end = n.sub(1, saturate)
+  while i < digits_end:
+    if not isDigit(byteAt(bytes, i)): return invalid
+    now i = i.add(1, saturate)
+  digits = text.slice(0, digits_end) ?: ""
+  count = int.parse(digits)
+  if not (count is int) or count < 0 or count > most:
+    return f'invalid min-age duration `${text}`: value overflows 64-bit nanoseconds'
+  count.mul(scale, saturate)
+
+// Parses the words after `lsc cache prune`, returning either the resolved
+// request or an error message.
+fn cachePruneAsk(words: List<str>) -> CachePruneAsk | str:
+  let want_build = false
+  let want_run = false
+  let want_all = false
+  let dry_run = false
+  let as_json = false
+  let max_bytes: int | null = null
+  let max_seen = false
+  let min_age_ns = 0
+  let min_age_seen = false
+  let i = 0
+  while i < words.length():
+    word = words.get(i) ?: ""
+    now i = i.add(1, saturate)
+    if word == "--help" or word == "-h":
+      return CachePruneAsk(help: true)
+    elif word == "--build":
+      now want_build = true
+    elif word == "--run":
+      now want_run = true
+    elif word == "--all":
+      now want_all = true
+    elif word == "--dry-run":
+      now dry_run = true
+    elif word == "--json":
+      now as_json = true
+    elif word == "--max-bytes" or word.startsWith("--max-bytes="):
+      if max_seen: return "`--max-bytes` is given twice"
+      now max_seen = true
+      let raw = ""
+      if word == "--max-bytes":
+        if i >= words.length(): return "`--max-bytes` needs a size, e.g. 512_mib or 0"
+        now raw = words.get(i) ?: ""
+        now i = i.add(1, saturate)
+      else:
+        now raw = word.slice(12, word.length()) ?: ""
+      parsed = cacheMaxBytesSize(raw)
+      if parsed is str: return parsed
+      now max_bytes = parsed
+    elif word == "--min-age" or word.startsWith("--min-age="):
+      if min_age_seen: return "`--min-age` is given twice"
+      now min_age_seen = true
+      let raw = ""
+      if word == "--min-age":
+        if i >= words.length(): return "`--min-age` needs a duration, e.g. 30m, 24h, 7d, or 0"
+        now raw = words.get(i) ?: ""
+        now i = i.add(1, saturate)
+      else:
+        now raw = word.slice(10, word.length()) ?: ""
+      parsed = cacheMinAgeNs(raw)
+      if parsed is str: return parsed
+      now min_age_ns = parsed
+    elif word.startsWith("-"):
+      return f'`${word}` is no flag of it'
+    else:
+      return f'unexpected argument `${word}`'
+  select_all = want_all or (not want_build and not want_run)
+  CachePruneAsk(
+    build: select_all or want_build
+    run: select_all or want_run
+    max_bytes: max_bytes
+    min_age_ns: min_age_ns
+    dry_run: dry_run
+    json: as_json
+  )
+
+struct CachePrunePlan:
+  name: str
+  dir: str
+  exists: bool
+  max_bytes: int
+
+// Pre-flight inspection of one cache target (`"build"` or `"run"`): returns
+// a `CachePrunePlan` (with `exists: false` for unavailable or missing dirs)
+// or an error message for a non-directory / non-user-owned / uninspectable
+// path. Inspecting all selected targets before pruning ensures `--all` never
+// prunes `build` and then aborts without reporting when `run` is refused.
+fn cachePruneInspect[fs.read](name: str, dir: str | null, max: int) waits -> CachePrunePlan | str:
+  if dir is null: return CachePrunePlan(name: name, dir: "", exists: false, max_bytes: max)
+  info <= fs.info(dir)
+  if info is NotFoundError:
+    return CachePrunePlan(name: name, dir: dir, exists: false, max_bytes: max)
+  if info is IoError: return f'lsc cache prune: cannot inspect ${dir}: ${info.message}'
+  if info.kind != "dir" or not info.mine:
+    return f'lsc cache prune: ${dir} is not a directory owned by this user'
+  CachePrunePlan(name: name, dir: dir, exists: true, max_bytes: max)
+
+// Executes one already-inspected cache prune plan with `held_folder`
+// explicit (`LSC_LOAD_DIRS`, on unless `off`: lsc_switches.lsc, `loadDirsOn`).
+fn cachePruneRunPlanWith[clock, env, fs.read, fs.write](
+  plan: CachePrunePlan
+  dry_run: bool
+  held_folder: bool
+  min_age_ns: int = 0
+) waits -> CachePruneItem:
+  if not plan.exists:
+    return CachePruneItem(
+      name: plan.name
+      dir: plan.dir
+      exists: false
+      max_bytes: plan.max_bytes
+      entries_removed: 0
+      removed_entries: 0
+      failed_entries: 0
+      protected_entries: 0
+      objects_removed: 0
+      outputs_removed: 0
+      temps_removed: 0
+      unlinked_bytes: 0
+      freed_bytes: 0
+      remaining_bytes: 0
+      errors: []
+    )
+  let pruned = Pruned(entries: 0, objects: 0, freed: 0, total: 0, newest: 0)
+  if plan.name == "build":
+    now pruned <= buildCachePruneWith(
+      plan.dir,
+      []
+      plan.max_bytes
+      held_folder
+      dry_run: dry_run
+      min_age_ns: min_age_ns
+    )
+  else:
+    now pruned <= cachePrune(
+      plan.dir,
+      []
+      plan.max_bytes
+      true
+      true
+      held_folder
+      dry_run: dry_run
+      min_age_ns: min_age_ns
+    )
+  if not dry_run and pruned.failed == 0: await cachePruneLedgerWrite(plan.dir)
+  CachePruneItem(
+    name: plan.name
+    dir: plan.dir
+    exists: true
+    max_bytes: plan.max_bytes
+    entries_removed: pruned.entries
+    removed_entries: pruned.entries
+    failed_entries: pruned.failed
+    protected_entries: pruned.protected_min_age
+    objects_removed: pruned.objects
+    outputs_removed: pruned.outputs
+    temps_removed: pruned.temps
+    unlinked_bytes: pruned.unlinked_bytes
+    freed_bytes: pruned.unlinked_bytes
+    remaining_bytes: pruned.total
+    errors: pruned.errors
+  )
+
+// Executes one already-inspected cache prune plan.
+fn cachePruneRunPlan[clock, env, fs.read, fs.write](
+  plan: CachePrunePlan
+  dry_run: bool
+  min_age_ns: int = 0
+) waits -> CachePruneItem:
+  await cachePruneRunPlanWith(plan, dry_run, loadDirsOn(), min_age_ns: min_age_ns)
+
+// Prunes (or dry-runs) one cache target (`"build"` or `"run"`) at `dir` (or
+// null when `cacheHomeDir` is unavailable) to `max` bytes. Never creates a
+// missing directory, bypasses `cachePruneDue`, and atomically updates
+// `.prune-ledger` on a clean real prune of an existing directory.
+fn cachePruneTarget[clock, env, fs.read, fs.write](
+  name: str
+  dir: str | null
+  max: int
+  dry_run: bool
+  min_age_ns: int = 0
+) waits -> CachePruneItem | str:
+  plan <= cachePruneInspect(name, dir, max)
+  if plan is str: return plan
+  item <= cachePruneRunPlan(plan, dry_run, min_age_ns: min_age_ns)
+  item
+
+// Encodes `report` as compact JSON using `json.encode<CachePruneReport>`.
+fn cachePruneReportJson(report: CachePruneReport) -> str:
+  json.encode<CachePruneReport>(report)
+
+// Formats one human-readable summary line for `item`.
+fn cachePruneLine(item: CachePruneItem, dry_run: bool) -> str:
+  place = if item.dir != "": item.dir else: "unavailable"
+  tag = if dry_run: " (dry-run)" else: ""
+  if not item.exists:
+    return f'cache ${item.name} (${place})${tag}: missing (0 entries, 0 objects, 0 outputs, 0 temps, 0 bytes unlinked, 0 bytes remaining, max ${item.max_bytes} bytes)'
+  entries_word = if item.removed_entries == 1: "entry" else: "entries"
+  objects_word = if item.objects_removed == 1: "object" else: "objects"
+  outputs_word = if item.outputs_removed == 1: "output" else: "outputs"
+  temps_word = if item.temps_removed == 1: "temp" else: "temps"
+  verb = if dry_run: "would remove" else: "removed"
+  protected_part = if item.protected_entries > 0:
+    f', ${item.protected_entries} protected by min-age'
+  else:
+    ""
+  failed_part = if item.failed_entries > 0: f', ${item.failed_entries} failed' else: ""
+  f'cache ${item.name} (${place})${tag}: ${verb} ${item.removed_entries} ${entries_word}, ${item.objects_removed} ${objects_word}, ${item.outputs_removed} ${outputs_word}, ${item.temps_removed} ${temps_word}${protected_part}${failed_part} (${item.unlinked_bytes} bytes unlinked, ${item.remaining_bytes} bytes remaining, max ${item.max_bytes} bytes)'
+
+// `lsc cache <words>`: dispatches `prune` and `--help`.
+fn cacheTool[clock, env, fs.read, fs.write, log](words: List<str>) waits -> int in 0..255:
+  sub = words.get(0) ?: ""
+  if sub == "--help" or sub == "-h":
+    log(cacheUsage())
+    return 0
+  if sub != "prune":
+    shown = if sub == "": "name a command" else: f'`${sub}` is no command of it'
+    log.error(f'lsc cache: ${shown}\n${cacheUsage()}')
+    return 2
+  asked = cachePruneAsk(words.slice(1, words.length()) ?: [])
+  if asked is str:
+    log.error(f'lsc cache prune: ${asked}\n${cachePruneUsage()}')
+    return 2
+  if asked.help:
+    log(cachePruneUsage())
+    return 0
+  mut plans: List<CachePrunePlan> = []
+  if asked.build:
+    max = asked.max_bytes ?: buildCacheLimit()
+    plan <= cachePruneInspect("build", cacheHomeDir("build"), max)
+    if plan is str: return failed(plan, false)
+    now plans.push(plan)
+  if asked.run:
+    max = asked.max_bytes ?: runCacheLimit().bytes
+    plan <= cachePruneInspect("run", cacheHomeDir("run"), max)
+    if plan is str: return failed(plan, false)
+    now plans.push(plan)
+  mut items: List<CachePruneItem> = []
+  let any_failed = false
+  for plan in plans:
+    item <= cachePruneRunPlan(plan, asked.dry_run, min_age_ns: asked.min_age_ns)
+    if item.failed_entries > 0: now any_failed = true
+    now items.push(item)
+  report = CachePruneReport(
+    dry_run: asked.dry_run
+    min_age_seconds: asked.min_age_ns / 1000000000
+    caches: items
+  )
+  if asked.json:
+    log(cachePruneReportJson(report))
+  else:
+    for item in items:
+      log(cachePruneLine(item, asked.dry_run))
+      for err in item.errors:
+        log.error(f'lsc cache prune (${item.name}): ${err}')
+  if any_failed: 1 else: 0

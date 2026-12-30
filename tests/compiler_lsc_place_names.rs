@@ -1,4 +1,4 @@
-//! Place names across modules (a review finding): lsc names a `for (a, b, c)` loop's hidden item
+//! Place names across modules: lsc names a `for (a, b, c)` loop's hidden item
 //! `$for<tag>_<L>_<C>` and a closure's tuple pattern `$arg<tag>_<L>_<C>`,
 //! with `L` counted from the module's own first line and `<tag>` its
 //! module's (modules.lsc, `moduleNameTag`). Two modules with the same

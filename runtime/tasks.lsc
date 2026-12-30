@@ -1032,8 +1032,8 @@ fn supervisorWakes() -> Addr:
 // stderr as it stops, `lsc: supervisor wakes=<n>`, which
 // tests/supervisor_wakes.rs counts against the tasks a program starts, and
 // which tests read as the only line there (a service's stop test); with
-// LSC_MIGRATE_CHAOS=1 a second, `lsc: task migrations=<n>` (`migrateChaos`). The
-// task-stack cache's line has a variable of its own
+// LSC_MIGRATE_CHAOS=1 two more, `lsc: task migrations=<n>` and `lsc: chaos shares=<s> locals=<l>`
+// (`migrateChaos`). The task-stack cache's line has a variable of its own
 // (`wantsStackCacheLog`).
 @target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
 fn wantsSchedulerLog() -> bool:
@@ -1454,6 +1454,29 @@ fn ignoreBrokenPipe():
   action = rt.frame(uint64, 2)
   action.store(uint64, 1)
   systemSignalAction(13, action, rt.null())
+
+// SIGCHLD at its default: SIG_DFL (0) as the handler, with no flags (so no
+// SA_NOCLDWAIT) and an empty mask. A program can start with SIGCHLD
+// ignored, since execve keeps an ignore; the kernel would then reap each
+// child itself, so a wait for it would last until it ended and then fail
+// (ECHILD), and no `proc` call could give a child's status. A child gets
+// the default too (runtime/processes.lsc, `childDefaults`).
+@target("linux-x86_64", "linux-arm64")
+fn defaultChildSignal():
+  action = rt.frame(uint64, 4)
+  action.store(uint64, 0)
+  systemSignalAction(17, action, rt.null())
+
+@target("macos-x86_64")
+fn defaultChildSignal():
+  signalSet(20, rt.null())
+
+// runtime/darwin.lsc's sigaction, as `ignoreBrokenPipe`'s, with SIG_DFL.
+@target("macos-arm64")
+fn defaultChildSignal():
+  action = rt.frame(uint64, 2)
+  action.store(uint64, 0)
+  systemSignalAction(20, action, rt.null())
 
 // clock_gettime's CLOCK_MONOTONIC.
 @target("linux-x86_64", "linux-arm64")
@@ -1897,8 +1920,9 @@ fn stackTake(length: uint64) -> Addr:
 
 // Keeps the mapping of `length` bytes at `block`, whose entries stay
 // unless LSC_STACK_KEEP_PAGES=off cleared them, in `worker`'s own list, or
-// with no room there in the shared lists (`workerStackSettle`). False with a mapping larger than 64 KiB or
-// where the cap refuses it: the OS takes it then.
+// with no room there in the shared lists (`workerStackSettle`). False with
+// a mapping larger than 64 KiB or where the cap refuses it: the OS takes it
+// then.
 fn workerStackKeep(worker: Addr, block: Addr, length: uint64) -> bool:
   if length > 65536: return false
   stacks = workerStacks(worker)
@@ -2820,13 +2844,16 @@ fn signalStackStart() -> bool:
   true
 
 // A write to a closed pipe is an IoError, or for main's error line a lost
-// line, never death by SIGPIPE: only SIGKILL ends a program. This runs at
-// every start, before any capability is used, and before the scheduler
-// starts any task this thread's signal stack is set (`signalStackStart`).
+// line, never death by SIGPIPE: only SIGKILL ends a program. SIGCHLD goes
+// to its default, so a program started with it ignored still waits for its
+// children (`defaultChildSignal`). This runs at every start, before any
+// capability is used, and before the scheduler starts any task this
+// thread's signal stack is set (`signalStackStart`).
 @export("lsc_stack_init")
 @target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
 fn stackInit(bytes: uint64) -> int32:
   ignoreBrokenPipe()
+  defaultChildSignal()
   stackReserveModeSet()
   if not signalStackStart():
     writeAll(2, noSignalStack(), 33)
@@ -4216,8 +4243,9 @@ fn wakeMoves() -> Addr:
 fn wakeReMoves() -> Addr:
   rt.global(uint64, 1, "lsc.tasks.wake_re_moves")
 
-// The wakes that would have moved a task but found the waker's worker
-// with ready tasks queued (the joint fix, `wakeJoinsWaker`).
+// The wakes that passed the switch and owner-asleep checks but found the
+// waker's worker with ready tasks queued (the joint fix, `wakeJoinsWaker`),
+// so kept the task home.
 @target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
 fn wakeBusyKeeps() -> Addr:
   rt.global(uint64, 1, "lsc.tasks.wake_busy_keeps")
@@ -5084,6 +5112,172 @@ fn taskPark(callback: Addr, packet: Addr):
   suspend(job, 5)
   if fill_end != 0: stackReserveCheck(job, currentWorker(), fill_end.bitOr(5), header_sum, call_sp)
 
+// ---------------------------------------------------------------------
+// `proc.fork()` (runtime/processes.lsc, `forkCall`; docs/reference.md,
+// "Processes", item 14). fork(2) copies only the thread that
+// calls it, so it is made where every other thread of the process is
+// known to hold no lock: on the supervisor (`schedulerRun`, the main
+// thread), under the scheduler's mutex, once the forking task is the only
+// live task and is parked here, no task is ready or running, no blocking
+// call is pending or queued, no thread is wanted or on its way, and every
+// worker sleeps on its condition or polls the readiness set (`forkQuiet`).
+// A worker or I/O thread that waits on a condition holds nothing but the
+// mutex the wait gives up, which the supervisor holds; the core unit's
+// threads are parked or shut out by its locks (`hold`, below). The child
+// then has one thread, the supervisor, which forgets the workers it no
+// longer has (`forkChild`) and goes on with its loop: the forking task
+// runs again on a worker started afresh, and gets 0. The parent's task
+// gets the child's pid. Linux only.
+//
+// The packet, made by the core unit: 0 `hold(packet) -> int` (1 when it
+// holds every lock of its own, 0 when one was busy, to try again, or a
+// refusal's code, below), 8 `release(packet)`, which undoes a hold that
+// is not followed by a fork, 16 `fork(packet) -> int` (the fork itself, as
+// systemFork answers it, with the core's own state made good on each side
+// and its locks released), 32 the task, 40 the result and 48 when the
+// supervisor first tried, on `schedulerNow`'s clock (0 before). The
+// results that are no pid: -1001 another task is live, -1004 the threads
+// did not settle within `forkPatience`, -1006 off a task; the core's
+// refusals; or a negated errno.
+
+// The fork request parked for the supervisor, or null, under the mutex.
+fn forkPending() -> Addr:
+  rt.global(Addr, 1, "lsc.tasks.fork_pending")
+
+// How long the supervisor waits for the threads to settle: 5 s. Harm it
+// prevents: a thread that never settles would park the forking task for
+// good. When hit, the task gets -1004 (`TimedOutError`), no child is
+// made, and the caller may retry or go on unforked.
+fn forkPatience() -> uint64:
+  5000000000
+
+// A test hook: true where the supervisor is to take the threads as never
+// settling, so tests/proc_fork.rs's
+// `a_fork_whose_threads_never_settle_times_out` reaches `forkPatience`'s
+// refusal with no race. Only a build with the test-only
+// `--test-clock-hook` (`lsc.test_clock_hook` 1, as runtime/io.lsc's
+// `infoUnresolvedHook`) reads LSC_TEST_FORK_UNSETTLED, and only whether it
+// is set; every other build returns false at its first test.
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn forkUnsettledHook() -> bool:
+  if rt.setting(int, "lsc.test_clock_hook") == 0: return false
+  // "LSC_TEST_FORK_UNSETTLED", by `environmentValue`.
+  name = rt.table(
+    uint8,
+    [76, 83, 67, 95, 84, 69, 83, 84, 95, 70, 79, 82, 75, 95, 85, 78, 83, 69, 84, 84, 76, 69, 68, 0]
+  )
+  not environmentValue(name).isNull()
+
+@export("lsc_task_fork")
+@target("linux-x86_64", "linux-arm64")
+fn taskFork(packet: Addr):
+  job = currentTask()
+  packet.offset(48).store(uint64, 0)
+  if job.isNull():
+    packet.offset(40).store(int, -1006)
+    return
+  packet.offset(32).store(Addr, job)
+  taskPark(rt.function(forkAsk), packet)
+
+// The park's callback, on the worker after the task left it: the request
+// goes to the supervisor, which a second one at once refuses, as only one
+// live task may fork.
+fn forkAsk(packet: Addr):
+  schedulerLock()
+  if forkPending().loadAligned(Addr).isNull():
+    forkPending().storeAligned(Addr, packet)
+    schedulerWake()
+  else:
+    forkAnswer(packet, -1001)
+  schedulerUnlock()
+
+// Under the mutex: the task gets `result` and runs again.
+fn forkAnswer(packet: Addr, result: int):
+  packet.offset(40).store(int, result)
+  decrement(externalPending())
+  makeRunnable(packet.offset(32).load(Addr))
+
+// Under the mutex: nothing runs, is ready, or is on its way, and every
+// worker sleeps (`asleep`).
+fn forkQuiet() -> bool:
+  if liveTasks().loadAligned(uint64) != 1: return false
+  if readyTasks().loadAligned(uint64) != 0 or runningTasks().loadAligned(uint64) != 0: return false
+  if ioPending().loadAligned(uint64) != 0: return false
+  state = lazyThreads()
+  if state.offset(16).loadAligned(uint64) != 0 or state.offset(24).loadAligned(uint64) != 0:
+    return false
+  if state.offset(56).loadAligned(uint64) != 0 or state.offset(72).loadAligned(uint64) != 0:
+    return false
+  let worker = workers().loadAligned(Addr)
+  while not worker.isNull():
+    if not asleep(worker): return false
+    now worker = worker.offset(96).loadAligned(Addr)
+  true
+
+// The supervisor, under the mutex, with a request pending: true while it
+// still waits for the threads to settle, so the supervisor looks again
+// within a millisecond; false once the task has its answer.
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn forkServe() -> bool:
+  packet = forkPending().loadAligned(Addr)
+  if liveTasks().loadAligned(uint64) != 1:
+    forkPending().storeAligned(Addr, rt.null())
+    forkAnswer(packet, -1001)
+    return false
+  current = schedulerNow()
+  since = packet.offset(48).load(uint64)
+  if since == 0:
+    packet.offset(48).store(uint64, current)
+  elif current.sub(since, wrap) >= forkPatience():
+    forkPending().storeAligned(Addr, rt.null())
+    forkAnswer(packet, -1004)
+    return false
+  if forkUnsettledHook() or not forkQuiet(): return true
+  // The core's locks are taken without the mutex, which a holder of them
+  // may wait for (runtime/streams.lsc: its lock, then the scheduler's).
+  schedulerUnlock()
+  held = packet.load(Addr).call(int, packet)
+  schedulerLock()
+  if held == 0: return true
+  if held < 0:
+    forkPending().storeAligned(Addr, rt.null())
+    forkAnswer(packet, held)
+    return false
+  if not forkQuiet():
+    packet.offset(8).load(Addr).call(unit, packet)
+    return true
+  pid = packet.offset(16).load(Addr).call(int, packet)
+  if pid == 0: forkChild(packet.offset(32).load(Addr))
+  forkPending().storeAligned(Addr, rt.null())
+  forkAnswer(packet, pid)
+  false
+
+// In the child, under the mutex: no worker, I/O thread or readiness
+// thread came along, so the scheduler starts its threads afresh, as at
+// the program's start (`schedulerRun`), and the next pass's
+// `startWanted` gives the forking task a new worker. The thread buffer's
+// records and ids are reused from the first; the stacks of the workers
+// left behind stay mapped, unused, in this copy.
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn forkChild(job: Addr):
+  workers().storeAligned(Addr, rt.null())
+  state = lazyThreads()
+  let word = 0
+  while word < 80:
+    if word != 48: state.offset(word).storeAligned(uint64, 0)
+    now word = word.add(8, wrap)
+  hooks = idlePollHooks()
+  let hook = 0
+  while hook < 48:
+    hooks.offset(hook).store(uint64, uint64(0), release)
+    now hook = hook.add(8, wrap)
+  // The readiness set's stop, registered again by its next start
+  // (runtime/streams.lsc, `initialize`).
+  schedulerShutdown().storeAligned(Addr, rt.null())
+  conditionInit(schedulerChanged(), rt.null())
+  conditionInit(ioChanged(), rt.null())
+  job.offset(8).storeAligned(Addr, rt.null())
+
 // A yield gives the worker to the tasks that wait for it. With none
 // (`nothingWaits`), the worker would run this task again at once, so the
 // yield returns: the program yields before each `x <= f()` call of its own
@@ -5849,6 +6043,27 @@ fn stopCurrent():
 fn taskStopCurrent():
   stopCurrent()
 
+// A worker of `xs.parallelMap(f, limit: n)` that stopped
+// (compiler/lsc/lower_tasks.lsc, `lowerParallelPull`): the call's result
+// list holds a zero where no call ran, so the task that called
+// `parallelMap`, the worker's owner, is asked to stop in turn, with every
+// task it owns, the other workers included, as a wait for a task that
+// stopped asks its waiter (`taskWait`). The owner stops at the program's
+// check after the call, so no code of its sees the list. A
+// worker whose owner's stop asked it finds the owner asked already. The
+// owner, waiting in its join, still holds the worker on its list.
+@export("lsc.task_stop_owner")
+fn taskStopOwner():
+  job = currentTask()
+  if job.isNull(): return
+  schedulerLock()
+  owner = job.offset(120).loadAligned(Addr)
+  let asked = false
+  if not owner.isNull(): now asked = cancelLocked(owner)
+  cancelWake()
+  schedulerUnlock()
+  if asked: stopNudge()
+
 // A service's runner, after each request: whether the
 // method stopped at a wait (228), so the request holds no result. The
 // runner is then neither asked to stop nor stopped, so it serves the next
@@ -6289,7 +6504,7 @@ fn taskStart(job: Addr):
 // n)`'s `n`, which the checker holds to 4 KiB..1 GiB. It comes out of the
 // stack budget as any segment does, so `--stack` counts it.
 fn taskCreate(callback: Addr, packet: Addr, drop_packet: Addr, segment: uint64) -> Addr:
-  handle = taskAllocate(320, rt.function(taskDrop))
+  handle = taskAllocate(320, rt.drop(taskDrop))
   job = rt.data(handle)
   // Each word at a constant offset from `job`, which its store takes as
   // its displacement: the loop that stored a word a pass, at
@@ -6760,7 +6975,9 @@ fn ioMain(argument: Addr) -> Addr:
 // same way. The threads that did start may be waiting on
 // the scheduler lock or on their work, or running tasks (an I/O thread's
 // start can fail after workers run `main`'s tasks); all end with the
-// process.
+// process. On Linux a start refused because this process's
+// `proc.exec` is in execve(2) never comes here: it waits for the exec and
+// tries again (runtime/linux.lsc, `threadCreate`).
 @export("lsc.thread_start_failed")
 @target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
 fn threadStartFailed(code: int32):
@@ -6952,6 +7169,13 @@ fn schedulerRun(callback: Addr, packet: Addr):
       shutdown = shutdownServices().loadAligned(Addr)
       if not shutdown.isNull(): shutdown.call(unit)
       continue
+    // `proc.fork()`'s request (`forkServe`): while the threads settle, the
+    // supervisor looks again each millisecond.
+    if not forkPending().loadAligned(Addr).isNull():
+      if forkServe():
+        startWanted(records, ids)
+        schedulerWaitUntil(schedulerNow().add(1000000, wrap))
+        continue
     // A timed event wait whose deadline passed runs again; the
     // supervisor wakes for the next deadline.
     let timer_deadline = uint64(0)

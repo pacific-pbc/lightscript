@@ -1,12 +1,16 @@
 // Unit tests of the huge-page advice a growable heap gives each new
 // mapping (heap.lsc, `hugeAdviceOps`): madvise(MADV_HUGEPAGE) right after
 // `alloc`'s mmap on x86_64 and arm64 Linux, made only once the heap has
-// taken 32 MiB and before its first trim that runs, and nothing on
+// taken 32 MiB and until a trim ends huge pages, and nothing on
 // macOS, bare metal or wasm32, nor under a `--memory` budget, whose
-// `alloc` is as it was; and of the first trim's end of huge pages
+// `alloc` is as it was; and of a trim's end of huge pages
 // (`hugeOffOps`): one MADV_NOHUGEPAGE call on both Linux targets, from a
 // page-aligned start, nothing elsewhere, placed in `trim` after the store
-// a trim that runs makes and before its merge; and of the advice on a
+// a trim that runs makes and before its merge, and skipped by a busy
+// window's trim within `hugeBusyKeepMs()` of the first countdown's end
+// (`trimFirstOffset`), or by an idle window's trim over which the
+// trimming thread was runnable for more than half of it
+// (`trimWaitShift`), within the same time (heap.test.lsc, "starved"); and of the advice on a
 // block that `extend` moves to 2 MiB or more (`hugeMoveOps`). The
 // helpers' labels are their own. These read the ops; the advice's effect on a program's faults
 // and resident bytes is the PR's A/B.
@@ -215,15 +219,15 @@ fn heapSameHuge(what: str, shown: str, want: str) -> null | HugeAdviceMismatch:
   if shown == want: return null
   HugeAdviceMismatch(message: f'${what}: expected ${want}, got ${shown}')
 
-describe "the first trim's end of huge pages":
-  it "un-advises every mapping once, from a page-aligned start, on x86_64 and arm64 Linux":
+describe "a trim's end of huge pages":
+  it "un-advises every mapping once, from a page-aligned start, on x86_64 and arm64 Linux, unless kept":
     hugeOffIs(
       "x86_64-linux"
-      f'v1 = load v0+${hugeOffOffset()}; if v1 is true go 9; 28(#4096, #140737488347136, #15); store v0+${hugeOffOffset()} = #1; place 9'
+      f'if v6 is true go 9; v1 = load v0+${hugeOffOffset()}; if v1 is true go 9; 28(#4096, #140737488347136, #15); store v0+${hugeOffOffset()} = #1; place 9'
     )!
     hugeOffIs(
       "arm64-linux"
-      f'v1 = load v0+${hugeOffOffset()}; if v1 is true go 9; 233(#65536, #281474976645120, #15); store v0+${hugeOffOffset()} = #1; place 9'
+      f'if v6 is true go 9; v1 = load v0+${hugeOffOffset()}; if v1 is true go 9; 233(#65536, #281474976645120, #15); store v0+${hugeOffOffset()} = #1; place 9'
     )!
   it "is nothing on macOS, bare metal or wasm32":
     hugeOffIs("arm64-macos", "")!
@@ -231,6 +235,8 @@ describe "the first trim's end of huge pages":
     hugeOffIs("wasm32", "")!
   it "comes in a trim that runs, after its window, before the merge":
     hugeTrimOrderIs()!
+  it "is kept by a busy window's trim within hugeBusyKeepMs of the first countdown's end, and not by an idle one the kernel did not preempt":
+    hugeKeepIs()!
   it "leaves trim's state store in place before its clock read":
     trimStateStoredIs()!
 
@@ -270,7 +276,7 @@ describe "the huge-page helpers' labels":
     hugeLabelsOwn("trim", trimmed.ops, 200, trimmed.labels)!
 
 fn hugeOffIs(target: str, want: str) -> null | HugeAdviceMismatch:
-  shown = hugeOpsShown(hugeOffOps(systemCalls(target), 0, 1, 9))
+  shown = hugeOpsShown(hugeOffOps(systemCalls(target), 0, 1, 6, 9))
   if shown == want: return null
   HugeAdviceMismatch(message: f'${target}: expected ${want}, got ${shown}')
 
@@ -296,8 +302,8 @@ fn trimStateStoredIs() -> null | HugeAdviceMismatch:
 
 // `null` where `trim`'s ops (`trimOps`, x86_64 Linux, trims on) make the
 // MADV_NOHUGEPAGE call past the window, right after the store of the cut's
-// start (`reclaimTopOffset`) that a trim that runs makes (a load and a
-// branch between), else a `HugeAdviceMismatch`.
+// start (`reclaimTopOffset`) that a trim that runs makes (the keep's
+// branch, a load and a branch between), else a `HugeAdviceMismatch`.
 fn hugeTrimOrderIs() -> null | HugeAdviceMismatch:
   ops = trimOps(0, 0, systemCalls("x86_64-linux"), 5, true).ops
   let stored = -1
@@ -311,7 +317,52 @@ fn hugeTrimOrderIs() -> null | HugeAdviceMismatch:
       if last is codegen.Lit and advised < 0:
         if last.value == 15: now advised = at
     now at = at.add(1, saturate)
-  if stored >= 0 and advised == stored.add(3, saturate): return null
+  if stored >= 0 and advised == stored.add(4, saturate): return null
   HugeAdviceMismatch(
-    message: f'cut start stored at op ${stored}, MADV_NOHUGEPAGE at op ${advised}, expected 3 after'
+    message: f'cut start stored at op ${stored}, MADV_NOHUGEPAGE at op ${advised}, expected 4 after'
   )
+
+// `trim`'s ops (`trimOps`, labels from 0, so `stamp` is 4 and `due` 6) as
+// `hugeOpsShown` shows them, with each copy as `v<dst> = <src>` and each
+// jump as `jump <label>`.
+fn hugeKeepShown(ops: List<codegen.Op>) -> str:
+  mut parts: List<str> = []
+  for op in ops:
+    if op is codegen.Copy:
+      now parts.push(f'v${op.dst} = ${hugeShownOperand(op.src)}')
+    elif op is codegen.Jump:
+      now parts.push(f'jump ${op.label}')
+    else:
+      one = hugeOpsShown([op])
+      if one != "": now parts.push(one)
+  parts.join("; ")
+
+// `null` where `trim`'s ops (`trimOps`, x86_64 Linux, trims on) set value
+// 6, the keep `hugeOffOps` reads, to 0 before the clock reads (so a read
+// that fails ends huge pages), store the first countdown's end
+// (`trimFirstOffset`) with the last trim's clock (`trimLastOffset`), then
+// read the thread's runnable time (`trimWaitOps`) before the first
+// window starts, set
+// it to 0 again in an idle window once the CPU time is read (and then to
+// whether the window was starved, `trimWaitShift`, which heap.test.lsc
+// pins), and in a
+// busy window to whether less than `hugeBusyKeepMs()` has passed since the
+// first countdown's end, right before the busy trim's due check; and
+// where `hugeOffOps` reads value 6. Else a `HugeAdviceMismatch`.
+fn hugeKeepIs() -> null | HugeAdviceMismatch:
+  calls = systemCalls("x86_64-linux")
+  shown = hugeKeepShown(trimOps(0, 0, calls, 5, true).ops)
+  skip = 25.add(reclaimLabels(), saturate)
+  first = trimFirstOffset()
+  last = trimLastOffset()
+  wants = [
+    f'v6 = #0; ${calls.trim_clock}(#1, v1)'
+    f'store v0+${last} = v3; store v0+${first} = v3; v8 = load v0+${trimWaitOffset()}'
+    f'place ${30.add(reclaimLabels(), saturate)}; jump 4'
+    "v7 = v4 - v6; v6 = #0; v7 = v7 << #1"
+    f'v5 = v3 - v5; v6 = load v0+${first}; v6 = v3 - v6; v6 = v6 < #${hugeBusyKeepMs()}; v7 = v5 < v1; if v7 is false go 6'
+    f'if v6 is true go ${skip}; v1 = load v0+${hugeOffOffset()}'
+  ]
+  for want in wants:
+    if not shown.contains(want): return HugeAdviceMismatch(message: f'expected ${want} in ${shown}')
+  null

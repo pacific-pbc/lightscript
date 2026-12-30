@@ -24,24 +24,19 @@
 //!    tell a union's struct members apart.
 //! 5. `refusals`: each union or struct that cannot cross, and its message.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 #[path = "support/tsc.rs"]
 mod tsc;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const LIBRARY: &str = include_str!("compiler_lsc_n13/libraries/unions-library.lsc");
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 /// A fresh directory for one test, holding the built library as
 /// `unions.mjs`, with its `.d.ts` as `unions.d.mts` beside it, the name
@@ -292,7 +287,7 @@ none => null
 #[test]
 fn unions_cross_from_js() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let (dir, _) = built("host");
@@ -508,7 +503,7 @@ $type getter on non-objects => [true,true,true,true,true,true]
 #[test]
 fn structs_cross_from_js() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let (dir, _) = built_as("structs-host", STRUCTS, "structs");

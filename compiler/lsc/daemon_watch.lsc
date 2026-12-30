@@ -1,0 +1,894 @@
+// The resident daemon's file watcher: which workspace files changed since
+// the last look, from the operating system's watch (`fs.watch(root,
+// recursive: true)`: inotify on Linux, kqueue on macOS) instead of reading
+// every file again, and the edits for the daemon planner (daemon_deps.lsc)
+// read from those files alone.
+//
+// It fails closed: whenever the watch cannot say for sure what changed, the
+// batch says `overflow` with its reason and the caller reads every file
+// again, as it does without a watch. The cases:
+// - an `"overflow"` event (the watch lost events: docs/m11-files.md,
+//   "Watching a path", item 2.5), a watch that ended (its root removed or
+//   renamed), a read of a watch that failed, a watch that could not be
+//   opened (no inotify instance or descriptor left, a missing folder), or
+//   more events waiting than the drain takes (`max_events`);
+// - a rename whose new name is a folder or a link, or is not there any
+//   more, or could not be looked at: a folder renamed carries its files
+//   with it and the watch gives no event for each (item 2.4);
+// - an event outside every watched folder.
+// A `package.lsc` or `deps.lsc` created, changed, removed or renamed, in a
+// watched folder or in a folder above one (looked at directly each time,
+// as no watch covers those), sets `package_changed`, which also reads
+// every file again.
+//
+// Paths are compared as text, normalized alone (`daemonWatchNormalize`:
+// no empty or `.` parts, no trailing `/`), never resolved: the watch
+// names each changed file by the root it was given and the names down to
+// it, so a root given with the workspace's own spelling of its files'
+// folder gives back the workspace's paths, whether that spelling holds a
+// link (`/tmp` to `/private/tmp`, `/var` to `/private/var`) or not. The
+// watch never follows a link inside its tree, so a module folder reached
+// through a link below a watched root gets a watch of its own, and a
+// workspace file that is itself a link is read again at every drain.
+//
+// The rest of a tree's churn is counted and dropped: names under a folder
+// starting with `.` (`.git`, `.clip-worktrees`), `target`, `build` or
+// `node_modules`, unless that folder holds one of the workspace's modules,
+// and editors' swap, backup and lock files.
+
+// ---- Paths ----
+
+// `path` as text: no empty or `.` parts and no trailing `/`; a leading `/`
+// and any `..` part stay, as a link may lead before one. "" is ".".
+fn daemonWatchNormalize(path: str) -> str:
+  absolute = path.startsWith("/")
+  mut kept: List<str> = []
+  for part in path.split("/"):
+    if part == "" or part == ".": continue
+    now kept.push(part)
+  joined = kept.join("/")
+  if absolute: return "/" + joined
+  if joined == "": return "."
+  joined
+
+// The folder of a normalized path: "." for a bare name, "/" for one at the
+// root.
+fn dwatDirOf(path: str) -> str:
+  cut = path.lastIndexOf("/") ?: return "."
+  if cut == 0: return "/"
+  path.slice(0, cut) ?: "."
+
+// The last name of a normalized path.
+fn dwatNameOf(path: str) -> str:
+  cut = path.lastIndexOf("/") ?: return path
+  path.slice(cut.add(1, saturate), path.length()) ?: path
+
+// `path` below the normalized folder `root`: "" for the root itself, null
+// when `path` is not under it. A relative root holds no absolute path and
+// no path that starts with `..`.
+fn dwatBelow(path: str, root: str) -> str | null:
+  if path == root: return ""
+  if root == ".":
+    if path.startsWith("/") or path == ".." or path.startsWith("../"): return null
+    return path
+  if root == "/":
+    if not path.startsWith("/"): return null
+    return path.slice(1, path.length())
+  path.stripPrefix(root + "/")
+
+// The root of `roots` that `path` is under, the deepest when several are.
+fn dwatRootOf(path: str, roots: List<str>) -> str | null:
+  let found: str | null = null
+  let depth = -1
+  for root in roots:
+    if dwatBelow(path, root) is null: continue
+    d = if root == "." or root == "/": 0 else: root.split("/").length()
+    if d > depth:
+      now found = root
+      now depth = d
+  found
+
+// The folders of `dirs`, normalized and without repeats, that no other of
+// them holds, sorted: the fewest recursive watches that see every one.
+fn dwatOutermost(dirs: List<str>) -> List<str>:
+  mut seen = Map<str, bool>()
+  for d in dirs:
+    now seen[daemonWatchNormalize(d)] = true
+  all = seen.keys().sorted()
+  mut out: List<str> = []
+  for d in all:
+    let held = false
+    for other in all:
+      if other == d: continue
+      below = dwatBelow(d, other)
+      if below is str and below != "":
+        now held = true
+        break
+    if not held: now out.push(d)
+  out
+
+// The most folders a workspace's watch takes before sibling folders share
+// one watch of their parent.
+fn daemonWatchSiblingLimit() -> int:
+  4
+
+// The folders to watch for a workspace whose files are `files`: each
+// file's folder, the outermost of them; while there are more than
+// `daemonWatchSiblingLimit`, folders that share a parent are watched as
+// that parent, one watch for all (each watch is an inotify instance on
+// Linux, out of the user's 128 by default, shared with every other program
+// the user runs: docs/m11-files.md, "Watching a path"). A parent of ".",
+// "/" or ".." is never taken: it would watch a whole checkout or more.
+// A `.lsc` file in a shared parent but outside every module still counts
+// as changed, and `daemonWatchEdits` finds it outside the workspace.
+fn daemonWatchRootsOf(files: List<str>) -> List<str>:
+  let roots = dwatOutermost([for f in files: dwatDirOf(daemonWatchNormalize(f))])
+  while roots.length() > daemonWatchSiblingLimit():
+    mut children = Map<str, int>()
+    for root in roots:
+      parent = dwatDirOf(root)
+      if parent == "." or parent == "/" or parent == ".." or parent.endsWith("/.."): continue
+      now children[parent] = (children.get(parent) ?: 0).add(1, saturate)
+    mut next: List<str> = []
+    let merged = false
+    for root in roots:
+      parent = dwatDirOf(root)
+      if (children.get(parent) ?: 0) >= 2:
+        now next.push(parent)
+        now merged = true
+      else:
+        now next.push(root)
+    if not merged: break
+    now roots = dwatOutermost(next)
+  roots
+
+// Each workspace file's folder, normalized.
+fn dwatModuleDirs(files: List<str>) -> Map<str, bool>:
+  mut out = Map<str, bool>()
+  for f in files:
+    now out[dwatDirOf(daemonWatchNormalize(f))] = true
+  out
+
+// ---- Classifying a path ----
+
+// A folder whose names a watch drops: hidden ones (`.git`,
+// `.clip-worktrees`), build output and installed packages.
+fn daemonWatchIgnoredDir(name: str) -> bool:
+  name.startsWith(".") or name == "target" or name == "build" or name == "node_modules"
+
+// An editor's swap, backup, lock or scratch file (vim's `.x.swp`, `x~`
+// and its `4913` probe, emacs's `#x#` and `.#x`), never a module's file.
+fn daemonWatchScratchName(name: str) -> bool:
+  (
+    name.startsWith(".")
+    or name.startsWith("#")
+    or name.endsWith("~")
+    or name.endsWith(".swp")
+    or name.endsWith(".swo")
+    or name.endsWith(".swx")
+    or name.endsWith(".tmp")
+    or name.endsWith(".bak")
+    or name == "4913"
+  )
+
+// A package's manifest, which the planner never takes as an edit.
+fn dwatManifestName(name: str) -> bool:
+  name == "package.lsc" or name == "deps.lsc"
+
+// What a changed path is, from `rel`, its part below its watched root, and
+// whether its folder holds a workspace module:
+// - "package": a `package.lsc` or `deps.lsc`;
+// - "source": a `.lsc` file the workspace may hold;
+// - "ignored": under an ignored folder (`daemonWatchIgnoredDir`) that holds
+//   no module, or an editor's scratch file (`daemonWatchScratchName`);
+// - "other": any other name, which may be a folder.
+fn daemonWatchRelevantPath(rel: str, in_module_dir: bool) -> str:
+  parts = rel.split("/")
+  name = parts.last() ?: rel
+  if in_module_dir:
+    if dwatManifestName(name): return "package"
+    if moduleSourceName(name): return "source"
+  else:
+    for i, part in parts.enumerate():
+      if i.add(1, saturate) < parts.length() and daemonWatchIgnoredDir(part): return "ignored"
+  if dwatManifestName(name): return "package"
+  if (
+    moduleSourceName(name)
+    and not in_module_dir
+    and (name.startsWith(".") or name.startsWith("#"))
+  ):
+    return "ignored"
+  if moduleSourceName(name): return "source"
+  if daemonWatchScratchName(name): return "ignored"
+  "other"
+
+// ---- A batch of events ----
+
+// One event of a watch, as the drain took it: `WatchEvent`'s kind, path
+// and old path (`from`, "" unless renamed), and for a rename what lies at
+// its new path now (`fs.info`'s kind: "file", "dir", "link" and so on;
+// "missing" when nothing does; "unknown" when the look failed; "" when
+// nobody looked).
+struct DaemonWatchEvent:
+  kind: str
+  path: str
+  from: str = ""
+  target: str = ""
+
+// What changed since the last drain.
+struct DaemonWatchBatch:
+  // The workspace-relevant `.lsc` files the events named, normalized,
+  // sorted and without repeats; and every file that is a link (read again
+  // each time).
+  changed: List<str> = []
+  // A `package.lsc` or `deps.lsc` came, changed, went or moved.
+  package_changed: bool = false
+  // The events cannot be trusted alone: read every file again.
+  overflow: bool = false
+  // Why, for the log: the first cause.
+  overflow_reason: str = ""
+  // Events dropped as nothing the workspace reads.
+  dropped: int = 0
+  // Events taken.
+  events: int = 0
+
+fn dwatOverflow(mut batch: DaemonWatchBatch, reason: str):
+  if not batch.overflow: now batch.overflow_reason = reason
+  now batch.overflow = true
+
+// `first`, then `next`, as one batch.
+fn daemonWatchMerge(first: DaemonWatchBatch, next: DaemonWatchBatch) -> DaemonWatchBatch:
+  mut changed = Map<str, bool>()
+  for path in first.changed:
+    now changed[path] = true
+  for path in next.changed:
+    now changed[path] = true
+  mut out = DaemonWatchBatch(
+    changed: changed.keys().sorted()
+    package_changed: first.package_changed or next.package_changed
+    dropped: first.dropped.add(next.dropped, saturate)
+    events: first.events.add(next.events, saturate)
+  )
+  if first.overflow: dwatOverflow(mut out, first.overflow_reason)
+  if next.overflow: dwatOverflow(mut out, next.overflow_reason)
+  out
+
+// Folds `events` from watches of `roots` into one batch. `module_dirs`
+// holds each workspace module's folder, normalized, which no ignored
+// folder name hides.
+fn daemonWatchCoalesce(
+  events: List<DaemonWatchEvent>
+  roots: List<str>
+  module_dirs: Map<str, bool>
+) -> DaemonWatchBatch:
+  mut batch = DaemonWatchBatch(events: events.length())
+  mut changed = Map<str, bool>()
+  for e in events:
+    if e.kind == "overflow":
+      dwatOverflow(mut batch, f'the watch of ${e.path} lost events')
+      continue
+    path = daemonWatchNormalize(e.path)
+    root = dwatRootOf(path, roots)
+    if root is null:
+      dwatOverflow(mut batch, f'an event outside the watched folders: ${path}')
+      continue
+    rel = dwatBelow(path, root) ?: ""
+    if rel == "":
+      dwatOverflow(mut batch, f'the watched folder ${root} itself was ${e.kind}')
+      continue
+    class = daemonWatchRelevantPath(rel, module_dirs.has(dwatDirOf(path)))
+    let from_class = "ignored"
+    if e.kind == "renamed":
+      from_path = daemonWatchNormalize(e.from)
+      from_root = dwatRootOf(from_path, roots)
+      if from_root is null:
+        now from_class = "other"
+      else:
+        from_rel = dwatBelow(from_path, from_root) ?: ""
+        now from_class = if from_rel == "":
+          "other"
+        else:
+          daemonWatchRelevantPath(from_rel, module_dirs.has(dwatDirOf(from_path)))
+        if from_class == "source": now changed[from_path] = true
+        if from_class == "package": now batch.package_changed = true
+      // A folder (or a link to one) renamed carries its names with it, and
+      // the watch gives no event for each: the new name must be a file, or
+      // gone after naming a `.lsc` or manifest file, unless both names are
+      // ones the watch drops.
+      either = class != "ignored" or from_class != "ignored"
+      known = (
+        e.target == "file"
+        or (e.target == "missing" and (class == "source" or class == "package"))
+      )
+      if either and not known:
+        what = if e.target == "": "not looked at" else: e.target
+        dwatOverflow(mut batch, f'a rename to ${path} (${what}) may have moved a folder')
+    if class == "source":
+      now changed[path] = true
+    elif class == "package":
+      now batch.package_changed = true
+    elif from_class != "source" and from_class != "package":
+      now batch.dropped = batch.dropped.add(1, saturate)
+  now batch.changed = changed.keys().sorted()
+  batch
+
+// ---- The live watcher ----
+
+// The most folders one watcher watches: each is an inotify instance on
+// Linux, out of the user's 128 by default.
+fn daemonWatchMaxRoots() -> int:
+  16
+
+// The most events one drain takes before it gives up and reads every file
+// again.
+fn daemonWatchMaxEvents() -> int:
+  20000
+
+// How many looks in a row with no event end a drain. A look that takes no
+// event may still have read hints for a pass that lists later (the watch
+// lists a folder only after a read of the kernel's hints left none, and
+// at most 64 folders a pass: docs/m11-files.md, "Watching a path", items
+// 3.5 and 5), so one empty look is not the end.
+fn daemonWatchQuietLooks() -> int:
+  6
+
+// The watches of a workspace's folders, while the daemon's shadow runs.
+struct DaemonWatcher:
+  // The folders watched, normalized, and each one's watch, in that order.
+  roots: List<str> = []
+  watches: List<Watch> = []
+  // Each workspace module's folder, normalized.
+  module_dirs: Map<str, bool> = Map<str, bool>()
+  // Workspace files that are links, or that could not be looked at: the
+  // watch never sees a change where a link leads, so each drain names
+  // them as changed.
+  linked: List<str> = []
+  // Each manifest (`package.lsc`, `deps.lsc`) in a watched folder or a
+  // folder above one, by path: what `fs.info` said of it at the open, or
+  // "missing".
+  manifests: Map<str, str> = Map<str, str>()
+  // The folders and files it was opened for, as one text (`daemonWatchLayoutOf`).
+  layout: str = ""
+  // Whether its watches are open.
+  open: bool = false
+  // Why it cannot be trusted, "" while it can: an open that failed, or a
+  // watch that ended or failed. Each drain then overflows with it.
+  degraded: str = ""
+  // What the drain after a step took (`daemonWatchLateDrain`), which the
+  // next drain gives again, folded into its own batch.
+  carried: DaemonWatchBatch = DaemonWatchBatch()
+
+// The folders and files a watcher is opened for, as one text.
+fn daemonWatchLayoutOf(roots: List<str>, files: List<str>) -> str:
+  roots.join(",") + "\n" + files.sorted().join(",")
+
+// What lies at `path`, as `DaemonWatchEvent.target` says it.
+fn dwatKindAt[fs.read](path: str) waits -> str:
+  info <= fs.info(path)
+  if info is NotFoundError: return "missing"
+  if info is IoError: return "unknown"
+  info.kind
+
+// What `fs.info` says of a manifest, as one text, or "missing".
+fn dwatManifestStamp[fs.read](path: str) waits -> str:
+  info <= fs.info(path)
+  if info is NotFoundError: return "missing"
+  if info is IoError: return "unknown: " + info.message
+  f'${info.kind} ${info.device} ${info.inode} ${info.size} ${info.modifiedNs} ${info.changedNs}'
+
+// The manifests that can change a workspace under `roots`: each
+// `package.lsc` and `deps.lsc` in a root or a folder above it, up to "."
+// for a relative root or "/" for an absolute one.
+fn dwatManifestPaths(roots: List<str>) -> List<str>:
+  mut seen = Map<str, bool>()
+  for root in roots:
+    let dir = root
+    let steps = 0
+    while steps < 64:
+      for name in ["package.lsc", "deps.lsc"]:
+        now seen[(if dir == "/": "/" + name else: dir + "/" + name)] = true
+      if dir == "." or dir == "/" or dir == "..": break
+      now dir = dwatDirOf(dir)
+      now steps = steps.add(1, saturate)
+  seen.keys().sorted()
+
+// Whether some folder between `root` (not included) and `dir` (included)
+// is a link, or could not be looked at: the root's recursive watch does
+// not follow it, so `dir` needs a watch of its own.
+fn dwatLinkBetween[fs.read](root: str, dir: str) waits -> bool:
+  below = dwatBelow(dir, root) ?: return false
+  if below == "": return false
+  let at = root
+  for part in below.split("/"):
+    now at = if at == ".": part elif at == "/": "/" + part else: at + "/" + part
+    info <= fs.info(at)
+    if info is IoError or info.kind != "dir": return true
+  false
+
+// Opens a recursive watch of each of `roots` (normalized, without repeats,
+// the outermost only), for a workspace whose files are `files`. Never
+// fails: a watch that does not open closes the others, and the watcher is
+// left degraded with the reason, so each drain reads every file again.
+fn daemonWatcherOpen[fs.read](roots: List<str>, files: List<str> = []) waits -> DaemonWatcher:
+  module_dirs = dwatModuleDirs(files)
+  mut picked = dwatOutermost(roots)
+  // A module folder reached through a link below a root: its own watch.
+  for dir in module_dirs.keys().sorted():
+    root = dwatRootOf(dir, picked) ?: continue
+    linked <= dwatLinkBetween(root, dir)
+    if linked: now picked.push(dir)
+  mut watcher = DaemonWatcher(
+    roots: picked
+    module_dirs: module_dirs
+    layout: daemonWatchLayoutOf(roots, files)
+  )
+  if picked.length() > daemonWatchMaxRoots():
+    now watcher.degraded = f'${picked.length()} folders to watch, over ${daemonWatchMaxRoots()}'
+    return watcher
+  for path in files:
+    info <= fs.info(path)
+    if info is IoError or info.kind != "file": now watcher.linked.push(path)
+  for path in dwatManifestPaths(picked):
+    stamp <= dwatManifestStamp(path)
+    now watcher.manifests[path] = stamp
+  mut watches: List<Watch> = []
+  for root in picked:
+    w <= fs.watch(root, recursive: true)
+    if w is IoError:
+      for opened in watches:
+        now opened.close()
+      now watcher.degraded = f'watching ${root}: ${w.message}'
+      return watcher
+    now watches.push(w)
+  now watcher.watches = watches
+  now watcher.open = true
+  watcher
+
+// Closes each watch; the watcher then watches nothing. A second close does
+// nothing more.
+fn daemonWatcherClose(mut watcher: DaemonWatcher):
+  for w in watcher.watches:
+    now w.close()
+  now watcher.watches = []
+  now watcher.open = false
+
+// `watcher` becomes `fresh`, field by field, after its own watches closed.
+fn dwatTake(mut watcher: DaemonWatcher, fresh: DaemonWatcher):
+  now watcher.roots = fresh.roots
+  now watcher.watches = fresh.watches
+  now watcher.module_dirs = fresh.module_dirs
+  now watcher.linked = fresh.linked
+  now watcher.manifests = fresh.manifests
+  now watcher.layout = fresh.layout
+  now watcher.open = fresh.open
+  now watcher.degraded = fresh.degraded
+  now watcher.carried = fresh.carried
+
+// Takes every event waiting in `watcher`'s watches without waiting (`w.next(timeout_ms: 0)`: one
+// pass of the watch and one look), at most `max_events`, and folds them into a batch, with what the
+// last late drain carried, the watcher's linked files and its manifests' changes. Any failure fails
+// closed: `overflow`, with the reason; a watch that ended or failed also leaves the watcher
+// degraded, so the caller opens it again.
+fn daemonWatcherDrain[fs.read](
+  mut watcher: DaemonWatcher
+  max_events: int
+) waits -> DaemonWatchBatch:
+  if watcher.degraded != "":
+    return DaemonWatchBatch(overflow: true, overflow_reason: watcher.degraded)
+  if not watcher.open:
+    return DaemonWatchBatch(overflow: true, overflow_reason: "the watch is not open")
+  mut events: List<DaemonWatchEvent> = []
+  let reason = ""
+  for i, w in watcher.watches.enumerate():
+    root = watcher.roots.get(i) ?: ""
+    let quiet = 0
+    while reason == "":
+      if events.length() >= max_events:
+        now reason = f'more than ${max_events} events waited'
+        break
+      got <= w.next(timeout_ms: 0)
+      if got is TimedOutError:
+        now quiet = quiet.add(1, saturate)
+        if quiet >= daemonWatchQuietLooks(): break
+        continue
+      if got is IoError:
+        now reason = f'reading the watch of ${root}: ${got.message}'
+        now watcher.degraded = reason
+        break
+      if got is null:
+        now reason = f'the watch of ${root} ended'
+        now watcher.degraded = reason
+        break
+      now quiet = 0
+      let target = ""
+      if got.kind == "renamed":
+        kind <= dwatKindAt(got.path)
+        now target = kind
+      now events.push(
+        DaemonWatchEvent(kind: got.kind, path: got.path, from: got.from ?: "", target: target)
+      )
+    if reason != "": break
+  mut batch = daemonWatchMerge(
+    watcher.carried
+    daemonWatchCoalesce(events, watcher.roots, watcher.module_dirs)
+  )
+  now watcher.carried = DaemonWatchBatch()
+  if reason != "": dwatOverflow(mut batch, reason)
+  for path, was in watcher.manifests:
+    stamp <= dwatManifestStamp(path)
+    if stamp != was:
+      now batch.package_changed = true
+      now watcher.manifests[path] = stamp
+  if watcher.linked.length() > 0:
+    mut all = Map<str, bool>()
+    for path in batch.changed:
+      now all[path] = true
+    for path in watcher.linked:
+      now all[daemonWatchNormalize(path)] = true
+    now batch.changed = all.keys().sorted()
+  batch
+
+// ---- The edits a batch makes ----
+
+// The planner's edits for a batch, read from its changed files alone.
+struct DaemonWatchDelta:
+  // Every file must be read again instead: the batch overflowed, a
+  // manifest changed, or a changed file could not be read.
+  rescan: bool = false
+  rescan_reason: str = ""
+  // One per changed file whose text differs from the workspace's, or that
+  // is new in a module's folder, or that went (`deleted`). A new or deleted
+  // file takes the planner's `new_or_deleted_file` slow path.
+  edits: List<DaemonEdit> = []
+  // Files read, and those whose text was the workspace's still.
+  read: int = 0
+  unchanged: int = 0
+  // Changed files in no workspace module's folder, test files a build
+  // without tests never loads, and new files gone again before the read.
+  outside: int = 0
+
+fn dwatRescan(reason: str) -> DaemonWatchDelta:
+  DaemonWatchDelta(rescan: true, rescan_reason: reason)
+
+// The edits `batch` makes to `ws`, whose files hold `held` (by path, as
+// the workspace spells it), reading only `batch.changed`. A new file is
+// one the loader would take into its module's folder: a test file
+// (`isTestFile`) only where the build took test files, which this reads
+// from the workspace holding any.
+fn daemonWatchEdits[fs.read](
+  ws: DaemonWorkspace
+  held: Map<str, str>
+  batch: DaemonWatchBatch
+) waits -> DaemonWatchDelta:
+  if batch.overflow: return dwatRescan(batch.overflow_reason)
+  if batch.package_changed: return dwatRescan("a package.lsc or deps.lsc changed")
+  let tests = false
+  // Each workspace file by its normalized path: its module and its path;
+  // each module's folder: its module.
+  mut files = Map<str, (str, str)>()
+  mut dirs = Map<str, str>()
+  for m in ws.modules:
+    for f in m.files:
+      key = daemonWatchNormalize(f.path)
+      now files[key] = (m.path, f.path)
+      now dirs[dwatDirOf(key)] = m.path
+      if isTestFile(key): now tests = true
+  mut delta = DaemonWatchDelta()
+  for path in batch.changed:
+    hit = files.get(path)
+    if hit is null:
+      module = dirs.get(dwatDirOf(path))
+      if (
+        module is null
+        or not moduleSourceName(dwatNameOf(path))
+        or (isTestFile(path) and not tests)
+      ):
+        now delta.outside = delta.outside.add(1, saturate)
+        continue
+      text <= fs.readTextStrict(path)
+      now delta.read = delta.read.add(1, saturate)
+      if text is NotFoundError:
+        now delta.outside = delta.outside.add(1, saturate)
+        continue
+      if text is IoError: return dwatRescan(f'reading ${path}: ${text.message}')
+      now delta.edits.push(DaemonEdit(module: module, file_path: path, new_source: text))
+      continue
+    (module, file_path) = hit
+    text <= fs.readTextStrict(file_path)
+    now delta.read = delta.read.add(1, saturate)
+    if text is NotFoundError:
+      now delta.edits.push(
+        DaemonEdit(module: module, file_path: file_path, new_source: "", deleted: true)
+      )
+      continue
+    if text is IoError: return dwatRescan(f'reading ${file_path}: ${text.message}')
+    was = held.get(file_path)
+    if was is str and was == text:
+      now delta.unchanged = delta.unchanged.add(1, saturate)
+      continue
+    now delta.edits.push(DaemonEdit(module: module, file_path: file_path, new_source: text))
+  delta
+
+// ---- Parity with a scan of the disk ----
+
+// The files whose text differs between `before` and `after` (each by
+// path), those in one alone included, normalized and sorted.
+fn daemonWatchDiskChanged(before: Map<str, str>, after: Map<str, str>) -> List<str>:
+  mut out = Map<str, bool>()
+  for path, text in after:
+    was = before.get(path)
+    if was is null or was != text: now out[daemonWatchNormalize(path)] = true
+  for path, _ in before:
+    if not after.has(path): now out[daemonWatchNormalize(path)] = true
+  out.keys().sorted()
+
+// The watch's batch against a scan of the disk.
+struct DaemonWatchParity:
+  // Whether it compared, and why not where it did not: an overflowed
+  // batch says nothing to compare.
+  checked: bool
+  unchecked: str = ""
+  // Files the scan found changed that the watch never named, in its batch
+  // or in the late drain after the scan: a gap in the watch, sorted.
+  missed_by_watch: List<str> = []
+  // Files the scan found changed that only the late drain named and whose
+  // change time (`fs.info`'s `changedNs`, which a write and a rename into
+  // place both set, where a modification time moves with a renamed file)
+  // is at or after the time the drain before the step began: written or
+  // moved there while the step ran, which the next batch names again. One
+  // only the late drain named whose time is before that, or that `fs.info`
+  // could not read (gone, or an error), counts as missed: the drain before
+  // the step should have named it.
+  late: int = 0
+  // Files the watch named whose text the scan found unchanged (a save of
+  // the same text, a touch, a late file carried over): harmless.
+  extra: int = 0
+
+// Compares `batch.changed` with `disk_changed`, the files a scan of the
+// disk found changed over the same span; `late` is the batch the watch
+// gave just after the scan, `late_changed_ns` the change times (`changedNs`,
+// ns since 1970) of the files it named, by normalized path, where `fs.info`
+// read them, and `drain_start_ns` the time the drain before the step began.
+fn daemonWatchCompareWithDisk(
+  batch: DaemonWatchBatch
+  disk_changed: List<str>
+  late: DaemonWatchBatch = DaemonWatchBatch()
+  late_changed_ns: Map<str, int> = Map<str, int>()
+  drain_start_ns: int = 0
+) -> DaemonWatchParity:
+  if batch.overflow: return DaemonWatchParity(checked: false, unchecked: "overflow")
+  mut named = Map<str, bool>()
+  for path in batch.changed:
+    now named[daemonWatchNormalize(path)] = true
+  mut named_late = Map<str, bool>()
+  for path in late.changed:
+    now named_late[daemonWatchNormalize(path)] = true
+  mut disk = Map<str, bool>()
+  mut missed: List<str> = []
+  let late_count = 0
+  for path in disk_changed:
+    key = daemonWatchNormalize(path)
+    if disk.has(key): continue
+    now disk[key] = true
+    if named.has(key): continue
+    changed_ns = late_changed_ns.get(key)
+    if named_late.has(key) and changed_ns is int and changed_ns >= drain_start_ns:
+      now late_count = late_count.add(1, saturate)
+    else:
+      now missed.push(key)
+  // A late drain that overflowed may have held the files it would name.
+  if late.overflow and missed.length() > 0:
+    return DaemonWatchParity(
+      checked: false
+      unchecked: f'the drain after the step overflowed: ${late.overflow_reason}'
+    )
+  let extra = 0
+  for path, _ in named:
+    if not disk.has(path): now extra = extra.add(1, saturate)
+  DaemonWatchParity(checked: true, missed_by_watch: missed.sorted(), late: late_count, extra: extra)
+
+// ---- In the build server's daemon shadow ----
+
+// What the watch said before a daemon step, for the report after it.
+struct DaemonWatchStep:
+  batch: DaemonWatchBatch
+  delta: DaemonWatchDelta
+  // The texts the workspace held before the step, and whether there was a
+  // workspace: only then does the step's own scan of the disk compare.
+  held: Map<str, str>
+  seeded: bool
+  // The drain and the delta's reads.
+  ms: int
+  // When the drain began, in ns since 1970 (`clock.nowMs`, so at the
+  // start of its millisecond): a file only the drain after the step names
+  // is late only if its change time is at or after this.
+  drain_start_ns: int = 0
+  // Lines about the watch's open, "" when it was already open.
+  opened: List<str> = []
+
+fn dwatMs(from_ns: int, to_ns: int) -> int:
+  to_ns.sub(from_ns, saturate) / 1000000
+
+// Before a daemon step over `modules`, with the workspace `ws` whose
+// files hold `held`: drains `watcher` and reads the edits its batch makes,
+// or (first, the build's files changed, or the watcher degraded) opens it
+// again for these files, before the step reads them, with an overflowed
+// batch for this step.
+fn daemonWatchBeforeStep[clock, fs.read](
+  mut watcher: DaemonWatcher
+  ws: DaemonWorkspace | null
+  held: Map<str, str>
+  modules: List<ServerDaemonModule>
+) waits -> DaemonWatchStep:
+  t0 = clock.monoNs()
+  drain_start_ns = clock.nowMs().mul(1000000, saturate)
+  mut files: List<str> = []
+  for m in modules:
+    for f in m.files:
+      now files.push(f)
+  roots = daemonWatchRootsOf(files)
+  layout = daemonWatchLayoutOf(roots, files)
+  let batch = DaemonWatchBatch()
+  mut opened: List<str> = []
+  if files.length() == 0:
+    daemonWatcherClose(mut watcher)
+    dwatTake(mut watcher, DaemonWatcher())
+    now batch = DaemonWatchBatch(overflow: true, overflow_reason: "no files to watch")
+  elif watcher.layout == layout and watcher.degraded == "":
+    drained <= daemonWatcherDrain(mut watcher, daemonWatchMaxEvents())
+    now batch = drained
+  else:
+    why = if watcher.layout == "":
+      "first"
+    elif watcher.degraded != "":
+      "after: " + watcher.degraded
+    else:
+      "the build's files changed"
+    daemonWatcherClose(mut watcher)
+    fresh <= daemonWatcherOpen(roots, files)
+    dwatTake(mut watcher, fresh)
+    now batch = DaemonWatchBatch(overflow: true, overflow_reason: f'the watch opened (${why})')
+    if watcher.degraded != "":
+      now opened.push(f'watch degraded (${why}): ${watcher.degraded}; every file is read again')
+    else:
+      now opened.push(
+        f'watch opened (${why}): ${watcher.roots.length()} folders (${watcher.roots.join(", ")}), ${files.length()} files, ${watcher.linked.length()} read each time, ${watcher.manifests.length()} manifest paths'
+      )
+  let delta = dwatRescan(batch.overflow_reason)
+  if ws is DaemonWorkspace and not batch.overflow:
+    read <= daemonWatchEdits(ws, held, batch)
+    now delta = read
+  t1 = clock.monoNs()
+  DaemonWatchStep(
+    batch: batch
+    delta: delta
+    held: held
+    seeded: ws is DaemonWorkspace
+    ms: dwatMs(t0, t1)
+    drain_start_ns: drain_start_ns
+    opened: opened
+  )
+
+// The drain just after a daemon step: what the watch saw since the drain
+// before it, the writes that landed between that drain and the step's own
+// read of the disk among them. The watcher carries the batch into its next
+// drain, so nothing it names is lost to the next step (an overflow
+// included, so the next step reads every file again). A watcher that is
+// not open, or degraded, gives an overflowed batch and carries nothing:
+// its next drain overflows anyway.
+fn daemonWatchLateDrain[fs.read](mut watcher: DaemonWatcher) waits -> DaemonWatchBatch:
+  late <= daemonWatcherDrain(mut watcher, daemonWatchMaxEvents())
+  if watcher.open and watcher.degraded == "": now watcher.carried = late
+  late
+
+// What a step's watch report says.
+struct DaemonWatchReport:
+  lines: List<str>
+  missed: List<str>
+
+// After the daemon step, whose own scan of the disk left the workspace's
+// files holding `after`, and which left a workspace built (`built`): drains
+// `watcher` once more (`daemonWatchLateDrain`), and gives the watch's line
+// for `daemon-watch.log`, its parity with that scan, and, when `scan`, the
+// time a full read of every file takes beside the watch's own. A step that
+// built no workspace (its build or plan failed) holds no texts to compare,
+// so it compares nothing.
+fn daemonWatchAfterStep[clock, fs.read](
+  mut watcher: DaemonWatcher
+  step: DaemonWatchStep
+  after: Map<str, str>
+  built: bool
+  scan: bool
+) waits -> DaemonWatchReport:
+  late <= daemonWatchLateDrain(mut watcher)
+  b = step.batch
+  d = step.delta
+  mut lines = step.opened
+  let scanned = ""
+  if scan:
+    t0 = clock.monoNs()
+    let count = 0
+    for path, _ in after:
+      _ <= fs.readTextStrict(path)
+      now count = count.add(1, saturate)
+    t1 = clock.monoNs()
+    now scanned = f' scan_files=${count} scan_ms=${dwatMs(t0, t1)}'
+  let overflow = "watch_overflow=0"
+  if b.overflow: now overflow = f'watch_overflow=1 (${b.overflow_reason})'
+  let rescan = ""
+  if d.rescan and not b.overflow: now rescan = f' watch_rescan=1 (${d.rescan_reason})'
+  compares = built and step.seeded and step.held.length() > 0
+  // The change times of the files only the late drain named, and why
+  // there is none for those `fs.info` could not read.
+  mut changed_times = Map<str, int>()
+  mut no_time = Map<str, str>()
+  if compares:
+    mut named = Map<str, bool>()
+    for path in b.changed:
+      now named[daemonWatchNormalize(path)] = true
+    for path in late.changed:
+      key = daemonWatchNormalize(path)
+      if named.has(key): continue
+      info <= fs.info(key)
+      if info is NotFoundError:
+        now no_time[key] = "gone"
+        continue
+      if info is IoError:
+        now no_time[key] = info.message
+        continue
+      now changed_times[key] = info.changedNs
+  parity = if not built:
+    DaemonWatchParity(checked: false, unchecked: "the step built no workspace")
+  elif not compares:
+    DaemonWatchParity(checked: false, unchecked: "no workspace before")
+  else:
+    daemonWatchCompareWithDisk(
+      b
+      daemonWatchDiskChanged(step.held, after)
+      late
+      changed_times
+      step.drain_start_ns
+    )
+  missed = if parity.checked:
+    f'watch_missed=${parity.missed_by_watch.length()} watch_late=${parity.late} watch_extra=${parity.extra}'
+  else:
+    f'watch_missed=unchecked (${parity.unchecked})'
+  now lines.push(
+    f'watch_events=${b.events} watch_changed=${b.changed.length()} watch_dropped=${b.dropped} watch_package=${if b.package_changed: 1 else: 0} watch_read=${d.read} watch_edits=${d.edits.length()} watch_ms=${step.ms}${scanned} ${overflow}${rescan} ${missed}'
+  )
+  for path in parity.missed_by_watch:
+    // One the drain after the step named, changed before the drain before
+    // it began: how long before, to tell a slow drain from a file time a
+    // coarse clock tick set early; or one with no time to read, gone (a
+    // removal racing the step, maybe) or not read.
+    changed_ns = changed_times.get(path)
+    unread = no_time.get(path)
+    why = if changed_ns is int:
+      f' (named only after the step; changed ${step.drain_start_ns.sub(changed_ns, saturate) / 1000000} ms before the drain before it began)'
+    elif unread is str:
+      f' (named only after the step; ${unread}, no time to read)'
+    else:
+      ""
+    now lines.push("  missed by watch: " + path + why)
+  DaemonWatchReport(lines: lines, missed: parity.missed_by_watch)
+
+// `report`'s lines, each with the time, the server and its working folder,
+// at the end of the user's `daemon-watch.log`, beside `daemon.log`; and a
+// file the watch missed also in the server's own log.
+fn daemonWatchLog[clock, env, fs.write, log](
+  dir: str
+  name: str
+  report: DaemonWatchReport
+) waits -> null:
+  if report.missed.length() > 0:
+    log.error(
+      f'lsc server: ${name}: the daemon watch missed ${report.missed.length()} changed files: ${report.missed.join(", ")}'
+    )
+  cwd = env.cwd()
+  here = if cwd is str: cwd else: ""
+  stamp = clock.nowMs()
+  let text = ""
+  for line in report.lines:
+    now text = text + f'${stamp} ${name} ${here}: ${line}\n'
+  _ <= fs.appendText(dir + "/daemon-watch.log", text)
+  null

@@ -166,7 +166,9 @@ lsc run tools/upgrade-guide.lsc -- show    # the section as the release writes i
 1. **The file.** `new <slug>` writes `next/<slug>.md`: a front matter
    with `kind:` (`break`, `behaviour` or `new`), `fix:` (`lsc fix`,
    `lsc migrate`, `lsc fix, lsc migrate` or `none`) and `pr:` (the PR's
-   number, or its branch until the PR is open); then a `# <title>` line
+   number, or its branch until the PR is open, when the branch is
+   `lsc/<x>`: `check` takes no other branch name, so on any other branch
+   write the number once the PR is open); then a `# <title>` line
    and the entry's text, numbered points as in 2026-11.md. A
    `kind: behaviour` entry ends with a `## Behaviour change` section: the
    item the release adds to "Behaviour changes that compile unchanged".
@@ -190,7 +192,10 @@ lsc run tools/upgrade-guide.lsc -- show    # the section as the release writes i
 2. **No number yet.** An entry gets its `N<k>` at the release, after the
    highest one given, in PR order; it has no `n:` until then. Cite it by
    its path in text, `docs/upgrading/next/<slug>.md`, not as a link: the
-   release rewrites each such path to `N<k>` and deletes the file. Text
+   release rewrites each such path to `N<k>` and deletes the file. A
+   file outside `docs/upgrading/` is cited with its folder too, such as
+   `./notes.md`: `check` refuses a bare `<name>.md` that is no file of
+   docs/upgrading/, since the release leaves it as written. Text
    built into lsc, such as a compile error, cites neither: it says
    "(docs/upgrading)". An entry the public copy takes does not cite one
    it leaves out (the public copy's allowlist): the release refuses it
@@ -202,17 +207,24 @@ lsc run tools/upgrade-guide.lsc -- show    # the section as the release writes i
    2026-11.md.
    A known issue of lsc releases, a bug that builds made with a range of
    lsc commits have, is named `known-issue-<slug>-before-lsc-<commit8>.md`.
-   It goes in the agent tools' list of known lsc issues
-   (`knownLscIssues`), with the commit that fixed it, so their
+   Its author also adds a row for it, with the commit that fixed it, to
+   the agent tools' list of known lsc issues (`knownLscIssues`, in the
+   agent tools' own repository, outside this one), so their
    pinned-build check warns of it on a pinned build made before that
-   commit. `check` fails on a note so named that this list doesn't cite.
+   commit. That list left this repository with those tools in Dec 2026, so `check`
+   here can't read it and does not refuse a note the list doesn't cite:
+   adding the row is the author's step.
 4. **The check.** `check` fails on an entry with a bad front matter, an
    unfilled title, an `n:` the release did not give or a `note:` that
    rules.json has no note rule for; on a block in
    2026-11.md that the files don't make; on a Markdown link to an entry's
-   file; on a known-issue note the agent tools' `knownLscIssues` doesn't cite
-   (point 3); and on a citation anywhere in the repository of an `N<k>`
-   above the highest given. The repository's upgrade-guide test runs it. A citation of
+   file; on a known-issue note the agent tools' `knownLscIssues` doesn't cite,
+   only in a tree that holds that list, which this repository no longer
+   does (point 3); and on a citation anywhere in the repository of an `N<k>`
+   above the highest given, and on an entry that cites a file by its bare
+   name (`foo-bar.md`), whether or not an entry of that name exists yet,
+   which the release does not rewrite (point 2): write the path
+   `docs/upgrading/next/foo-bar.md`. The repository's upgrade-guide test runs it. A citation of
    a file in `next/` that does not exist it prints, marked `release
    refuses:` with the entries it likely means, and passes: only the
    release refuses it (point 5). One PR that removes or renames an entry

@@ -19,16 +19,16 @@ limited to the years 1970 to 2099 that reported errors as `IoError`, and ran
    below adds tzdata's zones, read from TZif, and still no local zone.
    Dates are proleptic Gregorian, and Unix time counts no leap seconds.
 3. Numbers are the interchange type, as `clock.nowMs()` gives them:
-   1. `formatMs(ms: int) -> String`: UTC with milliseconds,
+   1. `formatMs(ms: int) -> str`: UTC with milliseconds,
       `2026-11-02T15:04:05.123Z`, as JavaScript's `toISOString` writes it.
-   2. `formatNs(ns: int) -> String`: UTC with nanoseconds,
+   2. `formatNs(ns: int) -> str`: UTC with nanoseconds,
       `2026-11-02T15:04:05.123456789Z`.
-   3. `parseMs(text: String) -> int in -62_167_305_600_000..253_402_387_199_999 | ParseError`:
+   3. `parseMs(text: str) -> int in -62_167_305_600_000..253_402_387_199_999 | ParseError`:
       milliseconds since 1970-01-01T00:00:00Z, at any offset; the range is
       the years 0000 to 9999, widened by a day each way for the offset.
       Digits past the millisecond are dropped, which rounds toward the
       past, as JavaScript's `Date.parse` does.
-   4. `parseNs(text: String) -> int | ParseError`: nanoseconds. An int
+   4. `parseNs(text: str) -> int | ParseError`: nanoseconds. An int
       holds them from 1677-09-21T00:12:43.145224192Z to
       2262-04-11T23:47:16.854775807Z; a time outside is a `ParseError` at
       0.
@@ -40,10 +40,10 @@ limited to the years 1970 to 2099 that reported errors as `IoError`, and ran
       positive, so `+05:30` is 330 and `-08:00` is -480. The same instant
       at two offsets is two different `Timestamp` values: compare `ms`
       and `extra_ns`.
-   2. `parse(text: String) -> Timestamp | ParseError`.
+   2. `parse(text: str) -> Timestamp | ParseError`.
    3. `fromMs(ms: int) -> Timestamp` and `fromNs(ns: int) -> Timestamp`,
       at offset 0.
-   4. `t.format(digits: int in 0..9) -> String`: the text at
+   4. `t.format(digits: int in 0..9) -> str`: the text at
       `t.offset_minutes` with exactly `digits` digits of fraction, rounded
       toward the past, and no `.` for 0. The offset is `Z` when it is 0,
       else `+hh:mm` or `-hh:mm`.
@@ -226,7 +226,7 @@ Design choices, each easy to reverse before a release carries them:
 
 1. `strftime` names the method after C's function, since `format(digits)`
    already takes the digits of RFC 3339's fraction. `t.format("%Y")` is
-   a type error ("expected `int`, found `String`") with the help line
+   a type error ("expected `int`, found `str`") with the help line
    "a pattern such as `%Y-%m-%d` goes to `strftime`: write
    `v.strftime("%Y-%m-%d")`" (src/check/menus.rs, `STRFTIME_HELP`), as
    is `d.format(...)` on a `Date`, which has no `format`: the Rust lsc gives it

@@ -18,7 +18,7 @@ new syntax.
 ## Union types
 
 1. `A | B | C` is a type whose value is one of its members. Members are
-   types: integer types, `bool`, `String`, structs, lists, and `null`.
+   types: integer types, `bool`, `str`, structs, lists, and `null`.
 2. A union flattens and drops duplicates: `(A | B) | A` is `A | B`.
 3. A value of type `A` fits where `A | B` is expected. The reverse needs
    narrowing.

@@ -3,6 +3,10 @@
 //! literals, must either build for node and print exactly what it prints
 //! natively, or fail cleanly with "not yet on the node target".
 //! tests/ot_lsc.rs runs the error vectors and prints the blockers.
+
+#[path = "support/ci.rs"]
+mod ci;
+
 #[allow(dead_code)]
 mod ot;
 mod ot_lsc_common;

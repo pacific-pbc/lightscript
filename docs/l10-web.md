@@ -57,12 +57,12 @@ fn main[listen, log, clock]() -> null | IoError:
     mut conn = web.connection(accepted)
     while conn.open:
       req = (now conn.next()).await ?: break
-      step = now app.begin(req, clock.nowMs())
+      step <= now app.begin(req, clock.nowMs())
       let reply = web.emptyReply(500)
       if step:
         | is web.Reply: now reply = step
-        | is web.Call: now reply = now app.finish(step, dispatch(mut store, step))
-        | is web.Routed: now reply = now app.answer(step, web.textReply(200, "ok\n"))
+        | is web.Call: now reply <= now app.finish(step, dispatch(mut store, step))
+        | is web.Routed: now reply <= now app.answer(step, web.textReply(200, "ok\n"))
       sent <= now conn.send(req, reply)
       if sent is IoError:
         log.error("send: " + sent.message)
@@ -88,7 +88,7 @@ curl -s localhost:8080/mcp/v1 -H 'Content-Type: application/json' \
 A user function cannot take a closure, so the app runs each request in
 three steps, as lib/catalog_server's stdio transport does:
 
-1. `step = now app.begin(req, now_ms)` gives the request an id (`r1`,
+1. `step <= now app.begin(req, now_ms)` gives the request an id (`r1`,
    `r2`, ...), refuses a foreign `Origin` (unless the app calls
    `anyOrigin`), resolves the request, then runs
    each middleware's `before`. It gives:
@@ -105,6 +105,12 @@ three steps, as lib/catalog_server's stdio transport does:
    problem. For a route, `now app.answer(routed, reply)`.
 3. `now conn.send(req, reply)` writes the reply. It gives a `web.Sent`,
    whose `dropped` the app logs when it is not `""`.
+
+`App.begin`, `admit`, `proceed`, `finish`, `answer`, and `after` declare
+`waits`: bind their result with `<=` or await it, including when all of an
+app's middleware happens to be non-waiting. A `now` mutation marker alone
+is not a wait binding. Each middleware callback completes before the next
+hook or request/reply step runs; no callback is spawned or detached.
 
 `now_ms` is the app's `clock.nowMs()`. Middleware reads the time from
 `req.now_ms`, so neither it nor the framework holds `clock`.
@@ -130,10 +136,90 @@ three steps, as lib/catalog_server's stdio transport does:
    lines, 1 MiB of body, 30 s per read. `now conn.next()` gives the next
    request, or null once the connection is closed; a request lib/http
    refuses is answered with its status as an RFC 9457 problem, and the
-   connection closes.
+   connection closes. After a 413 that close lingers, as nginx's and
+   Go's do and RFC 9112 §9.6 describes: it shuts the write side, then
+   reads and throws away what the client still sends until the client closes
+   or goes quiet for 250 ms, for at most 2 s (with `clock`; without it,
+   8 such reads) and 1 MiB, so a client still uploading reads its 413
+   rather than losing it to a reset. A server that reads connections on
+   a fixed pool of tasks can set `now conn.linger_413 = false` to close
+   at once after a 413, so the drain holds no task. Any other refusal
+   closes at once, as before.
    `conn.ended` then says why, for the app's log: `refused: <status>
    <message>`, `read: <message>`, or "" when the client closed before a
    request began.
+   A request must also arrive whole, head and body, within
+   `request_timeout_ms` (10000 by default; `web.connectionWith(stream,
+   limits, request_timeout_ms: n)`, null for no bound) of its first byte:
+   30 s per read alone lets a client that sends a byte a second hold the
+   connection's task for hours. Past it `next` answers 408
+   `request_timeout` (or with `read_failed`'s reply, below) and closes.
+   The wait for that first byte, as on an
+   idle kept-alive connection, is the per-read timeout's, and ends with
+   no 408 of lsc/web's own, as before (a `read_failed` may still answer
+   it). After the first byte each read waits for the
+   per-read timeout or the time left, whichever is less. The deadline
+   needs `clock` (the package declares it optional): where the caller
+   lacks `clock`, `next` reads as before.
+   A read that fails, the per-read timeout passing or another read
+   error such as a reset, closes the connection with nothing written,
+   unless the connection has a `read_failed`
+   (`web.connectionWith(stream, limits, read_failed: r)`): a
+   `web.ReadFailed` whose `reply(failure)` gives the `http.Refusal` to
+   write, or null to write nothing. `failure` is a `web.ReadFailure`:
+   `timed_out` (a `TimedOutError`, or another error), the error's
+   `message`, and `started`, whether bytes of the request had arrived
+   (true or false), and `deadline`, true when a deadline passed
+   (`request_timeout_ms` or `body_timeout_ms`, below; `timed_out` and
+   `started` are then true too): with a `read_failed`, a deadline goes to
+   it like a failed read, and its null closes with nothing written, as a
+   server that cut slow clients off silently did. `next` writes the reply as it writes a
+   refusal, framed and with `Connection: close`, within
+   `write_timeout_ms`, then closes without reading what the client
+   still sends; `conn.ended` adds `; answered <status>`, or `; answer
+   <status> not written: <message>` when the write failed. A server that
+   answered its read timeouts with `408 {"error":"timeout"}` keeps that
+   with a `ReadFailed` that gives
+   `http.Refusal(status: 408, headers: [http.Header(name:
+   "Content-Type", value: "application/json")], body:
+   "{\"error\":\"timeout\"}".bytes())` when `failure.timed_out`. It is a
+   reply and not a hook on the stream: it holds no capability and runs
+   before any route.
+   A `head_gate` (`web.connectionWith(stream, limits, head_gate: g)`), a
+   `web.HeadGate`, checks each request's head once it is read and before
+   any of its body is: `g.check(head)` sees the `http.RequestHead`
+   (method, target, headers, the body's framing, `expectsContinue()`)
+   and gives
+   1. a `web.HeadAnswer(reply, reason:, linger:)`: `next` writes `reply`
+      as `send` writes one to the request's method, with `Connection:
+      close` and `reason` as the status line's reason phrase ("" for the
+      status's own), within `write_timeout_ms`, reads no body byte and
+      sends no `100 Continue`; then it closes, lingering as after a 413
+      when `linger` (the default) so that a client still sending its
+      body reads the answer, or at once. `conn.ended` is `answered from
+      the head: <status>`, with `; dropped: <why>` when the wire went
+      without something of the answer, as `Sent.dropped` says for `send`
+      (an answer lsc/http refuses, such as one with a line break in a
+      header value, goes out as its plain 500), and `; not written:
+      <message>` when the write failed;
+   2. a `web.HeadAdmit(body_bytes:, body_timeout_ms:)`: the request goes
+      on, with `body_bytes` in place of the limits' for this request (a
+      Content-Length past it gets the connection's 413 before any body
+      byte and before `100 Continue`) and `body_timeout_ms` in place of
+      the connection's; null in either keeps the connection's;
+   3. or null: the request goes on as any request does.
+
+   `100 Continue`, for a request that sent `Expect: 100-continue`, goes
+   out only after the gate let the request go on. Like `read_failed`, a
+   gate holds no capability: what it checks (a token list, the machines
+   it serves) is in its own fields, read before `next`.
+   `body_timeout_ms` (`web.connectionWith(stream, limits,
+   body_timeout_ms: n)`, null by default) bounds a request's whole body
+   from the end of its head, however its reads trickle in; when set it
+   replaces `request_timeout_ms` for the body, so an upload can have
+   longer than a head. Past it `next` answers 408 `request_timeout`, or
+   with `read_failed`'s reply, and closes. Like `request_timeout_ms` it
+   needs `clock`.
    `now conn.send(req, reply)` writes the reply, and answers `HEAD` with
    the headers and the Content-Length alone. It closes the connection
    when the request does not keep it alive (adding `Connection: close`),
@@ -156,7 +242,8 @@ three steps, as lib/catalog_server's stdio transport does:
    `detail`; `web.requestRefused()`, codes from
    `web.refusedCode(status)`). lib/http's message never quotes the
    request's bytes, only at most a header's name. A read that times out
-   is not a refusal and gets no answer. `problem_base` does not reach
+   is not a refusal and gets no answer unless the connection has a
+   `read_failed` (item 1). `problem_base` does not reach
    these (the connection has no app). An app words its own by setting
    `refused`, `body_too_large` or both in the limits it passes to
    `web.connectionWith` (docs/l6-http.md, "The server side", items 2.3
@@ -174,6 +261,50 @@ three steps, as lib/catalog_server's stdio transport does:
       than chunked), 505 `http_version_not_supported`.
 3. One `Connection` serves its requests in turn. To serve many
    connections at once, see the next section.
+4. **Reading a request in two phases.** `next` is three calls in one,
+   which a server can make itself when it decides on a request from its
+   head with what a `HeadGate` cannot hold (a file, its config, its own
+   load), or in another task:
+   1. `head <= now conn.nextHead()` gives the next request's head, an
+      `http.RequestHead` (method, target, version, headers, the body's
+      framing, `expectsContinue()`), with none of its body read and no
+      `100 Continue` sent; null once the connection is closed, as `next`
+      gives it (a refused head, a failed read and the request deadline
+      are answered and close the connection as there, `conn.ended`
+      saying why). The `head_gate`, if any, is `next`'s: `nextHead` does
+      not run it.
+   2. Then exactly one of: `got <= now conn.readBody(admit)`, with a
+      `web.HeadAdmit` or null, reads the body and gives the
+      `web.Request`, or null after answering a failure as `next` does:
+      `admit`'s `body_bytes` and `body_timeout_ms` replace the
+      connection's (a declared length past the limit gets its 413
+      before any body byte), and `100 Continue` goes out only now; or
+      `now conn.answerHead(answer)`, with a `web.HeadAnswer`, writes the
+      answer as a gate's is written, reads no body byte, and closes,
+      lingering when `answer.linger`.
+   3. A call out of its turn, `nextHead` while a head waits, or
+      `readBody` or `answerHead` with none waiting (never read, or
+      already read or answered), gives a `web.OutOfTurn` error at once
+      and changes nothing: never a wait on the socket. `next` while a
+      head waits closes the connection and gives null, `conn.ended`
+      starting `out of turn: `.
+   4. The second phase may run in another task. A `Connection` is a
+      value: hand that task the connection as `nextHead` left it (over
+      a `Channel`, or as a task's argument), and from then on use only
+      its copy. The copy left behind shares the socket but not the
+      connection's record of the read (`conn.pending`, the bytes read
+      past the head, `open`, `ended`), so it must not be read, written
+      or closed again. Time between the phases counts: the request
+      deadline runs from the request's first byte, and a body deadline
+      from the end of its head, so a request that waits in a queue for
+      a body reader can meet its 408 sooner.
+   5. `next` is `nextHead`, the gate's check, then `answerHead` with its
+      answer or `readBody` with its leave, byte for byte
+      (lib/web/deadline/test_next_bytes.lsc pins those bytes on the
+      code before and after).
+   `now conn.handOff()` between the phases gives the stream and the
+   bytes read after the head, for a route that takes the connection
+   over from its head (an upgrade).
 
 ## Streaming replies and hand-off
 
@@ -186,17 +317,18 @@ client gets.
 
 1. **A write timeout.** `web.connectionWith(s, limits, write_timeout_ms:
    30000)` bounds every write of the connection's replies: `send`, the head
-   of a stream and each piece. The default, null, waits as long as the
+   of a stream and each piece, and the refusal `next` writes to a request
+   lsc/http refuses. The default, null, waits as long as the
    client takes, as `send` always did. A write's deadline covers the whole
    write, so a reply of P bytes is sent in T ms only to a client that takes
    more than P bytes in T ms (1000 × P / T bytes a second: 64 MiB in 30000
-   ms needs about 2.2 MiB/s); choose the two together. A write that waits
+   ms needs about 2.1 MiB/s); choose the two together. A write that waits
    longer gives the `IoError` (a `TimedOutError`, or from `send` an
    `OtherIoError` that says both when the reply also went without
    something): `send` closes the
    connection, and a stream's write closes the stream, after which the
    route calls `now conn.close()`.
-2. **A streamed reply.** `now conn.stream(req, status, headers)` writes
+2. **A streamed reply.** `rs <= now conn.stream(req, status, headers)` writes
    the head and gives a `ReplyStream`, or an `IoError` with nothing written
    (a head lsc/http refuses, or a closed connection), so the route can
    still `send` an answer. The framing follows the request:
@@ -214,18 +346,19 @@ client gets.
    A request that does not keep the connection alive, or headers that say
    `Connection: close`, close it after the reply, and `stream` closes the
    connection to the framework at once (`open` false, `next` gives null).
-3. **The pieces.** `now rs.write(bytes)` writes one chunk (or the bytes as
+3. **The pieces.** `wrote <= now rs.write(bytes)` writes one chunk (or the bytes as
    they are) and reaches the socket at once, with no buffer: an event
-   leaves as the route makes it. An empty write sends nothing. `now
+   leaves as the route makes it. An empty write sends nothing. `sent <= now
    rs.finish()` ends the body (the last chunk) and gives a `web.Sent`; the
    connection then reads its next request, or closes if the reply was to
    close it. A write that fails or times out closes the stream and gives
    its error; the route then calls `now conn.close()`, so `open` says so.
-   `now rs.abort()` gives the reply up: it writes nothing, closes the
+   `await now rs.abort()` gives the reply up: it writes nothing, closes the
    socket and ends the reply, so the client sees a cut-off body and not a
    whole one (a vendor died mid-stream). The sized and chunked bodies are
-   lsc/http's `responseWriter`, whose writes these are, so these calls take
-   no `<=`.
+   lsc/http's `responseWriter`, whose writes these are; `conn.stream`,
+   `rs.write`, `rs.finish` and `rs.abort` declare `waits` and take `<=` or
+   `await`.
 4. **Hand-off.** `now conn.handOff()` gives `HandOff(stream, rest)`: the
    raw stream, and the bytes already read past the current request (the
    start of a pipelined request, or of what an upgrade sends). The
@@ -242,16 +375,16 @@ client gets.
    instead.
 
 ```lsc
-fn events(mut conn: web.Connection, req: web.Request, tokens: Channel<str>) -> null | IoError:
-  started = now conn.stream(req, 200, [http.Header(name: "Content-Type", value: "text/event-stream")])
+fn events(mut conn: web.Connection, req: web.Request, tokens: Channel<str>) waits -> null | IoError:
+  started <= now conn.stream(req, 200, [http.Header(name: "Content-Type", value: "text/event-stream")])
   mut out = started!
   while token <:= tokens.receive():
     // A failed write is a client that went (or stopped reading).
-    wrote = now out.write(f'data: ${token}\n\n'.bytes())
+    wrote <= now out.write(f'data: ${token}\n\n'.bytes())
     if wrote is IoError:
       now conn.close()
       return wrote
-  done = now out.finish()
+  done <= now out.finish()
   done!
   null
 ```
@@ -303,6 +436,15 @@ fn main[listen, log, clock, task]() -> null | IoError:
    for its own task only.
 2. State the tasks share, such as the store, is a `service`: its calls
    take turns, so two tasks never change it at once.
+3. Middleware state. A request's `before` hooks, then its `after` hooks,
+   each run on a fresh copy of the app's chain, stored back when that
+   step is done, so what a hook keeps (a count, a rate
+   limiter's buckets) carries to the next request its app serves. A hook
+   may wait, on a store or a channel: a request whose task stops in a hook
+   leaves the chain whole, never empty: a stop in a `before` hook leaves
+   it as it was before that request, and a stop later in the request
+   keeps what its `before` hooks changed and loses only the rest. State
+   all the workers count together goes in a `service`, as in item 2.
 
 ## Authentication
 
@@ -376,7 +518,7 @@ if step is web.Auth:
   token = if who is web.Credentials: who.bearer() else: ""
   found <= tokens.lookup(token)
   now step = if found is Machine:
-    now app.admit(step, found.name, "")
+    await now app.admit(step, found.name, "")
   else:
     now app.deny(step, web.problem(401, "unauthenticated", "no valid token"))
 ```
@@ -566,7 +708,8 @@ neither surface, for an app of routes alone.
    network it is on, such as a tailnet address: there it is the guard.
    Nor for one that trusts a header a proxy adds for whoever's browser
    sends the request, such as `Tailscale-User-Login` from `tailscale
-   serve`: a page the person opens sends it too. A review of one
+   serve`: the proxy adds it to the requests a page the person opens
+   makes, too. A review of one
    application found exactly this. Its machine enrollment needs only
    that header, so `anyOrigin` there would have let any page an allowed
    person opened enroll a machine in their name.
@@ -665,8 +808,8 @@ lsc/web's problems carry a `code` member:
 
 ```lsc
 pub interface Middleware:
-  fn before(mut self, req: Request) -> Request | Reply | http.Problem
-  fn after(mut self, req: Request, reply: Reply) -> Reply
+  fn before(mut self, req: Request) waits -> Request | Reply | http.Problem
+  fn after(mut self, req: Request, reply: Reply) waits -> Reply
 ```
 
 1. `now app.use(m as web.Middleware)` adds one after the others.
@@ -727,15 +870,15 @@ fn ack[net, clock](c: web.Client, ids: List<str>) -> int | str:
     | is web.SendFailed: f'not sent: ${got.message}'
 ```
 
-1. `@route(get: | post: | put: | delete: "<pattern>", reply: <type>,
-   name: "<name>")` goes on a struct, the route's request. Its pattern is
-   the router's (Routes): each `:name` segment is filled from the field of
-   that name (an empty string field is refused before sending, naming it,
-   as no route takes an empty segment), percent-encoded with its `/`, and a last `*name` from the
-   field of that name, each of its segments percent-encoded and its `/`
-   kept. `reply:` is the type a 2xx decodes as, any type with a JSON form
-   (`List<Delivery>` too). A struct may carry several `@route`s, each then
-   with its own `name:` and reply.
+1. `@route(get: | post: | put: | delete: "<pattern>", reply: <type>, name:
+   "<name>")` goes on a struct, the route's request. Its pattern is the
+   router's (Routes): each `:name` segment is filled from the field of that
+   name, percent-encoded with its `/`, and a last `*name` from the field of
+   that name, each of its segments percent-encoded and its `/` kept; an
+   empty string in either is refused before sending, naming the field, as
+   no route takes an empty segment. `reply:` is the type a 2xx decodes as,
+   any type with a JSON form (`List<Delivery>` too). A struct may carry
+   several `@route`s, each then with its own `name:` and reply.
 2. A GET sends each field that fills no segment as a query pair, in field
    order and by its JSON name: a string, an integer or a bool; one that is
    `| null` only when it is not null; a `List` of those once per item. A
@@ -828,8 +971,11 @@ fn routeReply(mut store: Store, routed: web.Routed) -> web.Reply:
    client's field never refuses a request; a value that doesn't read as its
    field's type names the field and the type it wanted. An empty body
    reads as `{}` where that is a whole request (every member filled by the
-   path or a default); otherwise it is refused as `json.decode` refuses
-   empty text ("$: expected a JSON value"). A `BadRequest`'s `kind` is
+   path or a default); where the only problems are members the struct
+   needs, and none is past the first 100, it is refused as `json.decode`
+   refuses empty text ("$: expected a JSON value"); otherwise the decode's
+   own problems stand, so a path value that doesn't read is its own
+   problem, naming its field. A `BadRequest`'s `kind` is
    `.missing` (the field `field` names, which the struct needs, wasn't
    sent), `.invalid` (a field doesn't read as its type) or `.malformed`
    (the body isn't UTF-8 or JSON, or is empty), so an app can say a
@@ -948,9 +1094,10 @@ for file in got.files:
    takes the one file of `photo` (missing is `.missing`, a second is
    `.invalid`), `extra: web.MultipartFile | null = null` one or none, and
    `more: List<web.MultipartFile> = []` every file of `more`, in order. A
-   file sent for a field that holds none is `.invalid`, naming it; a file
-   for a name the struct doesn't have is ignored. The app still checks
-   the bytes and the Content-Type.
+   file sent for a field that holds none is `.invalid`, naming it, and so
+   is a plain field sent under a file field's name; a file for a name the
+   struct doesn't have is ignored. The app still checks the bytes and the
+   Content-Type.
 
    ```lsc
    @route(post: "/v1/photos", reply: Photo, auth: "any")

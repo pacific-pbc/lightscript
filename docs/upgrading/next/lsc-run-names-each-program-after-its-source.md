@@ -12,7 +12,7 @@ run stuff.
 
 1. What changed. `lsc run` keeps each program it builds as
    `~/.cache/lsc/run/<key>/<name>`, not `~/.cache/lsc/run/<key>`, beside
-   the same `<key>.meta`. An OS names a process after its executable's
+   its meta file, `<key>.<name>.meta`. An OS names a process after its executable's
    file, so `ps`, `top` and Activity Monitor now show `review` for
    `lsc run review.lsc`, where they showed the key's first digits.
    The name is the first source's last part without `.lsc`; for

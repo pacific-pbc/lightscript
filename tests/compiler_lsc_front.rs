@@ -370,13 +370,19 @@ fn a_stand_aside_is_an_error_where_no_rust_lsc_takes_it() {
             continue;
         }
         assert_eq!(text(&strict.stderr), "", "{words:?}: {}", show(&strict));
-        // `LSC_COMPILER=lsc2`, the old name, still reads as
-        // `LSC_FRONT_DOOR=off` until its last callers move (front.lsc,
-        // `frontDoorOff`).
+        // `LSC_COMPILER=lsc2`, the old name, is gone: lsc refuses it as an
+        // invalid switch value before any work, never turning the front door
+        // off (use `LSC_FRONT_DOOR=off`).
         let old = run(&dir, "lsc", words, &[("LSC_COMPILER", "lsc2")]);
         assert_eq!(
             (old.status.code(), text(&old.stdout), text(&old.stderr)),
-            (Some(2), line.clone(), String::new()),
+            (
+                Some(1),
+                String::new(),
+                "error: LSC_COMPILER=lsc2 is not a mode of lsc's compiler: write lsc or rust, or leave it \
+                 unset for lsc, where a stand-aside is an error\n"
+                    .to_string(),
+            ),
             "LSC_COMPILER=lsc2 {words:?}: {}",
             show(&old)
         );
@@ -599,8 +605,8 @@ fn lsc_under_another_name_stays_strict() {
 /// caller holds `fs` whole and the other narrowed (compiler/lsc/bind.lsc, `regionClosing`).
 const BLOCK_GAP: &str = "fn later[fs.read](path: str) -> str:\n  r <= fs.readTextStrict(path)\n  if r is IoError: return \"missing\"\n  \"read \" + r\n\nfn eachRead[fs.read](paths: List<str>, body: (str) -> unit):\n  read = p => later(p).await\n  for p in paths:\n    body(read(p))\n\nfn jailed[fs.read, log]():\n  await eachRead([\"/lsc-gap-none/a\"]): text =>\n    log(\"jailed: \" + text)\n\nfn main[fs, log]():\n  await eachRead([\"/lsc-gap-none/b\"]): text =>\n    log(\"main: \" + text)\n  await jailed[fs.read.under(\"/lsc-gap-none\"), log]()\n";
 
-/// The block-call program that once was handed to the Rust lsc at its gap is lsc2's own now: the front door builds and runs it with lsc2,
-/// and never starts an `lsc-rust` beside it. The one refusal left at
+/// The block-call program that once was handed to the Rust lsc at its gap is lsc2's own now: the front door
+/// builds and runs it with lsc2, and never starts an `lsc-rust` beside it. The one refusal left at
 /// those copies, of copies that take or give different types, ends with
 /// the gap's mark (`gapText`), as the earlier hand-off had this one's.
 #[test]
@@ -621,8 +627,8 @@ fn a_block_call_gap_that_lsc_closed_stays_lscs() {
 /// the OS sandbox itself, with `proc.start`'s `confine:` and the grants
 /// its own build wrote for `main`, so the run never reaches the Rust lsc,
 /// strict or through the front door. lsc's errors for the flag stay lsc2's,
-/// and after the first source the flag is the program's own word. The check that a child gets no more than the program
-/// where the kernel has Landlock asked lsc's own sandbox code whether it
+/// and after the first source the flag is the program's own word. The check that a child gets no more than
+/// the program where the kernel has Landlock asked lsc's own sandbox code whether it
 /// does, and went with it.
 #[test]
 fn lsc_runs_a_program_under_the_os_sandbox_itself() {
@@ -759,9 +765,9 @@ fn a_grant_holds_through_the_front_doors_child() {
     assert_eq!(calls(&dir), "", "lsc started the Rust lsc's stand-in");
 }
 
-/// `f` of each item, on up to 8 threads, and no more than the jobs the host reserved (`shared_lsc::reserved_jobs`), each holding one of
-/// the run's slots while it runs (`shared_lsc::run_slot`), in the items'
-/// order.
+/// `f` of each item, on up to 8 threads, and no more than the jobs the host reserved
+/// (`shared_lsc::reserved_jobs`), each holding one of the run's slots while it runs (`shared_lsc::run_slot`),
+/// in the items' order.
 fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let threads =
         std::thread::available_parallelism().map_or(4, |n| n.get()).min(8).min(shared_lsc::reserved_jobs());
@@ -1027,4 +1033,67 @@ fn a_childs_whole_output_is_relayed_at_its_status() {
     assert!(waited.stdout.len() > 10_000, "the guide is short: {} bytes", waited.stdout.len());
     assert_eq!(early.stdout, waited.stdout, "the output relayed at the status differs from the whole");
     assert_eq!(early.stderr, waited.stderr, "the error output relayed at the status differs");
+}
+
+/// The front door captures its command child's stdout and stderr over pipes
+/// rather than scratch files in `TMPDIR`, so a full `TMPDIR` (reproduced
+/// rootlessly with `RLIMIT_FSIZE=0` and `SIGXFSZ` ignored, which fails regular
+/// file writes just like `ENOSPC` while leaving pipes unaffected) neither
+/// silences warnings or errors nor turns exit 0 into a silent exit 1.
+#[test]
+fn a_front_door_child_relays_output_when_tmpdir_cannot_hold_files() {
+    let dir = door("front-pipes", "lsc");
+    // Generate >65,536 bytes of warnings on stderr so concurrent draining past
+    // the 64 KiB kernel pipe buffer is exercised on stderr as well as stdout.
+    let mut big_warn = String::from("fn main[log]():\n  let total = 0\n");
+    for i in 0..1_200 {
+        big_warn.push_str(&format!("  myCount{i} = {i}\n  now total = total.add(myCount{i}, saturate)\n"));
+    }
+    big_warn.push_str("  log(f'${total}')\n");
+    std::fs::write(dir.join("big_warn.lsc"), big_warn).unwrap();
+    std::fs::write(dir.join("bad_type.lsc"), "fn main[log]():\n  x: int = \"oops\"\n  log(f'${x}')\n")
+        .unwrap();
+    let run_fsize_zero = |words: &[&str]| -> Output {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.current_dir(&dir)
+            .env("HOME", &dir)
+            .env("TMPDIR", &dir)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("LSC_SERVER", "off")
+            .env("LSC_TIMINGS_LOG", "off")
+            .env("LSC_DIAGNOSTICS_LOG", "off")
+            .env_remove("LSC_FRONT_DOOR")
+            .env_remove("LSC_TEST_COMPILER")
+            .env_remove("LSC_COMPILER")
+            .env_remove("LSC_RUST")
+            .arg("-c")
+            .arg("trap '' XFSZ; ulimit -f 0; exec \"$@\"")
+            .arg("--")
+            .arg(dir.join("lsc"))
+            .args(words);
+        cmd.checked_output()
+    };
+    let checked = run_fsize_zero(&["check", "big_warn.lsc"]);
+    assert_eq!(checked.status.code(), Some(0), "{}", show(&checked));
+    assert!(
+        checked.stderr.len() > 65_536 && text(&checked.stderr).contains("warning:"),
+        "stderr warnings were truncated or lost ({} bytes): {}",
+        checked.stderr.len(),
+        show(&checked)
+    );
+    let failed = run_fsize_zero(&["check", "bad_type.lsc"]);
+    assert_eq!(failed.status.code(), Some(1), "{}", show(&failed));
+    assert!(
+        text(&failed.stderr).contains("error:"),
+        "compile error was silenced when TMPDIR could not hold files: {}",
+        show(&failed)
+    );
+    let doc = run_fsize_zero(&["doc", "all"]);
+    assert_eq!(doc.status.code(), Some(0), "{}", show(&doc));
+    assert!(
+        doc.stdout.len() > 65_536,
+        "stdout past 64 KiB pipe buffer was truncated or lost: {} bytes\n{}",
+        doc.stdout.len(),
+        show(&doc)
+    );
 }

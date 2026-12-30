@@ -28,6 +28,32 @@ fn probeExpr(mut self: Typer, mut env: Env, id: int, expected: int) -> Typing | 
   now self.probeGiveBack(probe)
   probed
 
+// Like `probeExpr`, and also captures the resolved callee name at `call` from
+// `probe` BEFORE `probeGiveBack` drops `probe.all_calls` / `resolved_methods`.
+fn probeExprWithCallee(
+  mut self: Typer
+  mut env: Env
+  id: int
+  expected: int
+  call: int
+) -> (Typing | Diagnostic, str):
+  mut probe = now self.probeTaking()
+  now probe.enterProbeEpoch()
+  probed = now probe.expr(mut env, id, expected)
+  let cname = ""
+  if call >= 0:
+    cnode = probe.nodeAt(call)
+    if cnode.kind == "call":
+      if resolved := probe.calls.get(call):
+        now cname = resolved.name
+      elif all_resolved := probe.all_calls.get(call):
+        now cname = all_resolved.name
+    elif cnode.kind == "method" or cnode.kind == "optional-method-call":
+      now cname = waitsMethodCalleeName(probe.resolved_methods.get(call) ?: "")
+  now self.probe_epochs = probe.probe_epochs
+  now self.probeGiveBack(probe)
+  (probed, cname)
+
 // The receiver's type, from a check on a copy of the checker whose
 // effects are dropped; the branch that handles the method checks the
 // receiver again for real. What the copy probed is kept, so a chain of
@@ -82,6 +108,12 @@ fn probeReceiver(mut self: Typer, mut env: Env, receiver: int, context: int) -> 
 fn knownProbe(self: Typer, id: int, context: int) -> Probe | null:
   for p in self.probes.get(id) ?: []:
     if p.context == context and p.epoch == self.probe_epoch: return p
+  let i = self.layers.length()
+  while i > 0:
+    now i = i - 1
+    layer = self.layers.get(i) ?: return null
+    for p in layer.probes.get(id) ?: []:
+      if p.context == context and p.epoch == self.probe_epoch: return p
   null
 
 // Keeps what a probe of `id` with
@@ -103,7 +135,7 @@ fn receiverProbe(mut self: Typer, mut env: Env, receiver: int, context: int) -> 
   probed = now probe.expr(mut env, receiver, context)
   now self.probe_epochs = probe.probe_epochs
   now self.probeGiveBack(probe)
-  if probed is Typing: now self.probes = probe.probes
+  if probed is Typing: now self.mergeProbesFrom(mut probe)
   probed
 
 fn immutableMethod(self: Typer, id: int, marked: bool) -> null | Diagnostic:
@@ -200,7 +232,9 @@ fn mutableReceiver(
       f'now item.${method}(...)'
       "List"
     )
-    return if help != "": withHelp(refused, help) else: refused
+    if help != "":
+      return withHelp(self.at(receiver, f'`${method}` changes a binding, not an element'), help)
+    return refused
   if not marked:
     // A binding `lsc fix` can't make `mut` gets that error first: "write
     // `now x.m(...)`" there leads only to "`x` is not a `mut` binding" with
@@ -340,19 +374,24 @@ fn mayBecomeMut(self: Typer, env: Env, local: Binding) -> bool:
   kw = if local.mutable: "let mut" else: "mut"
   not (declarationEdit(env, local, n, kw) is null)
 
-// The receiver of a changing method that lsc lets change a field in
-// place: `push`, `tryPush`, `pop`, a map's `remove`, a `Set`'s
-// and a `Bytes`'s changes and a `mut self` method, an interface's
-// too. The receiver may be a field of a
-// binding, as in `now self.out.push(b)` or `now w.bits.emit(1)`,
-// under `now p.f = v`'s rule (`mutateField`): the last field is
-// `mut`, or the path is one field of a `mut` binding. The field
-// changes where it is (lower.lsc, `fieldPlace`). An argument that
-// writes the binding is refused, so the field cannot move while
-// the method changes it. The binding this gives has an id of its
-// own: a field's change changes no fact about the root, whose
-// narrowing stays. Any other receiver is `mutableReceiver`'s.
-// `args` are the method's own arguments, after the receiver.
+// The receiver of a changing method that lsc lets change a field or
+// indexed element in place: `push`, `tryPush`, `pop`, `reserve`,
+// `truncate`, a map's `remove`/`reserve`, a `Set`'s and a `Bytes`'s
+// changes, and a `mut self` method (an interface's too). The receiver
+// may be any `.field` / `[index]` chain rooted at a binding, as in
+// `now self.out.push(b)`, `now xs[i].push(v)`, `now a.xs[i].push(v)` or
+// `now grid[i][j].push(v)`, under `now p.f = v` / `indexAssign`'s rule:
+// a leading index requires a `mut` root; a field step that ends the path
+// or precedes an index requires `mut` (or a direct field of a `mut`
+// root). The place changes where it is (`preparePlace`, then `finishPlace`
+// after the arguments, with copy-on-write at every list index step). An
+// argument or index that writes the root
+// binding is refused, so the place cannot move while the method changes
+// it. The binding this gives has an id of its own: a place's change keeps
+// the root's own narrowing, and ends only the root's facts at or under
+// that path (`place_roots`, `signatureArguments`). Any other receiver is
+// `mutableReceiver`'s. `args` are the method's own arguments, after the
+// receiver.
 fn placeReceiver(
   mut self: Typer
   mut env: Env
@@ -361,25 +400,35 @@ fn placeReceiver(
   marked: bool
   args: List<int>
 ) -> Binding | Diagnostic:
-  // The path's fields, the last first.
-  mut fields: List<str> = []
-  let base = receiver
-  while self.kindAt(base) == "field":
-    now fields.push(self.nodeTextAt(base))
-    now base = self.kid(base, 0)
-  b = self.nodeAt(base)
-  if b.kind != "name" or fields.length() == 0:
-    return now self.mutableReceiver(mut env, receiver, method, marked)
-  text = self.pathText(receiver) ?: ""
-  root = b.text
-  local = self.lookup(root) ?: return self.unknownName(base, root)
+  chain = placeChainWith(self.program.nodes, self.node_overlay, receiver)
+  if chain is null: return now self.mutableReceiver(mut env, receiver, method, marked)
+  steps = chain.steps
+  indices = chain.indices
+  has_index = indices.length() > 0
+  text = self.targetPathText(receiver)
+  root = chain.root
+  local = self.lookup(root) ?: return self.unknownName(chain.root_id, root)
+  if self.inBlock(): callerTask(self, mut env, receiver, root, local.ty)!
   // The root's own checks come first, with `now` or without: a closure's
   // write to a captured root, a change inside an interface, and an
-  // argument that writes the root each give their error before the
-  // path's, so the error without `now` never names an edit these refuse.
+  // argument or index that writes the root each give their error before
+  // the path's, so the error without `now` never names an edit these
+  // refuse.
   self.checkClosureWrite(root, receiver)!
   inside_refused = now self.refuseChangeInsideInterface(mut env, root, receiver)
   inside_refused!
+  what = if has_index: "element" else: "field"
+  for idx_arg in indices:
+    mut written = Map<str, bool>()
+    jsWrittenRoots(self.program, idx_arg, false, mut written)
+    if written.has(root):
+      return withHelp(
+        self.at(
+          idx_arg
+          f'this index changes `${root}`, whose element `now ${text}.${method}(...)` changes'
+        )
+        f'bind the index first, as in `i = ...`, then write `now ${text}.${method}(...)`'
+      )
   for arg in args:
     mut written = Map<str, bool>()
     jsWrittenRoots(self.program, arg, false, mut written)
@@ -387,30 +436,28 @@ fn placeReceiver(
       return withHelp(
         self.at(
           arg
-          f'this argument changes `${root}`, whose field `now ${text}.${method}(...)` changes'
+          f'this argument changes `${root}`, whose ${what} `now ${text}.${method}(...)` changes'
         )
         f'bind the argument first, as in `v = ...`, then write `now ${text}.${method}(v)`'
       )
   facts = if self.flow.live: self.flow.narrowed else: self.dead_narrowed
   narrowed = facts.get(local.id) ?: local.ty
+  starts_index = (steps.get(0) ?: "") == ""
   if not marked:
-    // A field path's `now` stands where its last field is `mut`, or where
-    // it is one field of a `mut` binding. Where it would not, the field's
-    // own error comes first, as for a name that can't become `mut`:
-    // "write `now`" there led only to "cannot mutate", which `lsc fix`
-    // does not repair (next step). Where it stands, the error says `lsc
-    // fix` writes it.
-    walked = now self.fieldPathType(mut env, receiver, fields, root, local, narrowed)
+    // A place's `now` stands where the target is mutable (or a leading
+    // index's root can become `mut`). Where it would not, the binding's
+    // or field's own error comes first so "write `now`" never leads to an
+    // unfixable error.
+    if starts_index and not local.mut_value and not self.mayBecomeMut(env, local):
+      return self.notMutBinding(env, receiver, local)
+    walked = now self.placePathType(mut env, receiver, steps, indices, root, local, narrowed)
     if walked is Diagnostic: return walked
     asked = self.at(receiver, f'`${method}` changes `${text}`; write `now ${text}.${method}(...)`')
-    // Where lsc would stand aside at the `now`, as for a root whose value
-    // is not its own or one narrowed from an error family
-    // (`placeAside`), the error says nothing of `lsc fix`: its `now` would
-    // only meet that.
-    if self.placeAside(env, root, local, narrowed, text, method) is Diagnostic:
-      return asked
+    if self.placeAside(env, root, local, narrowed, text, method) is Diagnostic: return asked
+    if text.contains("..."): return asked
     return self.nowFixHelped(asked)
-  ty = (now self.fieldPathType(mut env, receiver, fields, root, local, narrowed))!
+  if starts_index and not local.mut_value: return self.notMutBinding(env, receiver, local)
+  ty = (now self.placePathType(mut env, receiver, steps, indices, root, local, narrowed))!
   self.placeAside(env, root, local, narrowed, text, method)!
   mut places = self.place_receivers
   now self.place_receivers = Map<int, int>()
@@ -422,6 +469,10 @@ fn placeReceiver(
   now self.place_types = types
   id = self.next_local
   now self.next_local = self.next_local.add(1, saturate)
+  mut place_roots = self.place_roots
+  now self.place_roots = Map<int, FieldPathKey>()
+  now place_roots[id] = FieldPathKey(root: local.id, path: chain.path)
+  now self.place_roots = place_roots
   Binding(
     name: text
     id: id
@@ -432,6 +483,16 @@ fn placeReceiver(
     depth: local.depth
     node: local.node
   )
+
+// The root binding and invalidation path for a place receiver `id`
+// (`s.a.b` -> `FieldPathKey(s, "a.b")`; `xs[i]` or `xs[i].f` ->
+// `FieldPathKey(xs, "[")`; `a.rows[i]` or `a.rows[i].f` ->
+// `FieldPathKey(a, "rows[")`), or null when `id` is not a field/index
+// chain rooted at a known binding.
+fn placeNodeKey(self: Typer, id: int) -> FieldPathKey | null:
+  chain = placeChainWith(self.program.nodes, self.node_overlay, id) ?: return null
+  local = self.lookup(chain.root) ?: return null
+  FieldPathKey(root: local.id, path: chain.path)
 
 // The field `f` of a value of type `ty`, which a changing method on
 // `place.f` writes, `at` the receiver: refused for an
@@ -458,6 +519,7 @@ fn writableField(
   self.libraryHandleFields(env, ty, at)!
   if env.kind(ty) != "adt":
     return self.at(at, f'`${place}` is a `${env.text(ty)}`, which has no fields')
+  caseFields(self, env, ty, f, at)!
   known = now env.fields(ty)
   for field in known:
     if field.name == f: return field
@@ -466,6 +528,35 @@ fn writableField(
   help = self.missingFieldHelp(env, ty, known, f, place)
   if help != "": return withHelp(bad, help)
   bad
+
+// Mutability check on a field step of a write (`now x.f = v`,
+// `now x.f.push(v)`, `now x.f[k] = v`, `now x.xs[i].f = v`): the first
+// field of a `mut` binding is writable even without `mut` on the field;
+// past the first step, only a `mut` field changes in place. `help_type`
+// is `""` for no help line, `"..."` or the field's type text otherwise.
+fn checkWritableFieldMut(
+  self: Typer
+  env: Env
+  ty: int
+  field: FieldInfo
+  at: int
+  place: str
+  direct_of_root: bool
+  root_mut: bool
+  help_type: str
+) -> null | Diagnostic:
+  if field.mutable or (direct_of_root and root_mut): return null
+  msg = if direct_of_root:
+    f'cannot mutate `${place}.${field.name}`: the field is not `mut` and `${place}` is not a `mut` binding'
+  else:
+    f'cannot mutate `${place}.${field.name}`: the field `${field.name}` is not `mut`'
+  err = self.at(at, msg)
+  if help_type == "": return err
+  help = if direct_of_root:
+    f'declare `${place}` with `mut`, as in `mut ${place} = ...` (in a method, `mut self`), or the field as `mut ${field.name}: ${help_type}`'
+  else:
+    f'past the first field, only a `mut` field changes in place: declare it as `mut ${field.name}: ${help_type}` in `${env.text(ty)}`'
+  withHelp(err, help)
 
 fn operationArity(
   self: Typer
@@ -547,9 +638,10 @@ fn builtInFirst(self: Typer, env: Env, rt: int, method: str) -> bool:
 // `noKeyKinds` the probe still runs for a name the list lacks: if the typer
 // takes it, the list has a gap, and the call gets an error that says so
 // (`kindGap`), so the gap fails loudly in the first program that reaches it,
-// not as a silent "not a built-in". A `Process`'s `osAttach`, a method only
-// inside the hidden `grants` module, is not in the list; that module has no
-// function of that name, so nothing asks here.
+// not as a silent "not a built-in". A `Process`'s `osAttach` and a
+// `Stream`'s `osAttachPeer`, methods only inside the hidden `grants`
+// module, are not in the lists; that module has no function of those
+// names, so nothing asks here.
 fn hasBuiltinMethod(
   mut self: Typer
   mut env: Env
@@ -634,13 +726,14 @@ fn ownFunctionTakes(mut self: Typer, mut env: Env, receiver: int, method: str, r
   if known != null: return known
   // The parameter is no context the real check gives the receiver, so
   // no call in it falls back (`fallback_off`).
-  mut probe = self.probeCopy()
+  own_probes = self.own_probes
+  now self.own_probes = Map<str, bool>()
+  mut probe = Typer(...self.probeCopy(), own_probes: own_probes)
   now probe.enterProbeEpoch()
   now probe.fallback_off = true
   probed = now probe.expr(mut env, receiver, first.ty)
   now self.probe_epochs = probe.probe_epochs
   now self.own_probes = probe.own_probes
-  if probe.looks_inside: now self.looks_inside = true
   let takes_it = false
   if probed is Typing: now takes_it = now self.takesFirst(mut env, method, probed.ty)
   now self.ownProbe(memo, takes_it)
@@ -777,7 +870,15 @@ fn elementValue(mut self: Typer, mut env: Env, value: int, target: Declared) -> 
   if fitted is Diagnostic: return self.keptError(mut env, value, target.ty, t.ty, fitted)
   if env.hasRange(target.ty) and t.ty != tyNever():
     v = self.nodeAt(value)
-    self.fitsRange(v.line, v.col, t.range, target.range, target.text, boundShape(env, t.ty))!
+    ranged = self.fitsRange(
+      v.line
+      v.col
+      t.range
+      target.range
+      target.text
+      boundShape(env, t.ty)
+    )
+    if d := ranged: return self.rangeAliasHelped(env, value, d, target, t.ty, t.range)
   null
 
 // `ed25519.engineKey(seed)` and `ed25519.engineVerify(a, m, s)`, the
@@ -792,7 +893,7 @@ fn ed25519Engine(
   args: List<int>
   marked: bool
 ) -> Typing | Diagnostic:
-  unknown = f'`ed25519.${method}` is not defined: `ed25519` has `key`, `generate`, `publicKey` and `verify`'
+  unknown = f'`ed25519.${method}` is not defined: `ed25519` has ${libraryMembers("ed25519")}'
   if not self.function_name.startsWith("lsc-builtin::ed25519::"): return self.at(id, unknown)
   let arity = 1
   let result = tyEd25519Key()
@@ -1086,42 +1187,51 @@ fn buildCall(
   ty = now env.union([env.plain(tyString()), env.plain(tyNull())])
   Typing(ty: ty, range: rangeEmpty())
 
-// The type of the field path `fields` (the last first) from binding
-// `local`, named `root`, of type `start`, where a changing method may
-// change it in place: its last field is `mut`, or the path is one field of
-// a `mut` binding (`placeReceiver`); else the error that says which field
-// refuses it.
-fn fieldPathType(
+// The type of the place path `steps` (forward order: field name for `.f`,
+// "" for `[idx]`) from binding `local`, named `root`, of type `start`,
+// where a changing method may change it in place (`placeReceiver`); else
+// the error that says which field or container refuses it.
+fn placePathType(
   mut self: Typer
   mut env: Env
   receiver: int
-  fields: List<str>
+  steps: List<str>
+  indices: List<int>
   root: str
   local: Binding
   start: int
 ) -> int | Diagnostic:
   let ty = start
   let place = root
-  let i = fields.length()
-  while i > 0:
-    now i = i - 1
-    f = fields.get(i) ?: ""
-    first = i.add(1, saturate) == fields.length()
-    field = (now self.writableField(mut env, ty, f, receiver, place))!
-    if i == 0 and not (field.mutable or (first and local.mut_value)):
-      help = if first:
-        f'declare `${place}` with `mut`, as in `mut ${place} = ...` (in a method, `mut self`), or the field as `mut ${f}: ...`'
-      else:
-        f'past the first field, only a `mut` field changes in place: declare it as `mut ${f}: ...` in `${env.text(ty)}`'
-      return withHelp(
-        self.at(
-          receiver
-          f'cannot mutate `${place}.${f}`: the field is not `mut` and `${place}` is not a `mut` binding'
+  let idx_cursor = 0
+  let i = 0
+  for step in steps:
+    is_last = i == steps.length().sub(1, saturate)
+    next_is_index = (not is_last) and ((steps.get(i.add(1, saturate)) ?: "") == "")
+    if step != "":
+      field = (now self.writableField(mut env, ty, step, receiver, place))!
+      if is_last or next_is_index:
+        self.checkWritableFieldMut(env, ty, field, receiver, place, i == 0, local.mut_value, "...")!
+      now ty = field.declared.ty
+      now place = place + "." + step
+    else:
+      idx_node = indices.get(idx_cursor) ?: -1
+      now idx_cursor = idx_cursor.add(1, saturate)
+      k = env.kind(ty)
+      if k == "GpuBuffer": return self.at(receiver, gpuHandleUse())
+      if k == "Map":
+        key_shown = self.literalIndexText(idx_node)
+        return withHelp(
+          self.at(
+            receiver
+            f'cannot mutate through a Map index `${place}[${key_shown}]`: the key may be absent'
+          )
+          f'copy the entry out with `mut item = ${place}.get(${key_shown}) ?: <default>`, mutate `item`, and write it back with `now ${place}[${key_shown}] = item`'
         )
-        help
-      )
-    now ty = field.declared.ty
-    now place = place + "." + f
+      if k != "List": return self.at(receiver, f'cannot index a value of type `${env.text(ty)}`')
+      now ty = env.part(ty, 0).ty
+      now place = place + "[" + self.indexText(idx_node) + "]"
+    now i = i.add(1, saturate)
   ty
 
 // Where lsc stands aside at `now <text>.<method>(...)` on a field of

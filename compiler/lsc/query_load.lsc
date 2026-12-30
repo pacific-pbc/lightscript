@@ -1,0 +1,350 @@
+// The query command's arguments and read-only frontend boundary. A query
+// never receives fs.write, proc or net. The compiler's ordinary loader is
+// called with a filesystem capability narrowed to the canonical --root;
+// that narrowing also confines transitive manifests and imported modules.
+struct QueryOptions:
+  op: str
+  root: str
+  at: str = ""
+  symbol: str = ""
+  entry: str = ""
+  file: str = ""
+  query: str = ""
+  limit: int = 100
+
+struct QueryError:
+  code: str
+  message: str
+  // Internal diagnostic for focused frontend tests; never emitted by queryFailure.
+  detail: str = ""
+
+fn queryUsageError(message: str) -> QueryError:
+  QueryError(code: "usage", message: message)
+
+// A public path is relative, with no parent traversal even when it would
+// normalize back inside the root. --root itself is not a public file path.
+fn queryPathSpelling(path: str) -> bool:
+  if path == "" or path.startsWith("/"): return false
+  for part in path.split("/"):
+    if part == "..": return false
+  true
+
+// Parse from the right, so a colon in a relative file name is unambiguous.
+fn queryAtFile(at: str) -> str:
+  parts = at.split(":")
+  if parts.length() < 3: return ""
+  joinTexts(parts.slice(0, parts.length().sub(2, saturate)) ?: [], ":")
+
+fn queryOptions(given: List<str>) -> QueryOptions | QueryError:
+  op = given.get(0) ?: return queryUsageError("give a query subcommand")
+  if not ["def", "refs", "type", "outline", "symbols"].contains(op):
+    return queryUsageError("unknown query subcommand: " + op)
+  mut values = Map<str, str>()
+  mut seen: List<str> = []
+  let json = false
+  let i = 1
+  while i < given.length():
+    flag = given.get(i) ?: ""
+    now i = i.add(1, saturate)
+    if flag == "--read-only" or flag == "--no-daemon" or flag == "--offline": continue
+    if flag == "--json":
+      now json = true
+      continue
+    if not ["--root", "--at", "--symbol", "--entry", "--file", "--query", "--limit"].contains(flag):
+      return queryUsageError("unknown query flag: " + flag)
+    if seen.contains(flag): return queryUsageError("give " + flag + " once")
+    value = given.get(i) ?: return queryUsageError(flag + " needs a value")
+    if value.startsWith("--"): return queryUsageError(flag + " needs a value")
+    now i = i.add(1, saturate)
+    now seen.push(flag)
+    now values[flag] = value
+  if not json: return queryUsageError("query needs --json")
+  root = values.get("--root") ?: return queryUsageError("query needs --root")
+  if root == "": return queryUsageError("--root needs a directory")
+  queryValidateOptions(
+    QueryOptions(
+      op: op
+      root: root
+      at: values.get("--at") ?: ""
+      symbol: values.get("--symbol") ?: ""
+      entry: values.get("--entry") ?: ""
+      file: values.get("--file") ?: ""
+      query: values.get("--query") ?: ""
+      limit: rfU32(values.get("--limit") ?: "0")
+    )
+    seen.map(flag => flag.slice(2) ?: "")
+  )
+
+// Validate decoded options, independently of CLI flag spelling. Presence is
+// separate from values: an empty symbols query is valid, an absent one is not.
+// JSON strings are data, so names beginning with -- never become CLI flags.
+fn queryValidateOptions(options: QueryOptions, fields: List<str>) -> QueryOptions | QueryError:
+  op = options.op
+  if not ["def", "refs", "type", "outline", "symbols"].contains(op):
+    return queryUsageError("unknown query subcommand: " + op)
+  if options.root == "": return queryUsageError("--root needs a directory")
+  at = options.at
+  symbol = options.symbol
+  entry = options.entry
+  file = options.file
+  if op == "def" or op == "refs":
+    if (at == "") == (symbol == ""): return queryUsageError("give exactly one of --at and --symbol")
+  elif op == "type":
+    if at == "" or symbol != "": return queryUsageError("type needs --at, not --symbol")
+  elif op == "outline":
+    if file == "" or at != "" or symbol != "" or entry != "":
+      return queryUsageError("outline needs --file, not --at, --symbol or --entry")
+  elif op == "symbols":
+    if not fields.contains("query") or at != "" or symbol != "":
+      return queryUsageError("symbols needs --query, not --at or --symbol")
+  if op != "outline" and fields.contains("file"):
+    return queryUsageError("--file is only for outline")
+  if op != "symbols" and fields.contains("query"):
+    return queryUsageError("--query is only for symbols")
+  if op != "refs" and op != "symbols" and fields.contains("limit"):
+    return queryUsageError("--limit is only for refs and symbols")
+  if at != "":
+    parts = at.split(":")
+    line = rfU32(parts.get(parts.length().sub(2, saturate)) ?: "")
+    col = rfU32(parts.get(parts.length().sub(1, saturate)) ?: "")
+    if parts.length() < 3 or line <= 0 or col <= 0:
+      return queryUsageError("--at needs relfile:line:col, with positive line and column")
+  for path in [file, entry, queryAtFile(at)]:
+    if path != "" and not queryPathSpelling(path):
+      return QueryError(
+        code: "outside_root"
+        message: "file paths must be relative to --root with no .. component"
+      )
+  if at != "" and queryAtFile(at) == "": return queryUsageError("--at needs a file")
+  limit = if fields.contains("limit"): options.limit else: (if op == "refs": 200 else: 100)
+  max = if op == "refs": 200 else: 100
+  if limit < 1 or limit > max: return queryUsageError(f'--limit must be between 1 and ${max}')
+  QueryOptions(...options, limit: limit)
+
+fn queryRoot[fs.read](root: str) waits -> str | QueryError:
+  real <= clearRealPath(root)
+  if real is IoError: return queryUsageError("--root does not name a readable directory")
+  if real is Diagnostic: return queryUsageError(real.message)
+  info <= fs.info(real)
+  if info is IoError: return queryUsageError("--root does not name a readable directory")
+  if info.kind != "dir": return queryUsageError("--root must be a directory")
+  real
+
+// Internal files are absolute; public JSON uses only these relative names.
+// A result outside root is never emitted as an absolute path.
+fn queryRelative(root: str, path: str) -> str:
+  if path == root: return "."
+  if not rfWithin(path, root): return ""
+  prefix = if root.endsWith("/"): root else: root + "/"
+  path.slice(prefix.length()) ?: ""
+
+fn queryPath[fs.read](root: str, path: str) waits -> str | QueryError:
+  if not queryPathSpelling(path):
+    return QueryError(
+      code: "outside_root"
+      message: "file paths must be relative to --root with no .. component"
+    )
+  real <= clearRealPath(under(root, path))
+  if real is IoError:
+    return QueryError(code: "not_found", message: "file or entry does not exist: " + path)
+  if real is Diagnostic: return queryUsageError(real.message)
+  if not rfWithin(real, root):
+    return QueryError(
+      code: "outside_root"
+      message: "file or entry resolves outside --root: " + path
+    )
+  real
+
+// Normalize aliases before the frontend and the renderer compare paths.
+// In particular ./a.lsc and an in-root symlink to a.lsc name the same
+// source position, while a symlink outside root is refused here.
+fn queryCanonicalOptions[fs.read](options: QueryOptions) waits -> QueryOptions | QueryError:
+  root <= queryRoot(options.root)
+  if root is QueryError: return root
+  let file = options.file
+  let entry = options.entry
+  let at = options.at
+  if file != "":
+    found <= queryPath(root, file)
+    if found is QueryError: return found
+    now file = queryRelative(root, found)
+  if entry != "":
+    found <= queryPath(root, entry)
+    if found is QueryError: return found
+    now entry = queryRelative(root, found)
+  if at != "":
+    found <= queryPath(root, queryAtFile(at))
+    if found is QueryError: return found
+    parts = at.split(":")
+    line = parts.get(parts.length().sub(2, saturate)) ?: ""
+    col = parts.get(parts.length().sub(1, saturate)) ?: ""
+    now at = queryRelative(root, found) + ":" + line + ":" + col
+  QueryOptions(...options, root: root, file: file, entry: entry, at: at)
+
+// Validate the manifests the canonical loader may probe. A direct folder
+// load reads only that folder's package/deps; a named file discovers its
+// nearest package up to --root, respecting deps.lsc and checkout boundaries.
+fn queryManifestScope[fs.read](root: str, path: str) waits -> PackageFileScope | QueryError:
+  directory <= clearDirectory[fs.read.under(root)](path)
+  if directory is Diagnostic: return queryUsageError(directory.message)
+  scope_path = if directory: under(path, "package.lsc") else: path
+  bound = if directory: path else: root
+  scope <= packageFileScope[fs.read.under(root)](scope_path, bound)
+  mut checked: List<str> = []
+  // linkedFile deliberately treats an unreadable manifest as absent. The
+  // query boundary must distinguish an escaping symlink from absence, for
+  // every entry shape. Check both names even if packageFileScope stopped
+  // immediately on package.lsc: directoryManifest also probes deps.lsc.
+  for probe in scope.probes:
+    dir = parentDir(probe)
+    if checked.contains(dir): continue
+    now checked.push(dir)
+    for name in ["package.lsc", "deps.lsc"]:
+      file = under(dir, name)
+      info <= fs.info(file)
+      if info is FileInfo and info.kind == "link":
+        real <= queryPath(root, queryRelative(root, file))
+        if real is QueryError: return real
+  scope
+
+// Use the compiler's package scope, including its deps.lsc and checkout
+// boundaries, but never inherit scope above the explicit canonical root.
+fn queryPackage[fs.read](root: str, file: str) waits -> str | QueryError:
+  scope <= queryManifestScope(root, file)
+  if scope is QueryError: return scope
+  scope.dir ?: file
+
+// The sole loader call runs under the narrowed read capability. Even an
+// import or path dependency that changes a symlink between checks cannot
+// read source outside the root. rfLoad never compiles or executes code.
+fn queryRead[args, env, fs.read, log, task](
+  path: str
+  carried: Map<str, str>
+  root: str
+) waits -> RfLoaded | QueryError:
+  loaded <= rfLoad(path, [], carried, tests: true, bounded_root: root)
+  if loaded is RfFailure:
+    return QueryError(
+      code: "parse_error"
+      message: "source loading failed: check source syntax and local dependencies"
+      detail: loaded.message.replace(root, ".")
+    )
+  if loaded is RfAside:
+    return QueryError(
+      code: "parse_error"
+      message: "source loading could not be completed"
+      detail: loaded.what.replace(root, ".")
+    )
+  loaded
+
+// Caller canonicalizes options.root with queryRoot once, before this and
+// before rendering locations. No root-local cache or temporary file is made.
+fn queryLoadPath[fs.read](
+  options: QueryOptions
+  probe_roots: bool = true
+) waits -> str | QueryError:
+  root = options.root
+  let path = root
+  if options.entry != "":
+    found <= queryPath(root, options.entry)
+    if found is QueryError: return found
+    now path = found
+  elif options.at != "" or options.file != "":
+    relative = if options.file != "": options.file else: queryAtFile(options.at)
+    found <= queryPath(root, relative)
+    if found is QueryError: return found
+    package <= queryPackage(root, found)
+    if package is QueryError: return package
+    now path = package
+  // Default-root and explicit --entry loads must enforce the same
+  // manifest boundary as automatically discovered selector packages.
+  scope <= queryManifestScope(root, path)
+  if scope is QueryError: return scope
+  // Validate each explicitly named file and its canonical scope even
+  // with an authoritative --entry selecting a different program.
+  for relative in [options.file, queryAtFile(options.at)]:
+    if relative == "": continue
+    found <= queryPath(root, relative)
+    if found is QueryError: return found
+    selected_scope <= queryManifestScope(root, found)
+    if selected_scope is QueryError: return selected_scope
+  selected = if options.file != "": options.file else: queryAtFile(options.at)
+  if probe_roots and options.entry == "" and selected != "":
+    directory <= clearDirectory[fs.read.under(root)](path)
+    if directory == true:
+      roots <= moduleFilesWith[fs.read.under(root)](path, [], true, true)
+      if roots is List<str> and roots.length() == 0:
+        // A manifest may only scope dependencies for submodules; it need
+        // not have a top-level source program of its own.
+        now path = under(root, selected)
+  path
+
+struct QueryLoaded:
+  path: str
+  loaded: RfLoaded
+
+fn queryLoad[args, env, fs.read, log, task](
+  options: QueryOptions
+  carried: Map<str, str>
+) waits -> RfLoaded | QueryError:
+  found <= queryLoadResult(options, carried)
+  if found is QueryError: return found
+  found.loaded
+
+fn queryLoadResult[args, env, fs.read, log, task](
+  options: QueryOptions
+  carried: Map<str, str>
+) waits -> QueryLoaded | QueryError:
+  root = options.root
+  path <= queryLoadPath(options)
+  if path is QueryError: return path
+  selected = if options.file != "": options.file else: queryAtFile(options.at)
+  read <= queryRead[args, env, fs.read.under(root), log, task](path, carried, root)
+  if read is QueryError: return read
+  loaded <= queryCanonicalLoaded(root, read)
+  if loaded is QueryError: return loaded
+  // A package's root directory need not import every module. A request for
+  // one of those modules still checks its file in the canonical dependency
+  // scope instead of claiming the existing, named file does not exist.
+  // An explicit --entry is authoritative and must never be replaced.
+  if options.entry == "" and selected != "" and not loaded.files.contains(under(root, selected)):
+    found <= queryRead[
+      args
+      env
+      fs.read.under(root)
+      log
+      task
+    ](under(root, selected), carried, root)
+    if found is QueryError: return found
+    canonical <= queryCanonicalLoaded(root, found)
+    if canonical is QueryError: return canonical
+    return QueryLoaded(path: under(root, selected), loaded: canonical)
+  QueryLoaded(path: path, loaded: loaded)
+
+// Keep the loader's source-line slots, but replace physical path aliases
+// once. Both indexing and JSON then use the same canonical relative names.
+fn queryCanonicalLoaded[fs.read](root: str, loaded: RfLoaded) waits -> RfLoaded | QueryError:
+  mut units: List<ModuleUnit> = []
+  mut files: List<str> = []
+  for unit in loaded.units:
+    // Carried stdlib and snapshot names are labels, not disk paths.
+    if unit.logical:
+      now units.push(unit)
+      for file in unit.files:
+        now files.push(file)
+      continue
+    mut canonical: List<str> = []
+    for file in unit.files:
+      real <= clearRealPath[fs.read.under(root)](file)
+      if real is Diagnostic: return queryUsageError(real.message)
+      if real is IoError:
+        return QueryError(code: "not_found", message: "a loaded source is no longer readable")
+      if not rfWithin(real, root):
+        return QueryError(
+          code: "outside_root"
+          message: "an imported source resolves outside --root"
+        )
+      now canonical.push(real)
+      now files.push(real)
+    now units.push(ModuleUnit(...unit, files: canonical))
+  RfLoaded(...loaded, units: units, files: files)

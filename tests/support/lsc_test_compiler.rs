@@ -1,14 +1,17 @@
 //! The `lsc` under test (the binary-running suites
-//! against lsc2's `lsc`). Every test that runs the `lsc` binary runs
-//! `path()`: the file `LSC_TEST_COMPILER` names when it is set and not
+//! against lsc2's `lsc`). Every test that runs the `lsc` binary through
+//! this module runs `path()`: the file `LSC_TEST_COMPILER` names when it is set and not
 //! empty, else lsc's stage 2 built from this checkout (`built_lsc`). So
-//! `LSC_TEST_COMPILER=/x/lsc cargo nextest run` runs the suites against
+//! `LSC_TEST_COMPILER=/x/lsc cargo nextest run` runs those tests against
 //! another compiler with no rebuild of the tests, and a plain `cargo
 //! nextest run`, with no variable set, runs lsc as it builds itself from
 //! this checkout: tests/support/lsc_build.rs builds stage 1 with
 //! `LSC_TEST_SEED`, else the checkout's `.lsc-seed/lsc` when it is the pinned
 //! release, else the `lsc` on `PATH`, then stage 2 with stage 1,
 //! once for the run, as tests/support/lsc.rs does for the lsc suites.
+//! A test that runs lsc through tests/support/lsc.rs instead never runs
+//! the binary `LSC_TEST_COMPILER` names: it tests the lsc built from the
+//! checkout it runs in.
 //!
 //! The Rust `lsc`, which this module chose while cargo built one, is gone,
 //! and with it the list of tests that kept it under the variable

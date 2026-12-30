@@ -17,7 +17,9 @@ pr: 24586
       body route whose struct needs a member answered a request with no
       body as that member missing (`invalid_request`). It now refuses
       it as `json.decode` refuses empty text: `malformed_json`, "$:
-      expected a JSON value", `kind` `.malformed`. A struct that `{}`
+      expected a JSON value", `kind` `.malformed`, unless the decode
+      found a problem other than a missing member, or more than 100
+      problems, where the decode's own problems stand. A struct that `{}`
       reads (every member filled by the path, the page or a default)
       still reads from no body.
 2. What they see. A request for the bare prefix of a `*name` route is
@@ -37,7 +39,9 @@ lsc/web's router no longer matches a `*name` segment to an empty rest:
 `/files/*rest` serves `/files/a` but neither `/files` nor `/files/`
 (next release). `web.decodeRoute<U>` refuses an empty body whose struct
 needs a member as `json.decode` refuses empty text, a 400
-`malformed_json`, where it read it as `{}` and named the missing member.
+`malformed_json`, where it read it as `{}` and named the missing member;
+where the decode finds another problem, or more than 100, its own
+problems stand.
 Give a bare prefix a route of its own to serve it.
 
 Not loud: ☑️ both turn on a request's path and body at run time, which

@@ -125,9 +125,7 @@ the self-hosted compiler, as `lsc`.
       remain read-only, distinct from the ordinary local-source default);
    2. a call of an lsc/ui element builder
       with an attribute List, as `ui.div([ui.class("x")], [...])`, which
-      lsc's `lsc fix` writes with labels and a block, and a `describe`
-      block's line that lsc copies into two or more of its tests and
-      fixes in each copy;
+      lsc's `lsc fix` writes with labels and a block;
    3. `--fmt` where no error is left and lsc's build of the program may
       refuse it, as a library with no `main`, a program for another
       target or one that holds `camera`, `keychain` or `gpu`, or where

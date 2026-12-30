@@ -26,13 +26,42 @@
 //! `resolveClosureAliases` read an index of each closure's nodes in place of
 //! every node typed so far, the same rounds gave 8.1 to 9.1 times
 //! against main's 8.6 to 10.5 before it, and a quiet run 9.3 to 10.5 against
-//! 11.9. `BOUND`, 13, sits about a quarter over the quiet run: a part that
+//! 11.9. `BOUND` was 13 then, about a quarter over the quiet run: a part that
 //! grows with the square of the size fails once it is about a thirteenth of the
 //! smaller run's time, some 35% of the larger's, and the walk's 24.7 is nearly
 //! twice it. CPU time, not the clock: at load 100 on the Mac, 8 times the bytes
 //! took 21 times as long by the clock and 7 times by CPU time
 //! (tests/cpu_limit/mod.rs, `run_timed`). `perf` counts would be steadier
 //! still, but PR and CI hosts refuse them (`perf_event_paranoid` 4).
+//!
+//! Dec 3, 2026: our CI quarantined this test after it failed on three CI
+//! runs, two of them at 13.4 times (0.49 s against 6.5 s, and 0.53 s
+//! against 7.1 s), and passed alone each time. Those ran with the check's
+//! default workers, one per CPU. The test now pins one job and counts lsc's
+//! child (`checked`). Measured that way on a quiet build host (7
+//! alternating rounds, user plus system CPU time): main f75cd816 took 0.37
+//! to 0.39 s at 500 steps and 3.69 to 3.96 s at 4000, 9.6 to 10.7 times a
+//! round and 10.0 times by the lowest of each. Wall time at one job gave
+//! main of Nov 28 (08895d26) 9.1 to 9.6 times, so the check stayed linear.
+//! The test takes the lowest of 3 runs of each size, not 2, and `BOUND` is
+//! 14, 40% over the quiet 10.0 and still well under the walk's 24.7. Before
+//! this, on PR hosts `run_timed` missed the CPU of the child `lsc check`
+//! starts and read as little as 0.1 times, so the test could not fail there;
+//! CI's runs set `LSC_TEST_COMPILER`, which runs the check in-process.
+//!
+//! Dec 4, 2026: CI quarantined it again after three main runs read 14.0 to
+//! 14.2 times and passed alone. There the smaller program took 0.45 to 0.49 s,
+//! as on a quiet build host, but the larger took 6.4 to 6.9 s, 1.4 to 1.5
+//! times its quiet 4.6 s: a loaded CI host slows the larger program's check
+//! more, as its working set is 8 times the size. The check stayed linear:
+//! on quiet build hosts, three runs each, main 91f0069e gave 9.8 to 10.2
+//! times and main of Dec 3 (a35ab58c) 10.0 to 11.1. The walk, re-applied
+//! to this test's own tree and measured as the test runs now (one job,
+//! in-process, lowest of 3) on one quiet build host, read 28.3 to 29.5
+//! times in three runs, against 10.0 to 10.5 for the tree without it (the
+//! 24.7 to 31.6 above was under load, at default workers, lowest of 2).
+//! `BOUND` is now 18, about 1.8 times the quiet ratio and about 36% under
+//! the walk's lowest.
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
@@ -45,7 +74,7 @@ mod scratch_dirs;
 
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The smaller program's steps: a `step<k>` and a `read<k>` for each k, so
 /// `2 * SMALL + 1` functions with `main`.
@@ -55,9 +84,15 @@ const SMALL: usize = 500;
 const FACTOR: usize = 8;
 
 /// The most times the smaller program's CPU time the larger may take.
-const BOUND: f64 = 13.0;
+const BOUND: f64 = 18.0;
 
-/// Each check's CPU limit: the larger takes about 5 s alone.
+/// Each size is checked this many times, alternating, and its lowest CPU
+/// time counts: the larger takes about 3.7 to 5 s of CPU a run at one job
+/// on a quiet PR host, so 3 runs add about 4 to 5 s over 2 and keep a loaded
+/// CI host's bursts out of the ratio.
+const RUNS: usize = 3;
+
+/// Each check's CPU limit: the larger takes about 3.7 to 5 s at one job alone.
 const LIMIT: Duration = Duration::from_secs(60);
 
 /// A program of `n` steps, each spawning four tasks on its own `read`.
@@ -80,20 +115,42 @@ fn program(n: usize) -> String {
 }
 
 /// The CPU time of `lsc check --dev` on `dir`'s main.lsc, with no check
-/// cache, after it checks clean.
+/// cache, after it checks clean. One job and one CPU worker (`LSC_JOBS=1`,
+/// `LSC_CPU_WORKERS=1`), so the time is the check's own work and not the
+/// overhead of up to 64 workers, which grows with the host's cores and its
+/// load. `LSC_CHILD_WAIT=on`: started as `lsc`
+/// without `LSC_TEST_COMPILER`, lsc runs `check` in a child and returns
+/// once the child writes its status, without reaping it, so `wait4` would
+/// miss the child's CPU (compiler/lsc/front.lsc, `childWaitOn`). Where lsc
+/// wraps the check (`LSC_TEST_COMPILER` unset), the test also fails when it
+/// reads under a tenth of the wall time as CPU time, so an uncounted child
+/// can't make it pass with nothing measured.
 fn checked(dir: &Path) -> Duration {
     let mut command = Command::new(lsc_test_compiler::path());
     command
         .args(["check", "--dev", "main.lsc"])
         .current_dir(dir)
         .env("LSC_CHECK_CACHE", "off")
+        .env("LSC_JOBS", "1")
+        .env("LSC_CPU_WORKERS", "1")
+        .env("LSC_CHILD_WAIT", "on")
         .env("LSC_TIMINGS_LOG", "off")
         .env("LSC_DIAGNOSTICS_LOG", "off");
+    let started = Instant::now();
     let (output, cpu) = cpu_limit::run_timed(&mut command, LIMIT).unwrap();
+    let wall = started.elapsed();
     assert!(
         output.status.success(),
         "the generated program does not check clean:\n{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    // Only where lsc wraps the check (`LSC_TEST_COMPILER` unset): set, it runs in
+    // the process itself, and a loaded host can read low CPU for real work.
+    let wrapped = std::env::var_os("LSC_TEST_COMPILER").is_none_or(|named| named.is_empty());
+    assert!(
+        !wrapped || cpu >= wall / 10,
+        "read {cpu:?} of CPU time for a check that took {wall:?} by the clock: the check's work ran \
+         somewhere this test does not count (lsc's child, with LSC_CHILD_WAIT ignored?)"
     );
     cpu
 }
@@ -108,10 +165,13 @@ fn lsc_check_takes_about_linear_time_in_the_program_s_size() {
         std::fs::write(dir.join("main.lsc"), program(n)).unwrap();
         times.push((checked(&dir), dir));
     }
-    // Again, alternating the sizes, so a burst of load counts against both.
+    // Again, alternating the sizes, so a burst of load counts against both;
+    // each size's lowest of `RUNS` counts.
     let mut best = [times[0].0, times[1].0];
-    for (i, (_, dir)) in times.iter().enumerate() {
-        best[i] = best[i].min(checked(dir));
+    for _ in 1..RUNS {
+        for (i, (_, dir)) in times.iter().enumerate() {
+            best[i] = best[i].min(checked(dir));
+        }
     }
     let [small, large] = best;
     let ratio = large.as_secs_f64() / small.max(Duration::from_millis(1)).as_secs_f64();

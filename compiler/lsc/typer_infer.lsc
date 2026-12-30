@@ -37,18 +37,10 @@ fn signatureArguments(
         "`proc.output` with `inherit:` needs `env`"
       )
     )
-  // A Reader's reads, a Writer's writes and `stdio.prompt` wait for their
-  // Stream (`readerWaits`).
-  let inherited_wait = proc_output or self.readerWaits(callee)
-  // `log.outSecret(s)` and `stdio.output.writeSecret(s)`, the hidden
-  // `secret` module's, wait as their writes do (typer_secret_writes.lsc).
-  if secretWriteWaits(callee):
-    now inherited_wait = true
-  // `proc.attach(p)` and `h.wait(timeout_ms: t)`,
-  // the hidden `grants` module's, wait on the held pidfd, as its reads
-  // do, with no capability to say so (carried/proc_grants.lsc).
-  if heldWaits(callee):
-    now inherited_wait = true
+  // A Reader's reads, a Writer's writes, `stdio.prompt`, `proc.output`,
+  // `stdio.output.writeSecret`, held-handle waits, must-wait capabilities,
+  // and built-in `proc.*`/`random`/`env.host` waits (`builtinCallWaits`).
+  let inherited_wait = builtinCallWaits(callee, self.function_name, sig.capabilities)
   // `h.wait(100)` no more compiles than `p.wait(100)`: a handle's wait
   // takes its deadline with the `timeout_ms:` label (the parser marks the
   // unlabeled one, parser.lsc). A struct method passes no other check
@@ -64,29 +56,7 @@ fn signatureArguments(
   let m8_wait = false
   // An optional capability, `fs?`, waits as `fs` does.
   for c in plainCapabilities(sig.capabilities):
-    if c == "fs" or c.startsWith("fs.") or c == "signals" or c == "keychain":
-      now inherited_wait = true
-    m8_root = ["proc", "net", "listen", "gpu", "camera", "storage"].contains(c)
-    if m8_root or c.startsWith("storage.") or c.startsWith("proc."): now m8_wait = true
-    // A function that holds `log` may take a wait while the log lines
-    // move to the plain calls: one that stopped waiting when its lines
-    // did keeps compiling for a caller that still writes `await f()`.
-    if c == "log" or c.startsWith("log."):
-      now m8_wait = true
-    // `proc.list()`, `proc.info(pid)` and
-    // `proc.children(pid)`, the hidden `grants` module's, wait as their
-    // reads do (carried/proc_read.lsc).
-    if c.startsWith("proc.") and callee.startsWith("lsc-builtin"):
-      now inherited_wait = true
-    // L3.2: a built-in library's function that draws (`uuid.v4`,
-    // `uuid.v7`, `ed25519.generate`) waits as its draw does.
-    if c == "random" and callee.startsWith("lsc-builtin"):
-      now inherited_wait = true
-    // `env.memory()`, `env.load()`,
-    // `env.bootMs()` and `env.limits()`, the hidden `host` module's, wait
-    // as their reads do (carried/env_host.lsc).
-    if c == "env.host" and callee.startsWith("lsc-builtin"):
-      now inherited_wait = true
+    if capabilityMayWait(c): now m8_wait = true
   // A call through an interface or a generic bound of a requirement
   // that lists `task` waits: a JS object's method may return a promise.
   requirement_wait = (
@@ -96,8 +66,9 @@ fn signatureArguments(
   if requirement_wait: now inherited_wait = true
   // A function of the program's own that waits on some path must
   // take `<=` or `await`; one that holds
-  // `proc`, `net`, `listen`, `gpu`, `camera`, `storage` or `log` and waits
-  // on no path may.
+  // `proc`, `net`, `listen`, `gpu`, `camera` or `storage` and waits on no
+  // path may. One that holds only `log` may not: a log line never waits
+  // (the infallible-log-writes design).
   // A built-in library's function waits as its
   // operation says. A call in a `.then` continuation,
   // as `(task one()).then.take(h)` or
@@ -297,7 +268,14 @@ fn signatureArguments(
     bound = self.nodeAt(b)
     target = (now env.resolveWith(self.kid(b, 0), subst))!
     arg = subst.get(bound.text) ?: continue
-    failed = self.conformsTo(mut env, arg.ty, target.ty, bound.value == 1)
+    // A `Key` bound takes what a map key takes, by its `hash` and
+    // `equals` (`keyBoundStructural`); an `is Key` test stays nominal.
+    failed = self.conformsTo(
+      mut env
+      arg.ty
+      target.ty
+      keyBoundStructural(env, bound.value, target.ty)
+    )
     if why := failed:
       // What `Equal` takes, and the fix.
       if isEqualInterface(env, target.ty):
@@ -326,6 +304,7 @@ fn signatureArguments(
   now calls[id] = CallInstance(name: callee, args: type_args)
   now self.calls = calls
   mut passed_mut: List<str> = []
+  mut passed_mut_fields: List<FieldPathKey> = []
   let i = 0
   for arg in given:
     param = params.get(i) ?: return aside("an argument without a parameter")
@@ -334,12 +313,13 @@ fn signatureArguments(
     as_mut = self.kindAt(arg) == "mut-arg" or (receiver_mut and i == 0)
     now i = i.add(1, saturate)
     a = self.nodeAt(arg)
-    // A changing method's receiver that is a field, which
-    // `placeReceiver` took: its field's type, as a binding of its own.
-    if as_mut and is_mut and a.kind == "field":
+    // A changing method's receiver that is a field or indexed element, which
+    // `placeReceiver` took: its place's type, as a binding of its own.
+    if as_mut and is_mut and (a.kind == "field" or a.kind == "index"):
       placed = self.place_types.get(arg) ?: return aside("a field receiver without its place")
       self.expectSame(env, arg, param.ty, placed)!
       now self.record(arg, placed, rangeEmpty())
+      if key := self.placeNodeKey(arg): now passed_mut_fields.push(key)
       continue
     if as_mut and is_mut:
       self.checkClosureWrite(a.text, arg)!
@@ -396,6 +376,19 @@ fn signatureArguments(
       now self.flow = deadFlow()
       now flow.consume(local.id)
       now self.flow = flow
+  if self.flow.live and passed_mut_fields.length() > 0:
+    (at_line, at_col) = self.lastPos(id)
+    line = self.nodeLineAt(id)
+    mut flow = self.flow
+    now self.flow = deadFlow()
+    for mutated in passed_mut_fields:
+      if mutated.path.endsWith("["):
+        now flow.dropFieldFacts(mutated.root)
+      else:
+        now flow.dropFieldFactsAt(mutated.root, mutated.path)
+      now flow.endFieldFacts(mutated.root, mutated.path, at_line, at_col, line)
+      now flow.dropFieldBounds(mutated.root, mutated.path)
+    now self.flow = flow
   if entry_call:
     fault = now env.instantiate("GpuFault", [])
     faulted = now env.union([env.plain(tyNull()), env.plain(fault)])
@@ -487,23 +480,39 @@ fn infer(
     // since it skips the arguments already resolved.
     let in_order = first_round
     now first_round = false
-    let mut probe = self.probeCopy()
+    let mut probe = now self.probeTaking()
     // It only passes a proof error up, so it records as the real check does.
     now probe.recording = self.recording
     if not in_order: now probe.enterProbeEpoch()
     let mut unresolved: List<int> = []
+    let round_err: Diagnostic | null = null
     for i in pending:
-      // A type parameter gives a case no type to belong to, so
-      // `first(.read, x)` needs `Effect.read`, and `.read` could be an
-      // accessor too (cases.lsc). A closure of type parameters takes an
-      // accessor.
+      // A type parameter, or a generic type with no case type among its
+      // members, gives a case no type to belong to, so `first(.read, x)`
+      // needs `Effect.read`, and `.read` could be an accessor too
+      // (cases.lsc). A union that holds a case type, `Mode | Node<M>`,
+      // takes the case once the other arguments are typed. A closure of
+      // type parameters takes an accessor.
       dot_arg = args.get(i) ?: -1
-      dot = dotRoot(self.program.nodes, dot_arg)
+      dot = if self.kindAt(dot_arg) == "closure": -1 else: dotRoot(self.program.nodes, dot_arg)
       dot_pattern = (patterns.get(i) ?: env.plain(tyNever())).ty
-      if dot >= 0 and env.hasParams(dot_pattern) and env.kind(dot_pattern) != "closure":
+      dot_has_case = (
+        dot >= 0
+        and self.kindAt(dot_arg) == "dot-name"
+        and caseHolders(env, dot_pattern).length() > 0
+      )
+      if (
+        dot >= 0
+        and env.hasParams(dot_pattern)
+        and env.kind(dot_pattern) != "closure"
+        and not dot_has_case
+      ):
         dot_name = self.nodeTextAt(dot)
-        if env.kind(dot_pattern) == "param": return caseOrAccessor(self, env, dot_arg, dot_name)
-        return unknownCaseType(self, env, dot_arg, dot_name, -1)
+        now round_err = if env.kind(dot_pattern) == "param":
+          caseOrAccessor(self, env, dot_arg, dot_name)
+        else:
+          unknownCaseType(self, env, dot_arg, dot_name, -1)
+        break
       mut context = hints
       for key, value in subst:
         now context[key] = value
@@ -512,18 +521,28 @@ fn infer(
       let target = -1
       if determined(env, pattern.ty, context):
         now target = (now env.substituteDeclared(pattern, context)).ty
-      // A later typed argument can choose an earlier literal's width;
-      // literals take their default only once nothing else is left.
-      if target < 0 and self.contextual(env, arg) and not default_literals:
+      // A later typed argument can choose an earlier literal's width or a
+      // union's remaining case holders; defer until nothing else is left.
+      if target < 0 and (self.contextual(env, arg) or dot_has_case) and not default_literals:
         now unresolved.push(i)
         now in_order = now probe.leaveSourceOrder(in_order)
         continue
-      saved = probe
+      if target < 0 and dot_has_case: now target = dot_pattern
+      saved = Typer(
+        ...probe
+        own_probes: Map<str, bool>()
+        notes: JobNotes(
+          ...probe.notes
+          reads: Map<int, bool>()
+          texts: Map<str, bool>()
+          misses: []
+        )
+      )
       a = self.nodeAt(arg)
       let actual: Typing | Diagnostic = aside("an argument")
-      if first_mut and i == 0 and a.kind == "field":
-        // A field that `placeReceiver` took, as `signatureArguments`
-        // types it.
+      if first_mut and i == 0 and (a.kind == "field" or a.kind == "index"):
+        // A field or indexed place that `placeReceiver` took, as
+        // `signatureArguments` types it.
         placed = self.place_types.get(arg) ?: -1
         if placed >= 0: now actual = Typing(ty: placed, range: rangeEmpty())
       elif a.kind == "mut-arg" or (first_mut and i == 0):
@@ -545,30 +564,38 @@ fn infer(
           now actual = now probe.expr(mut env, arg, target)
           if in_order and actual is Typing: now probe.rememberProbe(arg, target, actual)
       if actual is Diagnostic:
-        if isAside(actual): return actual
+        if isAside(actual):
+          now round_err = actual
+          break
         if actual.message.startsWith("cannot infer `"):
-          // The attempt's job notes stay: a read it made is still noted.
-          // Its epochs stay
-          // handed out.
-          now probe = Typer(...saved, notes: probe.notes, probe_epochs: probe.probe_epochs)
+          // The attempt's job notes and `own_probes` stay: a read it made
+          // is still noted. Its epochs stay handed out.
+          now probe = Typer(
+            ...saved
+            own_probes: probe.own_probes
+            notes: probe.notes
+            probe_epochs: probe.probe_epochs
+          )
           now in_order = now probe.leaveSourceOrder(in_order)
           now unresolved.push(i)
           continue
-        return self.leftOutList(env, actual, name, at, names, pattern, arg, context)
+        now round_err = self.leftOutList(env, actual, name, at, names, pattern, arg, context)
+        break
       if actual.ty != tyNever():
         failed = now env.unify(pattern, env.declared(actual.ty, actual.range), mut subst)
-        if message := failed: return self.at(arg, message)
+        if message := failed:
+          now round_err = self.at(arg, message)
+          break
         if label := through.labels.get(i):
           for key, _ in subst:
             if not sources.has(key): now sources[key] = label
     now self.probe_epochs = probe.probe_epochs
-    now self.own_probes = probe.own_probes
-    now self.notes = probe.notes
+    now self.probeGiveBack(probe)
+    if err := round_err: return err
     // What the round probed, each in the
     // epoch it was found in: the real
     // check reuses the first round's.
-    now self.probes = probe.probes
-    if probe.looks_inside: now self.looks_inside = true
+    now self.mergeProbesFrom(mut probe)
     if unresolved.length() == pending.length():
       // A bound's `impl` clause may fix what the arguments left
       // wait for, as `[]` for a `List<S>`.
@@ -768,7 +795,14 @@ fn seededFits(
     arg = subst.get(bound.text) ?: continue
     target = now env.resolveWith(self.kid(b, 0), subst)
     if target is Diagnostic: return null
-    failed = self.conformsTo(mut env, arg.ty, target.ty, bound.value == 1)
+    // A `Key` bound takes what a map key takes, by its `hash` and
+    // `equals` (`keyBoundStructural`); an `is Key` test stays nominal.
+    failed = self.conformsTo(
+      mut env
+      arg.ty
+      target.ty
+      keyBoundStructural(env, bound.value, target.ty)
+    )
     if failed is str: return null
   // The call refuses a task or a `Hasher` as a type argument
   // (`signatureArguments`, `blockCall`): keep today's error.
@@ -780,7 +814,9 @@ fn seededFits(
     if held: return null
   // A probe that picks a path from its verdict records nothing
   // (`recording`): a proof error keeps today's types too.
-  mut probe = self.probeCopy()
+  own_probes = self.own_probes
+  now self.own_probes = Map<str, bool>()
+  mut probe = Typer(...self.probeCopy(), own_probes: own_probes)
   now probe.enterProbeEpoch()
   // A block call's arguments, then its block, as `blockCall` checks
   // them: a block that fails with these types keeps today's.
@@ -792,7 +828,6 @@ fn seededFits(
     now fitted = now probe.argumentsFit(mut env, params, args, first_mut, subst)
   now self.probe_epochs = probe.probe_epochs
   now self.own_probes = probe.own_probes
-  if probe.looks_inside: now self.looks_inside = true
   if not fitted: return null
   subst
 
@@ -968,7 +1003,7 @@ fn argumentsFit(
       continue
     t = now self.refusedExpr(mut env, arg, param.ty)
     if t is Diagnostic: return false
-    fitted = self.valueFits(env, arg, param, t.ty, t.range)
+    fitted = self.valueFits(env, arg, param, t.ty, t.range, alias_help: false)
     if fitted is Diagnostic: return false
     if env.hasRange(param.ty) and t.ty != tyNever():
       ranged = self.fitsRange(
@@ -998,6 +1033,8 @@ fn contextual(self: Typer, env: Env, id: int) -> bool:
       if not self.contextual(env, self.kid(init, 0)): return false
     return true
   if n.kind == "call":
+    if (n.text == "Map" or n.text == "Set") and n.kids.length() == 1:
+      return self.contextual(env, n.kids.get(0) ?: -1)
     sig = self.sigs.get(n.text) ?: return false
     if not env.hasParams(sig.ret.ty): return false
     for kid in n.kids:
@@ -1011,3 +1048,56 @@ fn importedName(name: str) -> str:
   shown = writtenName(name)
   parts = shown.split("/")
   parts.get(parts.length().sub(1, saturate)) ?: shown
+
+// Whether a function of the program's own that holds capability `c` must
+// be waited for whatever its body does: `fs` and its parts, `signals` and
+// `keychain`. An optional `fs?` waits as `fs` does. check_file.lsc
+// (`cfCapsMustWait`) asks the same, so the two checkers agree.
+fn capabilityMustWait(c: str) -> bool:
+  p = plainCapability(c)
+  p == "fs" or p.startsWith("fs.") or p == "signals" or p == "keychain"
+
+// Whether calling `callee` from `caller` with `capabilities` must wait
+// (besides `requirement_wait` and a user function's `body_waits`):
+// `proc.output`, a Reader/Writer/`stdio.prompt` call outside `stream`,
+// `stdio.output.writeSecret`, held-handle waits, `capabilityMustWait`,
+// and the `lsc-builtin` capability waits (`proc.*`, `random`, `env.host`).
+// Applies to both user and built-in callees except the `lsc-builtin`
+// capability rules, which require `callee.startsWith("lsc-builtin")`.
+fn builtinCallWaits(callee: str, caller: str, capabilities: List<str>) -> bool:
+  proc_output = (
+    callee == procOutputPrefix() + "output"
+    or callee == procOutputPrefix() + "outputInherited"
+  )
+  if proc_output: return true
+  if readerCallWaits(caller, callee): return true
+  if secretWriteWaits(callee): return true
+  if heldWaits(callee): return true
+  builtin = callee.startsWith("lsc-builtin")
+  for c in plainCapabilities(capabilities):
+    if capabilityMustWait(c): return true
+    // `proc.list()`, `proc.info(pid)` and
+    // `proc.children(pid)`, the hidden `grants` module's, wait as their
+    // reads do (carried/proc_read.lsc).
+    if builtin and c.startsWith("proc."):
+      return true
+    // L3.2: a built-in library's function that draws (`uuid.v4`,
+    // `uuid.v7`, `ed25519.generate`) waits as its draw does.
+    if builtin and c == "random":
+      return true
+    // `env.memory()`, `env.load()`,
+    // `env.bootMs()` and `env.limits()`, the hidden `host` module's, wait
+    // as their reads do (carried/env_host.lsc).
+    if builtin and c == "env.host":
+      return true
+  false
+
+// Whether `<=` may wait for a function of the program's own that holds
+// capability `c` although it waits on no path: `proc`, `net`, `listen`,
+// `gpu`, `camera` and `storage`, and the parts of `proc` and `storage`.
+// `log` is not one: a log line never waits. check_file.lsc
+// (`cfCapsMayWait`) asks the same.
+fn capabilityMayWait(c: str) -> bool:
+  p = plainCapability(c)
+  roots = ["proc", "net", "listen", "gpu", "camera", "storage"]
+  roots.contains(p) or p.startsWith("storage.") or p.startsWith("proc.")

@@ -6,7 +6,7 @@
 //! prevents: with no `terminate-after`, nextest let one hung test run until our CI's job limit (180
 //! minutes): on Nov 22 2026 `lsc::print_atomic print_and_stream_writes_to_a_pipe_all_arrive` ran over 70
 //! minutes on a CI runner ("SLOW [>4200 s]"), holding its slice, its run and its runner. The longest
-//! passing times below are from our CI's nextest logs of our CI's runs from 8 AM ET Nov 21 to 8 AM ET Nov
+//! passing times below are from our CI's nextest logs from 8 AM ET Nov 21 to 8 AM ET Nov
 //! 22 2026 (about 4.9 million test runs).
 
 use std::path::PathBuf;
@@ -21,7 +21,6 @@ fn root() -> PathBuf {
 /// 32 shards its longest was 475 s (.config/nextest.toml).
 const LONG_BINARIES: &[(&str, u64)] = &[
     ("compiler_lsc_gaps", 3321),
-    ("claude_team", 2274),
     ("tools_programs", 1967),
     ("compiler_lsc_parse_parts", 954),
     ("help_lines", 905),
@@ -32,7 +31,6 @@ const LONG_BINARIES: &[(&str, u64)] = &[
 /// one). Any other table that sets one fails `nothing_else_sets_a_slow_timeout`.
 const REVIEWED_FILTERS: &[&str] = &[
     "'binary(compiler_lsc_gaps)'",
-    "'binary(claude_team)'",
     "'binary(tools_programs)'",
     "'binary(compiler_lsc_parse_parts) | binary(help_lines)'",
 ];

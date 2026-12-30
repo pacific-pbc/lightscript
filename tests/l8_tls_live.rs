@@ -13,8 +13,8 @@
 //! per run, eight at a time, and prints every line. Each host must give
 //! what `HOSTS` expects: a whole exchange, the servers that take
 //! secp256r1 but not X25519 among them (AWS's sqs, sts and sns,
-//! my.1password.com), which the client's second key share reaches; for two servers
-//! that hold an unknown User-Agent's request, the handshake.
+//! my.1password.com), which the client's second key share reaches; for two
+//! servers that hold an unknown User-Agent's request, the handshake.
 //! Variables:
 //!
 //! 1. `LSC_TLS_LIVE_RUNS=native` or `node` runs one of the two;
@@ -47,8 +47,8 @@ enum Expect {
 
 /// The built-in list holds the public hosts: the brief's four
 /// (www.google.com, github.com, api.anthropic.com, imap.gmail.com:993),
-/// then each public host of the survey of public hosts (docs/l8-tls.md, "Tests",
-/// "Live") that answers TLS 1.3: the hosts that LightScript programs
+/// then each public host of the survey of public hosts (docs/l8-tls.md,
+/// "Tests", "Live") that answers TLS 1.3: the hosts that LightScript programs
 /// reach, then those that other programs and tooling reach, then a sample
 /// of event-site hosts. The Mac's tailnet ports come only through
 /// `LSC_TLS_LIVE_TAILNET` (`TAILNET_PORTS`), and our forge only through

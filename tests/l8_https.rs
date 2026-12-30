@@ -41,6 +41,9 @@
 //!    net.only and checks that its member and proxy prefix are preserved.
 //!    Whole exchanges through a proxy, on node too, are
 //!    tests/l8_tls_interop.rs's, against `openssl s_server`.
+
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
@@ -48,8 +51,9 @@ mod lsc_test_compiler;
 #[path = "support/lsc.rs"]
 mod shared_lsc;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -125,14 +129,6 @@ fn poisoned(script: &Path) -> PathBuf {
     out
 }
 
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
-
 fn node_script(directory: &Path, name: &str) -> PathBuf {
     let script = directory.join(name);
     succeeded(invoke(
@@ -152,7 +148,7 @@ fn fetch_and_http_over_a_conn_natively() {
 #[test]
 fn fetch_and_http_over_a_conn_on_node() {
     if !node_available() {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
         return;
     }
     let directory = cases_package("node");
@@ -263,7 +259,7 @@ fn https_fetch_and_imaps_reach_real_servers() {
             wrong.extend(judge("node", &output, &targets));
             ran += 1;
         } else {
-            eprintln!("skipping the node run: `node` is not on PATH");
+            eprintln!("skipping the node run: `node` does not run here");
         }
     }
     let _ = std::fs::remove_dir_all(&directory);

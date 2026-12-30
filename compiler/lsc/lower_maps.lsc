@@ -29,7 +29,7 @@
 //    it holds, as `entries()`' pairs do;
 // 5. as the map's last reference goes, its entries release what they
 //    hold. The maps unit gives each map buffer its drop callback, which
-//    the stopgap heap never runs (heap.lsc, `releaseOps`), so lsc puts
+//    the program heap's release never runs (heap.lsc, `releaseOps`), so lsc puts
 //    its own `mapdrops.T` in the callback's place (`adoptMap`) where it
 //    makes the map, which also frees the entries and index buffers; a
 //    copy that a put, a remove or a reserve makes of a shared map takes
@@ -77,11 +77,24 @@ fn mapExports() -> List<str>:
 fn isMapKind(k: str) -> bool:
   k == "Map" or k == "Set"
 
+// Whether type `ty` is a `Map` or a `Set` type.
+fn isMapType(facts: TypeFacts, ty: int) -> bool:
+  isMapKind(kindOf(facts, ty))
+
 // Whether the program has a map: a node of a `Map` or a `Set` type.
 fn hasMap(facts: TypeFacts) -> bool:
   for ty in facts.types.values():
-    if isMapKind(kindOf(facts, ty)): return true
+    if isMapType(facts, ty): return true
   false
+
+// The element type of a list whose builtin `unique` call is `node`, through
+// `.` or `?.`, or -1 for another node.
+fn uniqueElementAt(facts: TypeFacts, node: Node) -> int:
+  if node.kind != "method" and node.kind != "optional-method-call": return -1
+  if node.text != "unique" or node.kids.length() != 1: return -1
+  receiver = methodReceiverType(facts, node) ?: return -1
+  if kindOf(facts, receiver) == "List": return listElementOf(facts, receiver)
+  -1
 
 // The element types of the lists whose builtin `unique` `program` calls,
 // through `.` or `?.`, each of which lowers through a set of them
@@ -89,9 +102,8 @@ fn hasMap(facts: TypeFacts) -> bool:
 fn uniqueElements(program: Program, facts: TypeFacts) -> List<int>:
   mut out: List<int> = []
   for node in program.nodes:
-    if node.text != "unique" or node.kids.length() != 1: continue
-    receiver = methodReceiverType(facts, node) ?: continue
-    if kindOf(facts, receiver) == "List": now out.push(listElementOf(facts, receiver))
+    el = uniqueElementAt(facts, node)
+    if el >= 0: now out.push(el)
   out
 
 // Whether a key of type `ty` takes lsc's hash and equals functions: a
@@ -100,13 +112,18 @@ fn madeKey(facts: TypeFacts, ty: int) -> bool:
   k = kindOf(facts, ty)
   k == "adt" or k == "tuple"
 
+// Whether type `ty` feeds a `Hasher` or is a map/set whose keys take lsc's
+// hash function.
+fn hashesKeyType(facts: TypeFacts, ty: int) -> bool:
+  k = kindOf(facts, ty)
+  if k == "Hasher": return true
+  isMapKind(k) and madeKey(facts, mapPart(facts, ty, 0))
+
 // Whether the program feeds a `Hasher`: it has one, or a map whose keys
 // take lsc's hash function.
 fn hashesKeys(facts: TypeFacts) -> bool:
   for ty in facts.types.values():
-    k = kindOf(facts, ty)
-    if k == "Hasher": return true
-    if isMapKind(k) and madeKey(facts, mapPart(facts, ty, 0)): return true
+    if hashesKeyType(facts, ty): return true
   false
 
 // Feeds the value of type `ty` at `at` to the hasher state `state`, as
@@ -128,7 +145,7 @@ fn hashInto(
     mapCall(mut l, "lsc_hasher_add", [state, piece.data, piece.length])!
   elif k == "adt" and not facts.env.isDerivedMethod(ty, "hash"):
     // A struct's own `hash`, or a generic struct's instance of it.
-    name = implementationName(facts, ty, "hash")
+    name = implementationNameIn(mut l, facts, ty, "hash")
     callee = l.functions.get(name) ?: return codegen.missing(f'`${name}`')
     v = now l.value()
     now l.add(codegen.Call(dst: v, callee: callee, args: [at, state]))
@@ -269,67 +286,168 @@ fn mapWord(mut l: Lowering, slot: codegen.Operand) -> int:
   now l.add(codegen.Store(addr: word, offset: 0, value: slot, width: 8))
   word
 
-// The address of field `id`, a changing
-// method's receiver that is a field of a binding (typer.lsc,
-// `placeReceiver`), in its root's own value, so the method changes the
-// field where it is. The base is a struct, whose
-// value is its address (`loadFrom`); a root narrowed
-// from a union is its member's payload (`narrowed`).
-fn fieldPlace(
+// Phase 1 of lowering a mutable place (`preparePlace`): the parsed place
+// chain and its already-evaluated index operands. Separating index evaluation
+// from the copy-on-write walk (`finishPlace`) preserves index-before-argument
+// evaluation order while ensuring `ownListElementAt` runs AFTER method
+// arguments are lowered and pinned — so an argument that retains the root
+// (e.g. `now ts[0].adopt(ts)` or `now nodes[0].kids.push(Node(kids: nodes, ...))`)
+// bumps the root's refcount before copy-on-write inspects it.
+struct PreparedPlace:
+  id: int
+  base_id: int
+  steps: List<str>
+  step_nodes: List<int>
+  index_ops: List<codegen.Operand>
+
+fn preparePlace(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+) -> PreparedPlace | codegen.CodegenError:
+  mut rev_steps: List<str> = []
+  mut rev_indices: List<int> = []
+  mut rev_nodes: List<int> = []
+  let base_id = id
+  while true:
+    n = l.nodes.get(base_id) ?: noNode()
+    if n.kind == "field":
+      now rev_steps.push(n.text)
+      now rev_nodes.push(base_id)
+      now base_id = n.kids.get(0) ?: -1
+    elif n.kind == "index":
+      now rev_steps.push("")
+      now rev_indices.push(n.kids.get(1) ?: -1)
+      now rev_nodes.push(base_id)
+      now base_id = n.kids.get(0) ?: -1
+    else:
+      break
+  base_node = l.nodes.get(base_id) ?: noNode()
+  if base_node.kind != "name":
+    return codegen.CodegenError(
+      message: gapText("lsc has no change in place outside a binding yet")
+    )
+  mut steps: List<str> = []
+  mut step_nodes: List<int> = []
+  let si = rev_steps.length()
+  while si > 0:
+    now si = si.sub(1, saturate)
+    now steps.push(rev_steps.get(si) ?: "")
+    now step_nodes.push(rev_nodes.get(si) ?: id)
+  mut index_ids: List<int> = []
+  let ii = rev_indices.length()
+  while ii > 0:
+    now ii = ii.sub(1, saturate)
+    now index_ids.push(rev_indices.get(ii) ?: -1)
+  index_ops = lowerOperands(mut l, f, index_ids)!
+  PreparedPlace(
+    id: id
+    base_id: base_id
+    steps: steps
+    step_nodes: step_nodes
+    index_ops: index_ops
+  )
+
+// Phase 2 of lowering a mutable place (`finishPlace`): walks `p`'s steps from
+// its root with copy-on-write at every list index step (`ownListElementAt`)
+// and returns the element's in-place address.
+fn finishPlace(
+  mut l: Lowering
+  facts: TypeFacts
+  p: PreparedPlace
+) -> codegen.Operand | codegen.CodegenError:
+  declared = facts.declared.get(p.base_id) ?: facts.types.get(p.base_id) ?: tyNever()
+  assigned_root = facts.types.get(p.base_id) ?: declared
+  if neverHolds(facts, declared, assigned_root): return lit(0)
+  (root_ty, root_off) = fieldRootLayout(facts, declared, assigned_root)
+  let cur_ty = root_ty
+  let cur_addr: codegen.Operand = l.slotOf(p.base_id)
+  if root_off != 0: now cur_addr = offsetOf(mut l, cur_addr, root_off)
+  let idx_cursor = 0
+  let step_idx = 0
+  for step in p.steps:
+    step_node = p.step_nodes.get(step_idx) ?: p.id
+    if step != "":
+      (field_off, field_ty) = fieldStepLayout(facts, cur_ty, step)!
+      if field_off != 0: now cur_addr = offsetOf(mut l, cur_addr, field_off)
+      now cur_ty = field_ty
+    else:
+      idx_op = p.index_ops.get(idx_cursor) ?: nothing()
+      now idx_cursor = idx_cursor.add(1, saturate)
+      if kindOf(facts, cur_ty) != "List":
+        return codegen.CodegenError(
+          message: gapText(f'lsc has no indexed place through a `${facts.env.text(cur_ty)}` yet')
+        )
+      (at, element) = ownListElementAt(mut l, facts, step_node, cur_ty, cur_addr, idx_op)
+      now cur_addr = at
+      now cur_ty = element
+    now step_idx = step_idx.add(1, saturate)
+  // A place is its slot's own type, which a narrowed union field would not be.
+  want_ty = facts.types.get(p.id) ?: cur_ty
+  if kindOf(facts, cur_ty) != kindOf(facts, want_ty):
+    return codegen.CodegenError(
+      message: gapText(f'lsc has no change in place of a narrowed `${facts.env.text(cur_ty)}` yet')
+    )
+  cur_addr
+
+// The address of place `id` — a binding, field path, or indexed chain
+// (`xs`, `s.f`, `xs[i]`, `a.xs[i]`, `grid[i][j]`, `xs[i].items`, or a
+// narrowed union root) — in its root's own value, with copy-on-write at
+// every list index step (`ownListElementAt`), for 0-argument methods
+// (`listPop`, `bytesWipe`). Methods with arguments use `preparePlace` before
+// lowering arguments and `finishPlace` afterwards.
+fn lowerPlace(
   mut l: Lowering
   f: Frame
   facts: TypeFacts
   id: int
 ) -> codegen.Operand | codegen.CodegenError:
-  node = l.nodes.get(id) ?: noNode()
-  base_id = node.kids.get(0) ?: -1
-  base_ty = facts.types.get(base_id) ?: tyNever()
-  shape = (
-    facts.shapes.get(base_ty)
-    ?: return codegen.missing(f'the layout of `${facts.env.text(base_ty)}`')
-  )
-  let index = 0
-  let found = -1
-  for name in shape.names:
-    if name == node.text: now found = index
-    now index = index.add(1, saturate)
-  offset = shape.offsets.get(found) ?: return codegen.missing(f'field `${node.text}`')
-  field_ty = shape.types.get(found) ?: tyNever()
-  // A place is its field's own type, which a member of a union field
-  // would not be.
-  if kindOf(facts, field_ty) != kindOf(facts, facts.types.get(id) ?: field_ty):
-    return codegen.CodegenError(
-      message: gapText(f'lsc has no change in place of a narrowed field `${node.text}` yet')
-    )
-  base = lowerNode(mut l, f, base_id)!
-  offsetOf(mut l, base, offset)
+  prep = preparePlace(mut l, f, facts, id)!
+  finishPlace(mut l, facts, prep)
 
 // The map or set that a change names: `map`, the value that holds it,
 // and `word`, the address of a word that holds it, which the maps unit's
 // change may replace; the change then reads `map` back from `word`. A
-// binding's is its slot and a frame word that a copy of it fills; a
-// field's (typer.lsc, `placeReceiver`) is the field's own word, so the
-// change writes the field where it is.
+// plain binding's is its slot and a frame word that a copy of it fills; a
+// field's, indexed element's, or narrowed union's (`preparePlace`/`finishPlace`)
+// is the place's own word, so the change writes the place where it is.
 struct HeldMap:
   map: int
   word: codegen.Operand
 
-fn heldMap(
+struct PreparedMap:
+  plain: bool
+  slot: int
+  place: PreparedPlace | null
+
+fn prepareHeldMap(
   mut l: Lowering
   f: Frame
   facts: TypeFacts
   receiver_id: int
   method: str
-) -> HeldMap | codegen.CodegenError:
+) -> PreparedMap | codegen.CodegenError:
   receiver = l.nodes.get(receiver_id) ?: noNode()
   if receiver.kind == "name":
-    slot = l.slotOf(receiver_id)
-    return HeldMap(map: slot, word: mapWord(mut l, slot))
-  if receiver.kind != "field":
+    declared = facts.declared.get(receiver_id) ?: facts.types.get(receiver_id) ?: tyNever()
+    if kindOf(facts, declared) != "union":
+      return PreparedMap(plain: true, slot: l.slotOf(receiver_id), place: null)
+  elif receiver.kind != "field" and receiver.kind != "index":
     return codegen.CodegenError(
-      message: gapText(f'lsc has no `${method}` of a map or a set outside a binding or a field yet')
+      message: gapText(f'lsc has no `${method}` of a map or a set outside a binding or a place yet')
     )
-  word = fieldPlace(mut l, f, facts, receiver_id)!
+  prep = preparePlace(mut l, f, facts, receiver_id)!
+  PreparedMap(plain: false, slot: -1, place: prep)
+
+fn finishHeldMap(
+  mut l: Lowering
+  facts: TypeFacts
+  pm: PreparedMap
+) -> HeldMap | codegen.CodegenError:
+  if pm.plain: return HeldMap(map: pm.slot, word: mapWord(mut l, pm.slot))
+  prep = pm.place ?: return codegen.missing("a prepared place")
+  word = finishPlace(mut l, facts, prep)!
   map = now l.value()
   now l.add(codegen.Load(dst: map, addr: word, offset: 0, width: 8, signed: false))
   HeldMap(map: map, word: word)
@@ -373,7 +491,7 @@ fn adoptMap(mut l: Lowering, map: codegen.Operand, ty: int):
   if not l.frees: return
   mark = l.values
   drops = now l.value()
-  now l.add(codegen.FuncAddr(dst: drops, callee: madeFunction(mut l, "mapdrops", ty)))
+  now l.add(codegen.DropIndex(dst: drops, callee: madeFunction(mut l, "mapdrops", ty)))
   now l.add(codegen.Store(addr: map, offset: 16, value: drops, width: 8))
   now l.add(codegen.Store(addr: map, offset: 24, value: lit(0), width: 8))
   now l.release(mark)
@@ -758,11 +876,37 @@ fn mapFromPairs(
   now l.add(codegen.Load(dst: map, addr: word, offset: 0, width: 8, signed: false))
   settle(mut l, mark, map)
 
-// `now m[k] = v`, with `m` a binding: `k`, then `v`, each made the map's
+// Store `(key_op, value_op)` into the Map whose word is at `word_addr`, for
+// `now m[k] = v` (`mapAssign`) and a chained target's Map leaf
+// (`lowerChainedIndexAssign`): the key, then the value, each made the map's
 // type for it, then the maps unit's put (`setEntry`). The map retains what
 // the value holds, unless it is new, and what the key holds only where it
-// makes a new entry; a new key moves in. A list's or a `Bytes`' is
-// `listAssign`'s.
+// makes a new entry; a new key moves in.
+fn storeMapEntryAt(
+  mut l: Lowering
+  facts: TypeFacts
+  word_addr: codegen.Operand
+  map_ty: int
+  key_id: int
+  key_op: codegen.Operand
+  value_id: int
+  value_op: codegen.Operand
+) -> null | codegen.CodegenError:
+  key_ty = mapPart(facts, map_ty, 0)
+  value_ty = mapPart(facts, map_ty, 1)
+  key_from = facts.types.get(key_id) ?: key_ty
+  value_from = facts.types.get(value_id) ?: value_ty
+  key = mapSlot(mut l, facts, key_op, key_from, key_ty)!
+  value = mapSlot(mut l, facts, value_op, value_from, value_ty)!
+  // An error member boxed as its family (lower_families.lsc).
+  keepConverted(mut l, facts, isFresh(l, facts, value_id), value, 0, value_ty, value_op, value_from)
+  // A new key moves into the map; another is borrowed (`setEntry`).
+  _ = setEntry(mut l, facts, word_addr, key, value, map_ty, not isFresh(l, facts, key_id))!
+  null
+
+// `now m[k] = v`, with `m` a binding: a chained target goes to
+// `lowerChainedIndexAssign`, a list's or a `Bytes`' to `listAssign`, and a
+// Map's is stored here (`storeMapEntryAt`).
 fn mapAssign(
   mut l: Lowering
   f: Frame
@@ -771,34 +915,128 @@ fn mapAssign(
   node: Node
 ) -> codegen.Operand | codegen.CodegenError:
   declared = facts.declared.get(id) ?: return codegen.missing(f'the binding `${node.text}`')
+  steps = indexAssignSteps(l.paths, id)
   k = kindOf(facts, declared)
+  if not isPlainIndexSteps(steps) or k == "union":
+    return lowerChainedIndexAssign(mut l, f, facts, id, declared, node, steps)
   if k == "List" or k == "Bytes": return listAssign(mut l, f, facts, id, declared, node)
   if k != "Map":
     return codegen.CodegenError(
       message: gapText(f'lsc has no index write to a `${facts.env.text(declared)}` yet')
     )
   mark = l.values
-  key_ty = mapPart(facts, declared, 0)
-  value_ty = mapPart(facts, declared, 1)
   key_id = node.kids.get(0) ?: -1
   value_id = node.kids.get(1) ?: -1
-  key_from = facts.types.get(key_id) ?: key_ty
-  value_from = facts.types.get(value_id) ?: value_ty
   operands = lowerOperands(mut l, f, [key_id, value_id])!
-  key = mapSlot(mut l, facts, operands.get(0) ?: nothing(), key_from, key_ty)!
-  given = operands.get(1) ?: nothing()
-  value = mapSlot(mut l, facts, given, value_from, value_ty)!
-  // An error member boxed as its family (lower_families.lsc).
-  keepConverted(mut l, facts, isFresh(l, value_id), value, 0, value_ty, given, value_from)
   slot = l.slotOf(id)
   word = mapWord(mut l, slot)
-  // A new key moves into the map; another is borrowed (`setEntry`).
-  _ = setEntry(mut l, facts, word, key, value, declared, not isFresh(l, key_id))!
+  storeMapEntryAt(
+    mut l
+    facts
+    word
+    declared
+    key_id
+    operands.get(0) ?: nothing()
+    value_id
+    operands.get(1) ?: nothing()
+  )!
   // A put that copies a shared map gives the copy the map's own header
   // words (runtime/maps.lsc, `writable`), so the map needs no `adoptMap`
   // here: storing them after every set cost map_int three instructions an
   // insert (bench/efficiency/map_int.lsc, Nov 30).
   now l.add(codegen.Load(dst: slot, addr: word, offset: 0, width: 8, signed: false))
+  now l.release(mark)
+  nothing()
+
+// `now s.f[k] = v`, `now a.b.m[k] = v`, `now xs[i].f = v`,
+// `now s.entries[p].next = n`, `now s.grid[i][j] = v`, etc.
+// Evaluates every index and the RHS value first (pinning non-fresh values
+// so self-referencing writes such as `now n.kids[0] = n` or
+// `now n.m[k] = n` read the pre-mutation value), then walks down the target
+// path with copy-on-write at each container step and writes the leaf.
+fn lowerChainedIndexAssign(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  declared: int
+  node: Node
+  steps: List<str>
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  value_id = node.kids.get(1) ?: -1
+  assigned_root = facts.assignment_roots.get(value_id) ?: declared
+  if neverHolds(facts, declared, assigned_root):
+    now l.release(mark)
+    return nothing()
+  index_ids = indexAssignIndexKids(node)
+  mut eval_ids: List<int> = []
+  for idx_id in index_ids:
+    now eval_ids.push(idx_id)
+  now eval_ids.push(value_id)
+  operands = lowerOperands(mut l, f, eval_ids)!
+  let val_op = operands.get(index_ids.length()) ?: nothing()
+  if not isFresh(l, facts, value_id): now val_op = pinned(mut l, facts, value_id, val_op)
+  let pinned_last_idx: codegen.Operand | null = null
+  if (steps.last() ?: "") == "" and index_ids.length() > 0:
+    last_idx_id = index_ids.get(index_ids.length().sub(1, saturate)) ?: -1
+    last_idx_op = operands.get(index_ids.length().sub(1, saturate)) ?: nothing()
+    if not isFresh(l, facts, last_idx_id):
+      now pinned_last_idx = pinned(mut l, facts, last_idx_id, last_idx_op)
+  (root_ty, root_off) = fieldRootLayout(facts, declared, assigned_root)
+  let cur_ty = root_ty
+  let cur_addr: codegen.Operand = l.slotOf(id)
+  if root_off != 0: now cur_addr = offsetOf(mut l, cur_addr, root_off)
+  let idx_cursor = 0
+  let step_idx = 0
+  for step in steps:
+    is_last = step_idx == steps.length().sub(1, saturate)
+    if step != "":
+      (field_off, field_ty) = fieldStepLayout(facts, cur_ty, step)!
+      if not is_last:
+        if field_off != 0: now cur_addr = offsetOf(mut l, cur_addr, field_off)
+        now cur_ty = field_ty
+      else:
+        value_ty = facts.types.get(value_id) ?: field_ty
+        storeFieldAt(
+          mut l
+          facts
+          cur_addr
+          field_off
+          field_ty
+          value_id
+          val_op
+          value_ty
+          id
+          false
+          false
+        )!
+    else:
+      idx_op = operands.get(idx_cursor) ?: nothing()
+      idx_node_id = index_ids.get(idx_cursor) ?: -1
+      now idx_cursor = idx_cursor.add(1, saturate)
+      k = kindOf(facts, cur_ty)
+      if not is_last:
+        if k != "List":
+          return codegen.CodegenError(
+            message: gapText(
+              f'lsc has no intermediate index write through a `${facts.env.text(cur_ty)}` yet'
+            )
+          )
+        (at, element) = ownListElementAt(mut l, facts, id, cur_ty, cur_addr, idx_op)
+        now cur_addr = at
+        now cur_ty = element
+      elif k == "Map":
+        key_op = pinned_last_idx ?: idx_op
+        storeMapEntryAt(mut l, facts, cur_addr, cur_ty, idx_node_id, key_op, value_id, val_op)!
+      elif k == "List" or k == "Bytes":
+        (at, element) = ownListElementAt(mut l, facts, id, cur_ty, cur_addr, idx_op)
+        storeListElementAt(mut l, facts, at, element, value_id, val_op)!
+      else:
+        return codegen.CodegenError(
+          message: gapText(f'lsc has no index write to a `${facts.env.text(cur_ty)}` yet')
+        )
+    now step_idx = step_idx.add(1, saturate)
   now l.release(mark)
   nothing()
 
@@ -978,11 +1216,10 @@ fn mapGetOr(
   now l.add(codegen.Place(label: absent))
   fallback = operands.get(2) ?: nothing()
   storeInto(mut l, facts, out, 0, ty, fallback, fallback_ty)!
-  // The area takes a reference of its own to all it holds, not only to
-  // the box: what `coerce` copied without boxing (a union's String
-  // alternative, or a tuple's String beside a boxed member) is the
-  // fallback's, which its own pin releases. Retaining the whole, then releasing the box's extra reference,
-  // leaves the area one of each (`keepConverted`, not new).
+  // The area takes a reference of its own to all it holds, not only to the box: what `coerce`
+  // copied without boxing (a union's String alternative, or a tuple's String beside a boxed member)
+  // is the fallback's, which its own pin releases. Retaining the whole, then releasing the box's
+  // extra reference, leaves the area one of each (`keepConverted`, not new).
   if boxes:
     keepConverted(mut l, facts, false, out, 0, ty, fallback, fallback_ty)
   now l.release(out.add(1, saturate))
@@ -990,10 +1227,11 @@ fn mapGetOr(
   if boxes: pin(mut l, facts, out_at, ty)
   settle(mut l, mark, loadFrom(mut l, facts, out, 0, ty))
 
-// `now m.remove(k)`, with `m` a binding or a field of one: the value `k`
-// held, or null. The map loses `k` in the binding's own copy of it, or the
-// field's (`heldMap`). The result takes the value's references, and the
-// map's own key releases its own (`removeEntry`).
+// `now m.remove(k)`, with `m` a binding or a place under one (a field or an
+// indexed element): the value `k` held, or null. The map loses `k` in the
+// binding's own copy of it, or the place's (`prepareHeldMap`, `finishHeldMap`).
+// The result takes the value's references, and the map's own key releases its
+// own (`removeEntry`).
 fn mapRemove(
   mut l: Lowering
   f: Frame
@@ -1008,14 +1246,16 @@ fn mapRemove(
   key_ty = mapPart(facts, map_ty, 0)
   value_ty = mapPart(facts, map_ty, 1)
   key_id = node.kids.get(1) ?: -1
-  given = lowerNode(mut l, f, key_id)!
+  pm = prepareHeldMap(mut l, f, facts, receiver_id, "remove")!
+  let given = lowerNode(mut l, f, key_id)!
+  if not pm.plain and not isFresh(l, facts, key_id): now given = pinned(mut l, facts, key_id, given)
   key = mapSlot(mut l, facts, given, facts.types.get(key_id) ?: key_ty, key_ty)!
+  held = finishHeldMap(mut l, facts, pm)!
   out = areaFor(mut l, facts, value_ty)
-  held = heldMap(mut l, f, facts, receiver_id, "remove")!
   found = removeEntry(mut l, facts, held, key, out, map_ty)!
   settle(mut l, mark, mapResult(mut l, facts, found, out, value_ty, ty, false)!)
 
-// `now m.reserve(n)`, with `m` a binding or a field of one: `lsc_map_reserve`
+// `now m.reserve(n)`, with `m` a binding or a place under one: `lsc_map_reserve`
 // gives the map room for `n` more entries, through its copy-on-write step
 // (`changeMap`), which copies a map another place holds even where the
 // room is there already, so the copy is always the word's own and keeps
@@ -1030,8 +1270,9 @@ fn mapReserve(
 ) -> codegen.Operand | codegen.CodegenError:
   receiver_id = node.kids.get(0) ?: -1
   mark = l.values
+  pm = prepareHeldMap(mut l, f, facts, receiver_id, "reserve")!
   n = lowerNode(mut l, f, node.kids.get(1) ?: -1)!
-  held = heldMap(mut l, f, facts, receiver_id, "reserve")!
+  held = finishHeldMap(mut l, facts, pm)!
   changeMap(mut l, facts, held.map, map_ty, null, "lsc_map_reserve", [held.word, n])!
   // A reserve that copies a shared map keeps the map's header words
   // (runtime/maps.lsc, `writable`), as a map's put does (`mapAssign`).
@@ -1158,7 +1399,7 @@ fn mapFor(
   map = now l.value()
   source = lowerNode(mut l, f, iter_id)!
   now l.add(codegen.Copy(dst: map, src: source))
-  retained = not isFresh(l, iter_id)
+  retained = not isFresh(l, facts, iter_id)
   if retained: countBuffer(mut l, map, 1)
   // The loop's end releases the map, and a `return` or `!` in the body
   // releases it with the bindings (`releaseAll`, lower_frees.lsc).
@@ -1197,7 +1438,7 @@ fn mapFor(
     held: l.held.length()
     pins: l.pins.length()
     task_scopes: l.task_scopes.length()
-    facts: l.facts
+    facts: facts
   )
   // The copies are held after `inner.held`, so `break` and `continue`
   // release them (`leaveLoop`), and so does the end of each pass, here.
@@ -1328,8 +1569,9 @@ fn lowerSetMethod(
   settle(mut l, mark, compared(mut l, "==", length, lit(0)))
 
 // `now s.add(x)`, true when `x` is new, and `now s.remove(x)`, true when
-// the set held it, with `s` a binding or a field of one: the set changes
-// in the binding's own copy of it, or the field's (`heldMap`). A new
+// the set held it, with `s` a binding or a place under one: the set changes
+// in the binding's own copy of it, or the place's (`prepareHeldMap`,
+// `finishHeldMap`). A new
 // added element moves into the set, which releases it again when it holds
 // an equal one and keeps its own; one that another place holds is
 // retained only when the set takes it (`setEntry`); the set's own copy of a
@@ -1345,12 +1587,15 @@ fn setChange(
   mark = l.values
   element = mapPart(facts, set_ty, 0)
   key_id = node.kids.get(1) ?: -1
-  given = lowerNode(mut l, f, key_id)!
+  pm = prepareHeldMap(mut l, f, facts, receiver_id, node.text)!
+  let given = lowerNode(mut l, f, key_id)!
+  fresh = isFresh(l, facts, key_id)
+  if not pm.plain and not fresh: now given = pinned(mut l, facts, key_id, given)
   key = mapSlot(mut l, facts, given, facts.types.get(key_id) ?: element, element)!
+  held = finishHeldMap(mut l, facts, pm)!
   unit = areaFor(mut l, facts, tyUnit())
-  held = heldMap(mut l, f, facts, receiver_id, node.text)!
   if node.text == "add":
-    found = setEntry(mut l, facts, held.word, key, unit, set_ty, not isFresh(l, key_id))!
+    found = setEntry(mut l, facts, held.word, key, unit, set_ty, not fresh)!
     added = compared(mut l, "==", found, lit(0))
     // The put's copy of a shared set keeps the set's header words
     // (`mapAssign`).

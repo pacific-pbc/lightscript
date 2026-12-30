@@ -10,7 +10,7 @@
 //! 3. A build in no git checkout starts none.
 //! 4. Two environments at a budget that fits one server: the second
 //!    build's client asks the first, idle, server to exit, then starts
-//!    its own, so one server runs (Nov 25, 11:21 PM ET).
+//!    its own, so one server runs (a ruling of Nov 25, 11:21 PM ET).
 //!    An idle server that does not answer the ask, or that answers and
 //!    keeps its lock past 5 s: the client asks no more, `budget.log`
 //!    names why, and the build runs in a child.
@@ -58,10 +58,43 @@
 //! 18. On Linux, a client whose lsc another was renamed over while it ran
 //!     starts no server (it would be the new lsc's): it says so and builds
 //!     in a child (server.lsc, `serverClient`; home.lsc, `ownFileReplaced`).
+//! 19. The daemon planner's shadow (`LSC_SERVER_DAEMON_SHADOW_EVERY`,
+//!     server_daemon.lsc): at 1, the first served build builds its
+//!     workspace, and the next, after a body edit of `util/util.lsc`, plans
+//!     that one file on the body-only path with the shadow parity check
+//!     finding no difference, each a line of `daemon.log`. At 2, with
+//!     servers recycled after two builds, the plans are counted across
+//!     the servers, so the second server's plan is the second plan and is
+//!     checked. A rate that is no whole number of 1 or more starts no
+//!     server, saying why.
+//!
+//! 20. Under `LSC_SERVER_FORK=on` (on by default: unset, a warm build forks;
+//!     `off` runs every build in the server's process, as before), a warm
+//!     build, one with the kept build's words, runs in a forked child of
+//!     the server, which replies and exits (server.lsc, `serverForkDue`):
+//!     twelve edit builds so, one of them a compile error, each give a
+//!     plain cold build's binary and status (`LSC_SERVER=off
+//!     LSC_BUILD_CACHE=off`); the server
+//!     is left no child, zombie or other; its resident memory stays flat
+//!     and it never recycles, even at a recycle of 2 builds; a client that
+//!     comes while a forked build runs builds in a child of its own; a
+//!     refused fork (`LSC_SERVER_TEST_FORK=refuse`) builds in the server's
+//!     own process; a forked child killed mid-build leaves its client to
+//!     build in a child, no zombie, and the server serving the next build;
+//!     a forked build's sampled shadow that differs stops the server; a
+//!     failed wait on a forked child (`LSC_SERVER_TEST_FORK=wait_error`)
+//!     kills and reaps the child and stops the server; and once ten modules
+//!     have changed since the prime (a file edited, or a file or module
+//!     added), the next warm build primes again in the server's process and
+//!     the builds after it fork from the new prime.
+//!     The tests that pin chained in-process state (lowering, the kept
+//!     check, link keys, recycles) run with `LSC_SERVER_FORK=off`.
 //!
 //! Each test's guard stops its servers and removes its folders however it
 //! ends, so a failing run leaves no server behind.
 
+#[path = "support/ci.rs"]
+mod ci;
 mod cpu_limit;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
@@ -71,6 +104,10 @@ mod stopped_at_exec;
 use cpu_limit::{CheckedOutput, CheckedStatus};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+/// `LSC_SERVER_FORK=on`, which the fork tests pass though it is the
+/// default, so each still forks if the default changes.
+const FORK: (&str, &str) = ("LSC_SERVER_FORK", "on");
 
 fn scratch(name: &str) -> PathBuf {
     // The system's temporary folder, outside the repository, so a build
@@ -130,44 +167,68 @@ fn lsc_named(home: &Path) -> PathBuf {
     lsc
 }
 
-/// `lsc` with `extra` (name, value) set too.
-fn lsc_with(directory: &Path, home: &Path, server: &str, args: &[&str], extra: &[(&str, &str)]) -> Output {
-    // A start can meet "Text file busy" where another test's fork still
-    // holds the compiler's file open from its copy: it is tried again.
+/// The client `Command` every test's `lsc` runs as: `lsc <args>` in
+/// `directory`, with the server's folder and the caches under `home`,
+/// `server` as `LSC_SERVER` ("" leaves it unset, the default), then
+/// `extra`'s (name, value) pairs. A server's name holds the client's whole
+/// environment, so `lsc_with` and `lsc_spawn` share this one list and
+/// always name the same server.
+fn lsc_command(
+    directory: &Path,
+    home: &Path,
+    server: &str,
+    args: &[&str],
+    extra: &[(&str, &str)],
+) -> Command {
+    let mut command = Command::new(lsc_named(home));
+    command
+        .env_remove("LSC_TEST_COMPILER")
+        .current_dir(directory)
+        .args(args)
+        .env("LSC_SERVER", server)
+        // A budget of its own, so a small test host's quarter of its memory
+        // (under the 7 GiB a new server is expected to peak at) doesn't
+        // refuse every server; the budget test gives its own in
+        // `extra`, which comes later.
+        .env("LSC_SERVER_MEMORY", "64G")
+        .env("XDG_RUNTIME_DIR", short_run(home))
+        .env("XDG_CACHE_HOME", home.join("cache"))
+        .env("LSC_BUILD_CACHE_LOG", "1")
+        .env("LSC_LINK_PATCH", "verify")
+        .env("LSC_DIAGNOSTICS_LOG", "off")
+        // The not-served notice, which a piped build leaves out by
+        // default; a test of that gives "" in `extra`.
+        .env("LSC_SERVER_LOG", "1")
+        .env_remove("LSC_BUILD_CACHE")
+        .env_remove("LSC_COMPILER")
+        .env_remove("LSC_FRONT_DOOR")
+        // The fork's kill switch, so a host that sets it does not turn the
+        // tests of the default (`unset_the_server_forks`) red; a test of a
+        // value gives it in `extra`.
+        .env_remove("LSC_SERVER_FORK")
+        .env_remove("CI")
+        .envs(extra.iter().copied());
+    if server.is_empty() {
+        command.env_remove("LSC_SERVER");
+    }
+    command
+}
+
+/// `start` run on `lsc_command`'s command, tried again while it meets
+/// "Text file busy": another test's fork can still hold the compiler's file
+/// open from its copy.
+fn lsc_started<T>(
+    directory: &Path,
+    home: &Path,
+    server: &str,
+    args: &[&str],
+    extra: &[(&str, &str)],
+    start: impl Fn(&mut Command) -> std::io::Result<T>,
+) -> (Command, T) {
     for _ in 0..50 {
-        let mut command = Command::new(lsc_named(home));
-        command
-            .env_remove("LSC_TEST_COMPILER")
-            .current_dir(directory)
-            .args(args)
-            .env("LSC_SERVER", server)
-            // A budget of its own, so a small test host's quarter of its memory
-            // (under the 7 GiB a new server is expected to peak at) doesn't
-            // refuse every server; the budget test gives its own in
-            // `extra`, which comes later.
-            .env("LSC_SERVER_MEMORY", "64G")
-            .env("XDG_RUNTIME_DIR", short_run(home))
-            .env("XDG_CACHE_HOME", home.join("cache"))
-            .env("LSC_BUILD_CACHE_LOG", "1")
-            .env("LSC_LINK_PATCH", "verify")
-            .env("LSC_DIAGNOSTICS_LOG", "off")
-            // The not-served notice, which a piped build leaves out by
-            // default; a test of that gives "" in `extra`.
-            .env("LSC_SERVER_LOG", "1")
-            .env_remove("LSC_BUILD_CACHE")
-            .env_remove("LSC_COMPILER")
-            .env_remove("LSC_FRONT_DOOR")
-            .env_remove("CI")
-            .envs(extra.iter().copied());
-        // "" leaves it unset, the default.
-        if server.is_empty() {
-            command.env_remove("LSC_SERVER");
-        }
-        match command.output() {
-            Ok(output) => {
-                cpu_limit::check_fault(command.get_program(), &output);
-                return output;
-            }
+        let mut command = lsc_command(directory, home, server, args, extra);
+        match start(&mut command) {
+            Ok(started) => return (command, started),
             Err(e) if e.raw_os_error() == Some(26) => {
                 std::thread::sleep(std::time::Duration::from_millis(100))
             }
@@ -175,6 +236,14 @@ fn lsc_with(directory: &Path, home: &Path, server: &str, args: &[&str], extra: &
         }
     }
     panic!("lsc did not start: its file stayed busy")
+}
+
+/// `lsc` with `extra` (name, value) set too, run to its end; a fault
+/// (`cpu_limit::check_fault`) fails the test.
+fn lsc_with(directory: &Path, home: &Path, server: &str, args: &[&str], extra: &[(&str, &str)]) -> Output {
+    let (command, output) = lsc_started(directory, home, server, args, extra, |c| c.output());
+    cpu_limit::check_fault(command.get_program(), &output);
+    output
 }
 
 /// A runtime folder of the test's own with a short path, since a socket's
@@ -213,6 +282,292 @@ fn servers(directory: &Path, home: &Path, server: &str) -> String {
     let status = lsc(directory, home, server, &["server", "status"]);
     assert!(status.status.success(), "status failed: {}", text(&status.stderr));
     text(&status.stdout)
+}
+
+/// The lowering cache's line a build logs under `LSC_BUILD_CACHE_LOG=1`,
+/// which says how many entries came from the last served build's memory.
+fn lowering_line(err: &str) -> String {
+    err.lines().find(|l| l.starts_with("lsc build: lowering cache start")).unwrap_or("").to_string()
+}
+
+/// Sequential served builds of one program under `vars`, an edit before each
+/// after the first: returns the last build's standard error, once its program
+/// printed the last edit's greeting. The server keeps the entries a build read
+/// and those it lowered afresh, so the second build already takes the first's
+/// from memory and the third the second's (`LSC_SERVER_LOWER`).
+fn served_builds(name: &str, greetings: &[&str], vars: &[(&str, &str)]) -> String {
+    let (directory, home, _guard) = setup(name, true);
+    let mut last = String::new();
+    for (at, greeting) in greetings.iter().enumerate() {
+        if at > 0 {
+            std::fs::write(directory.join("util/util.lsc"), util(greeting)).unwrap();
+            wait_idle(&home);
+        }
+        let built = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], vars);
+        last = text(&built.stderr);
+        assert!(built.status.success(), "build {} failed: {last}", at + 1);
+        assert!(!last.contains("is not served"), "build {} was not served: {last}", at + 1);
+        let ran = Command::new(directory.join("out")).checked_output();
+        assert_eq!(text(&ran.stdout), format!("{greeting}\n"));
+    }
+    let _ = lsc(&directory, &home, "on", &["server", "stop", "--all"]);
+    last
+}
+
+fn served_thrice(name: &str, vars: &[(&str, &str)]) -> String {
+    served_builds(name, &["hello", "hello again", "hello a third time"], vars)
+}
+
+#[test]
+fn a_second_served_build_takes_the_firsts_fresh_lowering_from_memory() {
+    // Build 1 (cold) lowers all runs afresh and populates `lowered_by_key`,
+    // so Build 2 immediately reuses unchanged runs from memory without
+    // reading them back from disk.
+    let two = ["hello", "hello again"];
+    let err = served_builds("lowered-second", &two, &[("LSC_BUILD_CACHE_LOG", "1")]);
+    let line = lowering_line(&err);
+    assert!(line.contains("from the last served build's memory"), "no lowering line: {err}");
+    assert!(
+        !line.contains("(0 from the last served build's memory)"),
+        "second served build missed memory after cold first build: {line}"
+    );
+    // Kill switch and verify mode still read 0 from memory.
+    let off = served_builds(
+        "lowered-second-off",
+        &two,
+        &[("LSC_BUILD_CACHE_LOG", "1"), ("LSC_SERVER_LOWER", "off")],
+    );
+    let off_line = lowering_line(&off);
+    assert!(
+        off_line.contains("(0 from the last served build's memory)"),
+        "the kill switch took entries from memory: {off_line}"
+    );
+    let verify = served_builds(
+        "lowered-second-verify",
+        &two,
+        &[("LSC_BUILD_CACHE_LOG", "1"), ("LSC_LOWER_CACHE", "verify")],
+    );
+    let verify_line = lowering_line(&verify);
+    assert!(
+        verify_line.contains("(0 from the last served build's memory)"),
+        "verify took entries from memory: {verify_line}"
+    );
+}
+
+#[test]
+fn a_third_served_build_takes_the_seconds_lowering_from_memory() {
+    // The resident server's lowering from memory: the entries the second build read are taken from
+    // memory by the third, and each build's program prints its edit's
+    // greeting.
+    // In one process (`LSC_SERVER_FORK=off`): a forked child's lowering goes
+    // with it, so under the default the third takes the first's (the prime's).
+    let err = served_thrice("lowered", &[("LSC_BUILD_CACHE_LOG", "1"), ("LSC_SERVER_FORK", "off")]);
+    let line = lowering_line(&err);
+    assert!(line.contains("from the last served build's memory"), "no lowering line: {err}");
+    assert!(!line.contains("(0 from the last served build's memory)"), "none from memory: {line}");
+    // `LSC_SERVER_LOWER=off`, the kill switch: every entry is read.
+    let off = served_thrice("lowered-off", &[("LSC_BUILD_CACHE_LOG", "1"), ("LSC_SERVER_LOWER", "off")]);
+    let off_line = lowering_line(&off);
+    assert!(
+        off_line.contains("(0 from the last served build's memory)"),
+        "the kill switch took entries from memory: {off_line}"
+    );
+    // Under `LSC_LOWER_CACHE=verify` every entry is read and compared.
+    let verify =
+        served_thrice("lowered-verify", &[("LSC_BUILD_CACHE_LOG", "1"), ("LSC_LOWER_CACHE", "verify")]);
+    let verify_line = lowering_line(&verify);
+    assert!(
+        verify_line.contains("(0 from the last served build's memory)"),
+        "verify took entries from memory: {verify_line}"
+    );
+}
+
+#[test]
+fn a_third_served_build_splices_the_kept_check() {
+    // The check kept resident (`LSC_CHECK_RESIDENT`, check_resident.lsc): a
+    // served build keeps its check, and the next one checks again only the
+    // run the body edit moved and splices it in. Each build's program
+    // prints its edit's greeting, and the third's binary is a plain build's.
+    let err = served_thrice_beside_plain("resident", &[("LSC_BUILD_CACHE_LOG", "1")]);
+    assert!(
+        err.lines().any(|l| l.starts_with("lsc build: check resident: spliced")),
+        "the third build did not splice: {err}"
+    );
+    // Under `verify` the loop runs too, and the splice must be its state.
+    let verify = served_thrice_beside_plain(
+        "resident-verify",
+        &[("LSC_BUILD_CACHE_LOG", "1"), ("LSC_CHECK_RESIDENT", "verify")],
+    );
+    assert!(
+        verify.lines().any(|l| l.starts_with("lsc build: check resident verify: the splice of")),
+        "verify compared no splice: {verify}"
+    );
+    // `LSC_CHECK_CACHE=verify` checks every function beside the loop, so
+    // no build splices.
+    let cache_verify = served_thrice_beside_plain(
+        "resident-cache-verify",
+        &[("LSC_BUILD_CACHE_LOG", "1"), ("LSC_CHECK_CACHE", "verify")],
+    );
+    assert!(
+        cache_verify.lines().any(|l| l == "lsc build: check resident: the loop, as LSC_CHECK_CACHE=verify"),
+        "LSC_CHECK_CACHE=verify spliced or said nothing: {cache_verify}"
+    );
+    // `LSC_CHECK_RESIDENT=off`, the kill switch: no build keeps its check.
+    let off = served_thrice("resident-off", &[("LSC_BUILD_CACHE_LOG", "1"), ("LSC_CHECK_RESIDENT", "off")]);
+    assert!(!off.contains("check resident"), "the kill switch kept the check: {off}");
+}
+
+#[test]
+fn a_served_build_that_adds_a_function_or_moves_many_runs_takes_the_loop() {
+    let vars = [("LSC_BUILD_CACHE_LOG", "1")];
+    // A function added changes the start (its runs, types or entries): the
+    // loop, and the program is the plain build's.
+    let (directory, home, _guard) = setup("resident-added", true);
+    let first = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &vars);
+    assert!(first.status.success(), "the first build failed: {}", text(&first.stderr));
+    std::fs::write(
+        directory.join("util/util.lsc"),
+        format!("{}\npub fn other() -> str:\n  \"other\"\n", util("hello")),
+    )
+    .unwrap();
+    wait_idle(&home);
+    let added = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &vars);
+    let err = text(&added.stderr);
+    assert!(added.status.success(), "the build after the function was added failed: {err}");
+    assert!(
+        err.lines().any(|l| l.starts_with("lsc build: check resident: the loop, as ")),
+        "a function added did not take the loop: {err}"
+    );
+    same_as_plain(&directory, &home);
+    let _ = lsc(&directory, &home, "on", &["server", "stop", "--all"]);
+    // Five modules' bodies edited at once move more runs than a splice
+    // redoes: the loop.
+    let (wide, wide_home, _wide_guard) = setup("resident-wide", true);
+    let names = ["m1", "m2", "m3", "m4", "m5"];
+    let main: String = names.iter().map(|n| format!("import {n}\n")).collect::<String>()
+        + "import util\n\nfn main[log]():\n  log(util.greeting())\n"
+        + &names.iter().map(|n| format!("  log({n}.word())\n")).collect::<String>();
+    std::fs::write(wide.join("main.lsc"), main).unwrap();
+    for (at, name) in names.iter().enumerate() {
+        std::fs::create_dir_all(wide.join(name)).unwrap();
+        std::fs::write(
+            wide.join(format!("{name}/{name}.lsc")),
+            format!("pub fn word() -> str:\n  \"{at}\"\n"),
+        )
+        .unwrap();
+    }
+    let built = lsc_with(&wide, &wide_home, "on", &["build", "main.lsc", "-o", "out"], &vars);
+    assert!(built.status.success(), "the wide program's first build failed: {}", text(&built.stderr));
+    for (at, name) in names.iter().enumerate() {
+        std::fs::write(
+            wide.join(format!("{name}/{name}.lsc")),
+            format!("pub fn word() -> str:\n  \"{at}{at}\"\n"),
+        )
+        .unwrap();
+    }
+    wait_idle(&wide_home);
+    let moved = lsc_with(&wide, &wide_home, "on", &["build", "main.lsc", "-o", "out"], &vars);
+    let moved_err = text(&moved.stderr);
+    assert!(moved.status.success(), "the wide program's edit build failed: {moved_err}");
+    assert!(
+        moved_err.lines().any(|l| l.starts_with("lsc build: check resident: the loop, as")
+            && l.contains("runs moved, more than 4")),
+        "five modules edited did not take the loop: {moved_err}"
+    );
+    same_as_plain(&wide, &wide_home);
+    let _ = lsc(&wide, &wide_home, "on", &["server", "stop", "--all"]);
+}
+
+#[test]
+fn a_splice_of_an_early_run_verifies_after_the_last_function() {
+    // Under `LSC_CHECK_RESIDENT=verify` the splice is compared with the
+    // loop's state after the last function's check: at the loop's end the
+    // main typer's per-function scratch (`function_name`, `next_local`,
+    // `ret`, `calls`) is what the loop's runs left there and what the
+    // splice's tail re-check left, which differ. Here each edit moves m1's
+    // and m3's runs, two of six, and each edit after the first splices on
+    // a splice.
+    // The third edit puts back the first's text, so the loop replays m1's
+    // and m3's runs from the cache, which leaves the main typer's scratch
+    // as it was, while the splice checks them again in the main typer, as
+    // T2C's loop did with its jobs. One check job keeps the loop's order
+    // fixed.
+    // In one process (`LSC_SERVER_FORK=off`), so each splice is on the last
+    // build's check: a forked child's check goes with it.
+    let vars = [
+        ("LSC_BUILD_CACHE_LOG", "1"),
+        ("LSC_CHECK_RESIDENT", "verify"),
+        ("LSC_CHECK_JOBS", "1"),
+        ("LSC_SERVER_FORK", "off"),
+    ];
+    let (wide, home, _guard) = setup("resident-early-verify", true);
+    let names = ["m1", "m2", "m3", "m4", "m5"];
+    // main.lsc has functions of its own besides `main`, as clip's has.
+    let main: String = names.iter().map(|n| format!("import {n}\n")).collect::<String>()
+        + "import util\n\nfn twice(s: str) -> str:\n  t = s + s\n  t\n\nfn shout(s: str) -> str:\n  n = s.length()\n  s + \"!\" + n.text()\n\nfn main[log]():\n  log(util.greeting())\n"
+        + &names.iter().map(|n| format!("  log(shout(twice({n}.word())))\n")).collect::<String>();
+    std::fs::write(wide.join("main.lsc"), main).unwrap();
+    for (at, name) in names.iter().enumerate() {
+        std::fs::create_dir_all(wide.join(name)).unwrap();
+        std::fs::write(
+            wide.join(format!("{name}/{name}.lsc")),
+            format!("pub fn word() -> str:\n  n = {at}\n  \"w\" + n.text()\n"),
+        )
+        .unwrap();
+    }
+    let first = lsc_with(&wide, &home, "on", &["build", "main.lsc", "-o", "out"], &vars);
+    assert!(first.status.success(), "the first build failed: {}", text(&first.stderr));
+    for edit in ["a", "b", "a"] {
+        for (at, name) in [(0, "m1"), (2, "m3")] {
+            std::fs::write(
+                wide.join(format!("{name}/{name}.lsc")),
+                format!("pub fn word() -> str:\n  n = {at}\n  \"{edit}\" + n.text()\n"),
+            )
+            .unwrap();
+        }
+        wait_idle(&home);
+        let built = lsc_with(&wide, &home, "on", &["build", "main.lsc", "-o", "out"], &vars);
+        let err = text(&built.stderr);
+        assert!(built.status.success(), "the edit build ({edit}) failed: {err}");
+        assert!(
+            err.lines().any(|l| l.starts_with("lsc build: check resident verify: the splice of")),
+            "the edit build ({edit}) compared no splice: {err}"
+        );
+    }
+    same_as_plain(&wide, &home);
+    let _ = lsc(&wide, &home, "on", &["server", "stop", "--all"]);
+}
+
+/// `served_thrice`, then a plain build of the same tree, whose binary must
+/// be the third served build's, byte for byte.
+fn served_thrice_beside_plain(name: &str, vars: &[(&str, &str)]) -> String {
+    let (directory, home, _guard) = setup(name, true);
+    let mut last = String::new();
+    for (at, greeting) in ["hello", "hello again", "hello a third time"].iter().enumerate() {
+        if at > 0 {
+            std::fs::write(directory.join("util/util.lsc"), util(greeting)).unwrap();
+            wait_idle(&home);
+        }
+        let built = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], vars);
+        last = text(&built.stderr);
+        assert!(built.status.success(), "build {} failed: {last}", at + 1);
+        assert!(!last.contains("is not served"), "build {} was not served: {last}", at + 1);
+        let ran = Command::new(directory.join("out")).checked_output();
+        assert_eq!(text(&ran.stdout), format!("{greeting}\n"));
+    }
+    same_as_plain(&directory, &home);
+    let _ = lsc(&directory, &home, "on", &["server", "stop", "--all"]);
+    last
+}
+
+/// A plain build of `directory`'s tree must make `out`, the last served
+/// build's binary, byte for byte.
+fn same_as_plain(directory: &Path, home: &Path) {
+    let plain = lsc(directory, home, "off", &["build", "main.lsc", "-o", "out-plain"]);
+    assert!(plain.status.success(), "the plain build failed: {}", text(&plain.stderr));
+    let served = std::fs::read(directory.join("out")).unwrap();
+    let built = std::fs::read(directory.join("out-plain")).unwrap();
+    assert!(served == built, "the served binary differs from the plain build's");
 }
 
 #[test]
@@ -456,7 +811,7 @@ fn lsc_server_off_starts_none() {
 /// `lscChildEnv`, quote_next.lsc, the server's shadow), which skips the
 /// front door, where the server client sits (front.lsc, `frontDoor`).
 /// A served child could wait on the server that is running its parent
-/// (Nov 26), so this pins it: under an explicit
+/// (a ruling of Nov 26), so this pins it: under an explicit
 /// `LSC_SERVER=on`, which overrides every default refusal, such a build
 /// makes no server connection, starts no server and binds no socket.
 #[test]
@@ -533,22 +888,37 @@ fn setup(name: &str, checkout: bool) -> (PathBuf, PathBuf, Cleanup) {
     (directory, home, guard)
 }
 
-/// Waits, up to 30 s, until no server under `home` is busy: a server drops
-/// the builds before its last one after replying, marked busy meanwhile, and a build that
-/// finds it busy builds in a child, as it should, so a test that needs the
-/// server waits first.
+/// Waits, up to 30 s, until no server under `home` is busy or resetting: a
+/// server drops dead post-build state after replying under `.resetting`, so a
+/// test that needs the server completely idle waits for both marks to clear.
 fn wait_idle(home: &Path) {
     let dir = short_run_path(home).join("lsc");
     let began = std::time::Instant::now();
     while began.elapsed() < std::time::Duration::from_secs(30) {
-        let busy = std::fs::read_dir(&dir)
-            .map(|entries| entries.flatten().any(|e| e.path().extension().is_some_and(|x| x == "busy")))
+        let active = std::fs::read_dir(&dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .any(|e| e.path().extension().is_some_and(|x| x == "busy" || x == "resetting"))
+            })
             .unwrap_or(false);
-        if !busy {
+        if !active {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+/// Waits up to 30 s for the stopped server `pid`'s process to exit (its
+/// lock goes with it, after its state), and fails the test if it is still
+/// there, so the next client finds the lock free and starts a server.
+fn wait_pid_gone(pid: &str) {
+    let alive = || Path::new(&format!("/proc/{pid}")).exists();
+    let began = std::time::Instant::now();
+    while alive() && began.elapsed() < std::time::Duration::from_secs(30) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(!alive(), "the stopped server {pid} still runs");
 }
 
 /// Whether, within `seconds`, `lsc server status` lists no server under
@@ -758,16 +1128,23 @@ fn a_budget_that_fits_one_server_keeps_one() {
 #[test]
 fn under_verify_each_served_build_is_shadowed_and_matches() {
     let (directory, home, _guard) = setup("verify", true);
-    let first = lsc(&directory, &home, "verify", &["build", "main.lsc", "-o", "out"]);
+    // With `LSC_SERVER_FORK=on`, so the warm build is forked.
+    let first = lsc_with(&directory, &home, "verify", &["build", "main.lsc", "-o", "out"], &[FORK]);
     assert!(first.status.success(), "the first build failed: {}", text(&first.stderr));
     std::fs::write(directory.join("util/util.lsc"), util("hello again")).unwrap();
     wait_idle(&home);
-    let second = lsc(&directory, &home, "verify", &["build", "main.lsc", "-o", "out"]);
+    let second = lsc_with(&directory, &home, "verify", &["build", "main.lsc", "-o", "out"], &[FORK]);
     assert!(second.status.success(), "the second build failed: {}", text(&second.stderr));
     let log = std::fs::read_to_string(short_run(&home).join("lsc/shadow.log")).unwrap_or_default();
     let lines: Vec<&str> = log.lines().collect();
     assert_eq!(lines.len(), 2, "a shadow line for each build: {log}\n{}", server_logs(&home));
     assert!(lines.iter().all(|l| l.ends_with(": ok")), "a shadow differed: {log}");
+    // The second build, a warm one, ran its build and its shadow in a forked
+    // child (`LSC_SERVER_FORK=on`). The server logs it once it
+    // has reaped the child, after the reply: wait for that.
+    wait_idle(&home);
+    let logs = server_logs(&home);
+    assert_eq!(logs.matches("served a build in child").count(), 1, "the warm build was not forked: {logs}");
 }
 
 #[test]
@@ -828,7 +1205,10 @@ fn a_value_the_switch_does_not_take_is_refused_and_starts_none() {
 #[test]
 fn a_server_recycles_after_its_builds() {
     let (directory, home, _guard) = setup("recycle", true);
-    let two = [("LSC_SERVER_RECYCLE_BUILDS", "2")];
+    // In one process (`LSC_SERVER_FORK=off`): a forked build is no build of
+    // the server's own and never counts toward a recycle
+    // (`forked_builds_keep_parent_rss_flat`).
+    let two = [("LSC_SERVER_RECYCLE_BUILDS", "2"), ("LSC_SERVER_FORK", "off")];
     let first = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &two);
     assert!(first.status.success(), "the first build failed: {}", text(&first.stderr));
     wait_idle(&home);
@@ -893,13 +1273,7 @@ fn a_peak_over_the_budget_still_starts_the_only_server() {
     );
     // Its lock goes with its process, after its state: wait for that too,
     // so the next client finds the lock free and starts a server.
-    let began = std::time::Instant::now();
-    while std::path::Path::new(&format!("/proc/{pid}")).exists()
-        && began.elapsed() < std::time::Duration::from_secs(30)
-    {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "the stopped server {pid} still runs");
+    wait_pid_gone(&pid);
     let peak_file = short_run(&home).join(format!("lsc/{name}.peak"));
     assert!(peak_file.exists(), "no peak recorded for {name}: {}", server_logs(&home));
     std::fs::write(&peak_file, (13u64 << 30).to_string()).unwrap();
@@ -951,6 +1325,106 @@ fn a_shadow_rate_that_is_no_number_starts_none() {
     assert!(built.status.success(), "the build failed: {err}");
     assert!(
         err.contains("lsc: no build server: LSC_SERVER_SHADOW_EVERY=0 is not a whole number of 1 or more"),
+        "{err}"
+    );
+    assert!(servers(&directory, &home, "on").contains("none running"));
+}
+
+#[test]
+fn the_daemon_planner_shadow_plans_each_served_build() {
+    let (directory, home, _guard) = setup("daemon-plan", true);
+    let set = [("LSC_SERVER_DAEMON_SHADOW_EVERY", "1")];
+    for (at, greeting) in ["hello", "hello again"].iter().enumerate() {
+        if at > 0 {
+            std::fs::write(directory.join("util/util.lsc"), util(greeting)).unwrap();
+            wait_idle(&home);
+        }
+        let built = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &set);
+        let err = text(&built.stderr);
+        assert!(built.status.success(), "build {} failed: {err}", at + 1);
+        assert!(!err.contains("is not served"), "build {} was not served: {err}", at + 1);
+        let ran = Command::new(directory.join("out")).checked_output();
+        assert_eq!(text(&ran.stdout), format!("{greeting}\n"));
+    }
+    wait_idle(&home);
+    let _ = lsc(&directory, &home, "on", &["server", "stop", "--all"]);
+    let log = std::fs::read_to_string(short_run(&home).join("lsc/daemon.log")).unwrap_or_default();
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 3, "a workspace, then a plan and its check: {log}\n{}", server_logs(&home));
+    assert!(lines[0].contains("workspace built (first): "), "no workspace: {log}");
+    assert!(lines[0].contains(" 0 unread"), "a file did not read: {log}");
+    assert!(
+        lines[1].contains("plan 1 fast_body_only: 1 files in 1 modules, 1 edited"),
+        "not the body-only plan of util.lsc: {log}"
+    );
+    assert!(lines[1].ends_with("; shadow: 0 differences"), "the shadow differed: {log}");
+    assert!(lines[2].contains(": check_file: 1 files ("), "check_file did not check util.lsc: {log}");
+    assert!(
+        lines[2].contains(" 0 differences against the cold check"),
+        "check_file differed from the served build's check: {log}"
+    );
+}
+
+#[test]
+fn the_daemon_planner_counts_its_plans_across_recycled_servers() {
+    let (directory, home, _guard) = setup("daemon-plan-count", true);
+    let set = [("LSC_SERVER_RECYCLE_BUILDS", "2"), ("LSC_SERVER_DAEMON_SHADOW_EVERY", "2")];
+    // Builds until the second plan: a build that meets a server still
+    // leaving (its lock not yet released) runs in a child, as it should,
+    // and steps nothing, so it may take more than four.
+    let mut log = String::new();
+    let mut recycled = 0;
+    for round in 0..10 {
+        std::fs::write(directory.join("util/util.lsc"), util(&format!("hello {round}"))).unwrap();
+        wait_idle(&home);
+        let built = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &set);
+        assert!(built.status.success(), "build {round} failed: {}", text(&built.stderr));
+        wait_idle(&home);
+        log = std::fs::read_to_string(short_run(&home).join("lsc/daemon.log")).unwrap_or_default();
+        if log.contains(": plan 2 ") {
+            break;
+        }
+        // A server that has just recycled is let go before the next build.
+        let now = server_logs(&home).matches("exits to recycle").count();
+        if now > recycled {
+            recycled = now;
+            let _ = gone_within(&directory, &home, 60);
+        }
+    }
+    let _ = lsc(&directory, &home, "on", &["server", "stop", "--all"]);
+    let logs = server_logs(&home);
+    assert!(logs.contains("exits to recycle: 2 builds"), "no server recycled: {logs}");
+    let lines: Vec<&str> = log.lines().collect();
+    let built = lines.iter().filter(|l| l.contains(": workspace built (first): ")).count();
+    assert!(built >= 2, "each server builds its own workspace: {log}\n{logs}");
+    let first = lines.iter().find(|l| l.contains(": plan 1 ")).unwrap_or_else(|| panic!("no plan 1: {log}"));
+    assert!(first.ends_with("; shadow not due"), "plan 1 was checked at the rate 2: {log}");
+    let second = lines.iter().find(|l| l.contains(": plan 2 ")).unwrap_or_else(|| panic!("no plan 2: {log}"));
+    assert!(second.contains("fast_body_only"), "plan 2 is not a body-only plan: {log}");
+    assert!(second.ends_with("; shadow: 0 differences"), "plan 2 was not checked, or differed: {log}");
+    let checks: Vec<&&str> = lines.iter().filter(|l| l.contains(": check_file: ")).collect();
+    assert!(checks.len() >= 2, "check_file did not check each plan: {log}");
+    assert!(
+        checks.iter().all(|l| l.contains(" 0 differences against the cold check")),
+        "check_file differed from the served build's check: {log}"
+    );
+    assert!(
+        !log.contains("failed") && !log.contains("not built"),
+        "a plan failed or a workspace was not built: {log}"
+    );
+}
+
+#[test]
+fn a_daemon_planner_rate_that_is_no_number_starts_none() {
+    let (directory, home, _guard) = setup("daemon-plan-bad", true);
+    let bad = [("LSC_SERVER_DAEMON_SHADOW_EVERY", "often")];
+    let built = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &bad);
+    let err = text(&built.stderr);
+    assert!(built.status.success(), "the build failed: {err}");
+    assert!(
+        err.contains(
+            "lsc: no build server: LSC_SERVER_DAEMON_SHADOW_EVERY=often is not a whole number of 1 or more"
+        ),
         "{err}"
     );
     assert!(servers(&directory, &home, "on").contains("none running"));
@@ -1193,9 +1667,9 @@ fn a_signal_to_the_client_stops_the_served_build() {
     assert!(sent.success());
     let status = child.wait().unwrap();
     assert_eq!(status.code(), Some(143), "the client did not exit as SIGTERM says: {status:?}");
-    // The server ends with its client's signal, then the kernel drops its
-    // lock as it exits: up to 30 s for that on a loaded host, as the stop
-    // tests wait, where a fixed 300 ms could catch it still exiting.
+    // The client kills the server on its signal, then the kernel drops the server's lock as it
+    // exits: up to 30 s for that on a loaded host, as the stop tests wait, where a fixed 300 ms
+    // could catch it still exiting.
     assert!(
         gone_within(&directory, &home, 30),
         "the server outlived the signal by 30 s: {}",
@@ -1820,15 +2294,32 @@ fn the_print_next_check_child_ends_with_its_build() {
 }
 
 /// A shadow that runs past its limit is killed and reaped, and shadow.log
-/// says it did not finish.
+/// says it did not finish: in the server's process (the default), where the
+/// shadow is the server's child.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_shadow_past_its_limit_is_killed_and_reaped() {
-    let (directory, home, _guard) = setup("shadow-limit", true);
+    shadow_past_its_limit("shadow-limit", "off");
+}
+
+/// As `a_shadow_past_its_limit_is_killed_and_reaped`, with
+/// `LSC_SERVER_FORK=on`: the second build and its shadow run in a forked
+/// child, so the shadow is the server's grandchild, which the child kills
+/// and reaps.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_forked_builds_shadow_past_its_limit_is_killed_and_reaped() {
+    shadow_past_its_limit("shadow-limit-fork", "on");
+}
+
+#[cfg(target_os = "linux")]
+fn shadow_past_its_limit(name: &str, fork: &str) {
+    let (directory, home, _guard) = setup(name, true);
     let extra = [
         ("LSC_SERVER_SHADOW_EVERY", "2"),
         ("LSC_CHILD_TEST_HOLD", "shadow"),
         ("LSC_SERVER_SHADOW_TEST_MS", "1500"),
+        ("LSC_SERVER_FORK", fork),
     ];
     let first = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &extra);
     assert!(first.status.success(), "{}", text(&first.stderr));
@@ -1840,7 +2331,9 @@ fn a_shadow_past_its_limit_is_killed_and_reaped() {
     let watcher = std::thread::spawn(move || {
         let began = std::time::Instant::now();
         while began.elapsed() < std::time::Duration::from_secs(60) {
-            if let Some(found) = sleep_child_of(&pid) {
+            // Below the server: its child, or under `LSC_SERVER_FORK=on` its
+            // forked child's.
+            if let Some((found, _)) = sleep_below(&pid) {
                 return Some(found);
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1861,26 +2354,10 @@ fn a_shadow_past_its_limit_is_killed_and_reaped() {
     }
     assert!(log.contains("the shadow did not finish"), "shadow.log: {log}\n{}", server_logs(&home));
     assert!(ended(&shadow), "the shadow past its limit still runs");
-}
-
-/// The pid of a `sleep` process whose parent is `parent`, from /proc.
-#[cfg(target_os = "linux")]
-fn sleep_child_of(parent: &str) -> Option<String> {
-    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
-        let pid = entry.file_name().to_string_lossy().to_string();
-        if !pid.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
-        // `pid (comm) state ppid ...`: comm may hold spaces, so split after its `)`.
-        let Some(close) = stat.rfind(')') else { continue };
-        let comm = &stat[stat.find('(').map_or(0, |i| i + 1)..close];
-        let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
-        if comm == "sleep" && rest.get(1) == Some(&parent) {
-            return Some(pid);
-        }
-    }
-    None
+    // A forked child is logged once the server has reaped it: wait for that.
+    wait_idle(&home);
+    let forked = server_logs(&home).matches("served a build in child").count();
+    assert_eq!(forked, usize::from(fork == "on"), "forked builds under LSC_SERVER_FORK={fork}");
 }
 
 /// Whether process `pid` has ended: gone from /proc, or a zombie.
@@ -1893,17 +2370,34 @@ fn ended(pid: &str) -> bool {
 }
 
 /// A server SIGKILLed while its shadow runs leaves no shadow behind: the
-/// kernel ends the tied child with it.
+/// kernel ends the tied child with it. In the server's process (the
+/// default), the shadow is the server's child.
 /// Before, a signal sent to the server alone, not to its unit or group,
 /// left its build's children running.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_server_killed_mid_shadow_leaves_no_child_running() {
-    let (directory, home, _guard) = setup("tied-shadow", true);
+    server_killed_mid_shadow("tied-shadow", "off");
+}
+
+/// As `a_server_killed_mid_shadow_leaves_no_child_running`, with
+/// `LSC_SERVER_FORK=on`: the shadow is the server's grandchild, so the
+/// kernel ends the forked child with the server, and the shadow with the
+/// child.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_server_killed_mid_forked_shadow_leaves_no_child_running() {
+    server_killed_mid_shadow("tied-shadow-fork", "on");
+}
+
+#[cfg(target_os = "linux")]
+fn server_killed_mid_shadow(name: &str, fork: &str) {
+    let (directory, home, _guard) = setup(name, true);
     // A rate of 2: the first build starts the server unshadowed, the second
     // is shadowed, and the hold makes its shadow `/bin/sleep 120`. The same
     // variables in both calls, so both name one server.
-    let extra = [("LSC_SERVER_SHADOW_EVERY", "2"), ("LSC_CHILD_TEST_HOLD", "shadow")];
+    let extra =
+        [("LSC_SERVER_SHADOW_EVERY", "2"), ("LSC_CHILD_TEST_HOLD", "shadow"), ("LSC_SERVER_FORK", fork)];
     let first = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &extra);
     assert!(first.status.success(), "{}", text(&first.stderr));
     let listed = servers(&directory, &home, "on");
@@ -1911,38 +2405,22 @@ fn a_server_killed_mid_shadow_leaves_no_child_running() {
     let pid = pid_of(&listed);
     std::fs::write(directory.join("util/util.lsc"), util("hello again")).unwrap();
     wait_idle(&home);
-    let mut client = Command::new(lsc_named(&home))
-        .current_dir(&directory)
-        .args(["build", "main.lsc", "-o", "out"])
-        .env("LSC_SERVER", "on")
-        .env("LSC_SERVER_MEMORY", "64G")
-        .env("XDG_RUNTIME_DIR", short_run(&home))
-        .env("XDG_CACHE_HOME", home.join("cache"))
-        .env("LSC_BUILD_CACHE_LOG", "1")
-        .env("LSC_LINK_PATCH", "verify")
-        .env("LSC_DIAGNOSTICS_LOG", "off")
-        .envs(extra.iter().copied())
-        .env_remove("LSC_BUILD_CACHE")
-        .env_remove("LSC_COMPILER")
-        .env_remove("LSC_FRONT_DOOR")
-        .env_remove("LSC_TEST_COMPILER")
-        .env_remove("CI")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    // The build itself comes first, then the shadow: up to 60 s.
+    let mut client = lsc_spawn(&directory, &home, &["build", "main.lsc", "-o", "out"], &extra);
+    // The build itself comes first, then the shadow: up to 60 s. It is found
+    // below the server: its child, or its forked child's.
     let began = std::time::Instant::now();
-    let mut shadow = sleep_child_of(&pid);
+    let mut shadow = sleep_below(&pid);
     while shadow.is_none() && began.elapsed() < std::time::Duration::from_secs(60) {
         std::thread::sleep(std::time::Duration::from_millis(20));
-        shadow = sleep_child_of(&pid);
+        shadow = sleep_below(&pid);
     }
-    let Some(shadow) = shadow else {
-        let _ = client.kill();
-        let _ = client.wait();
+    let Some((shadow, parent)) = shadow else {
+        let _ = client.child.kill();
+        let _ = client.child.wait();
         panic!("the server started no shadow within 60 s\n{}", server_logs(&home));
     };
+    // Forked, the shadow's parent is the forked child, not the server.
+    let grandchild = fork == "on" && parent != pid;
     let killed = Command::new("kill").args(["-KILL", &pid]).checked_status();
     assert!(killed.success());
     // The kernel sends the tied child SIGKILL as the server exits: up to 5 s.
@@ -1954,11 +2432,1146 @@ fn a_server_killed_mid_shadow_leaves_no_child_running() {
     if left {
         let _ = Command::new("kill").args(["-KILL", &shadow]).status();
     }
-    let done = ends_within(&mut client, 60);
+    let done = ends_within(&mut client.child, 60);
     if !done {
-        let _ = client.kill();
+        let _ = client.child.kill();
     }
-    let _ = client.wait();
+    let _ = client.child.wait();
     assert!(!left, "the shadow outlived its SIGKILLed server by 5 s");
     assert!(done, "the client did not end after its server was killed");
+    assert!(fork != "on" || grandchild, "the forked build's shadow was the server's own child");
+}
+
+/// A served warm edit that patches the link preserves `link_keys` and
+/// `link_after` for untouched modules (link_patch.lsc, `patchKeptLinkKeys`),
+/// unlocking `lower_key_memo`, `check_digest_reuse`, and `rest_reuse` across
+/// patched links and chained patches, while edited modules are invalidated and
+/// the resulting executable matches a clean `LSC_BUILD_CACHE=off` build
+/// byte-for-byte.
+#[test]
+fn patched_link_preserves_link_keys_for_untouched_modules() {
+    let (directory, home, _guard) = setup("patch-link-keys", true);
+    std::fs::create_dir_all(directory.join("a")).unwrap();
+    std::fs::create_dir_all(directory.join("b")).unwrap();
+    std::fs::create_dir_all(directory.join("c")).unwrap();
+    std::fs::write(directory.join("a/a.lsc"), "pub fn joinAll(...xs: List<str>) -> str:\n  xs.join(\",\")\n")
+        .unwrap();
+    std::fs::write(directory.join("c/c.lsc"), "pub fn val() -> str:\n  \"v1\"\n").unwrap();
+    std::fs::write(
+        directory.join("b/b.lsc"),
+        "import a\nimport c\n\npub fn render() -> str:\n  a.joinAll(\"x\", \"y\") + \":\" + c.val()\n",
+    )
+    .unwrap();
+    std::fs::write(directory.join("main.lsc"), "import b\n\nfn main[log]():\n  log(b.render())\n").unwrap();
+
+    // In one process (`LSC_SERVER_FORK=off`), so each build chains on the
+    // last one's link and keys: a forked child's go with it.
+    let verify_env = [
+        ("LSC_SERVER_FORK", "off"),
+        ("LSC_CHECK_RELOCATE", "on"),
+        ("LSC_LINK_PATCH", "verify"),
+        ("LSC_LOWER_KEY_MEMO", "verify"),
+        ("LSC_CHECK_DIGEST_REUSE", "verify"),
+        ("LSC_REST_REUSE", "verify"),
+    ];
+
+    // 1. Cold full link populates caches, key memo pack, check digest pack, and rest pack.
+    let first = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &verify_env);
+    let err1 = text(&first.stderr);
+    assert!(first.status.success(), "cold build failed:\n{err1}");
+    let run1 = Command::new(directory.join("out")).checked_output();
+    assert!(run1.status.success());
+    assert_eq!(text(&run1.stdout).trim(), "x,y:v1");
+
+    // 2. First warm edit to c/c.lsc body: link patches, preserves link keys for untouched
+    // modules, check_resident splices and populates module_keys, so 3 untouched runs are keyed
+    // and written to the key-memo pack.
+    std::fs::write(directory.join("c/c.lsc"), "pub fn val() -> str:\n  \"v2\"\n").unwrap();
+    wait_idle(&home);
+    let second = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &verify_env);
+    let err2 = text(&second.stderr);
+    assert!(second.status.success(), "patched build 2 failed:\n{err2}");
+    assert!(
+        err2.lines().any(|l| l == "lsc build: link patch: patched"),
+        "expected patched link on build 2:\n{err2}"
+    );
+    assert!(
+        err2.lines().any(|l| l.starts_with("lsc build: rest reuse: kept 3 of 4 modules")),
+        "expected rest reuse of 3 untouched modules on build 2:\n{err2}"
+    );
+    assert!(
+        err2.lines().any(|l| l.starts_with(
+            "lsc build: check digest reuse: verify, 3 of 4 groups reused, 3 compared, 0 differ"
+        )),
+        "expected check digest reuse of 3 untouched groups on build 2:\n{err2}"
+    );
+    assert!(
+        !err2.contains("the link kept no module keys this build"),
+        "patched link unexpectedly dropped all module keys:\n{err2}"
+    );
+    assert!(
+        err2.contains("(3 runs keyed,"),
+        "expected 3 untouched runs keyed on first warm patched build:\n{err2}"
+    );
+    assert!(
+        err2.lines().any(|l| l.starts_with("lsc build: check resident: spliced,")),
+        "expected resident check splice on build 2:\n{err2}"
+    );
+    assert!(
+        err2.lines().any(|l| l.starts_with("lsc build: check cache: 0 hits, 0 misses,")),
+        "spliced build should keep 0 check cache hits:\n{err2}"
+    );
+    let run2 = Command::new(directory.join("out")).checked_output();
+    assert!(run2.status.success());
+    assert_eq!(text(&run2.stdout).trim(), "x,y:v2");
+
+    // Verify byte-for-byte parity against a fresh uncached build.
+    let fresh2 = lsc_with(
+        &directory,
+        &home,
+        "off",
+        &["build", "main.lsc", "-o", "out_fresh"],
+        &[("LSC_BUILD_CACHE", "off")],
+    );
+    assert!(fresh2.status.success(), "fresh build 2 failed:\n{}", text(&fresh2.stderr));
+    assert_eq!(
+        std::fs::read(directory.join("out")).unwrap(),
+        std::fs::read(directory.join("out_fresh")).unwrap(),
+        "patched served binary differed from fresh uncached build"
+    );
+
+    // 3. Second warm edit to c/c.lsc body: all 3 untouched runs hit the key memo pack!
+    std::fs::write(directory.join("c/c.lsc"), "pub fn val() -> str:\n  \"v2b\"\n").unwrap();
+    wait_idle(&home);
+    let second_b = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &verify_env);
+    let err2b = text(&second_b.stderr);
+    assert!(second_b.status.success(), "patched build 2b failed:\n{err2b}");
+    assert!(
+        err2b.lines().any(|l| l == "lsc build: link patch: patched"),
+        "expected patched link on build 2b:\n{err2b}"
+    );
+    assert!(
+        err2b.contains("key memo verify: 3 hits, 1 misses (3 runs keyed, 3 in the pack,"),
+        "expected 3 untouched runs to hit key memo and 1 edited run unkeyed:\n{err2b}"
+    );
+    let run2b = Command::new(directory.join("out")).checked_output();
+    assert!(run2b.status.success());
+    assert_eq!(text(&run2b.stdout).trim(), "x,y:v2b");
+
+    // 4. Chained patch editing b/b.lsc body: a and main still hit key memo; c stays unkeyed.
+    std::fs::write(
+        directory.join("b/b.lsc"),
+        "import a\nimport c\n\npub fn render() -> str:\n  a.joinAll(\"z\", \"y\") + \":\" + c.val()\n",
+    )
+    .unwrap();
+    wait_idle(&home);
+    let third = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &verify_env);
+    let err3 = text(&third.stderr);
+    assert!(third.status.success(), "chained patched build 3 failed:\n{err3}");
+    assert!(
+        err3.lines().any(|l| l == "lsc build: link patch: patched"),
+        "expected chained patched link on build 3:\n{err3}"
+    );
+    assert!(
+        err3.contains("key memo verify: 2 hits, 2 misses (2 runs keyed,"),
+        "expected 2 untouched runs to hit key memo on chained patch:\n{err3}"
+    );
+    let run3 = Command::new(directory.join("out")).checked_output();
+    assert!(run3.status.success());
+    assert_eq!(text(&run3.stdout).trim(), "z,y:v2b");
+
+    // 5. Revert c/c.lsc back to v1 in a chained patch: c stays unkeyed and output updates cleanly.
+    std::fs::write(directory.join("c/c.lsc"), "pub fn val() -> str:\n  \"v1\"\n").unwrap();
+    wait_idle(&home);
+    let fourth = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &verify_env);
+    let err4 = text(&fourth.stderr);
+    assert!(fourth.status.success(), "reverted patched build 4 failed:\n{err4}");
+    assert!(
+        err4.lines().any(|l| l == "lsc build: link patch: patched"),
+        "expected patched link on build 4:\n{err4}"
+    );
+    assert!(
+        err4.contains("key memo verify: 2 hits, 2 misses (2 runs keyed,"),
+        "reverted module must not resurrect its cleared link key:\n{err4}"
+    );
+    let run4 = Command::new(directory.join("out")).checked_output();
+    assert!(run4.status.success());
+    assert_eq!(text(&run4.stdout).trim(), "z,y:v1");
+    same_as_plain(&directory, &home);
+
+    // 6. Signature change in c/c.lsc + caller update in b/b.lsc: links in full, no stale reuse.
+    std::fs::write(directory.join("c/c.lsc"), "pub fn val(tag: str) -> str:\n  tag + \"-v3\"\n").unwrap();
+    std::fs::write(
+        directory.join("b/b.lsc"),
+        "import a\nimport c\n\npub fn render() -> str:\n  a.joinAll(\"z\", \"y\") + \":\" + c.val(\"ok\")\n",
+    )
+    .unwrap();
+    wait_idle(&home);
+    let fifth = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &verify_env);
+    let err5 = text(&fifth.stderr);
+    assert!(fifth.status.success(), "signature-change build 5 failed:\n{err5}");
+    assert!(
+        !err5.lines().any(|l| l == "lsc build: link patch: patched"),
+        "signature change across two modules should not patch:\n{err5}"
+    );
+    let run5 = Command::new(directory.join("out")).checked_output();
+    assert!(run5.status.success());
+    assert_eq!(text(&run5.stdout).trim(), "z,y:ok-v3");
+    same_as_plain(&directory, &home);
+    let _ = lsc(&directory, &home, "on", &["server", "stop", "--all"]);
+}
+
+/// A chained splice after an earlier splice redid a non-last run (`b`, moved
+/// to the tables' tail) must preserve that run's slice when cutting the last
+/// function's tail (`residentLoopEnd`), verified under `LSC_CHECK_RESIDENT=verify`.
+#[test]
+fn chained_resident_splice_preserves_earlier_redone_run() {
+    let (directory, home, _guard) = setup("resident-chained-tail", true);
+    std::fs::create_dir_all(directory.join("a")).unwrap();
+    std::fs::create_dir_all(directory.join("b")).unwrap();
+    std::fs::create_dir_all(directory.join("c")).unwrap();
+    std::fs::write(directory.join("a/a.lsc"), "pub fn joinAll(...xs: List<str>) -> str:\n  xs.join(\",\")\n")
+        .unwrap();
+    std::fs::write(directory.join("c/c.lsc"), "pub fn val() -> str:\n  \"v1\"\n").unwrap();
+    std::fs::write(
+        directory.join("b/b.lsc"),
+        "import a\nimport c\n\npub fn render() -> str:\n  a.joinAll(\"x\", \"y\") + \":\" + c.val()\n",
+    )
+    .unwrap();
+    std::fs::write(directory.join("main.lsc"), "import b\n\nfn main[log]():\n  log(b.render())\n").unwrap();
+    // In one process (`LSC_SERVER_FORK=off`), so the third build's splice
+    // chains on the second's.
+    let extra = [("LSC_CHECK_RESIDENT", "verify"), ("LSC_SERVER_FORK", "off")];
+    let first = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &extra);
+    assert!(first.status.success(), "first build failed:\n{}", text(&first.stderr));
+    // Edit non-last run `b`: splice redoes `b` at the tail.
+    std::fs::write(
+        directory.join("b/b.lsc"),
+        "import a\nimport c\n\npub fn render() -> str:\n  a.joinAll(\"z\", \"y\") + \":\" + c.val()\n",
+    )
+    .unwrap();
+    wait_idle(&home);
+    let second = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &extra);
+    let err2 = text(&second.stderr);
+    assert!(second.status.success(), "second build failed:\n{err2}");
+    assert!(
+        err2.lines().any(|l| l.starts_with("lsc build: check resident verify: the splice of 1 runs")),
+        "expected verified splice of 1 run:\n{err2}"
+    );
+    // Edit `c` (the last function): chained splice must keep `b`'s tail slice intact.
+    std::fs::write(directory.join("c/c.lsc"), "pub fn val() -> str:\n  \"v2\"\n").unwrap();
+    wait_idle(&home);
+    let third = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &extra);
+    let err3 = text(&third.stderr);
+    assert!(third.status.success(), "chained splice failed:\n{err3}");
+    assert!(
+        err3.lines().any(|l| l.starts_with("lsc build: check resident verify: the splice of 0 runs")),
+        "expected verified chained splice of 0 runs:\n{err3}"
+    );
+    let ran = Command::new(directory.join("out")).checked_output();
+    assert!(ran.status.success());
+    assert_eq!(text(&ran.stdout).trim(), "z,y:v2");
+    same_as_plain(&directory, &home);
+    let _ = lsc(&directory, &home, "on", &["server", "stop", "--all"]);
+}
+
+/// A client arriving while its server holds `.resetting` waits cleanly and is
+/// served by the warm server instead of falling back to a cold child build,
+/// while `LSC_SERVER_RESET_WAIT_MS=0` refuses to queue in the socket backlog
+/// and falls back immediately.
+#[test]
+fn a_client_waits_on_a_resetting_server_instead_of_falling_back() {
+    let (directory, home, _guard) = setup("reset-wait", true);
+    let hold = [("LSC_SERVER_TEST_RESET_HOLD_MS", "2500")];
+    let first = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &hold);
+    assert!(first.status.success(), "first build failed: {}", text(&first.stderr));
+    let listed = servers(&directory, &home, "on");
+    assert!(!listed.contains("none running"), "no server after first build: {}", server_logs(&home));
+    let name = listed.split_whitespace().next().unwrap().to_string();
+    let pid = pid_of(&listed);
+    let run = short_run(&home).join("lsc");
+    let reset_mark = run.join(format!("{name}.resetting"));
+    let mark_wait = std::time::Instant::now();
+    while !reset_mark.exists() && mark_wait.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(reset_mark.exists(), "server never created resetting mark");
+    let err_before = std::fs::metadata(run.join(format!("{name}.err"))).unwrap().len();
+    // Prove `serverWaitResetting` actively gates the socket instead of letting
+    // clients queue in the Unix socket backlog: with wait=0 while `.resetting`
+    // is held for 2.5 s, a probe client falls back to a child immediately.
+    let probe_began = std::time::Instant::now();
+    let zero_wait = [("LSC_SERVER_TEST_RESET_HOLD_MS", "2500"), ("LSC_SERVER_RESET_WAIT_MS", "0")];
+    let probe = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out-probe"], &zero_wait);
+    let probe_ms = probe_began.elapsed().as_millis();
+    let probe_err = text(&probe.stderr);
+    assert!(probe.status.success(), "zero-wait probe failed: {probe_err}");
+    assert!(
+        probe_err.contains("is not served"),
+        "wait=0 probe should fall back instead of queuing in socket backlog: {probe_err}"
+    );
+    assert!(
+        probe_ms < 2000,
+        "wait=0 probe waited {probe_ms} ms instead of falling back while .resetting was held"
+    );
+    // Immediately edit and build with default wait while `.resetting` is still
+    // held: this client must wait out the reset and be served by the same PID.
+    std::fs::write(directory.join("util/util.lsc"), util("served after reset")).unwrap();
+    let second = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &hold);
+    let err2 = text(&second.stderr);
+    assert!(second.status.success(), "second build failed: {err2}");
+    assert!(!err2.contains("is not served"), "second build fell back to child instead of waiting: {err2}");
+    let after = servers(&directory, &home, "on");
+    assert_eq!(pid_of(&after), pid, "second build did not reuse the resetting server: {after}");
+    let err_after = std::fs::metadata(run.join(format!("{name}.err"))).unwrap().len();
+    assert!(err_after >= err_before, "server log shrank");
+    let ran = Command::new(directory.join("out")).checked_output();
+    assert_eq!(text(&ran.stdout), "served after reset\n");
+    same_as_plain(&directory, &home);
+}
+
+/// When two clients arrive concurrently while `.resetting` is held, at most one
+/// claims the server and waits to be served while the other falls back at once
+/// to a parallel child build instead of queuing behind the first build in the
+/// socket backlog.
+#[test]
+fn two_clients_arriving_during_reset_claim_exclusively() {
+    let (directory, home, _guard) = setup("reset-exclusive-claim", true);
+    let hold = [("LSC_SERVER_TEST_RESET_HOLD_MS", "2500")];
+    let first = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &hold);
+    assert!(first.status.success(), "first build failed: {}", text(&first.stderr));
+    let listed = servers(&directory, &home, "on");
+    assert!(!listed.contains("none running"), "no server after first build: {}", server_logs(&home));
+    let name = listed.split_whitespace().next().unwrap().to_string();
+    let pid = pid_of(&listed);
+    let reset_mark = short_run(&home).join(format!("lsc/{name}.resetting"));
+    let mark_wait = std::time::Instant::now();
+    while !reset_mark.exists() && mark_wait.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(reset_mark.exists(), "server never created resetting mark");
+    std::fs::write(directory.join("util/util.lsc"), util("exclusive claim")).unwrap();
+
+    let dir_a = directory.clone();
+    let home_a = home.clone();
+    let handle_a = std::thread::spawn(move || {
+        let t0 = std::time::Instant::now();
+        let out = lsc_with(
+            &dir_a,
+            &home_a,
+            "on",
+            &["build", "main.lsc", "-o", "out-a"],
+            &[("LSC_SERVER_TEST_RESET_HOLD_MS", "2500"), ("LSC_SERVER_RESET_WAIT_MS", "10000")],
+        );
+        (out, t0.elapsed().as_millis())
+    });
+    let dir_b = directory.clone();
+    let home_b = home.clone();
+    let handle_b = std::thread::spawn(move || {
+        let t0 = std::time::Instant::now();
+        let out = lsc_with(
+            &dir_b,
+            &home_b,
+            "on",
+            &["build", "main.lsc", "-o", "out-b"],
+            &[("LSC_SERVER_TEST_RESET_HOLD_MS", "2500"), ("LSC_SERVER_RESET_WAIT_MS", "10000")],
+        );
+        (out, t0.elapsed().as_millis())
+    });
+    let (out_a, ms_a) = handle_a.join().unwrap();
+    let (out_b, ms_b) = handle_b.join().unwrap();
+    let err_a = text(&out_a.stderr);
+    let err_b = text(&out_b.stderr);
+    assert!(out_a.status.success(), "client A failed: {err_a}");
+    assert!(out_b.status.success(), "client B failed: {err_b}");
+
+    let a_served = !err_a.contains("is not served");
+    let b_served = !err_b.contains("is not served");
+    assert!(
+        a_served ^ b_served,
+        "expected exactly one served client and one immediate fallback during .resetting:\nA (served={a_served}, {ms_a} ms): {err_a}\nB (served={b_served}, {ms_b} ms): {err_b}"
+    );
+    let (served_ms, fallback_ms) = if a_served { (ms_a, ms_b) } else { (ms_b, ms_a) };
+    assert!(
+        fallback_ms < 2000 && fallback_ms < served_ms,
+        "concurrent arrival queued behind reset/build instead of falling back immediately (fallback={fallback_ms} ms, served={served_ms} ms)"
+    );
+    let after = servers(&directory, &home, "on");
+    assert_eq!(pid_of(&after), pid, "served client did not reuse the resetting server: {after}");
+    assert_eq!(text(&Command::new(directory.join("out-a")).checked_output().stdout), "exclusive claim\n");
+    assert_eq!(text(&Command::new(directory.join("out-b")).checked_output().stdout), "exclusive claim\n");
+    assert_eq!(
+        std::fs::read(directory.join("out-a")).unwrap(),
+        std::fs::read(directory.join("out-b")).unwrap(),
+        "served and concurrent fallback child produced different binaries"
+    );
+}
+
+/// When `LSC_SERVER_RESET_WAIT_MS` expires while a live server still holds
+/// `.resetting`, the client falls back cleanly to a child build; and a stale
+/// `.resetting` mark left after the server exits is cleared automatically.
+#[test]
+fn a_client_falls_back_when_reset_wait_expires_and_clears_stale_resetting() {
+    let (directory, home, _guard) = setup("reset-timeout-stale", true);
+    let hold = [("LSC_SERVER_TEST_RESET_HOLD_MS", "1500")];
+    let first = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &hold);
+    assert!(first.status.success(), "first build failed: {}", text(&first.stderr));
+    let listed = servers(&directory, &home, "on");
+    assert!(!listed.contains("none running"), "no server after first build: {}", server_logs(&home));
+    let name = listed.split_whitespace().next().unwrap().to_string();
+    let run = short_run(&home).join("lsc");
+    // Wait until `.resetting` appears, then run with a tiny 50 ms wait budget:
+    // `LSC_SERVER_RESET_WAIT_MS` is client-only so it targets the same server.
+    let reset_mark = run.join(format!("{name}.resetting"));
+    let began = std::time::Instant::now();
+    while !reset_mark.exists() && began.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(reset_mark.exists(), "server never created resetting mark");
+    std::fs::write(directory.join("util/util.lsc"), util("timeout child")).unwrap();
+    let short_wait = [("LSC_SERVER_TEST_RESET_HOLD_MS", "1500"), ("LSC_SERVER_RESET_WAIT_MS", "50")];
+    let second = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &short_wait);
+    let err2 = text(&second.stderr);
+    assert!(second.status.success(), "timeout fallback build failed: {err2}");
+    assert!(err2.contains("is not served"), "expected child fallback when reset wait expired: {err2}");
+    assert_eq!(text(&Command::new(directory.join("out")).checked_output().stdout), "timeout child\n");
+    wait_idle(&home);
+
+    // Stop the server and plant a stale `.resetting` mark: the next build must
+    // clear it and be served cleanly by a new server.
+    let _ = lsc(&directory, &home, "on", &["server", "stop", "--all"]);
+    assert!(gone_within(&directory, &home, 30), "server did not stop");
+    std::fs::write(&reset_mark, "").unwrap();
+    std::fs::write(directory.join("util/util.lsc"), util("after stale reset")).unwrap();
+    let third = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &hold);
+    let err3 = text(&third.stderr);
+    assert!(third.status.success(), "build after stale resetting failed: {err3}");
+    assert!(!err3.contains("is not served"), "stale resetting mark blocked serving: {err3}");
+    assert_eq!(text(&Command::new(directory.join("out")).checked_output().stdout), "after stale reset\n");
+    same_as_plain(&directory, &home);
+}
+
+/// Rapid back-to-back builds crossing multiple recycle boundaries (8 builds at
+/// `LSC_SERVER_RECYCLE_BUILDS=3`, with no `wait_idle`) must all be served with
+/// zero cold child fallbacks, bounded RSS, and bit-exact binary parity.
+#[test]
+fn rapid_back_to_back_builds_past_recycle_all_serve_with_bit_exact_parity() {
+    let (directory, home, _guard) = setup("rapid-recycle", true);
+    // In one process (`LSC_SERVER_FORK=off`), whose builds recycle; forked
+    // builds never do (`forked_builds_keep_parent_rss_flat`).
+    let recycle = [("LSC_SERVER_RECYCLE_BUILDS", "3"), ("LSC_SERVER_FORK", "off")];
+    let mut peaks: Vec<u64> = Vec::new();
+    for step in 1..=8 {
+        let msg = format!("rapid step {step}");
+        std::fs::write(directory.join("util/util.lsc"), util(&msg)).unwrap();
+        let built = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &recycle);
+        let err = text(&built.stderr);
+        assert!(built.status.success(), "step {step} failed: {err}");
+        assert!(
+            !err.contains("is not served"),
+            "step {step} fell back to child on rapid back-to-back sequence: {err}\n{}",
+            server_logs(&home)
+        );
+        let ran = Command::new(directory.join("out")).checked_output();
+        assert_eq!(text(&ran.stdout), format!("{msg}\n"));
+        let status = servers(&directory, &home, "on");
+        if !status.contains("none running") {
+            peaks.push(peak_of(&status));
+        }
+    }
+    let logs = server_logs(&home);
+    assert!(
+        logs.matches("exits to recycle: 3 builds").count() >= 2,
+        "expected at least 2 recycles across 8 builds: {logs}"
+    );
+    assert!(!peaks.is_empty(), "expected live server peak samples");
+    let max_peak = *peaks.iter().max().unwrap();
+    // Bounded RSS on the small test program: well under 2 GiB even across 8 builds.
+    assert!(max_peak < 2u64 << 30, "server peak RSS grew unexpectedly across rapid builds: {max_peak} bytes");
+    same_as_plain(&directory, &home);
+}
+
+/// Error-recovery builds and concurrent overlapping requests keep the server
+/// healthy: a failed build leaves subsequent fixed builds served with bit-exact
+/// parity, and an overlapping request during an active `.busy` build falls back
+/// to a child cleanly without breaking the server.
+#[test]
+fn error_recovery_and_concurrent_builds_stay_served_and_accurate() {
+    let (directory, home, _guard) = setup("err-and-concurrent", true);
+    let first = lsc(&directory, &home, "on", &["build", "main.lsc", "-o", "out"]);
+    assert!(first.status.success(), "first build failed: {}", text(&first.stderr));
+
+    // Break util.lsc with a type error (no wait_idle before or after).
+    std::fs::write(directory.join("util/util.lsc"), "pub fn greeting() -> str:\n  123\n").unwrap();
+    let broken = lsc(&directory, &home, "on", &["build", "main.lsc", "-o", "out"]);
+    assert!(!broken.status.success(), "broken build unexpectedly succeeded");
+    assert!(
+        !text(&broken.stderr).contains("is not served"),
+        "broken build should still be served: {}",
+        text(&broken.stderr)
+    );
+
+    // Fix util.lsc immediately and rebuild without wait_idle.
+    std::fs::write(directory.join("util/util.lsc"), util("recovered ok")).unwrap();
+    let fixed = lsc(&directory, &home, "on", &["build", "main.lsc", "-o", "out"]);
+    let fixed_err = text(&fixed.stderr);
+    assert!(fixed.status.success(), "recovery build failed: {fixed_err}");
+    assert!(!fixed_err.contains("is not served"), "recovery build fell back to child: {fixed_err}");
+    assert_eq!(text(&Command::new(directory.join("out")).checked_output().stdout), "recovered ok\n");
+    same_as_plain(&directory, &home);
+
+    // Concurrent overlapping builds: hold build A in `.busy` while build B arrives.
+    let _ = lsc(&directory, &home, "on", &["server", "stop", "--all"]);
+    assert!(gone_within(&directory, &home, 30), "server did not stop before concurrent test");
+    let hold_env = [("LSC_SERVER_TEST_HOLD_MS", "1500")];
+    let warm = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out-a"], &hold_env);
+    assert!(warm.status.success(), "warm hold build failed: {}", text(&warm.stderr));
+    wait_idle(&home);
+    let listed = servers(&directory, &home, "on");
+    let name = listed.split_whitespace().next().unwrap().to_string();
+    let busy_mark = short_run(&home).join(format!("lsc/{name}.busy"));
+
+    let dir_a = directory.clone();
+    let home_a = home.clone();
+    let handle_a = std::thread::spawn(move || {
+        lsc_with(&dir_a, &home_a, "on", &["build", "main.lsc", "-o", "out-a"], &hold_env)
+    });
+    let began = std::time::Instant::now();
+    while !busy_mark.exists() && began.elapsed() < std::time::Duration::from_secs(15) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(busy_mark.exists(), "build A never marked server busy");
+    let out_b = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out-b"], &hold_env);
+    let out_a = handle_a.join().unwrap();
+    assert!(out_a.status.success(), "build A failed: {}", text(&out_a.stderr));
+    assert!(out_b.status.success(), "build B failed: {}", text(&out_b.stderr));
+    assert!(!text(&out_a.stderr).contains("is not served"), "build A was not served");
+    assert!(
+        text(&out_b.stderr).contains("is not served"),
+        "build B should fall back to child while build A holds .busy: {}",
+        text(&out_b.stderr)
+    );
+    assert_eq!(
+        std::fs::read(directory.join("out-a")).unwrap(),
+        std::fs::read(directory.join("out-b")).unwrap(),
+        "concurrent served and child builds produced different binaries"
+    );
+}
+
+#[test]
+fn bad_reset_wait_setting_refuses_server_loudly() {
+    let (directory, home, _guard) = setup("bad-reset-wait", true);
+    let bad = [("LSC_SERVER_RESET_WAIT_MS", "abc")];
+    let built = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &bad);
+    let err = text(&built.stderr);
+    assert!(built.status.success(), "build failed: {err}");
+    assert!(
+        err.contains(
+            "lsc: no build server: LSC_SERVER_RESET_WAIT_MS=abc is not a whole number from 0 to 60000"
+        ),
+        "{err}"
+    );
+    assert!(servers(&directory, &home, "on").contains("none running"));
+}
+
+/// The pids whose parent is `parent`, zombies included, from /proc.
+#[cfg(target_os = "linux")]
+fn children_of(parent: &str) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir("/proc") else { return Vec::new() };
+    entries
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|pid| pid.bytes().all(|b| b.is_ascii_digit()))
+        .filter(|pid| parent_and_comm(pid).is_some_and(|(ppid, _)| ppid == parent))
+        .collect()
+}
+
+/// The resident bytes of process `pid` (`VmRSS` in /proc/<pid>/status), or 0.
+#[cfg(target_os = "linux")]
+fn resident_of(pid: &str) -> u64 {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|kib| kib.parse::<u64>().ok())
+        })
+        .map_or(0, |kib| kib * 1024)
+}
+
+/// A client started and not yet waited for (`lsc_spawn`): `wait` gives its
+/// output, with the fault check every `lsc_with` client gets.
+#[cfg(target_os = "linux")]
+struct Spawned {
+    program: std::ffi::OsString,
+    child: std::process::Child,
+}
+
+#[cfg(target_os = "linux")]
+impl Spawned {
+    fn wait(self) -> Output {
+        let output = self.child.wait_with_output().unwrap();
+        cpu_limit::check_fault(&self.program, &output);
+        output
+    }
+}
+
+/// `lsc <args>` started in `directory` with `lsc_command`'s environment for
+/// `LSC_SERVER=on` and `extra`, so it names the same server as `lsc_with`,
+/// with its output piped.
+#[cfg(target_os = "linux")]
+fn lsc_spawn(directory: &Path, home: &Path, args: &[&str], extra: &[(&str, &str)]) -> Spawned {
+    let (command, child) = lsc_started(directory, home, "on", args, extra, |c| {
+        c.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+    });
+    Spawned { program: command.get_program().to_os_string(), child }
+}
+
+/// The first child of `pid` within 60 s, or a failure naming the logs.
+#[cfg(target_os = "linux")]
+fn first_child_of(pid: &str, home: &Path) -> String {
+    let began = std::time::Instant::now();
+    while began.elapsed() < std::time::Duration::from_secs(60) {
+        if let Some(child) = children_of(pid).into_iter().next() {
+            return child;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the server {pid} forked no child within 60 s\n{}", server_logs(home));
+}
+
+/// The twelve edits of the forked-build series, each util/util.lsc's whole
+/// text and, where it changes, main.lsc's: body edits, a function added, a
+/// compile error and the fix after it, and an edit of the root module.
+#[cfg(target_os = "linux")]
+fn forked_edits() -> Vec<(String, Option<&'static str>)> {
+    let main_more = "import util\n\nfn main[log]():\n  log(util.greeting())\n  log(\"and more\")\n";
+    (1..=12)
+        .map(|at| match at {
+            4 => (format!("{}\npub fn other() -> str:\n  \"other\"\n", util("hello 4")), None),
+            7 => ("pub fn greeting() -> str:\n  123\n".to_string(), None),
+            9 => (format!("{}\npub fn shout(s: str) -> str:\n  s + \"!\"\n", util("hello 9")), None),
+            10 => (util("hello 10"), Some(main_more)),
+            _ => (util(&format!("hello {at}")), None),
+        })
+        .collect()
+}
+
+/// What a forked-build series measured: the server's pid, its resident
+/// bytes after its first build and after each edit's, and each edit
+/// build's time.
+#[cfg(target_os = "linux")]
+struct ForkedSeries {
+    pid: String,
+    resident: Vec<u64>,
+    millis: Vec<u128>,
+}
+
+/// A first build, then `forked_edits`' twelve, each served under `vars`
+/// by the one server the first started, which is left no child after each.
+/// With `plain`, each edit's build is compared with a plain cold one
+/// (`LSC_SERVER=off LSC_BUILD_CACHE=off`): the same status and, where it
+/// built, the same binary, byte for byte.
+#[cfg(target_os = "linux")]
+fn forked_series(directory: &Path, home: &Path, vars: &[(&str, &str)], plain: bool) -> ForkedSeries {
+    let first = lsc_with(directory, home, "on", &["build", "main.lsc", "-o", "out"], vars);
+    assert!(first.status.success(), "the first build failed: {}", text(&first.stderr));
+    wait_idle(home);
+    let listed = servers(directory, home, "on");
+    assert!(!listed.contains("none running"), "no server after the first build: {}", server_logs(home));
+    let pid = pid_of(&listed);
+    let mut resident = vec![resident_of(&pid)];
+    let mut millis = Vec::new();
+    for (at, (util_text, main_text)) in forked_edits().into_iter().enumerate() {
+        std::fs::write(directory.join("util/util.lsc"), &util_text).unwrap();
+        if let Some(main) = main_text {
+            std::fs::write(directory.join("main.lsc"), main).unwrap();
+        }
+        wait_idle(home);
+        let began = std::time::Instant::now();
+        let served = lsc_with(directory, home, "on", &["build", "main.lsc", "-o", "out"], vars);
+        millis.push(began.elapsed().as_millis());
+        let err = text(&served.stderr);
+        assert!(
+            !err.contains("is not served"),
+            "edit {} was not served: {err}\n{}",
+            at + 1,
+            server_logs(home)
+        );
+        if plain {
+            let cold = lsc_with(
+                directory,
+                home,
+                "off",
+                &["build", "main.lsc", "-o", "out-plain"],
+                &[("LSC_BUILD_CACHE", "off")],
+            );
+            assert_eq!(
+                served.status.code(),
+                cold.status.code(),
+                "edit {}: the served build's status is not the plain build's: {err}\nplain: {}",
+                at + 1,
+                text(&cold.stderr)
+            );
+            if served.status.success() {
+                assert!(
+                    std::fs::read(directory.join("out")).unwrap()
+                        == std::fs::read(directory.join("out-plain")).unwrap(),
+                    "edit {}: the forked build's binary differs from the plain build's",
+                    at + 1
+                );
+            }
+        }
+        // Edit 7 is the compile error.
+        assert_eq!(served.status.success(), at + 1 != 7, "edit {}: {err}", at + 1);
+        wait_idle(home);
+        assert_eq!(
+            children_of(&pid),
+            Vec::<String>::new(),
+            "edit {}: the server has a child left, a zombie or one still running\n{}",
+            at + 1,
+            server_logs(home)
+        );
+        resident.push(resident_of(&pid));
+        assert_eq!(pid_of(&servers(directory, home, "on")), pid, "edit {}: another server serves", at + 1);
+    }
+    ForkedSeries { pid, resident, millis }
+}
+
+/// Twelve edit builds, each served in a forked child (`LSC_SERVER_FORK=on`),
+/// one a compile error: each gives a plain cold build's status and binary.
+#[cfg(target_os = "linux")]
+#[test]
+fn forked_builds_match_plain_builds() {
+    let (directory, home, _guard) = setup("fork-parity", true);
+    let vars = [FORK];
+    forked_series(&directory, &home, &vars, true);
+    let logs = server_logs(&home);
+    assert_eq!(logs.matches("served a build in child").count(), 12, "not every edit was forked: {logs}");
+    let _ = lsc(&directory, &home, "on", &["server", "stop", "--all"]);
+}
+
+/// After each of twelve forked builds the server has no child, zombie or
+/// other: it reaps each before it serves again.
+#[cfg(target_os = "linux")]
+#[test]
+fn forked_builds_leave_no_zombie() {
+    let (directory, home, _guard) = setup("fork-zombie", true);
+    let series = forked_series(&directory, &home, &[FORK], false);
+    assert!(children_of(&series.pid).is_empty(), "a child left: {}", server_logs(&home));
+    let logs = server_logs(&home);
+    assert_eq!(logs.matches("served a build in child").count(), 12, "not every edit was forked: {logs}");
+}
+
+/// Twelve forked builds leave the server's resident memory where its first
+/// build left it, within 64 MiB, and never count toward its recycle: at
+/// `LSC_SERVER_RECYCLE_BUILDS=2` one server serves them all, and it never
+/// resets (no `exits to recycle`). Each build's time and the server's
+/// resident bytes go to standard error, for the PR's numbers.
+#[cfg(target_os = "linux")]
+#[test]
+fn forked_builds_keep_parent_rss_flat() {
+    let (directory, home, _guard) = setup("fork-rss", true);
+    let vars = [FORK, ("LSC_SERVER_RECYCLE_BUILDS", "2")];
+    let series = forked_series(&directory, &home, &vars, false);
+    for (at, bytes) in series.resident.iter().enumerate() {
+        let took = if at == 0 { String::from("-") } else { format!("{} ms", series.millis[at - 1]) };
+        eprintln!("fork rss: build {}: server resident {} KiB, build {took}", at + 1, bytes / 1024);
+    }
+    let logs = server_logs(&home);
+    assert!(!logs.contains("exits to recycle"), "a forked build counted toward a recycle: {logs}");
+    let first = series.resident[0];
+    assert!(first > 0, "no resident size read for {}", series.pid);
+    let most = *series.resident.iter().max().unwrap();
+    assert!(
+        most <= first + (64 << 20),
+        "the server grew from {first} to {most} bytes over forked builds: {:?}",
+        series.resident
+    );
+}
+
+/// A client that comes while a forked build runs builds in a child of its
+/// own at once, and gets the same binary as the forked build.
+#[cfg(target_os = "linux")]
+#[test]
+fn forked_builds_serialize_clients() {
+    let (directory, home, _guard) = setup("fork-serial", true);
+    // The server's first forked child waits 4 s before its build.
+    let vars = [FORK, ("LSC_SERVER_TEST_FORK", "hold:4000")];
+    let first = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &vars);
+    assert!(first.status.success(), "the first build failed: {}", text(&first.stderr));
+    wait_idle(&home);
+    let pid = pid_of(&servers(&directory, &home, "on"));
+    std::fs::write(directory.join("util/util.lsc"), util("one at a time")).unwrap();
+    let held = lsc_spawn(&directory, &home, &["build", "main.lsc", "-o", "out"], &vars);
+    let _child = first_child_of(&pid, &home);
+    let other = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out-b"], &vars);
+    let other_err = text(&other.stderr);
+    assert!(other.status.success(), "the second client failed: {other_err}");
+    assert!(
+        other_err.contains("is not served (its server is busy"),
+        "the second client did not build its own while the forked build ran: {other_err}"
+    );
+    let served = held.wait();
+    let served_err = text(&served.stderr);
+    assert!(served.status.success(), "the forked build failed: {served_err}");
+    assert!(!served_err.contains("is not served"), "the held build was not served: {served_err}");
+    assert_eq!(text(&Command::new(directory.join("out")).checked_output().stdout), "one at a time\n");
+    assert_eq!(
+        std::fs::read(directory.join("out")).unwrap(),
+        std::fs::read(directory.join("out-b")).unwrap(),
+        "the forked build and the client's own differ"
+    );
+    wait_idle(&home);
+    assert!(children_of(&pid).is_empty(), "a child left: {}", server_logs(&home));
+}
+
+/// A refused fork (`LSC_SERVER_TEST_FORK=refuse`) builds in the server's own
+/// process, as `LSC_SERVER_FORK=off` does, and the server's log, not the
+/// client's output, says why.
+#[cfg(target_os = "linux")]
+#[test]
+fn fork_refusal_falls_back_in_process() {
+    let (directory, home, _guard) = setup("fork-refused", true);
+    let vars = [FORK, ("LSC_SERVER_TEST_FORK", "refuse")];
+    let first = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &vars);
+    assert!(first.status.success(), "the first build failed: {}", text(&first.stderr));
+    std::fs::write(directory.join("util/util.lsc"), util("in the server")).unwrap();
+    wait_idle(&home);
+    let second = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &vars);
+    let err = text(&second.stderr);
+    assert!(second.status.success(), "the build after the refusal failed: {err}");
+    assert!(!err.contains("is not served"), "the build after the refusal was not served: {err}");
+    assert!(!err.contains("proc.fork"), "the server's refusal reached the client: {err}");
+    assert!(err.lines().any(|l| l == "lsc build: link patch: patched"), "it did not patch: {err}");
+    assert_eq!(text(&Command::new(directory.join("out")).checked_output().stdout), "in the server\n");
+    let logs = server_logs(&home);
+    assert!(
+        logs.contains("builds in its own process: proc.fork: refused, as LSC_SERVER_TEST_FORK=refuse asks"),
+        "the server's log does not say why: {logs}"
+    );
+    assert!(!logs.contains("served a build in child"), "a refused fork forked: {logs}");
+    same_as_plain(&directory, &home);
+}
+
+/// A forked child killed mid-build: its client gets no reply and builds in
+/// a child of its own; the server reaps it (no zombie) and serves the next
+/// build in a new child.
+#[cfg(target_os = "linux")]
+#[test]
+fn forked_child_crash_gives_clean_recovery() {
+    let (directory, home, _guard) = setup("fork-crash", true);
+    // The server's first forked child waits a minute before its build.
+    let vars = [FORK, ("LSC_SERVER_TEST_FORK", "hold:60000")];
+    let first = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &vars);
+    assert!(first.status.success(), "the first build failed: {}", text(&first.stderr));
+    wait_idle(&home);
+    let pid = pid_of(&servers(&directory, &home, "on"));
+    std::fs::write(directory.join("util/util.lsc"), util("after the crash")).unwrap();
+    let mut held = lsc_spawn(&directory, &home, &["build", "main.lsc", "-o", "out"], &vars);
+    let child = first_child_of(&pid, &home);
+    let killed = Command::new("kill").args(["-KILL", &child]).checked_status();
+    assert!(killed.success());
+    let done = ends_within(&mut held.child, 60);
+    if !done {
+        let _ = held.child.kill();
+    }
+    let out = held.wait();
+    assert!(done, "the client did not end after its forked build was killed");
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "the client did not build its own: {err}");
+    assert!(err.contains("is not served (its server gave no reply)"), "{err}");
+    assert_eq!(text(&Command::new(directory.join("out")).checked_output().stdout), "after the crash\n");
+    wait_idle(&home);
+    assert!(children_of(&pid).is_empty(), "the killed child was not reaped: {}", server_logs(&home));
+    assert!(ended(&child), "the killed child {child} still runs");
+    let logs = server_logs(&home);
+    assert!(logs.contains(&format!("served a build in child {child}, which ended")), "{logs}");
+    // The next build is served, by the same server, in a new child.
+    std::fs::write(directory.join("util/util.lsc"), util("served again")).unwrap();
+    let next = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &vars);
+    let next_err = text(&next.stderr);
+    assert!(next.status.success(), "the next build failed: {next_err}");
+    assert!(!next_err.contains("is not served"), "the next build was not served: {next_err}");
+    assert_eq!(text(&Command::new(directory.join("out")).checked_output().stdout), "served again\n");
+    assert_eq!(pid_of(&servers(&directory, &home, "on")), pid, "another server serves");
+    wait_idle(&home);
+    assert!(children_of(&pid).is_empty(), "a child left: {}", server_logs(&home));
+    same_as_plain(&directory, &home);
+}
+
+/// A forked build's sampled shadow that differs stops the server, as an
+/// in-process build's does: the child tells its parent by its exit status
+/// (`serverForkStaleStatus`).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_forked_builds_shadow_that_differs_stops_the_server() {
+    let (directory, home, _guard) = setup("fork-differ", true);
+    // A rate of 2: the first build, the prime, is not shadowed; the second,
+    // forked, is, after its reply, and differs.
+    let vars = [FORK, ("LSC_SERVER_SHADOW_EVERY", "2"), ("LSC_SERVER_SHADOW_TEST", "differ")];
+    let first = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &vars);
+    assert!(first.status.success(), "the first build failed: {}", text(&first.stderr));
+    std::fs::write(directory.join("util/util.lsc"), util("hello again")).unwrap();
+    wait_idle(&home);
+    let second = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &vars);
+    let err = text(&second.stderr);
+    assert!(second.status.success(), "the second build failed: {err}");
+    assert!(!err.contains("is not served"), "the second build was not served: {err}");
+    assert!(gone_within(&directory, &home, 30), "the server still runs: {}", server_logs(&home));
+    let logs = server_logs(&home);
+    assert!(logs.contains("exits: its forked build's shadow found a difference"), "{logs}");
+    let log = std::fs::read_to_string(short_run(&home).join("lsc/shadow.log")).unwrap_or_default();
+    assert!(log.contains("told to differ"), "the shadow log has no difference: {log}");
+}
+
+/// The drift bound (`serverForkReprimeModules`, 10): with twelve modules,
+/// edits of m1 to m9 are each forked from the prime; the edit of m10, the
+/// tenth module changed since it, primes again in the server's process; the
+/// edits after it (m11, then m1 again) fork from the new prime, which sees
+/// two modules changed. Each build gives the plain cold build's binary.
+#[cfg(target_os = "linux")]
+#[test]
+fn forked_builds_prime_again_past_the_drift_bound() {
+    let (directory, home, _guard) = setup("fork-reprime", true);
+    let names: Vec<String> = (1..=12).map(|i| format!("m{i}")).collect();
+    let main: String = names.iter().map(|n| format!("import {n}\n")).collect::<String>()
+        + "\nfn main[log]():\n"
+        + &names.iter().map(|n| format!("  log({n}.word())\n")).collect::<String>();
+    std::fs::write(directory.join("main.lsc"), main).unwrap();
+    let word = |name: &str, edit: usize| format!("pub fn word() -> str:\n  \"{name} edit {edit}\"\n");
+    for name in &names {
+        std::fs::create_dir_all(directory.join(name)).unwrap();
+        std::fs::write(directory.join(format!("{name}/{name}.lsc")), word(name, 0)).unwrap();
+    }
+    let first = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &[FORK]);
+    assert!(first.status.success(), "the first build failed: {}", text(&first.stderr));
+    wait_idle(&home);
+    let pid = pid_of(&servers(&directory, &home, "on"));
+    let edited = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1];
+    for (at, m) in edited.iter().enumerate() {
+        let name = format!("m{m}");
+        // Each edit makes the file longer, so its stamp's size changes too.
+        std::fs::write(directory.join(format!("{name}/{name}.lsc")), word(&name, 100 + at)).unwrap();
+        wait_idle(&home);
+        let served = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &[FORK]);
+        let err = text(&served.stderr);
+        assert!(served.status.success(), "edit {} of {name} failed: {err}", at + 1);
+        assert!(
+            !err.contains("is not served"),
+            "edit {} was not served: {err}\n{}",
+            at + 1,
+            server_logs(&home)
+        );
+        let run = text(&Command::new(directory.join("out")).checked_output().stdout);
+        assert!(run.contains(&format!("{name} edit {}", 100 + at)), "edit {}: {run}", at + 1);
+        same_as_plain(&directory, &home);
+        wait_idle(&home);
+        let logs = server_logs(&home);
+        let forked = logs.matches("served a build in child").count();
+        let primed = logs.matches("primes again in its own process").count();
+        // Edits 1 to 9 fork, the tenth primes again, the eleventh and twelfth fork.
+        let want = if at + 1 < 10 { (at + 1, 0) } else { (at, 1) };
+        assert_eq!((forked, primed), want, "after edit {} of {name}, forks and primes: {logs}", at + 1);
+        assert_eq!(pid_of(&servers(&directory, &home, "on")), pid, "edit {}: another server serves", at + 1);
+    }
+    let logs = server_logs(&home);
+    assert!(
+        logs.contains("primes again in its own process: 10 modules changed since its prime"),
+        "the reprime's line does not count 10 modules: {logs}"
+    );
+    assert!(children_of(&pid).is_empty(), "a child left: {}", server_logs(&home));
+}
+
+/// A failed wait on a forked child (`LSC_SERVER_TEST_FORK=wait_error`,
+/// whose child holds a minute before its build): the server serves no more;
+/// it kills the child, still running, with SIGKILL and reaps it before it
+/// exits and clears its marks (`PR_SET_PDEATHSIG` besides); the client,
+/// given no reply, builds in a child of its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_wait_on_a_forked_child_stops_the_server() {
+    let (directory, home, _guard) = setup("fork-wait-error", true);
+    let vars = [FORK, ("LSC_SERVER_TEST_FORK", "wait_error")];
+    let first = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &vars);
+    assert!(first.status.success(), "the first build failed: {}", text(&first.stderr));
+    wait_idle(&home);
+    let pid = pid_of(&servers(&directory, &home, "on"));
+    std::fs::write(directory.join("util/util.lsc"), util("after the failed wait")).unwrap();
+    let out = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &vars);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "the client did not build its own: {err}");
+    assert!(err.contains("is not served (its server gave no reply)"), "{err}");
+    assert_eq!(text(&Command::new(directory.join("out")).checked_output().stdout), "after the failed wait\n");
+    assert!(gone_within(&directory, &home, 30), "the server still runs: {}", server_logs(&home));
+    assert!(ended(&pid), "the server {pid} still runs");
+    // The child's pid, from the server's last line.
+    let logs = server_logs(&home);
+    let child: String = logs
+        .split("its wait on child ")
+        .nth(1)
+        .map(|rest| rest.chars().take_while(|c| c.is_ascii_digit()).collect())
+        .unwrap_or_default();
+    assert!(!child.is_empty(), "the server's log names no child: {logs}");
+    let began = std::time::Instant::now();
+    while !ended(&child) && began.elapsed() < std::time::Duration::from_secs(30) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(ended(&child), "the forked child {child} still runs after its server exited");
+    assert!(
+        logs.contains(&format!("exits: its wait on child {child} failed after"))
+            && logs.contains("failed, as LSC_SERVER_TEST_FORK=wait_error asks"),
+        "the server's log does not say why it exited: {logs}"
+    );
+    assert!(!logs.contains("served a build in child"), "a failed wait counted as served: {logs}");
+    assert!(
+        logs.contains(&format!("killed and reaped child {child}")),
+        "the server did not reap the child it killed: {logs}"
+    );
+}
+
+/// Files and a module added count toward the drift bound as edits do
+/// (`serverForkFolderStamp`): with twelve modules, a second file added to
+/// each of m1 to m9 and a new module, m13, that main.lsc imports, make ten
+/// modules changed since the prime (m1 to m9 and the root), so that one
+/// build primes again in the server's process; the next edit forks from it.
+#[cfg(target_os = "linux")]
+#[test]
+fn files_and_modules_added_since_the_prime_count_toward_its_drift() {
+    let (directory, home, _guard) = setup("fork-reprime-added", true);
+    let names: Vec<String> = (1..=12).map(|i| format!("m{i}")).collect();
+    let main_of = |names: &[String]| {
+        names.iter().map(|n| format!("import {n}\n")).collect::<String>()
+            + "\nfn main[log]():\n"
+            + &names.iter().map(|n| format!("  log({n}.word())\n")).collect::<String>()
+    };
+    std::fs::write(directory.join("main.lsc"), main_of(&names)).unwrap();
+    for name in &names {
+        std::fs::create_dir_all(directory.join(name)).unwrap();
+        std::fs::write(
+            directory.join(format!("{name}/{name}.lsc")),
+            format!("pub fn word() -> str:\n  \"{name}\"\n"),
+        )
+        .unwrap();
+    }
+    let first = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &[FORK]);
+    assert!(first.status.success(), "the first build failed: {}", text(&first.stderr));
+    wait_idle(&home);
+    let pid = pid_of(&servers(&directory, &home, "on"));
+    for name in &names[..9] {
+        std::fs::write(
+            directory.join(format!("{name}/more.lsc")),
+            format!("pub fn more() -> str:\n  \"{name} more\"\n"),
+        )
+        .unwrap();
+    }
+    std::fs::create_dir_all(directory.join("m13")).unwrap();
+    std::fs::write(directory.join("m13/m13.lsc"), "pub fn word() -> str:\n  \"m13 added\"\n").unwrap();
+    let mut all = names.clone();
+    all.push("m13".to_string());
+    std::fs::write(directory.join("main.lsc"), main_of(&all)).unwrap();
+    let added = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &[FORK]);
+    let err = text(&added.stderr);
+    assert!(added.status.success(), "the build after the additions failed: {err}");
+    assert!(!err.contains("is not served"), "the build after the additions was not served: {err}");
+    assert!(text(&Command::new(directory.join("out")).checked_output().stdout).contains("m13 added"));
+    same_as_plain(&directory, &home);
+    wait_idle(&home);
+    let logs = server_logs(&home);
+    assert!(
+        logs.contains("primes again in its own process: 10 modules changed since its prime"),
+        "the additions did not count ten modules: {logs}"
+    );
+    assert!(!logs.contains("served a build in child"), "the build after the additions forked: {logs}");
+    // The next edit forks from the new prime, which holds the additions.
+    std::fs::write(directory.join("m1/m1.lsc"), "pub fn word() -> str:\n  \"m1 again\"\n").unwrap();
+    wait_idle(&home);
+    let next = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &[FORK]);
+    let next_err = text(&next.stderr);
+    assert!(next.status.success(), "the next build failed: {next_err}");
+    assert!(text(&Command::new(directory.join("out")).checked_output().stdout).contains("m1 again"));
+    wait_idle(&home);
+    let logs = server_logs(&home);
+    assert_eq!(logs.matches("served a build in child").count(), 1, "the next edit did not fork: {logs}");
+    assert_eq!(pid_of(&servers(&directory, &home, "on")), pid, "another server serves");
+    same_as_plain(&directory, &home);
+}
+
+/// A server restarted over an unchanged tree primes from its first build:
+/// a served build never takes a whole executable from the build cache (it
+/// keeps its link for the next), so that build keeps its sources and
+/// records a prime, and the next edit forks from it. A kept build without a
+/// prime would never fork (`serverForkDue`'s `primed`, unit-tested in
+/// server.test.lsc).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_restart_over_an_unchanged_tree_primes_and_the_next_edit_forks() {
+    let (directory, home, _guard) = setup("fork-after-restart", true);
+    let build = |says: &str| {
+        let output = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &[FORK]);
+        let err = text(&output.stderr);
+        assert!(output.status.success(), "{says}: {err}");
+        assert!(!err.contains("is not served"), "{says} was not served: {err}");
+        wait_idle(&home);
+        err
+    };
+    build("the first build");
+    let listed = servers(&directory, &home, "on");
+    assert!(!listed.contains("none running"), "no server after the first build: {}", server_logs(&home));
+    let pid = pid_of(&listed);
+    let _ = lsc(&directory, &home, "on", &["server", "stop", "--all"]);
+    // The stop removes the server's state, then its process exits: wait for
+    // both, so the next client starts a server of its own and does not reach
+    // the stopping one, which gives no reply (on loaded CI hosts, 3 failures:
+    // "this build is not served (its server gave no reply)").
+    assert!(
+        gone_within(&directory, &home, 30),
+        "the server did not stop: {}",
+        servers(&directory, &home, "on")
+    );
+    wait_pid_gone(&pid);
+    let again = build("the unchanged build after the restart");
+    assert!(
+        again.lines().any(|l| l == "lsc build: executables not used: the build keeps its link for the next"),
+        "the served build looked for a whole executable: {again}"
+    );
+    assert!(!again.lines().any(|l| l == "lsc build: cache hit"), "a whole-executable hit: {again}");
+    std::fs::write(directory.join("util/util.lsc"), util("forked")).unwrap();
+    build("the edit");
+    assert_eq!(text(&Command::new(directory.join("out")).checked_output().stdout), "forked\n");
+    let logs = server_logs(&home);
+    assert_eq!(
+        logs.matches("served a build in child").count(),
+        1,
+        "the edit after the restart did not fork: {logs}"
+    );
+}
+
+/// `LSC_SERVER_FORK` is on by default: with it unset, a warm build is
+/// served in a forked child.
+#[cfg(target_os = "linux")]
+#[test]
+fn unset_the_server_forks() {
+    let (directory, home, _guard) = setup("fork-default", true);
+    let first = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &[]);
+    assert!(first.status.success(), "the first build failed: {}", text(&first.stderr));
+    std::fs::write(directory.join("util/util.lsc"), util("forked")).unwrap();
+    wait_idle(&home);
+    let second = lsc_with(&directory, &home, "on", &["build", "main.lsc", "-o", "out"], &[]);
+    let err = text(&second.stderr);
+    assert!(second.status.success(), "the second build failed: {err}");
+    assert!(!err.contains("is not served"), "the second build was not served: {err}");
+    assert_eq!(text(&Command::new(directory.join("out")).checked_output().stdout), "forked\n");
+    wait_idle(&home);
+    let logs = server_logs(&home);
+    assert_eq!(
+        logs.matches("served a build in child").count(),
+        1,
+        "the warm build did not fork with the switch unset: {logs}"
+    );
 }

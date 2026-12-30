@@ -8,6 +8,9 @@
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
+#[path = "support/waitid.rs"]
+#[allow(clippy::duplicate_mod)]
+mod waitid;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -392,23 +395,6 @@ mod children {
     const SIGKILL: i32 = 9;
     const SIGTERM: i32 = 15;
 
-    /// Linux's 64-bit siginfo_t layout, matching tests/cpu_limit/mod.rs so
-    /// the two waitid declarations have compatible signatures under
-    /// clashing_extern_declarations. For an ended child, si_status is
-    /// `rest[1]`, after si_uid.
-    #[repr(C, align(8))]
-    #[derive(Default)]
-    struct SigInfo {
-        signal: i32,
-        error: i32,
-        code: i32,
-        padding: i32,
-        pid: i32,
-        rest: [i32; 27],
-    }
-
-    const _: () = assert!(std::mem::size_of::<SigInfo>() == 128);
-
     /// struct pollfd, for poll(2) on a process's handle.
     #[repr(C)]
     struct PollFd {
@@ -419,7 +405,6 @@ mod children {
 
     unsafe extern "C" {
         safe fn kill(pid: i32, signum: i32) -> i32;
-        fn waitid(idtype: i32, id: u32, info: *mut SigInfo, options: i32) -> i32;
         fn poll(fds: *mut PollFd, count: u64, timeout_ms: i32) -> i32;
         fn syscall(number: std::ffi::c_long, ...) -> std::ffi::c_long;
     }
@@ -447,23 +432,7 @@ mod children {
         /// with P_PID (1), WEXITED (4), WNOHANG (1) and WNOWAIT; None while
         /// it runs.
         fn exited(&self) -> Option<ExitStatus> {
-            let mut info = SigInfo::default();
-            // SAFETY: waitid writes at most a siginfo_t into `info`, which
-            // has its size and alignment.
-            let r = unsafe { waitid(1, self.child.id(), &mut info, 4 | 1 | 0x0100_0000) };
-            assert_eq!(r, 0, "waitid on lsc: {}", std::io::Error::last_os_error());
-            let (code, status) = (info.code, info.rest[1]);
-            if info.pid == 0 {
-                return None;
-            }
-            // CLD_EXITED (1), CLD_KILLED (2) or CLD_DUMPED (3), as a wait
-            // status.
-            Some(ExitStatus::from_raw(match code {
-                1 => (status & 0xff) << 8,
-                2 => status,
-                3 => status | 0x80,
-                other => panic!("waitid gave lsc's end as si_code {other}"),
-            }))
+            waitid::poll_status_unreaped(self.child.id()).unwrap_or_else(|err| panic!("waitid on lsc: {err}"))
         }
 
         /// `lsc`'s exit status, waiting at most `DEADLINE`, still unreaped.
@@ -763,16 +732,11 @@ mod children {
             let _ = sleep.ended_within(GONE);
             panic!("the drop's SIGKILL of the group missed sleep {left}");
         }
-        let mut info = SigInfo::default();
-        // SAFETY: waitid writes at most a siginfo_t into `info`, which has
-        // its size and alignment.
-        let r = unsafe { waitid(1, pid, &mut info, 4 | 1 | 0x0100_0000) };
-        let error = std::io::Error::last_os_error();
-        assert_eq!(
-            (r, error.raw_os_error()),
-            (-1, Some(10)),
-            "the drop left {pid} unreaped (ECHILD expected)"
-        );
+        let err = match waitid::poll_status_unreaped(pid) {
+            Err(err) => err,
+            Ok(other) => panic!("the drop left {pid} unreaped (ECHILD expected, got {other:?})"),
+        };
+        assert_eq!(err.raw_os_error(), Some(10), "the drop left {pid} unreaped (ECHILD expected, got {err})");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

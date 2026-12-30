@@ -1,0 +1,259 @@
+import json
+
+// Keep all fixture files outside the checkout. Each test captures its result,
+// removes its own temporary tree, then propagates that result.
+fn scOwnedPathCases[fs.read, fs.write, proc](dir: str) waits -> null | IoError | SelfCovCheck:
+  uid = proc.selfIds().uid
+  root = dir + "/run"
+  await fs.makeDir(root, mode: 0o700)!
+  good <= selfCoverageOwnedPath(root, uid)
+  scExpect(good == "", "owned canonical mode0700 path: " + good)!
+  other_uid <= selfCoverageOwnedPath(root, uid.add(1, saturate))
+  scExpect(other_uid != "", "a directory not owned by the expected uid is refused")!
+  for path in ["relative", "/", root + "/", dir + "//run"]:
+    got <= selfCoverageOwnedPath(path, uid)
+    scExpect(got == "run directory must be canonical absolute", "canonical refusal: " + path)!
+  for path in [dir + "/./run", dir + "/../run"]:
+    got <= selfCoverageOwnedPath(path, uid)
+    scExpect(got == "noncanonical run ancestor", "dot ancestor refusal: " + path)!
+  await fs.symlink(root, dir + "/alias")!
+  direct <= selfCoverageOwnedPath(dir + "/alias", uid)
+  ancestor <= selfCoverageOwnedPath(dir + "/alias/child", uid)
+  scExpect(direct == "run ancestor is not a directory", "final symlink refused")!
+  scExpect(ancestor == "run ancestor is not a directory", "symlink ancestor refused")!
+  for mode in [0o750, 0o755, 0o770]:
+    await fs.chmod(root, mode: mode)!
+    got <= selfCoverageOwnedPath(root, uid)
+    await fs.chmod(root, mode: 0o700)!
+    scExpect(got == "run directory must be owned mode0700", "run mode refusal")!
+  wide = dir + "/wide"
+  await fs.makeDir(wide, mode: 0o700)!
+  await fs.makeDir(wide + "/run", mode: 0o700)!
+  // chmod defeats the caller's umask, so this really is a writable ancestor.
+  await fs.chmod(wide, mode: 0o770)!
+  writable <= selfCoverageOwnedPath(wide + "/run", uid)
+  await fs.chmod(wide, mode: 0o700)!
+  scExpect(writable == "writable run ancestor", "group-writable ancestor refused")!
+  await fs.writeText(dir + "/plain", "not a directory", createNew: true)!
+  plain <= selfCoverageOwnedPath(dir + "/plain", uid)
+  scExpect(plain == "run ancestor is not a directory", "regular file refused")!
+  null
+
+fn scPersistenceNoAck[fs.read, fs.write, proc, listen, net, task](
+  dir: str
+) waits -> null | IoError | SelfCovCheck | json.DecodeError:
+  await fs.writeText(dir + "/event-1.json", "retained evidence\n", createNew: true)!
+  ready = Channel<str>(capacity: 1)
+  tasks.all:
+    server = task selfCoverageServe(
+      scFixture().identity
+      dir,
+      [SelfCoverageParticipant(id: "root", parent: "", role: "compiler", expected_status: 0)]
+      ready
+    )
+    started <= ready.receive()
+    if started == "":
+      // This owner request is valid and would ACK absent the real exclusive
+      // event-file collision. A malformed request would not prove no-ACK.
+      frame = (
+        json.encode<SelfCoverageRequest>(
+          SelfCoverageRequest(op: "ENROLL_ROOT", id: "second", role: "compiler", expected_status: 0)
+        )
+        + "\n"
+      )
+      answer <= scSocketRequest(dir + "/coordinator.sock", frame)
+      cancelled <= scSocketRequest(
+        dir + "/coordinator.sock"
+        json.encode<SelfCoverageRequest>(SelfCoverageRequest(op: "CANCEL")) + "\n"
+      )
+      stopped <= server
+      // Only assert after cancellation and join, even if the first RPC failed.
+      reply = json.decode<SelfCoverageReply>(answer!)!
+      cancellation = json.decode<SelfCoverageReply>(cancelled!)!
+      scExpect(
+        not reply.ok and reply.error.startsWith("coordinator persistence/write/close:")
+        "failed persist must not ACK"
+      )!
+      scExpect(
+        not cancellation.ok and cancellation.error == reply.error
+        "first poison survives cancellation"
+      )!
+      scExpect(stopped == reply.error, "live server success authority poisoned")!
+      kept <= fs.readTextStrict(dir + "/event-1.json")!
+      scExpect(kept == "retained evidence\n", "collision did not overwrite evidence")!
+      next <= fs.readTextStrict(dir + "/event-2.json")!
+      event = json.decode<SelfCoverageEvent>(next)!
+      scExpect(
+        event.invalid == reply.error and not event.frozen
+        "next persisted event retains write failure"
+      )!
+    else:
+      _ <= server
+      scExpect(false, started ?: "readiness channel closed")!
+  null
+
+// Compile only this tiny client, not another copy of the compiler. The server
+// under test is selfCoverageServe from this test binary. Request JSON is supplied
+// by the parent test so there is no second hand-maintained protocol struct.
+fn scClaimClientSource() -> str:
+  [
+    "fn main[args, net, proc, stdio.output]() -> null | IoError:\n"
+    "  words = args.list()\n"
+    "  path = words.get(0) ?: \"\"\n"
+    "  template = words.get(1) ?: \"\"\n"
+    "  mode = words.get(2) ?: \"\"\n"
+    "  let pid = proc.selfPid()\n"
+    "  let ppid = proc.parentPid()\n"
+    "  if mode == \"wrong-peer\": now pid = pid.add(1, saturate)\n"
+    "  if mode == \"wrong-parent\": now ppid = ppid.add(1, saturate)\n"
+    "  frame = template.replace(\"-1001\", pid.text()).replace(\"-1002\", ppid.text())\n"
+    "  stream <= net.unix(path)!\n"
+    "  await stream.write(frame.bytes())!\n"
+    "  closed = now stream.closeWrite()\n"
+    "  closed!\n"
+    "  while true:\n"
+    "    part <= stream.read(max: 16384, timeout_ms: 10000)!\n"
+    "    if part is null: break\n"
+    "    await stdio.output.write(part)!\n"
+    "  now stream.close()\n"
+    "  null\n"
+  ].join("")
+
+fn scClaimClientCases[fs.read, fs.write, proc, listen, net, task, env](
+  dir: str
+) waits -> null | IoError | SelfCovCheck | json.DecodeError:
+  source = dir + "/claim-client.lsc"
+  binary = dir + "/claim-client"
+  await fs.writeText(source, scClaimClientSource(), createNew: true)!
+  built <= proc.output(
+    "lsc"
+    args: ["build", source, "-o", binary]
+    inherit: true
+    unset: [
+      "LSC_PARENT_IDENTITY"
+      "LSC_PARENT_IDENTITY_ACK"
+      "LSC_SELF_COVERAGE_BUILD"
+      "LSC_COVERAGE_PREFIX"
+      "LSC_COVERAGE_ROOT"
+    ]
+    env: ["LSC_FRONT_DOOR=off", "LSC_FIX=off", "LSC_DIAGNOSTICS_LOG=off", "LSC_COMPILE_ROOT="]
+    timeout_ms: 120000
+    max_bytes: 1048576
+  )!
+  scExpect(built.status == 0, "tiny CLAIM client build: " + built.stderr.textLossy())!
+  for mode in ["valid", "wrong-parent", "wrong-peer"]:
+    run = dir + "/" + mode
+    await fs.makeDir(run, mode: 0o700)!
+    ready = Channel<str>(capacity: 1)
+    tasks.all:
+      server = task selfCoverageServe(
+        scFixture().identity
+        run,
+        [SelfCoverageParticipant(id: "root", parent: "", role: "compiler", expected_status: 0)]
+        ready
+      )
+      started <= ready.receive()
+      if started == "":
+        request = SelfCoverageRequest(
+          op: "CLAIM"
+          id: "root"
+          binary: "bin"
+          sites: "sites"
+          pid: -1001
+          ppid: -1002
+        )
+        // proc.output creates and waits for an actual child of the harness.
+        // The child sends its own pid/ppid, not an invented pure-state peer.
+        ran <= proc.output(
+          binary
+          args: [run + "/coordinator.sock", json.encode<SelfCoverageRequest>(request) + "\n", mode]
+          timeout_ms: 15000
+          max_bytes: 65536
+        )
+        cancelled <= scSocketRequest(
+          run + "/coordinator.sock"
+          json.encode<SelfCoverageRequest>(SelfCoverageRequest(op: "CANCEL")) + "\n"
+        )
+        stopped <= server
+        child = ran!
+        scExpect(child.status == 0, "CLAIM child transport: " + child.stderr.textLossy())!
+        reply = json.decode<SelfCoverageReply>(child.stdout.textLossy())!
+        _ = cancelled!
+        if mode == "valid":
+          scExpect(
+            reply.ok and reply.pid > 0 and reply.pid != proc.selfPid()
+            "real child CLAIM accepted"
+          )!
+          scExpect(
+            reply.id == "root" and reply.parent == "" and reply.role == "compiler"
+            "enrolled root identity"
+          )!
+          scExpect(
+            reply.run == "run" and reply.destination == run + "/root" and reply.counters == 2
+            "exact claim destination and extent"
+          )!
+          scExpect(
+            stopped == "harness cancelled collection"
+            "explicitly cancelled after successful handshake, not a completed campaign"
+          )!
+        else:
+          wanted = if mode == "wrong-parent":
+            "actual parent pid mismatch"
+          else:
+            "duplicate or mismatched startup claim"
+          scExpect(not reply.ok and reply.error == wanted, "real peer/parent binding: " + mode)!
+          scExpect(stopped == wanted, "binding failure survives cancel and join")!
+        first <= fs.readTextStrict(run + "/event-1.json")!
+        event = json.decode<SelfCoverageEvent>(first)!
+        scExpect(
+          event.invalid == (if mode == "valid": "" else: reply.error)
+          "CLAIM refusal persisted before ACK"
+        )!
+        scExpect(not event.frozen, "handshake alone never freezes collection")!
+      else:
+        _ <= server
+        scExpect(false, started ?: "readiness channel closed")!
+  null
+
+describe "selfcoverage real filesystem and transport":
+  it "checks owned canonical paths and refuses links modes and writable ancestors" [
+    fs.read
+    fs.write
+    proc
+    env
+  ]:
+    if env.platform == "linux":
+      dir <= fs.makeTempDir("selfcov-owned-")!
+      result <= scOwnedPathCases(dir)
+      _ <= fs.removeTree(dir)!
+      result!
+
+  it "does not acknowledge a valid owner RPC when exclusive persistence fails" [
+    fs.read
+    fs.write
+    proc
+    listen
+    net
+    task
+    env
+  ]:
+    if env.platform == "linux":
+      dir <= fs.makeTempDir("selfcov-noack-")!
+      result <= scPersistenceNoAck(dir)
+      _ <= fs.removeTree(dir)!
+      result!
+
+  it "binds real child CLAIMs to socket peer credentials and proc parent before ACK" [
+    fs.read
+    fs.write
+    proc
+    listen
+    net
+    task
+    env
+  ]:
+    if env.platform == "linux":
+      dir <= fs.makeTempDir("selfcov-claim-")!
+      result <= scClaimClientCases(dir)
+      _ <= fs.removeTree(dir)!
+      result!

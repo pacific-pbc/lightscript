@@ -56,10 +56,10 @@ const QUIET_LARGEST_BUILD: Duration = Duration::from_secs(12);
 /// against `BUILD_LIMIT`, so the limit measured the host, not the build.
 /// lib/sqlite/harness/slt, cold, took 31 to 32 s of CPU alone on 64 CPUs
 /// in 3.9 to 4.3 s by the clock, and 8.8 to 11.1 s at 2 to 4 workers in
-/// 4.5 to 5.8 s; with all 13 builds at once on 256 CPUs, 65.5 s at the
-/// default and 10.4 to 11.1 s at 4, in 4.2 to 4.6 s either way. On
-/// our CI's loaded 256-CPU hosts it took 122 to 127 s, 72 s of it in the
-/// kernel, and failed this test at 12:00, 6:40 and 8:15 PM ET Nov 24 2026
+/// 4.5 to 5.8 s; with all 13 builds at once on 256 CPUs, 65.5 to 65.6 s
+/// at the default and 10.4 to 11.1 s at 4, in 4.2 to 4.6 s either way. On
+/// our CI's loaded 256-CPU hosts it took 122 to 127 s, 71 to 72 s of it in
+/// the kernel, and failed this test at 12:00, 6:40 and 8:15 PM ET Nov 24 2026
 /// (passing alone from the cache each time). Four, not two, as
 /// tests/support/pick_jobs.rs gives a CI test thread: the builds here run
 /// at once, and four kept slt's clock time nearest the default's.

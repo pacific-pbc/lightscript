@@ -38,9 +38,7 @@ does not change then.
    sandbox`; `lsc build` refuses the flag, which only `run` takes). On macOS,
    `lsc run --os-sandbox prog.lsc` starts the program through
    `/usr/bin/sandbox-exec` with a deny-by-default Seatbelt profile built
-   from the list (docs/reference.md, "Sandbox", item 6;
-   `LSC_CONFINE_MACOS=refuse` in lsc's environment turns that off,
-   and the flag is then refused). On Linux it applies a Landlock ruleset and
+   from the list (docs/reference.md, "Sandbox", item 6). On Linux it applies a Landlock ruleset and
    a seccomp filter for `main`'s list before `exec`, and every child the
    program starts inherits them, so a patched binary, a runtime bug or a
    child gets EACCES, EPERM or EXDEV for most of what the list leaves out
@@ -93,43 +91,44 @@ does not change then.
 
 1. `print(x)` needs no capability (Oct 11 2026): it is
    for dev code, and prints any value that holds data, in the form under
-   "The printed form" below. Prod output goes through `log.out`.
-   1. `log.out(x)` writes a number, a bool or a `String` and a newline to
-      standard output, as `print` writes it; it needs `log` or
-      `log.stdout`:
-      ``` `log.out` needs `log`; `helper` does not hold it ```.
-   2. `log.outBytes(b)` writes `Bytes` to standard output unchanged, with
-      no newline, under the same capability.
-   3. `lsc fix --prod` rewrites each `print(x)` to `log.out(x)`. When `x` is
-      not a number, a bool or a `String`, it names the call and writes
+   "The printed form" below. Prod output goes through a log line, `log(x)`.
+   1. `log(x)`, the same as `log.info(x)`, writes a number, a bool or a
+      `str` and a newline to standard output, as `print` writes it; it
+      needs `log` or `log.stdout`:
+      ``` `log.info` needs `log`; `helper` does not hold it ```.
+   2. `stdio.output.write(b)` writes `Bytes` to standard output unchanged,
+      with no newline, under `stdio.output` (step B of the
+      infallible-log-writes design moved the byte writes to the Stream).
+   3. `lsc fix --prod` rewrites each `print(x)` to `log(x)`. When `x` is
+      not a number, a bool or a `str`, it names the call and writes
       nothing. Where the function does not hold `log`, the held-capability
       repair lists it there and in each caller up to `main`, unless a
       function is set aside.
    4. `check`, `ir`, `build` and `run` make a prod build unless `--dev`
       comes before the first source. `lsc run` caches the two builds
       apart. A prod build refuses `print`, wherever the call is, a
-      dependency's included, and its error names `log.out` and `--dev`.
-      It came a release after `log.out`, once the code that printed had
+      dependency's included, and its error names `log` and `--dev`.
+      It came a release after the log writes, once the code that printed had
       moved (the maintainers). A script that
       prints says so in its header, `#!/usr/bin/env -S lsc run --dev`.
-2. `log.err(x)` writes a line to standard error; it needs `log` or
-   `log.stderr`. `log.errBytes(b)` writes `Bytes` to standard error
-   unchanged, with no newline, under the same capability (part of the ports from bash;
-   docs/m8-processes-sockets.md, "Ports from bash").
+2. `log.error(x)` and `log.warn(x)` write a line to standard error; they
+   need `log` or `log.stderr`. `stdio.error.write(b)` writes `Bytes` to
+   standard error unchanged, with no newline, under `stdio.error` (part
+   of the ports from bash; docs/m8-processes-sockets.md, "Ports from bash").
    1. `log.debug(x)` (S1-15) writes any value that `print` takes, in
       `print`'s form, as a line on standard error, under the same
       capability. A prod build takes it, so a program can show a struct,
       a list, `Bytes` or a union while it is checked as it ships, with no
-      `--dev` and no String built by hand. A handle, closure, task or
+      `--dev` and no `str` built by hand. A handle, closure, task or
       channel has no printed form: `log.debug` refuses it as `print` does.
-      An `IoError | Bytes | null` passed to `log.out` or `log.err` names
-      `if v is Bytes: log.outBytes(v)` and `log.debug(v)` in its help.
-3. `fs.readText(path) -> String | IoError` and
+      A log line takes a number, a bool or a `str`; any other value
+      that holds data goes to `log.debug(v)`.
+3. `fs.readText(path) -> str | IoError` and
    `fs.writeText(path, text) -> null | IoError`. `IoError` is an error
-   struct with a `message: String` field, from the prelude. Since S1-02,
+   struct with a `message: str` field, from the prelude. Since S1-02,
    a file that is not UTF-8 is an `InvalidDataError`,
    "invalid UTF-8 at byte n" (as Rust's `fs::read_to_string` gives
-   `InvalidData`), and `fs.readTextLossy(path) -> String | IoError`
+   `InvalidData`), and `fs.readTextLossy(path) -> str | IoError`
    replaces each bad sequence with U+FFFD instead. A path outside
    an `fs.under(prefix)` narrowing gives an `IoError` whose message starts
    with "permission denied"; the check resolves `..` and symbolic links
@@ -167,10 +166,10 @@ does not change then.
    `random.token(bytes: n)`, `random.hex(bytes: n)` and the constant-time
    `a.equalSecret(b)` (docs/reference.md, "Random numbers and secrets").
 6. `env` (S1-17) tells the host facts too: `env.cwd()`, `env.homeDir()`,
-   `env.configDir()` and `env.hostname()` give `String | IoError`, and
-   `env.tempDir()` a `String`, none of them waiting (docs/reference.md,
+   `env.configDir()` and `env.hostname()` give `str | IoError`, and
+   `env.tempDir()` a `str`, none of them waiting (docs/reference.md,
    "Host facts"; docs/m9-runtime.md, "Host facts"). `env.platform` and
-   `env.machine` are String constants under the `env` name that need no
+   `env.machine` are `str` constants under the `env` name that need no
    capability, since the build fixes them: no new root capability and
    no `os` name, by the rule that host facts live under `env`. Each
    misuse names what to write: `env.home` or `env.homedir()` names
@@ -197,8 +196,8 @@ does not change then.
 `print(x)` writes the printed form of `x` and a newline. The same program
 prints the same text on native and on node.
 
-1. A `String` that is the whole value prints as it is, and so does the
-   String a union holds when the union is the whole value. Inside a larger
+1. A `str` that is the whole value prints as it is, and so does the
+   `str` a union holds when the union is the whole value. Inside a larger
    value it is quoted, with `\"`, `\\`, `\n`, `\t` and `\r` escaped:
    `["a", "b\"c"]`. Every other C0 control character (00 to 1f), DEL
    (7f), C1 control (U+0080 to U+009F) and bidi override or isolate
@@ -206,9 +205,9 @@ prints the same text on native and on node.
    the set docs/p4-audit.md escapes. So such a character
    read from a file is shown rather than sent to the terminal or used to
    reorder the line, and a NUL does not look like nothing:
-   `["\u{0}\u{1b}[31m\u{9b}\u{202e}"]`. A top-level String is written as
+   `["\u{0}\u{1b}[31m\u{9b}\u{202e}"]`. A top-level `str` is written as
    it is, every character of it; a terminal form is another task's.
-   A `${` is written `\${`, as a plain String spells it: `["a\${b}"]`.
+   A `${` is written `\${`, as a plain string literal spells it: `["a\${b}"]`.
 2. A number prints as `print` always printed it: `42`, `-1.5`. A bool is
    `true` or `false`; `null` is `null`; the unit value is `()`; `End` is
    `End`.
@@ -255,7 +254,7 @@ await review of Sep 27, answer 5). A list should say what a function
 does, so `lsc check` warns of a capability that is listed and not used.
 
 1. A function uses a capability of its list when an operation in its body
-   needs it, as `log.out` needs `log`, or when it calls a function that
+   needs it, as `log.info` needs `log`, or when it calls a function that
    holds it, with or without a list, as `task` does. A closure and a
    generator use their function's list the same way.
 2. A capability that a function holds and never uses is a warning at the
@@ -291,7 +290,7 @@ does, so `lsc check` warns of a capability that is listed and not used.
    check, are left as they are, with a warning that says so.
 7. `print` needs no capability, but it uses the `log` its function
    holds. A prod build refuses `print`, and `lsc fix --prod` makes it
-   `log.out`, which needs that `log`.
+   `log(x)`, which needs that `log`.
 8. A package must declare each capability it grants to a dependency, and
    a function must hold each capability the package declares, unless the
    package grants it to a dependency whose package.lsc declares it: then
@@ -425,6 +424,6 @@ does, so `lsc check` warns of a capability that is listed and not used.
 
 1. Every program in tests/programs/ prints its `// expect:` lines.
    tests/programs/print-values.lsc prints each kind of value, on native and
-   on node; tests/dev_prod.rs covers `--dev`, `log.out` and `lsc fix --prod`.
+   on node; tests/dev_prod.rs covers `--dev`, `log(x)` and `lsc fix --prod`.
 2. Every program in tests/errors/ fails with its `// error:` text.
 3. `lsc fmt` prints capability lists and `<=`, and keeps its guarantees.

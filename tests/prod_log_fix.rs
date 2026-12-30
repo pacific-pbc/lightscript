@@ -1,6 +1,6 @@
 //! `lsc fix --prod` on a program that prints from a function that holds no
 //! `log` (toe-stub survey of Nov 21 2026, "smaller ones": 57 sessions on
-//! "print is for dev builds"): each `print` becomes `_ <= log.out(...)`, and
+//! "print is for dev builds"): each `print` becomes a log line, `log(...)`, and
 //! the held-capability repair (fix_held.lsc) then adds `log` to that
 //! function and each caller up the chain, so the program builds for prod.
 
@@ -41,7 +41,7 @@ fn workspace_of(name: &str, files: &[(&str, &str)]) -> PathBuf {
 }
 
 /// `print` in `main` and in a function `main` calls: `lsc fix --prod`
-/// writes each as `log.out`, gives both functions `log`, and the program
+/// writes each as a log line, `log(x)`, gives both functions `log`, and the program
 /// builds for prod and prints what it printed before.
 #[test]
 fn lsc_fix_prod_adds_log_up_the_chain() {
@@ -53,7 +53,7 @@ fn lsc_fix_prod_adds_log_up_the_chain() {
     assert!(text(&fix.stderr).contains("held-capability at 2 places"), "{}", text(&fix.stderr));
     assert_eq!(
         std::fs::read_to_string(dir.join("main.lsc")).unwrap(),
-        "fn greet[log](name: str):\n  _ <= log.out(\"hi \" + name)\n\nfn main[log]():\n  _ <= log.out(\"start\")\n  await greet(\"a\")\n"
+        "fn greet[log](name: str):\n  log(\"hi \" + name)\n\nfn main[log]():\n  log(\"start\")\n  greet(\"a\")\n"
     );
     let exe = dir.join("main");
     let build = lsc(&dir, &["build", "main.lsc", "-o", exe.to_str().unwrap()]);
@@ -69,10 +69,7 @@ fn lsc_fix_prod_lists_log_in_main() {
     let dir = workspace("main-only", "fn main():\n  print(1)\n");
     let fix = lsc(&dir, &["fix", "--prod", "main.lsc"]);
     assert!(fix.status.success(), "{}{}", text(&fix.stdout), text(&fix.stderr));
-    assert_eq!(
-        std::fs::read_to_string(dir.join("main.lsc")).unwrap(),
-        "fn main[log]():\n  _ <= log.out(1)\n"
-    );
+    assert_eq!(std::fs::read_to_string(dir.join("main.lsc")).unwrap(), "fn main[log]():\n  log(1)\n");
 }
 
 /// A program of two modules, whose imported function prints: the
@@ -91,7 +88,7 @@ fn lsc_fix_prod_lists_log_across_modules() {
     assert!(fix.status.success(), "{}{}", text(&fix.stdout), text(&fix.stderr));
     let util = std::fs::read_to_string(dir.join("util/util.lsc")).unwrap();
     assert!(util.contains("pub fn show[log](n: int):"), "{util}");
-    assert!(util.contains("_ <= log.out(n)"), "{util}");
+    assert!(util.contains("  log(n)"), "{util}");
     let main = std::fs::read_to_string(dir.join("main.lsc")).unwrap();
     assert!(main.contains("fn main[log]():"), "{main}");
     let exe = dir.join("main");
@@ -110,7 +107,7 @@ fn lsc_fix_prod_with_a_function_set_aside_stops_at_log() {
     let fix = lsc(&dir, &["fix", "--prod", "main.lsc"]);
     assert!(!fix.status.success(), "{}{}", text(&fix.stdout), text(&fix.stderr));
     assert!(
-        text(&fix.stderr).contains("`log.out` needs `log`; `main` does not hold it"),
+        text(&fix.stderr).contains("`log.info` needs `log`; `main` does not hold it"),
         "{}",
         text(&fix.stderr)
     );
@@ -130,7 +127,7 @@ fn lsc_fix_prod_lists_log_on_the_unlinked_sources_path() {
     assert!(fix.status.success(), "{}{}", text(&fix.stdout), text(&fix.stderr));
     let fixed = std::fs::read_to_string(dir.join("main.lsc")).unwrap();
     assert!(fixed.contains("fn main[log]():"), "{fixed}");
-    assert!(fixed.contains("_ <= log.out(w.path)"), "{fixed}");
+    assert!(fixed.contains("  log(w.path)"), "{fixed}");
     assert!(!fixed.contains("struct Watch:"), "{fixed}");
 }
 
@@ -148,7 +145,7 @@ fn lsc_fix_prod_across_modules_with_a_function_set_aside_stops_at_log() {
     assert!(!fix.status.success(), "{}{}", text(&fix.stdout), text(&fix.stderr));
     assert!(
         text(&fix.stderr)
-            .contains("util/util.lsc:5:11: error: `log.out` needs `log`; `util.show` does not hold it"),
+            .contains("util/util.lsc:5:3: error: `log.info` needs `log`; `util.show` does not hold it"),
         "{}",
         text(&fix.stderr)
     );

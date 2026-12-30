@@ -20,10 +20,12 @@ a tree).
    or two reads and read there whole, so the worker never holds more than
    two such reads. A DirHandle's `list` stays on the I/O threads; a small
    `fs.listInfo` later moved to the worker too
-   (docs/upgrading/next/a-small-fs-listinfo-runs-on-the-tasks-worker.md). On a benchmark host, testrunner_affected took 3.1% less time
-   (269.9 to 261.4 ms; futex calls for three rounds 5,085 to 688), and a
-   1,000-name folder's listing costs about 0.5% more in read_files, its
-   one extra read on the worker (runtime/io.lsc, `listSmallCall`).
+   (docs/upgrading/next/a-small-fs-listinfo-runs-on-the-tasks-worker.md).
+   On a benchmark host, testrunner_affected took 3.1% less time (269.9 to
+   261.4 ms; futex calls for three rounds 5,085 to 688), and read_files,
+   which lists a 1,000-name folder 20 times a round, ran 0.4% to 0.85%
+   slower, from the one extra read on the worker (runtime/io.lsc,
+   `listSmallCall`).
 2. What they see. Speed. Nothing that compiled stops compiling, and the
    names, their order and the errors are the same. While a small listing
    runs on the worker, the other tasks that wait for that worker wait for

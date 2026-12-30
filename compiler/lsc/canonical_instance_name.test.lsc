@@ -1,0 +1,1537 @@
+// Unit tests for canonical generic instance naming (instances.lsc
+// `canonicalTypeArgDigest`):
+// - Same-named structs across distinct modules/packages compiled in two
+//   different link/interning orders produce zero `!` + type-id names, distinct
+//   canonical digests per type, and exact identical instance names across both
+//   orders.
+// - Structurally distinct types sharing identical `typeNameOf` text (where the
+//   old `!id` fallback fired and shifted with interning order) produce zero
+//   `!`, distinct digests, and exact identical instance names across orders.
+// - Self-recursive structs, mutually recursive structs, and unions (including
+//   same-SCC `Tree | List<Tree>` vs `List<Tree> | Tree`) terminate cleanly and
+//   produce identical canonical instance names across interning and member
+//   orders.
+// - Deep DAGs over recursive types (`P20 -> ... -> P1 -> Tree`) stay O(V + E),
+//   and recursive SCC diamonds (both same-depth `Root -> A1..A20` and
+//   double-parent `N0, P1..P20, Q1..Q20, N1..N20`) stay strictly polynomial
+//   O(|SCC| * (|SCC| + |E_SCC|)) via lazy Tarjan SCC + synchronous refinement.
+// - Bounded generics (`T fits Measure`) hash declared methods of the argument
+//   while unbounded generics stay invariant under unrelated method edits;
+//   structural/layout differences (field types, mutability, error flag) are
+//   always distinguished, and added `<...>` generic instances in `sigs` do not
+//   perturb bounded digests.
+// - Closure type arguments across swapped module orders stay identical (and
+//   multi-module closure fallback via `instanceNameFor` agrees with
+//   `instanceNamed`).
+// - `instanceName`, `instanceNameFor`, `implementationName`,
+//   `implementationNameWith`, and `implementationNameIn` agree with
+//   `instanceNamed` on unbounded and bounded generic structs with empty
+//   `instance_names`.
+// - `implementationFunctionWith` and `implementationFunctionIn` find what
+//   `l.functions.get(implementationName(...))` finds, and name no instance
+//   (zero digest steps) of a generic struct's method `l.functions` holds
+//   none of.
+// - `namingPackageOf` gives each name's expected package whatever the order
+//   of `Program.packages`, fresh and from its memo.
+
+import codegen
+
+error struct CanonicalNameCheck:
+  message: str
+
+struct CanonicalMultiBuilt:
+  program: Program
+  facts: TypeFacts
+  inst: Instantiated
+
+// Build a linked multi-module program (`main` + arbitrary submodules in
+// caller's chosen order) through check, instantiate, and bind.
+fn canonicalMultiBuildList[args, fs.read, task](
+  root: str
+  mods: List<(str, str, str)>
+) waits -> CanonicalMultiBuilt | CanonicalNameCheck:
+  mut units: List<ModuleUnit> = [
+    ModuleUnit(
+      package: ""
+      path: []
+      deps: []
+      files: ["main.lsc"]
+      text: joinedText(root)
+      first_line: 1
+    )
+  ]
+  mut files: List<str> = ["main.lsc"]
+  mut starts: List<int> = [1]
+  let line = sourceLines(root).add(1, saturate)
+  for (mod_name, mod_src, mod_pkg) in mods:
+    now units.push(
+      ModuleUnit(
+        package: mod_pkg
+        path: [mod_name]
+        deps: []
+        files: [mod_name + ".lsc"]
+        text: joinedText(mod_src)
+        first_line: line
+      )
+    )
+    now files.push(mod_name + ".lsc")
+    now starts.push(line)
+    now line = line.add(moduleSlot(sourceLines(mod_src)), saturate)
+  loaded = Loaded(
+    units: units
+    files: files
+    starts: starts
+    programs: Map<int, Program>()
+    imports: carriedImports()
+    relaxed_bare: false
+  )
+  parsed = syntax(joinedText(root))
+  if parsed is Diagnostic: return CanonicalNameCheck(message: f'root syntax: ${parsed.message}')
+  programs = parseUnits(loaded, parsed)
+  if programs is Diagnostic:
+    return CanonicalNameCheck(message: f'module syntax: ${programs.message}')
+  linked = linkUnitsReusing(units, programs, files, starts, false, false, false, noLinkReuse())
+  if linked is Diagnostic: return CanonicalNameCheck(message: f'link: ${linked.message}')
+  program = Program(...linked.program, files: files, file_starts: starts)
+  hidden <= hiddenFor(program)
+  if hidden is CompileError: return CanonicalNameCheck(message: f'hidden: ${hidden.message}')
+  checking <= checkWithHidden(program, hidden, unreadOverrides(), files, starts)
+  typed = checking.typed
+  if typed is Diagnostic:
+    return CanonicalNameCheck(message: f'check: ${typed.line}:${typed.col} ${typed.message}')
+  fused <= unswitchLoops(fuseGenerators(typed))
+  gathered = nativeProgram(nativeSpread(checking.program), fused)
+  if gathered is codegen.CodegenError:
+    return CanonicalNameCheck(message: f'native: ${gathered.message}')
+  inst = instantiate(gathered, caseLiteralTypes(gathered, fused))
+  if inst is codegen.CodegenError:
+    return CanonicalNameCheck(message: f'instantiate: ${inst.message}')
+  bindings = bind(inst.program, inst.typed)
+  if bindings is Diagnostic: return CanonicalNameCheck(message: f'bind: ${bindings.message}')
+  if bindings is codegen.CodegenError:
+    return CanonicalNameCheck(message: f'bind: ${bindings.message}')
+  CanonicalMultiBuilt(program: inst.program, facts: bindings.facts, inst: inst)
+
+// Build a linked multi-module program (`main` + two submodules in caller's
+// chosen order) through check, instantiate, and bind.
+fn canonicalMultiBuild[args, fs.read, task](
+  root: str
+  first_mod: str
+  first_src: str
+  second_mod: str
+  second_src: str
+  first_pkg: str = ""
+  second_pkg: str = ""
+) waits -> CanonicalMultiBuilt | CanonicalNameCheck:
+  await canonicalMultiBuildList(
+    root,
+    [(first_mod, first_src, first_pkg), (second_mod, second_src, second_pkg)]
+  )
+
+fn canonicalAssertNoBang(program: Program, facts: TypeFacts) -> null | CanonicalNameCheck:
+  for f in program.funcs:
+    if f.name.contains("<") and f.name.contains("!"):
+      return CanonicalNameCheck(message: f'function name contains `!` id form: ${f.name}')
+  for _, name in facts.instance_names:
+    if name.contains("!"):
+      return CanonicalNameCheck(message: f'instance_names contains `!` id form: ${name}')
+  null
+
+fn canonicalFindInstanceFor(
+  facts: TypeFacts
+  generic: str
+  type_text: str
+) -> str | CanonicalNameCheck:
+  ty = typeWithText(facts.env, type_text)
+  if ty < 0: return CanonicalNameCheck(message: f'type not found: ${type_text}')
+  key = instanceKey(CallInstance(name: generic, args: [typeArg(ty)]), false)
+  if name := facts.instance_names.get(key): return name
+  rkey = instanceKey(CallInstance(name: generic, args: [typeArg(ty)]), true)
+  if name := facts.instance_names.get(rkey): return name
+  CanonicalNameCheck(message: f'no instance recorded for ${generic}<${type_text}>')
+
+// 1. Two modules both declare `struct Item: value: int` (identical bare name
+// and identical field layout), compiled in both link/interning orders:
+// zero `!`, distinct digests for `alpha::Item` vs `beta::Item`, exact
+// identical instance names across both orders.
+fn canonicalMultiModuleOrderIndependent[args, fs.read, task]() waits -> null | CanonicalNameCheck:
+  item_mod = joinTexts(["pub struct Item:", "  value: int", ""], "\n")
+  root_ab = joinTexts(
+    [
+      "import alpha"
+      "import beta"
+      ""
+      "fn tag<T>(x: T) -> int:"
+      "  1"
+      ""
+      "fn main():"
+      "  a = alpha.Item(value: 1)"
+      "  b = beta.Item(value: 2)"
+      "  _ = tag(a).add(tag(b), saturate)"
+      ""
+    ]
+    "\n"
+  )
+  root_ba = joinTexts(
+    [
+      "import beta"
+      "import alpha"
+      ""
+      "fn tag<T>(x: T) -> int:"
+      "  1"
+      ""
+      "fn main():"
+      "  b = beta.Item(value: 2)"
+      "  a = alpha.Item(value: 1)"
+      "  _ = tag(b).add(tag(a), saturate)"
+      ""
+    ]
+    "\n"
+  )
+  ab <= canonicalMultiBuild(root_ab, "alpha", item_mod, "beta", item_mod)
+  ba <= canonicalMultiBuild(root_ba, "beta", item_mod, "alpha", item_mod)
+  one = ab!
+  two = ba!
+  canonicalAssertNoBang(one.program, one.facts)!
+  canonicalAssertNoBang(two.program, two.facts)!
+  ty_a1 = typeWithText(one.facts.env, "alpha::Item")
+  ty_a2 = typeWithText(two.facts.env, "alpha::Item")
+  if ty_a1 < 0 or ty_a2 < 0: return CanonicalNameCheck(message: "alpha::Item missing from env")
+  if ty_a1 == ty_a2:
+    return CanonicalNameCheck(
+      message: f'expected interning order shift for alpha::Item, got ${ty_a1} in both'
+    )
+  alpha_1 = canonicalFindInstanceFor(one.facts, "tag", "alpha::Item")!
+  beta_1 = canonicalFindInstanceFor(one.facts, "tag", "beta::Item")!
+  alpha_2 = canonicalFindInstanceFor(two.facts, "tag", "alpha::Item")!
+  beta_2 = canonicalFindInstanceFor(two.facts, "tag", "beta::Item")!
+  if alpha_1 == beta_1:
+    return CanonicalNameCheck(message: f'alpha::Item and beta::Item collided: ${alpha_1}')
+  if alpha_1 != alpha_2:
+    return CanonicalNameCheck(
+      message: f'alpha::Item instance moved across module orders: ${alpha_1} vs ${alpha_2}'
+    )
+  if beta_1 != beta_2:
+    return CanonicalNameCheck(
+      message: f'beta::Item instance moved across module orders: ${beta_1} vs ${beta_2}'
+    )
+  null
+
+// 2. Ambiguous same-`typeNameOf` types (which triggered `main`'s `!id`
+// fallback and shifted with interning order) AND structurally distinct types
+// with colliding `typeNameOf` (same `TypeInfo`, different `env.definitions`,
+// which collided under `main`'s `typeNameOf`):
+// - Distinct definitions with colliding `typeNameOf`: `Box { v: int }` vs
+//   `Box { v: str }` have identical `typeNameOf` but distinct canonical names.
+// - In-env twin pair: `typeNameOf` collides, ids shift across two interning
+//   orders, yet `instanceNamed` emits zero `!` and identical canonical names.
+fn canonicalAmbiguousSameTextOrderIndependent[
+  args
+  fs.read
+  task
+]() waits -> null | CanonicalNameCheck:
+  base_int = "struct Box:\n  v: int\n\nfn main():\n  _ = Box(v: 1)\n"
+  base_str = "struct Box:\n  v: str\n\nfn main():\n  _ = Box(v: \"x\")\n"
+  b1 <= testBindProgram(base_int, file: "ambig1.lsc", set_files: true)
+  b2 <= testBindProgram(base_str, file: "ambig2.lsc", set_files: true)
+  if b1 is LowerPipelineError: return CanonicalNameCheck(message: b1.message)
+  if b2 is LowerPipelineError: return CanonicalNameCheck(message: b2.message)
+  env0 = b1.bindings.facts.env
+  env_str = b2.bindings.facts.env
+  box_int_ty = typeWithText(env0, "Box")
+  box_str_ty = typeWithText(env_str, "Box")
+  if box_int_ty < 0 or box_str_ty < 0: return CanonicalNameCheck(message: "Box missing")
+  // Precondition A: `typeNameOf` collides across distinct `struct Box` layouts
+  // (because `csPutTypeIn` does not hash `env.definitions`).
+  w_int = CsCtx(...exactCs(), type_env: env0)
+  w_str = CsCtx(...exactCs(), type_env: env_str)
+  if typeNameOf(box_int_ty, w_int) != typeNameOf(box_str_ty, w_str):
+    return CanonicalNameCheck(
+      message: "precondition A failed: Box layouts did not collide in typeNameOf"
+    )
+  mut naming_int = InstanceNaming(where: exactCs())
+  mut naming_str = InstanceNaming(where: exactCs())
+  empty_sigs = Map<str, Sig>()
+  name_int = instanceNamed(
+    mut naming_int
+    env0
+    CallInstance(name: "tag", args: [typeArg(box_int_ty)])
+    false
+    empty_sigs
+  )
+  name_str = instanceNamed(
+    mut naming_str
+    env_str
+    CallInstance(name: "tag", args: [typeArg(box_str_ty)])
+    false
+    empty_sigs
+  )
+  if name_int == name_str:
+    return CanonicalNameCheck(
+      message: f'distinct Box layouts collided in canonical naming: ${name_int}'
+    )
+  // Precondition B: in-env twin pair sharing identical `typeNameOf` (which on
+  // `main` triggered `typeIsAmbiguous` -> `!id` shifting with interning order).
+  box_info = env0.info(box_int_ty)
+  same_info = TypeInfo(...box_info, name: "SameBox", text: "SameBox")
+  pad_info = TypeInfo(...box_info, name: "PadOnly", text: "PadOnly")
+  mut types_ab = env0.types
+  first_ab = types_ab.length()
+  now types_ab.push(same_info)
+  second_ab = types_ab.length()
+  now types_ab.push(same_info)
+  env_ab = Env(...env0, types: types_ab)
+  mut types_ba = env0.types
+  now types_ba.push(pad_info)
+  now types_ba.push(pad_info)
+  first_ba = types_ba.length()
+  now types_ba.push(same_info)
+  second_ba = types_ba.length()
+  now types_ba.push(same_info)
+  env_ba = Env(...env0, types: types_ba)
+  if first_ab == first_ba or second_ab == second_ba:
+    return CanonicalNameCheck(message: "type ids did not shift between interning orders")
+  where_ab = CsCtx(...exactCs(), type_env: env_ab)
+  if typeNameOf(first_ab, where_ab) != typeNameOf(second_ab, where_ab):
+    return CanonicalNameCheck(message: "precondition B failed: twin pair did not share typeNameOf")
+  mut naming_ab = InstanceNaming(where: exactCs())
+  mut naming_ba = InstanceNaming(where: exactCs())
+  n1_ab = instanceNamed(
+    mut naming_ab
+    env_ab
+    CallInstance(name: "tag", args: [typeArg(first_ab)])
+    false
+    empty_sigs
+  )
+  n2_ab = instanceNamed(
+    mut naming_ab
+    env_ab
+    CallInstance(name: "tag", args: [typeArg(second_ab)])
+    false
+    empty_sigs
+  )
+  n1_ba = instanceNamed(
+    mut naming_ba
+    env_ba
+    CallInstance(name: "tag", args: [typeArg(first_ba)])
+    false
+    empty_sigs
+  )
+  n2_ba = instanceNamed(
+    mut naming_ba
+    env_ba
+    CallInstance(name: "tag", args: [typeArg(second_ba)])
+    false
+    empty_sigs
+  )
+  for got in [n1_ab, n2_ab, n1_ba, n2_ba]:
+    if got.contains("!"): return CanonicalNameCheck(message: f'unexpected `!` id form in ${got}')
+  if n1_ab != n2_ab or n1_ab != n1_ba or n2_ab != n2_ba:
+    return CanonicalNameCheck(
+      message: f'ambiguous same-text type moved across orders: ${n1_ab} ${n2_ab} ${n1_ba} ${n2_ba}'
+    )
+  null
+
+// 3. Self-recursive structs, mutually recursive structs, and unions (including
+// same-SCC `Tree | List<Tree>` vs `List<Tree> | Tree`) terminate cleanly,
+// distinguish `Left` vs `Right`, emit zero `!`, and stay identical across
+// shifted interning orders and reversed declaration/union order.
+fn canonicalRecursiveAndMutualOrderIndependent[
+  args
+  fs.read
+  task
+]() waits -> null | CanonicalNameCheck:
+  src_one = joinTexts(
+    [
+      "struct Node:"
+      "  value: int"
+      "  next: List<Node>"
+      ""
+      "struct Left:"
+      "  right: List<Right>"
+      ""
+      "struct Right:"
+      "  left: List<Left>"
+      ""
+      "fn keep<T>(x: T) -> int:"
+      "  1"
+      ""
+      "fn main():"
+      "  n = Node(value: 1, next: [])"
+      "  l = Left(right: [])"
+      "  r = Right(left: [])"
+      "  u: int | Node = n"
+      "  s: Node | List<Node> = n"
+      "  _ = keep(n).add(keep(l), saturate).add(keep(r), saturate).add(keep(u), saturate).add(keep(s), saturate)"
+      ""
+    ]
+    "\n"
+  )
+  src_two = joinTexts(
+    [
+      "struct PadA:"
+      "  a: int"
+      ""
+      "struct PadB:"
+      "  b: str"
+      ""
+      "struct Right:"
+      "  left: List<Left>"
+      ""
+      "struct Left:"
+      "  right: List<Right>"
+      ""
+      "struct Node:"
+      "  value: int"
+      "  next: List<Node>"
+      ""
+      "fn keep<T>(x: T) -> int:"
+      "  1"
+      ""
+      "fn main():"
+      "  _ = PadA(a: 0)"
+      "  _ = PadB(b: \"x\")"
+      "  r = Right(left: [])"
+      "  l = Left(right: [])"
+      "  n = Node(value: 1, next: [])"
+      "  u: Node | int = n"
+      "  s: List<Node> | Node = n"
+      "  _ = keep(r).add(keep(l), saturate).add(keep(n), saturate).add(keep(u), saturate).add(keep(s), saturate)"
+      ""
+    ]
+    "\n"
+  )
+  b1 <= testBindProgram(src_one, file: "rec1.lsc", set_files: true)
+  b2 <= testBindProgram(src_two, file: "rec2.lsc", set_files: true)
+  if b1 is LowerPipelineError: return CanonicalNameCheck(message: b1.message)
+  if b2 is LowerPipelineError: return CanonicalNameCheck(message: b2.message)
+  canonicalAssertNoBang(b1.program, b1.bindings.facts)!
+  canonicalAssertNoBang(b2.program, b2.bindings.facts)!
+  f1 = b1.bindings.facts
+  f2 = b2.bindings.facts
+  if typeWithText(f1.env, "Node") == typeWithText(f2.env, "Node"):
+    return CanonicalNameCheck(message: "Node type id did not shift between programs")
+  node_1 = canonicalFindInstanceFor(f1, "keep", "Node")!
+  node_2 = canonicalFindInstanceFor(f2, "keep", "Node")!
+  left_1 = canonicalFindInstanceFor(f1, "keep", "Left")!
+  left_2 = canonicalFindInstanceFor(f2, "keep", "Left")!
+  right_1 = canonicalFindInstanceFor(f1, "keep", "Right")!
+  right_2 = canonicalFindInstanceFor(f2, "keep", "Right")!
+  union_1 = canonicalFindInstanceFor(f1, "keep", "Node | int")!
+  union_2 = canonicalFindInstanceFor(f2, "keep", "Node | int")!
+  scc_u1 = canonicalFindInstanceFor(f1, "keep", "List<Node> | Node")!
+  scc_u2 = canonicalFindInstanceFor(f2, "keep", "List<Node> | Node")!
+  if left_1 == right_1: return CanonicalNameCheck(message: f'Left and Right collided: ${left_1}')
+  if node_1 != node_2: return CanonicalNameCheck(message: f'Node moved: ${node_1} vs ${node_2}')
+  if left_1 != left_2: return CanonicalNameCheck(message: f'Left moved: ${left_1} vs ${left_2}')
+  if right_1 != right_2:
+    return CanonicalNameCheck(message: f'Right moved: ${right_1} vs ${right_2}')
+  if union_1 != union_2:
+    return CanonicalNameCheck(message: f'union moved: ${union_1} vs ${union_2}')
+  if scc_u1 != scc_u2:
+    return CanonicalNameCheck(
+      message: f'same-SCC union moved across arm order: ${scc_u1} vs ${scc_u2}'
+    )
+  null
+
+// 4. Deep DAG over a recursive struct (`P20 -> ... -> P1 -> Tree`, each level
+// holding two fields of the previous level): SCC memoization keeps total visits
+// linear (not 2^20) and order-independent.
+fn canonicalNestedRecursiveLinearVisits[args, fs.read, task]() waits -> null | CanonicalNameCheck:
+  mut lines: List<str> = [
+    "struct Tree:"
+    "  v: int"
+    "  kids: List<Tree>"
+    ""
+    "struct P1:"
+    "  a: Tree"
+    "  b: Tree"
+    ""
+  ]
+  let level = 2
+  while level <= 20:
+    prev = level.sub(1, saturate)
+    now lines.push(f'struct P${level}:')
+    now lines.push(f'  a: P${prev}')
+    now lines.push(f'  b: P${prev}')
+    now lines.push("")
+    now level = level.add(1, saturate)
+  now lines.push("fn keep<T>(x: T) -> int:")
+  now lines.push("  1")
+  now lines.push("")
+  now lines.push("fn main():")
+  now lines.push("  t = Tree(v: 1, kids: [])")
+  now lines.push("  p1 = P1(a: t, b: t)")
+  let k = 2
+  while k <= 20:
+    prev = k.sub(1, saturate)
+    now lines.push(f'  p${k} = P${k}(a: p${prev}, b: p${prev})')
+    now k = k.add(1, saturate)
+  now lines.push("  _ = keep(p20)")
+  now lines.push("")
+  src = joinTexts(lines, "\n")
+  src_padded = "struct Pad:\n  z: str\n\n" + src
+  b1 <= testBindProgram(src, file: "dag1.lsc", set_files: true)
+  b2 <= testBindProgram(src_padded, file: "dag2.lsc", set_files: true)
+  if b1 is LowerPipelineError: return CanonicalNameCheck(message: b1.message)
+  if b2 is LowerPipelineError: return CanonicalNameCheck(message: b2.message)
+  canonicalAssertNoBang(b1.program, b1.bindings.facts)!
+  canonicalAssertNoBang(b2.program, b2.bindings.facts)!
+  p20_1 = canonicalFindInstanceFor(b1.bindings.facts, "keep", "P20")!
+  p20_2 = canonicalFindInstanceFor(b2.bindings.facts, "keep", "P20")!
+  if p20_1 != p20_2:
+    return CanonicalNameCheck(message: f'P20 moved across interning orders: ${p20_1} vs ${p20_2}')
+  // Measure visit count directly on a fresh `InstanceNaming` for P20: without
+  // SCC memoization this does 2^20+ visits; with it, visits stay linear (< 200).
+  ty_p20 = typeWithText(b1.bindings.facts.env, "P20")
+  if ty_p20 < 0: return CanonicalNameCheck(message: "P20 missing from env")
+  mut naming = InstanceNaming(where: exactCs(), program: b1.program)
+  got = instanceNamed(
+    mut naming
+    b1.bindings.facts.env
+    CallInstance(name: "keep", args: [typeArg(ty_p20)])
+    false
+    b1.bindings.facts.sigs
+  )
+  if got != p20_1:
+    return CanonicalNameCheck(message: f'fresh naming diverged for P20: ${got} vs ${p20_1}')
+  if naming.digest_visits >= 200:
+    return CanonicalNameCheck(
+      message: f'P20 -> Tree digest was not linear: ${naming.digest_visits} visits'
+    )
+  null
+
+// 5. Bounded generics (`T fits Measure`) hash declared methods of the argument
+// while unbounded generics stay invariant under method additions/changes;
+// structural/layout differences are always distinguished; and added `<...>`
+// generic instances in `sigs` do not perturb bounded digests.
+fn canonicalBoundedAndStructuralDistinction[
+  args
+  fs.read
+  task
+]() waits -> null | CanonicalNameCheck:
+  bounded_1 = joinTexts(
+    [
+      "interface Measure:"
+      "  fn score(self) -> int"
+      ""
+      "struct Alpha:"
+      "  x: int"
+      "  fn score(self) -> int:"
+      "    self.x"
+      ""
+      "struct Beta:"
+      "  x: int"
+      "  fn score(self) -> int:"
+      "    self.x.add(1, saturate)"
+      ""
+      "fn measure<T fits Measure>(v: T) -> int:"
+      "  v.score()"
+      ""
+      "fn main():"
+      "  _ = measure(Alpha(x: 2)).add(measure(Beta(x: 3)), saturate)"
+      ""
+    ]
+    "\n"
+  )
+  bounded_2 = joinTexts(
+    [
+      "struct Early:"
+      "  z: str"
+      ""
+      "interface Measure:"
+      "  fn score(self) -> int"
+      ""
+      "struct Beta:"
+      "  x: int"
+      "  fn score(self) -> int:"
+      "    self.x.add(1, saturate)"
+      ""
+      "struct Alpha:"
+      "  x: int"
+      "  fn score(self) -> int:"
+      "    self.x"
+      ""
+      "fn measure<T fits Measure>(v: T) -> int:"
+      "  v.score()"
+      ""
+      "fn main():"
+      "  _ = Early(z: \"pad\")"
+      "  _ = measure(Beta(x: 3)).add(measure(Alpha(x: 2)), saturate)"
+      ""
+    ]
+    "\n"
+  )
+  m1 <= testBindProgram(bounded_1, file: "bound1.lsc", set_files: true)
+  m2 <= testBindProgram(bounded_2, file: "bound2.lsc", set_files: true)
+  if m1 is LowerPipelineError: return CanonicalNameCheck(message: m1.message)
+  if m2 is LowerPipelineError: return CanonicalNameCheck(message: m2.message)
+  canonicalAssertNoBang(m1.program, m1.bindings.facts)!
+  canonicalAssertNoBang(m2.program, m2.bindings.facts)!
+  a1 = canonicalFindInstanceFor(m1.bindings.facts, "measure", "Alpha")!
+  a2 = canonicalFindInstanceFor(m2.bindings.facts, "measure", "Alpha")!
+  b1 = canonicalFindInstanceFor(m1.bindings.facts, "measure", "Beta")!
+  b2 = canonicalFindInstanceFor(m2.bindings.facts, "measure", "Beta")!
+  if a1 == b1: return CanonicalNameCheck(message: f'Alpha and Beta collided: ${a1}')
+  if a1 != a2: return CanonicalNameCheck(message: f'Alpha moved: ${a1} vs ${a2}')
+  if b1 != b2: return CanonicalNameCheck(message: f'Beta moved: ${b1} vs ${b2}')
+
+  // Four structurally distinct variants of `struct Box` on unbounded `tag<T>`
+  // must all get pairwise distinct canonical digests:
+  //   0: plain `v: int`
+  //   1: field type `v: str`
+  //   2: mutable field `mut v: int`
+  //   3: `error struct Box` (adds trailing trace pointer in layout)
+  structural_variants = [
+    "struct Box:\n  v: int\n\nfn tag<T>(x: T) -> int:\n  1\n\nfn main():\n  _ = tag(Box(v: 1))\n"
+    "struct Box:\n  v: str\n\nfn tag<T>(x: T) -> int:\n  1\n\nfn main():\n  _ = tag(Box(v: \"a\"))\n"
+    "struct Box:\n  mut v: int\n\nfn tag<T>(x: T) -> int:\n  1\n\nfn main():\n  _ = tag(Box(v: 1))\n"
+    "error struct Box:\n  v: int\n\nfn tag<T>(x: T) -> int:\n  1\n\nfn main():\n  _ = tag(Box(v: 1))\n"
+  ]
+  mut seen = Map<str, int>()
+  let idx = 0
+  let plain_box_name = ""
+  for src in structural_variants:
+    vb <= testBindProgram(src, file: "var.lsc", set_files: true)
+    if vb is LowerPipelineError:
+      return CanonicalNameCheck(message: f'variant ${idx}: ${vb.message}')
+    canonicalAssertNoBang(vb.program, vb.bindings.facts)!
+    got = canonicalFindInstanceFor(vb.bindings.facts, "tag", "Box")!
+    if idx == 0: now plain_box_name = got
+    if prev := seen.get(got):
+      return CanonicalNameCheck(message: f'variant ${prev} and variant ${idx} collided on ${got}')
+    now seen[got] = idx
+    now idx = idx.add(1, saturate)
+
+  // Unbounded `tag<Box>` MUST stay invariant when methods are added or edited
+  // on `Box` (methods are only hashed for bounded type parameters).
+  unbounded_methods = [
+    "struct Box:\n  v: int\n  fn score(self) -> int:\n    self.v\n\nfn tag<T>(x: T) -> int:\n  1\n\nfn main():\n  _ = tag(Box(v: 1))\n"
+    "struct Box:\n  v: int\n  fn score(self, k: int) -> int:\n    self.v.add(k, saturate)\n\nfn tag<T>(x: T) -> int:\n  1\n\nfn main():\n  _ = tag(Box(v: 1))\n"
+  ]
+  for src in unbounded_methods:
+    um <= testBindProgram(src, file: "um.lsc", set_files: true)
+    if um is LowerPipelineError: return CanonicalNameCheck(message: um.message)
+    got = canonicalFindInstanceFor(um.bindings.facts, "tag", "Box")!
+    if got != plain_box_name:
+      return CanonicalNameCheck(
+        message: f'unbounded tag<Box> perturbed by unrelated method: ${plain_box_name} vs ${got}'
+      )
+
+  // Bounded `measure<Box>` MUST distinguish method signature changes on `Box`.
+  bm_a_src = joinTexts(
+    [
+      "interface Measure:"
+      "  fn score(self) -> int"
+      ""
+      "struct Box:"
+      "  v: int"
+      "  fn score(self) -> int:"
+      "    self.v"
+      ""
+      "fn measure<T fits Measure>(x: T) -> int:"
+      "  x.score()"
+      ""
+      "fn main():"
+      "  _ = measure(Box(v: 1))"
+      ""
+    ]
+    "\n"
+  )
+  bm_b_src = joinTexts(
+    [
+      "interface Measure:"
+      "  fn score(self) -> int"
+      ""
+      "struct Box:"
+      "  v: int"
+      "  fn score(self) -> int:"
+      "    self.v"
+      "  fn bonus(self, k: int) -> int:"
+      "    self.v.add(k, saturate)"
+      ""
+      "fn measure<T fits Measure>(x: T) -> int:"
+      "  x.score()"
+      ""
+      "fn main():"
+      "  _ = measure(Box(v: 1))"
+      ""
+    ]
+    "\n"
+  )
+  bm_a <= testBindProgram(bm_a_src, file: "bma.lsc", set_files: true)
+  bm_b <= testBindProgram(bm_b_src, file: "bmb.lsc", set_files: true)
+  if bm_a is LowerPipelineError: return CanonicalNameCheck(message: bm_a.message)
+  if bm_b is LowerPipelineError: return CanonicalNameCheck(message: bm_b.message)
+  bname_a = canonicalFindInstanceFor(bm_a.bindings.facts, "measure", "Box")!
+  bname_b = canonicalFindInstanceFor(bm_b.bindings.facts, "measure", "Box")!
+  if bname_a == bname_b:
+    return CanonicalNameCheck(
+      message: f'bounded measure<Box> failed to distinguish method change: ${bname_a}'
+    )
+
+  // Adding a monomorphized generic signature (`Alpha.score<deadbeef>`) to
+  // `sigs` must NOT change bounded `canonicalTypeArgDigest` of `Alpha`.
+  alpha_ty = typeWithText(m1.bindings.facts.env, "Alpha")
+  mut naming_plain = InstanceNaming(where: exactCs(), program: m1.program)
+  d_plain = canonicalTypeArgDigest(
+    mut naming_plain
+    m1.bindings.facts.env
+    alpha_ty
+    m1.bindings.facts.sigs
+    true
+  )
+  mut sigs_extra = m1.bindings.facts.sigs
+  sample = (
+    m1.bindings.facts.sigs.get("Alpha.score")
+    ?: return CanonicalNameCheck(message: "Alpha.score missing from sigs")
+  )
+  now sigs_extra["Alpha.score<deadbeef>"] = Sig(...sample, name: "Alpha.score<deadbeef>")
+  mut naming_extra = InstanceNaming(where: exactCs(), program: m1.program)
+  d_extra = canonicalTypeArgDigest(
+    mut naming_extra
+    m1.bindings.facts.env
+    alpha_ty
+    sigs_extra
+    true
+  )
+  if d_plain != d_extra:
+    return CanonicalNameCheck(
+      message: f'instantiated `<...>` sig perturbed canonical digest: ${d_plain.hex()} vs ${d_extra.hex()}'
+    )
+  null
+
+// 6. Closures in two modules passed to a generic function keep identical
+// canonical instance names when module link order is swapped.
+fn canonicalClosuresAcrossModuleOrder[args, fs.read, task]() waits -> null | CanonicalNameCheck:
+  alpha_src = joinTexts(
+    [
+      "pub fn applyA<F>(f: F) -> int:"
+      "  1"
+      ""
+      "pub fn runA() -> int:"
+      "  f = x => x.add(1, saturate)"
+      "  applyA(f).add(f(1), saturate)"
+      ""
+    ]
+    "\n"
+  )
+  beta_src = joinTexts(
+    [
+      "pub fn applyB<F>(f: F) -> int:"
+      "  2"
+      ""
+      "pub fn runB() -> int:"
+      "  g = x => x.add(2, saturate)"
+      "  applyB(g).add(g(1), saturate)"
+      ""
+    ]
+    "\n"
+  )
+  root_ab = joinTexts(
+    [
+      "import alpha"
+      "import beta"
+      ""
+      "fn main():"
+      "  _ = alpha.runA().add(beta.runB(), saturate)"
+      ""
+    ]
+    "\n"
+  )
+  root_ba = joinTexts(
+    [
+      "import beta"
+      "import alpha"
+      ""
+      "fn main():"
+      "  _ = beta.runB().add(alpha.runA(), saturate)"
+      ""
+    ]
+    "\n"
+  )
+  ab <= canonicalMultiBuild(root_ab, "alpha", alpha_src, "beta", beta_src)
+  ba <= canonicalMultiBuild(root_ba, "beta", beta_src, "alpha", alpha_src)
+  one = ab!
+  two = ba!
+  canonicalAssertNoBang(one.program, one.facts)!
+  canonicalAssertNoBang(two.program, two.facts)!
+  let a1 = ""
+  let b1 = ""
+  for f in one.program.funcs:
+    if f.name.startsWith("alpha::applyA<"): now a1 = f.name
+    if f.name.startsWith("beta::applyB<"): now b1 = f.name
+  let a2 = ""
+  let b2 = ""
+  for f in two.program.funcs:
+    if f.name.startsWith("alpha::applyA<"): now a2 = f.name
+    if f.name.startsWith("beta::applyB<"): now b2 = f.name
+  if a1 == "" or b1 == "" or a2 == "" or b2 == "":
+    return CanonicalNameCheck(message: f'missing closure instances: ${a1}, ${b1}, ${a2}, ${b2}')
+  if a1 != a2:
+    return CanonicalNameCheck(
+      message: f'alpha closure instance moved across module order: ${a1} vs ${a2}'
+    )
+  if b1 != b2:
+    return CanonicalNameCheck(
+      message: f'beta closure instance moved across module order: ${b1} vs ${b2}'
+    )
+  a_arg = a1.slice("alpha::applyA<".length(), a1.length()) ?: ""
+  b_arg = b1.slice("beta::applyB<".length(), b1.length()) ?: ""
+  if a_arg == b_arg:
+    return CanonicalNameCheck(message: f'alpha and beta closures collided on ${a_arg}')
+  // Multi-module closure fallback agreement: with `instance_names` cleared,
+  // `instanceNameFor` must reconstruct the exact same canonical names using
+  // `facts.env.program` (via `readsWhere`).
+  empty_one = TypeFacts(...one.facts, instance_names: Map<str, str>())
+  let checked_a = false
+  let checked_b = false
+  for cl in typesOfKind(one.facts.env, "closure"):
+    ca = CallInstance(name: "alpha::applyA", args: [typeArg(cl)])
+    if want_a := one.facts.instance_names.get(instanceKey(ca, false)):
+      got_a = instanceNameFor(empty_one, ca)
+      if got_a != want_a:
+        return CanonicalNameCheck(
+          message: f'multi-module alpha closure fallback diverged: want=${want_a}, got=${got_a}'
+        )
+      now checked_a = true
+    cb = CallInstance(name: "beta::applyB", args: [typeArg(cl)])
+    if want_b := one.facts.instance_names.get(instanceKey(cb, false)):
+      got_b = instanceNameFor(empty_one, cb)
+      if got_b != want_b:
+        return CanonicalNameCheck(
+          message: f'multi-module beta closure fallback diverged: want=${want_b}, got=${got_b}'
+        )
+      now checked_b = true
+  if not checked_a or not checked_b:
+    return CanonicalNameCheck(
+      message: f'multi-module closure fallback did not find both closures: a=${checked_a}, b=${checked_b}'
+    )
+  null
+
+// 7. `instanceName`, `instanceNameFor`, `implementationName`,
+// `implementationNameWith`, and `implementationNameIn` (when `instance_names`
+// has no entry) match `instanceNamed` across unbounded and bounded generics,
+// generic struct methods (`Cell<Node>` and bounded `Holder<Node>`), unions,
+// recursive structs, and closures.
+fn canonicalFallbackMatchesInstanceNamed[args, fs.read, task]() waits -> null | CanonicalNameCheck:
+  src = joinTexts(
+    [
+      "interface HasVal:"
+      "  fn val(self) -> int"
+      ""
+      "struct Node:"
+      "  v: int"
+      "  next: List<Node>"
+      "  fn val(self) -> int:"
+      "    self.v"
+      ""
+      "struct Cell<T>:"
+      "  v: T"
+      "  fn tag(self) -> int:"
+      "    1"
+      ""
+      "struct Holder<T fits HasVal>:"
+      "  v: T"
+      "  fn score(self) -> int:"
+      "    self.v.val()"
+      ""
+      "fn keep<T>(x: T) -> int:"
+      "  1"
+      ""
+      "fn readVal<T fits HasVal>(x: T) -> int:"
+      "  x.val()"
+      ""
+      "fn main():"
+      "  n = Node(v: 1, next: [])"
+      "  u: int | Node = n"
+      "  c = Cell(v: n)"
+      "  h = Holder(v: n)"
+      "  f = x => x.add(1, saturate)"
+      "  _ = keep(n).add(keep(u), saturate).add(keep(f), saturate).add(readVal(n), saturate).add(c.tag(), saturate).add(h.score(), saturate).add(f(1), saturate)"
+      ""
+    ]
+    "\n"
+  )
+  b <= testBindProgram(src, file: "fallback.lsc", set_files: true)
+  if b is LowerPipelineError: return CanonicalNameCheck(message: b.message)
+  facts = b.bindings.facts
+  empty_facts = TypeFacts(...facts, instance_names: Map<str, str>())
+  for text in ["Node", "Node | int"]:
+    ty = typeWithText(facts.env, text)
+    if ty < 0: return CanonicalNameCheck(message: f'missing ${text}')
+    call = CallInstance(name: "keep", args: [typeArg(ty)])
+    want = canonicalFindInstanceFor(facts, "keep", text)!
+    got_fn = instanceName(facts.env, call, false, facts.sigs)
+    got_for = instanceNameFor(empty_facts, call)
+    if got_fn != want or got_for != want:
+      return CanonicalNameCheck(
+        message: f'${text}: recorded=${want}, instanceName=${got_fn}, instanceNameFor=${got_for}'
+      )
+  node_ty = typeWithText(facts.env, "Node")
+  bcall = CallInstance(name: "readVal", args: [typeArg(node_ty)])
+  bwant = canonicalFindInstanceFor(facts, "readVal", "Node")!
+  bgot_fn = instanceName(facts.env, bcall, false, facts.sigs)
+  bgot_for = instanceNameFor(empty_facts, bcall)
+  if bgot_fn != bwant or bgot_for != bwant:
+    return CanonicalNameCheck(
+      message: f'bounded Node: recorded=${bwant}, instanceName=${bgot_fn}, instanceNameFor=${bgot_for}'
+    )
+  // Generic struct methods (both unbounded `Cell<Node>.tag` and bounded
+  // `Holder<Node>.score`) with `instance_names` emptied so every entry point
+  // executes the fallback canonical naming path (`t.parts.length() > 0`).
+  start <= startLowering(
+    b.program
+    b.bindings.checked
+    b.bindings
+    "linux-x86_64"
+    defaultBudgets()
+    noUnits()
+    SourcePlaces(files: ["fallback.lsc"], starts: [1])
+  )
+  mut l = start.l
+  mut shared_naming = InstanceNaming(where: exactCs(), program: facts.env.program)
+  for pair in [("Cell<Node>", "Cell.tag", "tag"), ("Holder<Node>", "Holder.score", "score")]:
+    (ty_text, fn_name, method) = pair
+    gty = typeWithText(facts.env, ty_text)
+    if gty < 0: return CanonicalNameCheck(message: f'missing ${ty_text}')
+    ginfo = facts.env.info(gty)
+    if ginfo.parts.length() == 0:
+      return CanonicalNameCheck(message: f'${ty_text} had no type arguments')
+    gcall = CallInstance(name: fn_name, args: ginfo.parts)
+    gwant = (
+      facts.instance_names.get(instanceKey(gcall, false))
+      ?: return CanonicalNameCheck(message: f'no recorded instance for ${fn_name} on ${ty_text}')
+    )
+    if not gwant.contains("<") or gwant.contains("!"):
+      return CanonicalNameCheck(message: f'unexpected recorded generic method name: ${gwant}')
+    got_impl = implementationName(empty_facts, gty, method)
+    got_with = implementationNameWith(mut shared_naming, empty_facts, gty, method)
+    got_in = implementationNameIn(mut l, empty_facts, gty, method)
+    if got_impl != gwant or got_with != gwant or got_in != gwant:
+      return CanonicalNameCheck(
+        message: f'${ty_text}.${method}: recorded=${gwant}, implementationName=${got_impl}, implementationNameWith=${got_with}, implementationNameIn=${got_in}'
+      )
+  naming_after_loop = (
+    l.instance_naming
+    ?: return CanonicalNameCheck(message: "implementationNameIn did not populate l.instance_naming")
+  )
+  // Both calls (`Cell<Node>` unbounded, then `Holder<Node>` bounded) must live
+  // in the same retained `InstanceNaming` memo; a per-call fresh naming would
+  // keep only the last call's `bounded_arg_hex` and drop `arg_hex`.
+  if (
+    not naming_after_loop.arg_hex.has(node_ty)
+    or not naming_after_loop.bounded_arg_hex.has(node_ty)
+  ):
+    return CanonicalNameCheck(
+      message: f'implementationNameIn did not retain both unbounded and bounded entries in l.instance_naming: arg_hex=${naming_after_loop.arg_hex.has(node_ty)}, bounded_arg_hex=${naming_after_loop.bounded_arg_hex.has(node_ty)}'
+    )
+  visits_before = naming_after_loop.digest_visits
+  cell_ty = typeWithText(facts.env, "Cell<Node>")
+  _ = implementationNameIn(mut l, empty_facts, cell_ty, "tag")
+  naming_after_repeat = (
+    l.instance_naming
+    ?: return CanonicalNameCheck(message: "implementationNameIn dropped l.instance_naming")
+  )
+  if (
+    not naming_after_repeat.arg_hex.has(node_ty)
+    or not naming_after_repeat.bounded_arg_hex.has(node_ty)
+  ):
+    return CanonicalNameCheck(
+      message: "implementationNameIn replaced l.instance_naming on repeat call"
+    )
+  if naming_after_repeat.digest_visits != visits_before:
+    return CanonicalNameCheck(
+      message: f'implementationNameIn did not reuse memo: visits ${visits_before} -> ${naming_after_repeat.digest_visits}'
+    )
+  closures = typesOfKind(facts.env, "closure")
+  cl = closures.get(0) ?: return CanonicalNameCheck(message: "no closure type")
+  cl_call = CallInstance(name: "keep", args: [typeArg(cl)])
+  cl_want = (
+    facts.instance_names.get(instanceKey(cl_call, false))
+    ?: return CanonicalNameCheck(message: "no recorded closure instance")
+  )
+  cl_got = instanceNameFor(empty_facts, cl_call)
+  if cl_got != cl_want:
+    return CanonicalNameCheck(
+      message: f'closure fallback diverged: recorded=${cl_want}, instanceNameFor=${cl_got}'
+    )
+  null
+
+// A function index, or `none`.
+fn canonicalIndexText(index: int | null) -> str:
+  if given := index: return given.text()
+  "none"
+
+// 7b. `implementationFunctionWith` and `implementationFunctionIn` find what
+// `l.functions.get(implementationName(...))` finds, on a plain struct, a
+// generic struct's method with an instance (recorded, and with
+// `instance_names` emptied so it is named), a generic struct with no such
+// method and a generic struct's method that does not exist; where
+// `l.functions` holds no instance of the method (`l.generic_fn_bases`) they
+// name nothing: their `InstanceNaming` makes no digest step.
+fn canonicalImplementationFunctionMatches[args, fs.read, task]() waits -> null | CanonicalNameCheck:
+  src = joinTexts(
+    [
+      "struct Node:"
+      "  v: int"
+      ""
+      "struct Plain:"
+      "  v: int"
+      "  fn tag(self) -> int:"
+      "    self.v"
+      ""
+      "struct Cell<T>:"
+      "  v: T"
+      "  fn tag(self) -> int:"
+      "    1"
+      ""
+      "struct Bare<T>:"
+      "  v: T"
+      ""
+      "fn main():"
+      "  n = Node(v: 1)"
+      "  p = Plain(v: 2)"
+      "  c = Cell(v: n)"
+      "  b = Bare(v: n)"
+      "  _ = p.tag().add(c.tag(), saturate).add(b.v.v, saturate)"
+      ""
+    ]
+    "\n"
+  )
+  b <= testBindProgram(src, file: "implfn.lsc", set_files: true)
+  if b is LowerPipelineError: return CanonicalNameCheck(message: b.message)
+  facts = b.bindings.facts
+  empty_facts = TypeFacts(...facts, instance_names: Map<str, str>())
+  start <= startLowering(
+    b.program
+    b.bindings.checked
+    b.bindings
+    "linux-x86_64"
+    defaultBudgets()
+    noUnits()
+    SourcePlaces(files: ["implfn.lsc"], starts: [1])
+  )
+  mut l = start.l
+  if not l.generic_fn_bases.has("Cell.tag"):
+    return CanonicalNameCheck(message: "generic_fn_bases has no `Cell.tag`")
+  if l.generic_fn_bases.has("Bare.tag"):
+    return CanonicalNameCheck(message: "generic_fn_bases has `Bare.tag`")
+  // (type, method, whether the function exists)
+  cases: List<(str, str, bool)> = [
+    ("Plain", "tag", true),
+    ("Plain", "hash", false),
+    ("Cell<Node>", "tag", true),
+    ("Cell<Node>", "hash", false),
+    ("Bare<Node>", "tag", false),
+    ("Bare<Node>", "next", false)
+  ]
+  for (text, method, exists) in cases:
+    ty = typeWithText(facts.env, text)
+    if ty < 0: return CanonicalNameCheck(message: f'missing ${text}')
+    for case_facts in [facts, empty_facts]:
+      want = l.functions.get(implementationName(case_facts, ty, method))
+      if (want is int) != exists:
+        return CanonicalNameCheck(
+          message: f'${text}.${method}: implementationName found ${canonicalIndexText(want)}'
+        )
+      mut naming = InstanceNaming(where: exactCs(), program: facts.env.program)
+      got = implementationFunctionWith(mut naming, l, case_facts, ty, method)
+      got_in = implementationFunctionIn(mut l, case_facts, ty, method)
+      if got != want or got_in != want:
+        return CanonicalNameCheck(
+          message: f'${text}.${method}: want ${canonicalIndexText(want)}, implementationFunctionWith ${canonicalIndexText(got)}, implementationFunctionIn ${canonicalIndexText(got_in)}'
+        )
+      generic = facts.env.info(ty).parts.length() > 0
+      named = naming.digest_visits > 0 or naming.arg_hex.length() > 0
+      if not generic or not exists or case_facts.instance_names.length() > 0:
+        // Nothing named: a plain struct's method, a recorded instance, or a
+        // method with no instance at all.
+        if named:
+          return CanonicalNameCheck(
+            message: f'${text}.${method}: ${naming.digest_visits} digest steps where it named nothing'
+          )
+      elif not named:
+        return CanonicalNameCheck(
+          message: f'${text}.${method}: named no instance where none was recorded'
+        )
+  null
+
+// 7c. `namingPackageOf` gives each name's expected package (`want`): a
+// direct hit (an empty package too), the longest package prefix whatever
+// the map's order, `fix_elsewhere` only where no package matches, the
+// stdlib and registry forms and none; from a fresh `InstanceNaming` for
+// each name and from one kept across two rounds, so the second round reads
+// its memo.
+fn canonicalNamingPackageOfMatches[args, fs.read, task]() waits -> null | CanonicalNameCheck:
+  b <= testBindProgram("fn main():\n  pass\n", file: "pkgs.lsc", set_files: true)
+  if b is LowerPipelineError: return CanonicalNameCheck(message: b.message)
+  entries: List<(str, str)> = [
+    ("acme::util::helper", "acme"),
+    ("acme::util::deep::fnA", "acme::util"),
+    ("acme::other::fnB", "acme"),
+    ("other::x", ""),
+    ("nested::a::b::fnC", "nested::a::b"),
+    ("nested::a::fnD", "nested::a"),
+    ("nested::fnE", "nested")
+  ]
+  mut forward = Map<str, str>()
+  for (sym, pkg) in entries:
+    now forward[sym] = pkg
+  mut backward = Map<str, str>()
+  let i = entries.length()
+  while i > 0:
+    now i = i.sub(1, saturate)
+    (sym, pkg) = entries.get(i) ?: break
+    now backward[sym] = pkg
+  // (name, its package)
+  cases: List<(str, str)> = [
+    ("acme::util::helper", "acme"),
+    ("other::x", ""),
+    ("acme::util::deep::Thing", "acme::util"),
+    ("acme::util::deep::Thing.method", "acme::util"),
+    ("acme::util::Other", "acme::util"),
+    ("acme::Top", "acme"),
+    ("nested::a::b::c::T", "nested::a::b"),
+    ("nested::a::bb::T", "nested::a"),
+    ("nested::T", "nested"),
+    ("fixpkg::m::T", "fixpkg"),
+    ("acmex::m::T", ""),
+    ("lsc::list::List", "lsc"),
+    ("example/foo::m::T", "example/foo"),
+    ("x@1::m::T", "x@1"),
+    ("Plain", ""),
+    ("nowhere::T", "")
+  ]
+  for packages in [forward, backward]:
+    for elsewhere in [["fixpkg", "acme", "", "fixpkg"], ["acme", "fixpkg"]]:
+      program = Program(...b.program, packages: packages, fix_elsewhere: elsewhere)
+      mut naming = InstanceNaming(where: exactCs(), program: program)
+      for round in [1, 2]:
+        for (name, want) in cases:
+          mut fresh = InstanceNaming(where: exactCs(), program: program)
+          plain = namingPackageOf(mut fresh, program, name)
+          got = namingPackageOf(mut naming, program, name)
+          if plain != want or got != want:
+            return CanonicalNameCheck(
+              message: f'${name} (round ${round}): want `${want}`, fresh `${plain}`, kept naming `${got}`'
+            )
+      own = (
+        naming.package_prefixes
+        ?: return CanonicalNameCheck(message: "no package prefixes kept")
+      )
+      if own.length() != 5 or naming.elsewhere_prefixes.length() != 2:
+        return CanonicalNameCheck(
+          message: f'package prefixes not unique: ${own.length()} and ${naming.elsewhere_prefixes.length()}'
+        )
+      if naming.package_by_mod.get("acme::util::deep::") != "acme::util":
+        return CanonicalNameCheck(message: "package_by_mod did not keep `acme::util::deep::`")
+  null
+
+// 8. Bounded digests must be independent of `InstanceNaming` memo history:
+// warming `node_digests` with `List<S>` and `S | null` (return types of `S`'s
+// methods) before digesting bounded `measure<S>` must yield the exact same
+// instance name as a fresh `InstanceNaming`, and swapping two modules that
+// call `tag(List<S>)` vs `measure(S)` must keep `measure<S>` identical.
+fn canonicalBoundedMemoOrderIndependent[args, fs.read, task]() waits -> null | CanonicalNameCheck:
+  single_src = joinTexts(
+    [
+      "interface Measure:"
+      "  fn score(self) -> int"
+      ""
+      "struct S:"
+      "  v: int"
+      "  fn score(self) -> int:"
+      "    self.v"
+      "  fn kids(self) -> List<S>:"
+      "    []"
+      "  fn find(self) -> S | null:"
+      "    null"
+      ""
+      "fn tag<T>(x: T) -> int:"
+      "  1"
+      ""
+      "fn measure<T fits Measure>(x: T) -> int:"
+      "  x.score()"
+      ""
+      "fn main():"
+      "  s = S(v: 1)"
+      "  ls: List<S> = [s]"
+      "  opt: S | null = s"
+      "  _ = tag(ls).add(tag(opt), saturate).add(measure(s), saturate)"
+      ""
+    ]
+    "\n"
+  )
+  b <= testBindProgram(single_src, file: "bmemo.lsc", set_files: true)
+  if b is LowerPipelineError: return CanonicalNameCheck(message: b.message)
+  facts = b.bindings.facts
+  canonicalAssertNoBang(b.program, facts)!
+  s_ty = typeWithText(facts.env, "S")
+  ls_ty = typeWithText(facts.env, "List<S>")
+  opt_ty = typeWithText(facts.env, "S | null")
+  if s_ty < 0 or ls_ty < 0 or opt_ty < 0:
+    return CanonicalNameCheck(
+      message: f'missing types: S=${s_ty}, List<S>=${ls_ty}, S|null=${opt_ty}'
+    )
+  mut warm = InstanceNaming(where: exactCs(), program: b.program)
+  _ = instanceNamed(
+    mut warm
+    facts.env
+    CallInstance(name: "tag", args: [typeArg(ls_ty)])
+    false
+    facts.sigs
+  )
+  _ = instanceNamed(
+    mut warm
+    facts.env
+    CallInstance(name: "tag", args: [typeArg(opt_ty)])
+    false
+    facts.sigs
+  )
+  warm_measure = instanceNamed(
+    mut warm
+    facts.env
+    CallInstance(name: "measure", args: [typeArg(s_ty)])
+    false
+    facts.sigs
+  )
+  mut cold = InstanceNaming(where: exactCs(), program: b.program)
+  cold_measure = instanceNamed(
+    mut cold
+    facts.env
+    CallInstance(name: "measure", args: [typeArg(s_ty)])
+    false
+    facts.sigs
+  )
+  if warm_measure != cold_measure:
+    return CanonicalNameCheck(
+      message: f'bounded measure<S> depended on naming memo history: warm=${warm_measure} vs cold=${cold_measure}'
+    )
+
+  // Two-module link-order swap: `alpha` touches `tag(List<S>)` & `tag(S|null)`,
+  // `beta` calls `measure(S)` on the shared struct `S` in `shared`.
+  shared_src = joinTexts(
+    [
+      "pub interface Measure:"
+      "  fn score(self) -> int"
+      ""
+      "pub struct S:"
+      "  v: int"
+      "  fn score(self) -> int:"
+      "    self.v"
+      "  fn kids(self) -> List<S>:"
+      "    []"
+      "  fn find(self) -> S | null:"
+      "    null"
+      ""
+      "pub fn tag<T>(x: T) -> int:"
+      "  1"
+      ""
+      "pub fn measure<T fits Measure>(x: T) -> int:"
+      "  x.score()"
+      ""
+    ]
+    "\n"
+  )
+  alpha_src = joinTexts(
+    [
+      "import shared"
+      ""
+      "pub fn runA() -> int:"
+      "  s = shared.S(v: 1)"
+      "  ls: List<shared.S> = [s]"
+      "  opt: shared.S | null = s"
+      "  shared.tag(ls).add(shared.tag(opt), saturate)"
+      ""
+    ]
+    "\n"
+  )
+  beta_src = joinTexts(
+    ["import shared", "", "pub fn runB() -> int:", "  shared.measure(shared.S(v: 2))", ""]
+    "\n"
+  )
+  root_ab = joinTexts(
+    [
+      "import alpha"
+      "import beta"
+      ""
+      "fn main():"
+      "  _ = alpha.runA().add(beta.runB(), saturate)"
+      ""
+    ]
+    "\n"
+  )
+  root_ba = joinTexts(
+    [
+      "import beta"
+      "import alpha"
+      ""
+      "fn main():"
+      "  _ = beta.runB().add(alpha.runA(), saturate)"
+      ""
+    ]
+    "\n"
+  )
+  ab <= canonicalMultiBuildList(
+    root_ab,
+    [("shared", shared_src, ""), ("alpha", alpha_src, ""), ("beta", beta_src, "")]
+  )
+  ba <= canonicalMultiBuildList(
+    root_ba,
+    [("shared", shared_src, ""), ("beta", beta_src, ""), ("alpha", alpha_src, "")]
+  )
+  one = ab!
+  two = ba!
+  canonicalAssertNoBang(one.program, one.facts)!
+  canonicalAssertNoBang(two.program, two.facts)!
+  m_ab = canonicalFindInstanceFor(one.facts, "shared::measure", "shared::S")!
+  m_ba = canonicalFindInstanceFor(two.facts, "shared::measure", "shared::S")!
+  if m_ab != m_ba:
+    return CanonicalNameCheck(
+      message: f'shared::measure<shared::S> moved across module link order: ${m_ab} vs ${m_ba}'
+    )
+  null
+
+// 9. Deep diamond inside a recursive SCC (`Root -> A1`, `A(i): x: A(i+1), y: A(i+1)`
+// for `i = 1..19`, `A20: back: List<Root>`): Tarjan SCC + `|SCC|`-round
+// refinement keeps node-hash steps polynomial (`22 * 22 = 484 < 1000`, not
+// 2^19) and strictly order-independent.
+fn canonicalRecursiveDiamondPolynomial[args, fs.read, task]() waits -> null | CanonicalNameCheck:
+  mut lines: List<str> = ["struct Root:", "  v: int", "  head: A1", ""]
+  let i = 1
+  while i < 20:
+    next = i.add(1, saturate)
+    now lines.push(f'struct A${i}:')
+    now lines.push(f'  x: A${next}')
+    now lines.push(f'  y: A${next}')
+    now lines.push("")
+    now i = next
+  now lines.push("struct A20:")
+  now lines.push("  back: List<Root>")
+  now lines.push("")
+  now lines.push("fn keep<T>(x: T) -> int:")
+  now lines.push("  1")
+  now lines.push("")
+  now lines.push("fn main():")
+  now lines.push("  a20 = A20(back: [])")
+  let j = 19
+  while j >= 1:
+    next = j.add(1, saturate)
+    now lines.push(f'  a${j} = A${j}(x: a${next}, y: a${next})')
+    now j = j.sub(1, saturate)
+  now lines.push("  r = Root(v: 1, head: a1)")
+  now lines.push("  _ = keep(r)")
+  now lines.push("")
+  src = joinTexts(lines, "\n")
+  src_padded = "struct Pad:\n  z: str\n\n" + src
+  b1 <= testBindProgram(src, file: "rdiam1.lsc", set_files: true)
+  b2 <= testBindProgram(src_padded, file: "rdiam2.lsc", set_files: true)
+  if b1 is LowerPipelineError: return CanonicalNameCheck(message: b1.message)
+  if b2 is LowerPipelineError: return CanonicalNameCheck(message: b2.message)
+  canonicalAssertNoBang(b1.program, b1.bindings.facts)!
+  canonicalAssertNoBang(b2.program, b2.bindings.facts)!
+  r1 = canonicalFindInstanceFor(b1.bindings.facts, "keep", "Root")!
+  r2 = canonicalFindInstanceFor(b2.bindings.facts, "keep", "Root")!
+  if r1 != r2:
+    return CanonicalNameCheck(message: f'Root moved across interning orders: ${r1} vs ${r2}')
+  ty_root = typeWithText(b1.bindings.facts.env, "Root")
+  if ty_root < 0: return CanonicalNameCheck(message: "Root missing from env")
+  mut naming = InstanceNaming(where: exactCs(), program: b1.program)
+  got = instanceNamed(
+    mut naming
+    b1.bindings.facts.env
+    CallInstance(name: "keep", args: [typeArg(ty_root)])
+    false
+    b1.bindings.facts.sigs
+  )
+  if got != r1:
+    return CanonicalNameCheck(message: f'fresh naming diverged for Root: ${got} vs ${r1}')
+  if naming.digest_visits >= 1000:
+    return CanonicalNameCheck(
+      message: f'recursive SCC diamond exceeded polynomial bound: ${naming.digest_visits} steps'
+    )
+  null
+
+// 10. Double-parent recursive diamond SCC (`N0 -> (P1, Q1)`, `P{i}/Q{i} -> N{i}`,
+// `N{i} -> (P{i+1}, Q{i+1}, List<P{i}>, List<N{i-1}>)` for `i = 1..19`,
+// `N20 -> (List<P20>, List<N19>)`): path-dependent de Bruijn walks with
+// `(ty, depth)` caching hit `2^20` re-walks here because popping `P{i}` evicts
+// `N{i}` before `Q{i}` enters it. Lazy Tarjan SCC + `|SCC|`-round synchronous
+// refinement finishes in `101 * 101 = 10,201` node-hash steps (< 15,000) and
+// produces identical digests regardless of interning or entry order.
+fn canonicalDoubleParentDiamondSccPolynomial[
+  args
+  fs.read
+  task
+]() waits -> null | CanonicalNameCheck:
+  mut lines: List<str> = ["struct N0:", "  p: P1", "  q: Q1", ""]
+  let i = 1
+  while i <= 20:
+    now lines.push(f'struct P${i}:')
+    now lines.push(f'  n: N${i}')
+    now lines.push("")
+    now lines.push(f'struct Q${i}:')
+    now lines.push(f'  n: N${i}')
+    now lines.push("")
+    now lines.push(f'struct N${i}:')
+    if i < 20:
+      next = i.add(1, saturate)
+      now lines.push(f'  p: P${next}')
+      now lines.push(f'  q: Q${next}')
+    prev = i.sub(1, saturate)
+    now lines.push(f'  bp: List<P${i}>')
+    now lines.push(f'  up: List<N${prev}>')
+    now lines.push("")
+    now i = i.add(1, saturate)
+  now lines.push("fn keep<T>(x: T) -> int:")
+  now lines.push("  1")
+  now lines.push("")
+  now lines.push("fn main():")
+  now lines.push("  n20 = N20(bp: [], up: [])")
+  now lines.push("  p20 = P20(n: n20)")
+  now lines.push("  q20 = Q20(n: n20)")
+  let j = 19
+  while j >= 1:
+    next = j.add(1, saturate)
+    now lines.push(f'  n${j} = N${j}(p: p${next}, q: q${next}, bp: [], up: [])')
+    now lines.push(f'  p${j} = P${j}(n: n${j})')
+    now lines.push(f'  q${j} = Q${j}(n: n${j})')
+    now j = j.sub(1, saturate)
+  now lines.push("  n0 = N0(p: p1, q: q1)")
+  now lines.push("  _ = keep(n0)")
+  now lines.push("  _ = keep(n20)")
+  now lines.push("")
+  src = joinTexts(lines, "\n")
+  src_padded = "struct Pad:\n  z: str\n\n" + src
+  b1 <= testBindProgram(src, file: "dpdiam1.lsc", set_files: true)
+  b2 <= testBindProgram(src_padded, file: "dpdiam2.lsc", set_files: true)
+  if b1 is LowerPipelineError: return CanonicalNameCheck(message: b1.message)
+  if b2 is LowerPipelineError: return CanonicalNameCheck(message: b2.message)
+  canonicalAssertNoBang(b1.program, b1.bindings.facts)!
+  canonicalAssertNoBang(b2.program, b2.bindings.facts)!
+  r1 = canonicalFindInstanceFor(b1.bindings.facts, "keep", "N0")!
+  r2 = canonicalFindInstanceFor(b2.bindings.facts, "keep", "N0")!
+  if r1 != r2:
+    return CanonicalNameCheck(message: f'N0 moved across interning orders: ${r1} vs ${r2}')
+  ty_n0 = typeWithText(b1.bindings.facts.env, "N0")
+  ty_n20 = typeWithText(b1.bindings.facts.env, "N20")
+  if ty_n0 < 0 or ty_n20 < 0: return CanonicalNameCheck(message: "N0 or N20 missing from env")
+  // Entry from N0 vs entry from N20 first must produce identical digests for N0.
+  mut from_n0 = InstanceNaming(where: exactCs(), program: b1.program)
+  got_n0 = instanceNamed(
+    mut from_n0
+    b1.bindings.facts.env
+    CallInstance(name: "keep", args: [typeArg(ty_n0)])
+    false
+    b1.bindings.facts.sigs
+  )
+  mut from_n20 = InstanceNaming(where: exactCs(), program: b1.program)
+  _ = instanceNamed(
+    mut from_n20
+    b1.bindings.facts.env
+    CallInstance(name: "keep", args: [typeArg(ty_n20)])
+    false
+    b1.bindings.facts.sigs
+  )
+  got_after_n20 = instanceNamed(
+    mut from_n20
+    b1.bindings.facts.env
+    CallInstance(name: "keep", args: [typeArg(ty_n0)])
+    false
+    b1.bindings.facts.sigs
+  )
+  if got_n0 != r1 or got_after_n20 != r1:
+    return CanonicalNameCheck(
+      message: f'N0 entry-order diverged: recorded=${r1}, from_n0=${got_n0}, from_n20=${got_after_n20}'
+    )
+  if from_n0.digest_visits >= 15000:
+    return CanonicalNameCheck(
+      message: f'double-parent diamond SCC exceeded polynomial bound: ${from_n0.digest_visits} steps'
+    )
+  null
+
+describe "canonical instance naming":
+  it "names same-named structs across modules identically across link/interning orders with no `!`" [
+    args
+    fs.read
+    task
+  ]:
+    await canonicalMultiModuleOrderIndependent()!
+
+  it "distinguishes structurally different same-text types identically across interning orders with no `!`" [
+    args
+    fs.read
+    task
+  ]:
+    await canonicalAmbiguousSameTextOrderIndependent()!
+
+  it "names recursive, mutually recursive, and same-SCC union types identically across interning orders" [
+    args
+    fs.read
+    task
+  ]:
+    await canonicalRecursiveAndMutualOrderIndependent()!
+
+  it "keeps deep DAGs over recursive types linear in visit count and order-independent" [
+    args
+    fs.read
+    task
+  ]:
+    await canonicalNestedRecursiveLinearVisits()!
+
+  it "hashes methods only for bounded generics, distinguishes layouts, and ignores `<...>` sigs" [
+    args
+    fs.read
+    task
+  ]:
+    await canonicalBoundedAndStructuralDistinction()!
+
+  it "names closure type arguments identically when module link order is swapped" [
+    args
+    fs.read
+    task
+  ]:
+    await canonicalClosuresAcrossModuleOrder()!
+
+  it "keeps instanceName, instanceNameFor, and implementationName* identical to instanceNamed on generic structs" [
+    args
+    fs.read
+    task
+  ]:
+    await canonicalFallbackMatchesInstanceNamed()!
+
+  it "finds a struct's method as implementationName does, naming no instance of a method with none" [
+    args
+    fs.read
+    task
+  ]:
+    await canonicalImplementationFunctionMatches()!
+
+  it "finds a name's package by the longest package prefix, fresh and from InstanceNaming's memo" [
+    args
+    fs.read
+    task
+  ]:
+    await canonicalNamingPackageOfMatches()!
+
+  it "keeps bounded digests independent of InstanceNaming memo history and module link order" [
+    args
+    fs.read
+    task
+  ]:
+    await canonicalBoundedMemoOrderIndependent()!
+
+  it "keeps diamonds inside a recursive SCC polynomial in step count and order-independent" [
+    args
+    fs.read
+    task
+  ]:
+    await canonicalRecursiveDiamondPolynomial()!
+
+  it "keeps double-parent recursive diamond SCCs polynomial and entry-order-independent" [
+    args
+    fs.read
+    task
+  ]:
+    await canonicalDoubleParentDiamondSccPolynomial()!

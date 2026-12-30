@@ -1,0 +1,244 @@
+// edit-replay: deterministic edit-replay byte-parity and timing harness.
+//
+// Compares three compiler build arms step-by-step across synthetic edit classes
+// or real git commit sequences:
+//   1. cold oracle:     LSC_SERVER=off LSC_BUILD_CACHE=off
+//   2. unserved cached: LSC_SERVER=off with persistent XDG_CACHE_HOME
+//                       (+ optional verify switches when --verify on)
+//   3. served resident: LSC_SERVER=on with isolated 0700 XDG_RUNTIME_DIR and
+//                       persistent XDG_CACHE_HOME; its servers are stopped on
+//                       exit, and a short runtime dir made under /tmp is removed
+//
+// Usage:
+//   lsc run tools/edit-replay -- --lsc <bin> --tree <repo_dir> --program <entry.lsc|package_dir> --work <abs_dir>
+//       [--mode synthetic|semantic|commits] [--commits <file_or_count>] [--served on|off] [--verify on|off]
+//       [--out <report.jsonl>]
+//
+// Exit codes:
+//   0: every step passed executable SHA-256 and normalized diagnostic parity
+//   1: any parity, diagnostic, or execution failure
+//   2: CLI usage error
+
+struct CliOptions:
+  lsc: str = ""
+  tree: str = ""
+  program: str = ""
+  work: str = ""
+  mode: str = "synthetic"
+  commits: str = "50"
+  served: bool = true
+  verify: bool = false
+  out: str = ""
+
+error struct UsageError:
+  message: str
+
+fn usageText() -> str:
+  "usage: lsc run tools/edit-replay -- --lsc <bin> --tree <repo_dir> --program <entry.lsc|package_dir> --work <abs_dir> [--mode synthetic|semantic|commits] [--commits <file_or_count>] [--served on|off] [--verify on|off] [--out <report.jsonl>]"
+
+fn parseCliArgs(words: List<str>) -> CliOptions | UsageError:
+  let o = CliOptions()
+  let i = 0
+  while i < words.length():
+    flag = words.get(i) ?: break
+    val = words.get(i.add(1, saturate)) ?: ""
+    if val == "": return UsageError(message: f'${flag} requires a value')
+    if flag == "--lsc":
+      now o = CliOptions(...o, lsc: val)
+    elif flag == "--tree":
+      now o = CliOptions(...o, tree: val)
+    elif flag == "--program":
+      now o = CliOptions(...o, program: val)
+    elif flag == "--work":
+      now o = CliOptions(...o, work: val)
+    elif flag == "--mode":
+      if val != "synthetic" and val != "semantic" and val != "commits":
+        return UsageError(message: f'--mode must be synthetic, semantic, or commits, got ${val}')
+      now o = CliOptions(...o, mode: val)
+    elif flag == "--commits":
+      now o = CliOptions(...o, commits: val)
+    elif flag == "--served":
+      if val == "on":
+        now o = CliOptions(...o, served: true)
+      elif val == "off":
+        now o = CliOptions(...o, served: false)
+      else:
+        return UsageError(message: f'--served must be on or off, got ${val}')
+    elif flag == "--verify":
+      if val == "on":
+        now o = CliOptions(...o, verify: true)
+      elif val == "off":
+        now o = CliOptions(...o, verify: false)
+      else:
+        return UsageError(message: f'--verify must be on or off, got ${val}')
+    elif flag == "--out":
+      now o = CliOptions(...o, out: val)
+    else:
+      return UsageError(message: f'unknown flag ${flag}')
+    now i = i.add(2, saturate)
+  if o.lsc == "" or o.tree == "" or o.program == "" or o.work == "":
+    return UsageError(message: "--lsc, --tree, --program, and --work are required")
+  if not o.work.startsWith("/"): return UsageError(message: "--work must be an absolute path")
+  if o.lsc.contains("/") and not o.lsc.startsWith("/"):
+    return UsageError(message: "--lsc must be an absolute path or bare name on PATH")
+  o
+
+fn formatStepSummary(r: StepReport) -> str:
+  status = if r.parity_ok and r.diag_ok: "OK" else: "FAIL"
+  served_part = if s := r.served_ms:
+    f' served=${s}ms(${if r.actually_served: "yes" else: "child"})'
+  else:
+    ""
+  detail = if r.mismatch_detail == "": "" else: " :: " + r.mismatch_detail
+  f'step ${r.step} [${r.kind}] ${r.file}: ${status} cold=${r.cold_ms}ms unserved=${r.unserved_ms}ms${served_part}${detail}'
+
+fn runSyntheticMode[env, fs, proc, clock, log](
+  o: CliOptions
+  lsc: str
+  tree_copy: str
+  runtime_dir: str
+  memory_budget: str
+  use_time_bin: bool
+) waits -> List<StepReport> | ReplayError:
+  prepped <= prepareSyntheticCheckout(o.tree, tree_copy)
+  if prepped is IoError:
+    return ReplayError(message: "preparing disposable checkout: " + prepped.message)
+  closure <= discoverProgramSources(lsc, tree_copy, o.program)
+  if closure is str: return ReplayError(message: closure)
+  mut originals = Map<str, str>()
+  for pair in closure:
+    (rel, text) = pair
+    now originals[rel] = text
+  targets = pickTargets(o.program, closure)
+  if not originals.has(targets.root):
+    return ReplayError(message: f'program ${o.program} resolved no root source under ${tree_copy}')
+  plan = if o.mode == "semantic":
+    built = buildSemanticPlan(targets, originals)
+    if built is ReplayError: return built
+    built
+  else:
+    built = buildSyntheticPlan(targets, originals)
+    if built is ReplayError: return built
+    built
+  mut reports: List<StepReport> = []
+  for step in plan:
+    applied <= applyEditStep(tree_copy, step)
+    if applied is IoError:
+      return ReplayError(message: f'applying step ${step.step} (${step.kind}): ${applied.message}')
+    rep <= runStepArms(
+      step
+      lsc
+      o.program
+      tree_copy
+      o.work
+      runtime_dir
+      memory_budget
+      o.served
+      o.verify
+      use_time_bin
+    )
+    log(formatStepSummary(rep))
+    now reports.push(rep)
+  reports
+
+fn runCommitsMode[env, fs, proc, clock, log](
+  o: CliOptions
+  lsc: str
+  tree_copy: str
+  runtime_dir: str
+  memory_budget: str
+  use_time_bin: bool
+) waits -> List<StepReport> | ReplayError:
+  commits <= discoverCommits(o.tree, o.commits)
+  if commits is str: return ReplayError(message: commits)
+  cloned <= prepareCommitCheckout(o.tree, tree_copy)
+  if cloned is str: return ReplayError(message: cloned)
+  mut reports: List<StepReport> = []
+  let idx = 0
+  for sha in commits:
+    touched <= checkoutCommit(tree_copy, sha, o.program)
+    if touched is ReplayError: return touched
+    short_sha = sha.slice(0, 12) ?: sha
+    step = EditStep(
+      step: idx
+      kind: if idx == 0: f'commit-base:${short_sha}' else: f'commit:${short_sha}'
+      file: touched
+      expect_outcome: "any"
+      commit: sha
+    )
+    rep <= runStepArms(
+      step
+      lsc
+      o.program
+      tree_copy
+      o.work
+      runtime_dir
+      memory_budget
+      o.served
+      o.verify
+      use_time_bin
+    )
+    log(formatStepSummary(rep))
+    now reports.push(rep)
+    now idx = idx.add(1, saturate)
+  reports
+
+fn main[args, env, fs, proc, clock, log]() waits -> int in 0..255:
+  parsed = parseCliArgs(args.list())
+  if parsed is UsageError:
+    log.error("edit-replay: " + parsed.message)
+    log.error(usageText())
+    return 2
+  o = parsed
+  for dir in [
+    o.work
+    joinPath(o.work, "out")
+    joinPath(o.work, "cache-cold")
+    joinPath(o.work, "cache-unserved")
+    joinPath(o.work, "cache-served")
+  ]:
+    made <= fs.makeDirs(dir, mode: 0o700)
+    if made is IoError:
+      log.error(f'edit-replay: making ${dir}: ${made.message}')
+      return 1
+  staged <= stageLscBinary(o.lsc, o.work)
+  if staged is IoError:
+    log.error(f'edit-replay: staging lsc binary: ${staged.message}')
+    return 1
+  (runtime_dir, remove_runtime) = chooseRuntimeDir(o.work)
+  if o.served:
+    made_run <= fs.makeDirs(runtime_dir, mode: 0o700)
+    if made_run is IoError:
+      log.error(f'edit-replay: making runtime dir ${runtime_dir}: ${made_run.message}')
+      return 1
+    _ <= fs.chmod(runtime_dir, mode: 0o700)
+  time_exists <= fs.exists("/usr/bin/time")
+  use_time_bin = if time_exists is bool: time_exists else: false
+  mem_raw = env.getRaw("LSC_SERVER_MEMORY")?.textLossy() ?: ""
+  memory_budget = if mem_raw != "": mem_raw else: "64G"
+  tree_copy = joinPath(o.work, "tree")
+  let result: List<StepReport> | ReplayError = []
+  if o.mode == "synthetic" or o.mode == "semantic":
+    ran <= runSyntheticMode(o, staged, tree_copy, runtime_dir, memory_budget, use_time_bin)
+    now result = ran
+  else:
+    ran <= runCommitsMode(o, staged, tree_copy, runtime_dir, memory_budget, use_time_bin)
+    now result = ran
+  if o.served: await stopServedCleanup(staged, tree_copy, runtime_dir, remove_runtime)
+  if result is ReplayError:
+    log.error("edit-replay: " + result.message)
+    return 1
+  mut jsonl_lines: List<str> = []
+  let failures = 0
+  for rep in result:
+    now jsonl_lines.push(encodeStepJsonl(rep))
+    if not rep.parity_ok or not rep.diag_ok: now failures = failures.add(1, saturate)
+  report_path = if o.out != "": o.out else: joinPath(o.work, "report.jsonl")
+  wrote <= writeAtomicText(report_path, jsonl_lines.join("\n") + "\n")
+  if wrote is IoError:
+    log.error(f'edit-replay: writing ${report_path}: ${wrote.message}')
+    return 1
+  log(
+    f'edit-replay: ${result.length()} steps, ${failures} failed; report written to ${report_path}'
+  )
+  if failures > 0: 1 else: 0

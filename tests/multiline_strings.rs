@@ -4,11 +4,14 @@
 //! `lsc fmt` keeps the text. Its IR comparisons (a `\r\n` source, a deeper
 //! copy) went with the Rust lsc's sources.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
 /// Already formatted: `lsc fmt` gives it back unchanged.
 const PROGRAM: &str = r#"// The first example, then each string form.
@@ -66,14 +69,6 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
-
 #[test]
 fn native_prints_each_multiline_value() {
     let dir = workspace("native", &[("main.lsc", PROGRAM)]);
@@ -85,7 +80,7 @@ fn native_prints_each_multiline_value() {
 #[test]
 fn node_prints_the_same_bytes() {
     if !node_available() {
-        eprintln!("skipping the node run: `node` is not on PATH");
+        eprintln!("skipping the node run: `node` does not run here");
         return;
     }
     let dir = workspace("node", &[("main.lsc", PROGRAM)]);

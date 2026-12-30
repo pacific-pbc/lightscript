@@ -1,7 +1,7 @@
 ---
 kind: break
 fix: none
-pr: lsc/lsc2-rename-compiler-a
+pr: 37054
 ---
 
 # The compiler's old name `lsc2` leaves `lsc update` and `lsc release-for`, and its child marker is `LSC_FRONT_DOOR=off`
@@ -22,13 +22,13 @@ pr: lsc/lsc2-rename-compiler-a
    stand-aside the raw report (its line, status 2) rather than lsc's
    error, is the new switch `LSC_FRONT_DOOR=off` (default `on`), where it
    was `LSC_COMPILER=lsc2`. lsc sets the new one on each child it starts.
-   It still reads `LSC_COMPILER=lsc2` the same way while the scripts
-   that set it move; a later release drops that value.
+   `LSC_COMPILER=lsc2` is dropped in this release
+   (docs/upgrading/next/lsc-compiler-drops-lsc2.md) and now stops `lsc`
+   before any work with exit 1.
 3. Who it hits. Scripts that pass `lsc2-` tags to `lsc update`, run
-   `lsc release-for --stream`, or set `LSC_COMPILER=lsc2`. In this repo,
-   some CI, test-runner and bench scripts still set it, and move to send
-   both before a later release drops it; the tests set
-   `LSC_FRONT_DOOR=off`.
+   `lsc release-for --stream`, or set `LSC_COMPILER=lsc2` (which now
+   stops `lsc` with exit 1 rather than turning off the front door:
+   docs/upgrading/next/lsc-compiler-drops-lsc2.md).
 4. What to do. Name a release by `lsc-<8 hex>` or its commit's hex,
-   drop `--stream lsc`, and set `LSC_FRONT_DOOR=off` where a script set
+   drop `--stream lsc`, and set `LSC_FRONT_DOOR=off` in place of
    `LSC_COMPILER=lsc2`.

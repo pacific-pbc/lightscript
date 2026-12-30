@@ -12,7 +12,8 @@
 //! The imports come from lib/test_every_package_lowers.lsc, and this test
 //! fails until every lib/ folder but lib/page (a `--target dom` package) has
 //! an import there, so a new package is checked here too with no list of
-//! its own to keep. When the user's view fails, the refusal names the first
+//! its own to keep. When the user's view, `lsc_fix_proposes_no_edit_to_a_lib_file`,
+//! fails, the refusal names the first
 //! lib file `lsc fix` wanted to rewrite; the lib author's view,
 //! `a_lib_authors_fix_proposes_no_edit_to_a_lib_file`, names each file and
 //! rule.

@@ -4,6 +4,10 @@
 //! transform budget, in its own process, and each attack must be at or
 //! under the budget it attacks and take at most three calibrations and a
 //! second. tests/ot_lsc.rs runs the worst ops and the reviewer's attacks.
+
+#[path = "support/ci.rs"]
+mod ci;
+
 #[allow(dead_code)]
 mod ot;
 mod ot_lsc_common;

@@ -4,19 +4,14 @@
 //! types, and tests of that module, some beside it and some in its own
 //! `tests/` folder, which import it as the dependency `messages`.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
+use std::process::{Command, Output};
 
 fn workspace(name: &str, files: &[(&str, &str)]) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("toolchain-friction").join(name);
@@ -626,8 +621,8 @@ fn an_error_in_a_test_named_with_its_dependency_files_is_its_own() {
 /// deps.lsc is a folder's list of dependencies, never a source: named, as
 /// a shell glob over the folder names it, it is left out of the program
 /// and of `lsc fmt`, and named alone it is an error. A dependency's own
-/// deps.lsc is not read, and the help under its import says where the
-/// line goes. Its paths are relative to the folder the file system finds,
+/// deps.lsc is read transitively, and without it the help under its import
+/// says where the line goes. Its paths are relative to the folder the file system finds,
 /// through a symbolic link too, and absolute and relative paths mix.
 #[test]
 fn deps_lsc_is_a_list_wherever_it_is_named() {
@@ -659,24 +654,24 @@ fn deps_lsc_is_a_list_wherever_it_is_named() {
         assert!(!output.status.success(), "{args:?}");
         assert_eq!(stderr(&output), list, "{args:?}");
     }
-    // Only the root folder's list is read, so the help names it.
+    // A dependency folder's own deps.lsc is read transitively.
+    let check = lsc(&dir, &["check", "app/main.lsc"]);
+    assert!(check.status.success(), "{}", stderr(&check));
+    let run_transitive = lsc(&dir, &["run", "app/main.lsc"]);
+    assert!(run_transitive.status.success(), "{}", stderr(&run_transitive));
+    assert_eq!(String::from_utf8_lossy(&run_transitive.stdout), "3\n");
+    // Without lib1/deps.lsc, the help suggests adding the Dep to lib1/deps.lsc
+    // (or to app/deps.lsc).
+    std::fs::remove_file(dir.join("lib1/deps.lsc")).unwrap();
     let check = lsc(&dir, &["check", "app/main.lsc"]);
     assert!(!check.status.success());
     assert_eq!(
         stderr(&check).lines().take(3).collect::<Vec<_>>(),
         [
             "lib1/l.lsc:1:1: error: `import cal` names no module: add the directory, or a dependency named `cal`",
-            "  help: `lib1/deps.lsc` lists `cal`, but lsc reads only the deps.lsc of the program's root folder, `app`: add `Dep(name: \"cal\", path: \"../cal\")` to `app/deps.lsc`",
-            "  help: or give `--dep cal=cal` on the `lsc` command line",
+            "  help: `lib1/l.lsc` is a file of the dependency in `lib1`: add `Dep(name: \"cal\", path: \"<dir>\")` to `lib1/deps.lsc` (or to `app/deps.lsc`)",
+            "  help: or give `--dep cal=<dir>` on the `lsc` command line",
         ]
-    );
-    std::fs::remove_file(dir.join("lib1/deps.lsc")).unwrap();
-    let check = lsc(&dir, &["check", "app/main.lsc"]);
-    assert_eq!(
-        stderr(&check).lines().nth(1),
-        Some(
-            "  help: `lib1/l.lsc` is a file of the dependency in `lib1`, whose imports resolve as the program's do: add `Dep(name: \"cal\", path: \"<dir>\")` to `app/deps.lsc`, the list of the program's root folder"
-        )
     );
     std::fs::write(
         dir.join("app/deps.lsc"),
@@ -699,9 +694,10 @@ fn deps_lsc_is_a_list_wherever_it_is_named() {
     assert!(check.status.success(), "{}", stderr(&check));
 }
 
-/// deps.lsc is read only in a program's root folder, and is never source,
-/// so neither a list lsc does not read nor a file of that name in a
-/// module's folder that is no list passes in silence (toolchain 5).
+/// deps.lsc is read in a program's root folder and, transitively, in each
+/// local dependency folder it lists, and is never source, so neither a list
+/// lsc does not read nor a file of that name in a module's folder that is
+/// no list passes in silence (toolchain 5).
 #[test]
 fn a_deps_lsc_lsc_does_not_read_is_an_error() {
     let dir = workspace(

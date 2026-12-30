@@ -46,19 +46,25 @@ fn run_native(name: &str, source: &str) -> String {
 
 #[test]
 fn the_tests_base64url_is_rfc_4648() {
-    // RFC 4648, section 10, with `+/` as `-_` and no padding.
-    for (input, expected) in [
-        ("", ""),
-        ("f", "Zg"),
-        ("fo", "Zm8"),
-        ("foo", "Zm9v"),
-        ("foob", "Zm9vYg"),
-        ("fooba", "Zm9vYmE"),
-        ("foobar", "Zm9vYmFy"),
+    // RFC 4648, section 10, for all four support/base64.rs encoders.
+    for (input, padded, unpadded) in [
+        ("", "", ""),
+        ("f", "Zg==", "Zg"),
+        ("fo", "Zm8=", "Zm8"),
+        ("foo", "Zm9v", "Zm9v"),
+        ("foob", "Zm9vYg==", "Zm9vYg"),
+        ("fooba", "Zm9vYmE=", "Zm9vYmE"),
+        ("foobar", "Zm9vYmFy", "Zm9vYmFy"),
     ] {
-        assert_eq!(base64url(input.as_bytes()), expected);
-        assert_eq!(decode_token(expected).as_deref(), Some(input.as_bytes()));
+        assert_eq!(base64::encode(input.as_bytes()), padded);
+        assert_eq!(base64::encode_unpadded(input.as_bytes()), unpadded);
+        assert_eq!(base64::encode_url(input.as_bytes()), padded);
+        assert_eq!(base64url(input.as_bytes()), unpadded);
+        assert_eq!(decode_token(unpadded).as_deref(), Some(input.as_bytes()));
     }
+    assert_eq!(base64::encode(&[0xfb, 0xff]), "+/8=");
+    assert_eq!(base64::encode_unpadded(&[0xfb, 0xff]), "+/8");
+    assert_eq!(base64::encode_url(&[0xfb, 0xff]), "-_8=");
     assert_eq!(base64url(&[0xfb, 0xff]), "-_8");
     assert_eq!(decode_token("Zh"), None, "unused bits set");
     assert_eq!(decode_token("Z"), None, "no byte count gives one character");
@@ -105,7 +111,7 @@ fn the_documented_forms_check() {
         "fn f[random](n: int) -> Bytes | IoError:\n  if n >= 0 and n <= 65536:\n    return random.bytes(n).await\n  Bytes.withCapacity(0)\nfn main(): pass\n",
         "fn f(a: Bytes, b: Bytes) -> bool:\n  a.equalSecret(b)\nfn main(): pass\n",
         "fn f(a: str, b: str) -> bool:\n  a.bytes().equalSecret(b.bytes())\nfn main(): pass\n",
-        // S8: the proof error's third help line, as written, and its kin.
+        // The proof error's third help line, as written, and its kin.
         "fn f[random](lo: int, hi: int) -> int | IoError:\n  if lo <= hi:\n    return random.int(lo, hi).await\n  lo\nfn main(): pass\n",
         "fn f[random](lo: int, hi: int) -> int | IoError:\n  if hi < lo: return lo\n  random.int(lo, hi).await\nfn main(): pass\n",
         "fn f[random](lo: int, hi: int) -> int | IoError:\n  if lo == hi or lo < hi:\n    return random.int(lo, hi).await\n  lo\nfn main(): pass\n",

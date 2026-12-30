@@ -25,14 +25,19 @@
 //! after the import, which the runtime must not look up again.
 //!
 //! The same two hosts also run an export that awaits a JS object's method
-//! that returns a promise (frontend M3; `PROMISE_LIBRARY`).
+//! that returns a promise (frontend M3; `PROMISE_LIBRARY`), and an export whose
+//! wrong-scalar list argument must throw `TypeError` before a host that never
+//! throws is called (`SCALAR_LIBRARY`).
 
 #[path = "support/chrome.rs"]
 mod chrome;
+#[path = "support/ci.rs"]
+mod ci;
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -138,14 +143,6 @@ try {
 </script>
 "#;
 
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
-
 /// How long the node host may run. It takes well under a second.
 const NODE_LIMIT: Duration = Duration::from_secs(60);
 
@@ -218,7 +215,7 @@ fn write(path: &Path, text: &str) {
 #[test]
 fn a_waiting_export_runs_past_one_slice_under_node_without_set_immediate() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = build("browser_library_node");
@@ -300,7 +297,7 @@ out("spin saw the timer " + (spun > 0n));
 #[test]
 fn a_host_promise_is_awaited_under_node_without_set_immediate() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = build_library("browser_library_promise_node", PROMISE_LIBRARY);
@@ -335,4 +332,107 @@ fn a_host_promise_is_awaited_in_headless_chrome() {
     let text = String::from_utf8(output).unwrap();
     // The page's own line about its slice timer: this body sets none.
     assert_eq!(text, format!("{PROMISE_EXPECTED}timer undefined\n"));
+}
+
+/// A bad list element must be rejected by the generated export wrapper,
+/// before LightScript can call the host. The host deliberately accepts
+/// anything and always returns a valid value: a caught exception alone
+/// would not prove where validation happened if the host could throw.
+const SCALAR_LIBRARY: &str = "pub interface Host:
+  fn echo(self, units: List<int32>) -> List<int32>
+
+pub fn echo(host: Host, units: List<int32>) -> List<int32>:
+  host.echo(units)
+";
+
+const SCALAR_EXPECTED: &str = "valid synchronous, calls 1
+bigint TypeError, calls unchanged
+bigint after valid element TypeError, calls unchanged
+string TypeError, calls unchanged
+out-of-range TypeError, calls unchanged
+fractional TypeError, calls unchanged
+NaN TypeError, calls unchanged
+valid again synchronous, calls 2
+";
+
+const SCALAR_BODY: &str = r#"const m = await import("./work.mjs");
+let calls = 0;
+const host = {
+  echo: (_units) => {
+    calls += 1;
+    return [0, 65535];
+  },
+};
+const valid = () => {
+  const before = calls;
+  const result = m.echo(host, [0, 65535]);
+  if (result instanceof Promise || !Array.isArray(result) ||
+      result.length !== 2 || result[0] !== 0 || result[1] !== 65535 ||
+      calls !== before + 1) {
+    throw new Error("valid call was not synchronous or did not call the host exactly once");
+  }
+};
+valid();
+out("valid synchronous, calls " + calls);
+for (const [label, units] of [
+  ["bigint", [1n]],
+  ["bigint after valid element", [0, 65535n]],
+  ["string", ["1"]],
+  ["out-of-range", [0, 2 ** 31]],
+  ["fractional", [0, 1.5]],
+  ["NaN", [0, NaN]],
+]) {
+  const before = calls;
+  let refused = false;
+  try {
+    m.echo(host, units);
+  } catch (e) {
+    if (!(e instanceof TypeError)) throw e;
+    refused = true;
+  }
+  if (calls !== before) throw new Error(label + " reached the nonthrowing host");
+  if (!refused) throw new Error(label + " did not synchronously throw TypeError");
+  out(label + " TypeError, calls unchanged");
+}
+valid();
+out("valid again synchronous, calls " + calls);
+"#;
+
+#[test]
+fn a_wrong_scalar_is_refused_before_a_host_call_under_node() {
+    if !node_available() {
+        eprintln!("skipping: `node` does not run here");
+        return;
+    }
+    let dir = build_library("browser_library_scalar_node", SCALAR_LIBRARY);
+    write(&dir.join("host.mjs"), &NODE_HOST.replace("@BODY@", SCALAR_BODY));
+    let mut node = Command::new("node");
+    node.arg("host.mjs").current_dir(&dir);
+    let (run, ended) = run_within(node, NODE_LIMIT);
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(stdout, SCALAR_EXPECTED, "stderr:\n{stderr}");
+    assert!(ended, "node did not end by itself within {NODE_LIMIT:?}");
+    assert!(run.status.success(), "node exited with {:?}\nstderr:\n{stderr}", run.status);
+}
+
+#[test]
+fn a_wrong_scalar_is_refused_before_a_host_call_in_headless_chrome() {
+    let Some(chrome) = chrome::chrome() else {
+        eprintln!("LSC_SKIP_CHROME=1: the browser scalar test is skipped");
+        return;
+    };
+    let dir = build_library("browser_library_scalar_chrome", SCALAR_LIBRARY);
+    write(&dir.join("page.html"), &PAGE.replace("@BODY@", SCALAR_BODY));
+    let run = chrome::run_page(&chrome, &dir, "page.html");
+    let dom = String::from_utf8_lossy(&run.stdout);
+    let output = chrome::page_output(&dom).unwrap_or_else(|e| {
+        panic!(
+            "Chrome ({:?}) gave no output: {e}\nstderr:\n{}",
+            run.status,
+            String::from_utf8_lossy(&run.stderr)
+        )
+    });
+    let text = String::from_utf8(output).unwrap();
+    assert_eq!(text, format!("{SCALAR_EXPECTED}timer undefined\n"));
 }

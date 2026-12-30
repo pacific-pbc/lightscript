@@ -1,0 +1,363 @@
+// The program's table of drop functions. A block's header holds its drop
+// functions as indexes into one read-only table, not as code addresses:
+// at offset 16 its drops function, which lsc made for the block's type
+// (lower_lists.lsc, `setDrops`, and the like), and at offset 24 a
+// runtime unit's drop callback (`rt.alloc`'s second argument, which a
+// unit gives as `rt.drop(f)`; lower_runtime.lsc). Each word is the
+// function's place in the table plus 1, and 0 for none. Every call
+// through one checks the word against the table's count first and
+// stops the program where it is out of range (heap.lsc, `dropTargetOps`;
+// lower_runtime.lsc, `dropCallOps`), so a header that a stray store
+// overwrote stops the program with a line, where a code address would
+// have sent the call anywhere.
+//
+// The lowering and the units name each drop function with a
+// `codegen.DropIndex` op, which linking moves as it moves a `FuncAddr`
+// (units.lsc, `relocated`). Once the program is linked, `withDropTable`
+// gathers every such function into the table, in the order of their
+// indexes, makes each op a `Copy` of its word, and adds the program's
+// first function, which fills the table, makes it read-only and stores
+// its address in the heap's cell before it calls `main` (`fillOps`). So
+// no target sees a `DropIndex`, and the words are constants in the code,
+// as the addresses were.
+//
+// The table is filled at run time, not laid out with its addresses,
+// because a data item holds no relocation: `FuncAddr` is the one way the
+// code names a function's address. It is copied to a mapping of its own,
+// which mprotect(2) makes read-only, on targets with both (Linux and
+// macOS; heap.lsc, `SystemCalls.mprotect`). Where either call fails the
+// program stops before `main`, with a line (`unsealedTableLine`) and
+// SIGKILL, rather than run with a table a stray store could rewrite. On
+// bare metal and wasm32, which have no mprotect, the table stays in the
+// data item it was filled in, which is writable; on wasm32 every
+// indirect call is checked against its function's type anyway.
+
+import codegen
+
+// The table of `code`'s drop functions, by function index: each one's
+// word, its place in the table plus 1.
+struct DropTable:
+  words: Map<int, int>
+  functions: List<int>
+
+// `code`'s drop functions, from its `DropIndex` ops, in index order.
+fn dropTableOf(ops: List<codegen.Op>) -> DropTable:
+  mut seen = Map<int, bool>()
+  for op in ops:
+    if op is codegen.DropIndex: now seen[op.callee] = true
+  dropTableFromSeen(seen)
+
+// `ops` with each `DropIndex` a `Copy` of its function's word in `table`;
+// one whose function the table lacks gets 0, no drop.
+fn droppedOps(mut ops: List<codegen.Op>, table: DropTable):
+  let i = 0
+  while i < ops.length():
+    op = ops.get(i) ?: break
+    if op is codegen.DropIndex:
+      now ops[i] = codegen.Copy(
+        dst: op.dst
+        src: codegen.Lit(value: table.words.get(op.callee) ?: 0)
+      )
+    now i = i.add(1, saturate)
+
+// `leaves` (lower_forms.lsc, `FormLeaf`), with their `DropIndex` ops made
+// as `withDropTable` made the code's, so that `LSC_LOWER_FORMS`' check
+// (`formLeafDifference`) compares the same ops.
+fn droppedLeaves(leaves: Map<int, FormLeaf>, table: DropTable) -> Map<int, FormLeaf>:
+  mut made = Map<int, FormLeaf>()
+  for index, leaf in leaves:
+    mut ops = leaf.ops
+    droppedOps(mut ops, table)
+    now made[index] = FormLeaf(...leaf, ops: ops)
+  made
+
+// The bytes of the table's data item: its count, then a word for each
+// function's address.
+fn dropTableBytes(table: DropTable) -> int:
+  table.functions.length().add(1, saturate).mul(8, saturate)
+
+// Builds a `DropTable` from the set of seen drop-function indexes.
+fn dropTableFromSeen(seen: Map<int, bool>) -> DropTable:
+  functions = seen.keys().sorted()
+  mut words = Map<int, int>()
+  let k = 0
+  while k < functions.length():
+    now words[functions.get(k) ?: 0] = k.add(1, saturate)
+    now k = k.add(1, saturate)
+  DropTable(words: words, functions: functions)
+
+// Appends the drop-table data items to `code`, updates `code.funcs`,
+// `code.main` and `code.labels`, and returns the `fillOps` function ops.
+fn withDropTableFinish(
+  mut code: codegen.Code
+  table: DropTable
+  params: int
+  target: str
+  unsealed: bool
+) -> List<codegen.Op>:
+  mut data = code.data
+  now code.data = []
+  item = data.length()
+  mut bytes = Bytes.withCapacity(dropTableBytes(table))
+  while bytes.length() < dropTableBytes(table):
+    now bytes.push(0)
+  now data.push(bytes)
+  calls = systemCalls(target)
+  line = data.length()
+  if calls.mprotect != 0: now data.push(unsealedTableLine().bytes())
+  first = code.funcs
+  filled = FillPlace(
+    index: first
+    main: code.main
+    params: params
+    item: item
+    line: line
+    label: code.labels
+    unsealed: unsealed
+  )
+  added = fillOps(filled, table, calls)
+  now code.data = data
+  now code.funcs = first.add(1, saturate)
+  now code.main = first
+  now code.labels = code.labels.add(fillLabels(), saturate)
+  added
+
+// `code` with its drop functions' table (`dropTableOf`): each
+// `DropIndex` made a `Copy` of its word, and, where the program has the
+// heap's cell (`heap`), a data item for the table, one for
+// `unsealedTableLine` on a target with mprotect(2), and a new first
+// function, which `fillOps` makes, at index `code.funcs`. It calls
+// `code.main` with the parameters it was given, and is `main` now.
+// `unsealed`, for `--plant-heap-bug drop-table-unsealed` alone
+// (checked_heap.lsc), makes the mprotect fail (`fillOps`).
+// The ops are taken from `code` while they change, so no copy is made.
+fn withDropTable(
+  mut code: codegen.Code
+  target: str
+  heap: bool
+  unsealed: bool = false
+) -> DropTable:
+  mut ops = code.ops
+  now code.ops = []
+  table = dropTableOf(ops)
+  droppedOps(mut ops, table)
+  if not heap:
+    now code.ops = ops
+    return table
+  let params = 0
+  for op in ops:
+    if op is codegen.Enter and op.index == code.main:
+      now params = op.params
+      break
+  for op in withDropTableFinish(mut code, table, params, target, unsealed):
+    now ops.push(op)
+  now code.ops = ops
+  table
+
+// One chunk's scan for `withDropTableChunks`: the drop-function callees it
+// saw and `main`'s parameter count if `main` sits in this chunk (-1 else).
+struct DropChunkScan:
+  seen: Map<int, bool>
+  main_params: int
+
+fn dropScanChunk(ops: List<codegen.Op>, main_index: int) -> DropChunkScan:
+  mut seen = Map<int, bool>()
+  let main_params = -1
+  for op in ops:
+    if op is codegen.DropIndex:
+      now seen[op.callee] = true
+    elif main_params < 0 and op is codegen.Enter and op.index == main_index:
+      now main_params = op.params
+  DropChunkScan(seen: seen, main_params: main_params)
+
+fn droppedChunk(ops: List<codegen.Op>, table: DropTable) -> List<codegen.Op>:
+  mut own = ops
+  droppedOps(mut own, table)
+  own
+
+// `withDropTable` over chunked ops (`chunks`) in parallel tasks, updating
+// each chunk in place without flattening and appending `fillOps` as a final
+// chunk when `heap` is true.
+fn withDropTableChunks[task](
+  mut chunks: List<List<codegen.Op>>
+  mut code: codegen.Code
+  target: str
+  heap: bool
+  unsealed: bool = false
+) waits -> DropTable:
+  let mut seen = Map<int, bool>()
+  let params = 0
+  let found_main = false
+  if chunks.length() <= 1:
+    (
+      if only := chunks.get(0):
+        scan = dropScanChunk(only, code.main)
+        now seen = scan.seen
+        if scan.main_params >= 0:
+          now params = scan.main_params
+          now found_main = true
+    )
+  else:
+    mut scan_handles: List<Task<DropChunkScan>> = []
+    for chunk in chunks:
+      now scan_handles.push(task dropScanChunk(chunk, code.main))
+    scans <= scan_handles
+    for scan in scans:
+      for callee, _ in scan.seen:
+        now seen[callee] = true
+      if not found_main and scan.main_params >= 0:
+        now params = scan.main_params
+        now found_main = true
+  table = dropTableFromSeen(seen)
+  if table.functions.length() > 0:
+    if chunks.length() == 1:
+      let mut only = chunks.get(0) ?: []
+      now chunks[0] = []
+      droppedOps(mut only, table)
+      now chunks[0] = only
+    elif chunks.length() > 1:
+      mut patch_handles: List<Task<List<codegen.Op>>> = []
+      let i = 0
+      while i < chunks.length():
+        let mut own = chunks.get(i) ?: []
+        now chunks[i] = []
+        now patch_handles.push(task droppedChunk(own, table))
+        now own = []
+        now i = i.add(1, saturate)
+      patched <= patch_handles
+      let k = 0
+      while k < patched.length() and k < chunks.length():
+        now chunks[k] = patched.get(k) ?: []
+        now k = k.add(1, saturate)
+  if not heap: return table
+  added = withDropTableFinish(mut code, table, params, target, unsealed)
+  if added.length() > 0: now chunks.push(added)
+  table
+
+// The line the program's first function writes on stderr as it stops,
+// before `main`, where its table of drop functions could not be made
+// read-only (`fillOps`), with its line feed.
+fn unsealedTableLine() -> str:
+  "lsc: heap: the table of drop functions could not be made read-only\n"
+
+// The labels `fillOps` uses from its first on.
+fn fillLabels() -> int:
+  3
+
+// Where `fillOps` puts the program's first function: its index `index`;
+// `main`, the function it calls; their `params` parameters; the data
+// items of the table (`item`) and of `unsealedTableLine` (`line`); its
+// first label (`label`), of `fillLabels`; and whether its mprotect is
+// planted to fail (`unsealed`).
+struct FillPlace:
+  index: int
+  main: int
+  params: int
+  item: int
+  line: int
+  label: int
+  unsealed: bool
+
+// The program's first function, `place.index`, with `place.params`
+// parameters, as `main` has: it stores the table's count and each drop
+// function's address into data item `place.item`, then, on a target with
+// mprotect(2), copies it to a mapping of its own and makes that
+// read-only; stores the table's address in the heap's cell (heap.lsc,
+// `dropTableOffset`); and calls `main`, function `place.main`, giving
+// back its result. Where the mapping or the mprotect fails it writes
+// `unsealedTableLine` (data item `place.line`) on stderr and sends itself
+// SIGKILL, before `main` runs a line: no hook or cleanup is set yet, and
+// a table that stayed writable would undo the checks. With
+// `place.unsealed` the mprotect is given an address one past the
+// mapping's, which no page starts at, so it fails with EINVAL.
+fn fillOps(place: FillPlace, table: DropTable, calls: SystemCalls) -> List<codegen.Op>:
+  params = place.params
+  at = params
+  scratch = params.add(1, saturate)
+  mapped = params.add(2, saturate)
+  result = params.add(3, saturate)
+  bytes = dropTableBytes(table)
+  values = params.add(4, saturate)
+  mut ops: List<codegen.Op> = [
+    codegen.Enter(index: place.index, params: params, values: values, kept: values, noinline: true)
+    codegen.DataAddr(dst: at, index: place.item)
+    codegen.Store(
+      addr: at
+      offset: 0
+      value: codegen.Lit(value: table.functions.length())
+      width: 8
+    )
+  ]
+  let k = 0
+  while k < table.functions.length():
+    now ops.push(codegen.FuncAddr(dst: scratch, callee: table.functions.get(k) ?: 0))
+    now ops.push(
+      codegen.Store(addr: at, offset: k.add(1, saturate).mul(8, saturate), value: scratch, width: 8)
+    )
+    now k = k.add(1, saturate)
+  if calls.mprotect != 0:
+    stopped = place.label
+    killed = place.label.add(1, saturate)
+    sealed_at = place.label.add(2, saturate)
+    let protected: codegen.Operand = mapped
+    mut sealed: List<codegen.Op> = [
+      codegen.Syscall(
+        dst: mapped
+        number: calls.mmap
+        args: [
+          codegen.Lit(value: 0)
+          codegen.Lit(value: bytes)
+          codegen.Lit(value: 3)
+          codegen.Lit(value: calls.map_flags)
+          codegen.Lit(value: -1)
+          codegen.Lit(value: 0)
+        ]
+      )
+      // A failed mmap returns -4095..-1, not an address.
+      codegen.Compare(dst: scratch, op: ">=u", a: mapped, b: codegen.Lit(value: -4095))
+      codegen.Branch(cond: scratch, label: stopped, when: true)
+      codegen.CopyBytes(to: mapped, from: at, bytes: codegen.Lit(value: bytes))
+    ]
+    if place.unsealed:
+      now sealed.push(codegen.Arith(dst: result, op: "+", a: mapped, b: codegen.Lit(value: 1)))
+      now protected = result
+    rest: List<codegen.Op> = [
+      // PROT_READ; 0 where it took, else -errno (on macOS too, whose
+      // errno the target negates).
+      codegen.Syscall(
+        dst: scratch
+        number: calls.mprotect
+        args: [protected, codegen.Lit(value: bytes), codegen.Lit(value: 1)]
+      )
+      codegen.Branch(cond: scratch, label: stopped, when: true)
+      codegen.Copy(dst: at, src: mapped)
+      codegen.Jump(label: sealed_at)
+      codegen.Place(label: stopped)
+      codegen.DataAddr(dst: scratch, index: place.line)
+      codegen.Syscall(
+        dst: scratch
+        number: calls.write
+        args: [codegen.Lit(value: 2), scratch, codegen.Lit(value: unsealedTableLine().length())]
+      )
+      codegen.Place(label: killed)
+      codegen.Syscall(dst: scratch, number: calls.getpid, args: [])
+      codegen.Syscall(dst: scratch, number: calls.kill, args: killArgs(calls, scratch))
+      codegen.Jump(label: killed)
+      codegen.Place(label: sealed_at)
+    ]
+    for op in sealed.concat(rest):
+      now ops.push(op)
+  mut args: List<codegen.Operand> = []
+  let p = 0
+  while p < params:
+    now args.push(p)
+    now p = p.add(1, saturate)
+  ending: List<codegen.Op> = [
+    codegen.DataAddr(dst: scratch, index: heapCell())
+    codegen.Store(addr: scratch, offset: dropTableOffset(), value: at, width: 8)
+    codegen.Call(dst: result, callee: place.main, args: args)
+    codegen.Return(value: result)
+  ]
+  for op in ending:
+    now ops.push(op)
+  ops

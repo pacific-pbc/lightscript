@@ -44,7 +44,7 @@ steps 2 and 3.
    inputs: a cache of one field per line of a large file, or a key taken
    from each of many large documents.
 4. What to do. Copy what you keep with `s.compact()` (its own entry,
-   string-compact.md), which
+   docs/upgrading/next/string-compact.md), which
    gives `s` as a text alone in its block on native (a copy of a piece; a
    text that already is costs nothing and is `s` itself; the empty text
    keeps no block):

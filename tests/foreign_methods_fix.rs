@@ -762,7 +762,7 @@ fn lsc_fix_leaves_a_reverse_that_ends_its_block() {
 }
 
 /// A string's `isLetter`, `isAlpha`, `isDigit` and `isDecimalDigit`
-/// (Python's `isalpha` and `isdigit`, Kotlin's and Java's character tests)
+/// (Python's `isalpha`, `isdigit` and `isdecimal`, Kotlin's and Java's character tests)
 /// are the code-point methods over every code point of a non-empty string:
 /// the empty string is false, as in Python. The program built after the fix prints what the
 /// source language would. `cp` is taken by a loop's name, so the closures'
@@ -852,9 +852,9 @@ fn main[log]():
 }
 
 /// A string's `isWhitespace` is the code-point method over every code point of
-/// a non-empty string (Kotlin's `isWhitespace`, Rust's `is_whitespace`:
-/// Unicode White_Space, which includes the no-break space and leaves out
-/// U+001F, which Python's `isspace` and Java's `isWhitespace` count).
+/// a non-empty string (Rust's `is_whitespace`: Unicode White_Space, which
+/// includes the no-break space and leaves out U+001F, which Python's
+/// `isspace` and Java's and Kotlin's `isWhitespace` count).
 /// It is written in an `elif` beside `isLetter` and `isDigit` (the case
 /// `char-classes` programs have: each fix takes a fresh parameter name) and
 /// alone in an `if`; the empty string is false.
@@ -1005,8 +1005,9 @@ fn main[log]():
 }
 
 /// The string shapes are left, with their error, no promise and no edit, where
-/// the rewrite would not mean the same: a call whose result is dropped (a
-/// statement, an inline body, a block's last line, a block call's `=>`), a
+/// the rewrite would not mean the same: a call whose result is dropped (a statement, an inline
+/// body, a block call's `=>`) or that is a block's last line, which the fix does not tell from a
+/// statement, a
 /// receiver that is not a name with fields and `.text()` calls (it would run
 /// twice), a width that is not a literal, a fill of two characters, one
 /// outside the Basic Multilingual Plane or a name, three arguments,

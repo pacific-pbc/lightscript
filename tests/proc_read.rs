@@ -59,6 +59,10 @@ mod strace_tool;
 mod overflow_user;
 use overflow_user::runs_as_overflow;
 
+#[path = "support/key_value.rs"]
+mod key_value;
+use key_value::field;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -110,15 +114,6 @@ fn lines(exe: &Path) -> Vec<String> {
     let out = Command::new(exe).output().unwrap();
     assert!(out.status.success(), "{:?}: {}{}", out.status, text(&out.stdout), text(&out.stderr));
     text(&out.stdout).lines().map(str::to_string).collect()
-}
-
-/// The value after `key=` on `lines`' line that starts with `key=`.
-fn field<'a>(lines: &'a [String], key: &str) -> &'a str {
-    let prefix = format!("{key}=");
-    lines
-        .iter()
-        .find_map(|line| line.strip_prefix(prefix.as_str()))
-        .unwrap_or_else(|| panic!("no {key}= in {lines:?}"))
 }
 
 /// How this user sees pid 1 in /proc (Linux only).

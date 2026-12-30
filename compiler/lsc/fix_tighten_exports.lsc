@@ -1,0 +1,952 @@
+// `lsc fix --tighten-exports [--include-kept] [--check] [--exit-changed] <source>...`:
+// opt-in codemod that shrinks each owned directory's exported surface by
+// demoting `pub` and `pub(package)` declarations with zero cross-directory
+// callers down to directory-private (removing `pub ` / `pub(package) `), and
+// narrowing `pub` declarations used only by sibling directories in the same
+// package down to `pub(package)` (or leaving them `pub` when
+// `LSC_PACKAGE_ONLY=off`). Plain `lsc fix` never runs it.
+//
+// Soundness and safety boundaries:
+//   1. Required `lightscript.package-uses` & kept directories: requires a
+//      `lightscript.package-uses` file (via `LSC_PACKAGE_USES` or found upward
+//      to `.git` via `fxFindUses` in `fix_package_only.lsc`), refusing to run
+//      when none is found. For owned directories under `list.root`, items
+//      listed in `foreign` stay `pub`. By default, directories listed in
+//      `keep` and directories containing an `exports.lsc` file are skipped
+//      untouched; pass `--include-kept` to tighten inside those directories
+//      too (`foreign` entries and all callers still stay protected). Owned
+//      directories outside `list.root` stay untouched.
+//   2. Cross-directory callers (checked program + enclosing package):
+//      combines the shared `fxCollectUses` collector (`Linked.pub_uses` plus
+//      `Typed.calls` and `Typed.methods`, covering free-function method calls
+//      through a receiver type's module, struct/interface methods, and root
+//      `.test.lsc` callers) with optional `sibling` rows in
+//      `lightscript.package-uses` and a conservative identifier scan over
+//      unchecked `.lsc` files in the enclosing package (covering sibling
+//      entry-point programs in the same package and `.test.lsc` files in
+//      imported sub-directories). External-package callers outside the
+//      checked program remain covered only to the extent listed in
+//      `lightscript.package-uses`.
+//   3. Signature-reachability fixed point: runs a monotone lattice fixed point
+//      over `{0 = private, 1 = pub(package), 2 = pub}` so every type named in
+//      an exported item's signature, fields, cases, generic bounds, `impl`
+//      clauses, or constant type stays at least as visible as its referrer
+//      (never widening beyond its initial visibility).
+//   4. Entry points, `@export`, & target hooks: preserves `main` /
+//      `main$program`, `@export`-annotated declarations, root bare-metal entry
+//      hooks (`osMain`, `onIrq`, `onSync`, `onSError`, `osCore`), and
+//      root-module exports on JS/DOM/Node/script targets.
+//   5. Kill switches: `LSC_TIGHTEN_EXPORTS=off` turns `--tighten-exports` into
+//      a clean no-op without disabling `LSC_PACKAGE_ONLY`. When
+//      `LSC_PACKAGE_ONLY=off`, `--tighten-exports` still demotes unused items
+//      to directory-private while keeping sibling-called `pub` items as `pub`
+//      instead of writing `pub(package)`.
+
+// Whether `lsc fix --tighten-exports` is enabled (`LSC_TIGHTEN_EXPORTS=off` is
+// its dedicated per-run kill switch, independent of `LSC_PACKAGE_ONLY`).
+fn tightenExportsOn[env]() -> bool:
+  onOffSwitchWanted("LSC_TIGHTEN_EXPORTS")
+
+// One owned top-level declaration scheduled for a visibility transition
+// (`from_vis` -> `to_vis`, where `2 = pub`, `1 = pub(package)`, `0 = private`).
+struct FteCandidate:
+  node: int
+  name: str
+  module: int
+  from_vis: int
+  to_vis: int
+
+// One placed visibility edit in an owned source file.
+struct FteSite:
+  node: int
+  name: str
+  file: int
+  line: int
+  col: int
+  start: int
+  end: int
+  replacement: str
+  from_vis: int
+  to_vis: int
+
+// Per-directory export-surface counts before and after tightening.
+struct FteDirStat:
+  dir: str
+  before: int
+  after: int
+  removed: int
+  narrowed: int
+
+// Output of `ftePlan`: tightening candidates, sorted per-directory export
+// counts, and sorted display names of owned directories skipped because they
+// are listed in `keep` or contain `exports.lsc` (when `--include-kept` is not
+// passed).
+struct FtePlan:
+  candidates: List<FteCandidate>
+  dir_stats: List<FteDirStat>
+  skipped_kept_dirs: List<str>
+
+// Placed edit sites and unplaced declarations returned by `ftePlaceAndSort`.
+struct FteScanResult:
+  sites: List<FteSite>
+  unplaced: List<FcaUnplaced>
+
+// Whether relative folder `rel` lies inside any `keep` folder of
+// `lightscript.package-uses`.
+fn fteInKeep(keep: List<str>, rel: str) -> bool:
+  if rel == "": return false
+  for folder in keep:
+    if rel == folder or rel.startsWith(folder + "/"): return true
+  false
+
+// Whether top-level declaration `base_name` in `module` is a protected entry
+// point or target-mandated export that `--tighten-exports` never demotes.
+fn fteProtectedEntry(module: int, base_name: str, target: str) -> bool:
+  if base_name == "main" or base_name == "main$program": return true
+  if module != 0: return false
+  if (
+    base_name == "osMain"
+    or base_name == "onIrq"
+    or base_name == "onSync"
+    or base_name == "onSError"
+    or base_name == "osCore"
+  ):
+    return true
+  target == "node" or target == "js" or target == "dom" or target == "script"
+
+// Whether keyword `w` may sit between `pub` / `pub(package)` and a top-level
+// declaration's name (`parser.lsc`).
+fn fteDeclKeyword(w: str) -> bool:
+  (
+    w == "fn"
+    or w == "struct"
+    or w == "error"
+    or w == "interface"
+    or w == "type"
+    or w == "service"
+    or w == "gpu"
+    or w == "const"
+  )
+
+// Records `dir_real` as a directory containing an unchecked file that mentions
+// identifier `ident`, capping stored directories at two per identifier (two
+// distinct directories already guarantee at least one differs from any target
+// directory).
+fn fteRecordIdentDir(ident: str, dir_real: str, mut ext_tokens: Map<str, List<str>>):
+  if ident == "" or dir_real == "": return
+  mut dirs = ext_tokens.get(ident) ?: []
+  if dirs.length() >= 2: return
+  for d in dirs:
+    if d == dir_real: return
+  now dirs.push(dir_real)
+  now ext_tokens[ident] = dirs
+
+// Whether byte `b` can start an ASCII identifier (`A-Z`, `a-z`, `_`).
+fn fteIsIdentStart(b: int) -> bool:
+  (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+
+// Whether byte `b` can continue an ASCII identifier (`A-Z`, `a-z`, `0-9`, `_`).
+fn fteIsIdentCont(b: int) -> bool:
+  fteIsIdentStart(b) or (b >= 48 and b <= 57)
+
+// Conservative fallback scanner used when an unchecked `.lsc` file fails to
+// lex: records every ASCII identifier run in `text` under `dir_real`.
+fn fteScanRawIdents(text: str, dir_real: str, mut ext_tokens: Map<str, List<str>>):
+  bytes = text.bytes()
+  n = bytes.length()
+  let i = 0
+  while i < n:
+    if fteIsIdentStart(byteAt(bytes, i)):
+      start = i
+      now i = i.add(1, saturate)
+      while i < n and fteIsIdentCont(byteAt(bytes, i)):
+        now i = i.add(1, saturate)
+      fteRecordIdentDir(sliceText(bytes, start, i), dir_real, mut ext_tokens)
+    else:
+      now i = i.add(1, saturate)
+
+// Extracts every identifier token from an unchecked `.lsc` file (including
+// `${...}` expressions inside `f'...'` interpolated strings), falling back to
+// `fteScanRawIdents` if `lex` fails.
+fn fteRecordFileIdents(text: str, dir_real: str, mut ext_tokens: Map<str, List<str>>):
+  lexed = lex(text)
+  if lexed is Diagnostic:
+    fteScanRawIdents(text, dir_real, mut ext_tokens)
+    return
+  for tok in lexed:
+    if tok.kind == "name":
+      fteRecordIdentDir(tok.text, dir_real, mut ext_tokens)
+    elif tok.kind == "interpolated":
+      for part in tok.parts:
+        if part.expression: fteRecordFileIdents(bytesText(part.data), dir_real, mut ext_tokens)
+
+// Whether any unchecked `.lsc` file in a directory different from `owner_dir`
+// mentions identifier `ident`.
+fn fteHasExternalIdent(ext_tokens: Map<str, List<str>>, owner_dir: str, ident: str) -> bool:
+  dirs = ext_tokens.get(ident) ?: return false
+  for d in dirs:
+    if d != owner_dir: return true
+  false
+
+// Deepest common directory ancestor of `dirs` that stays at or under
+// `stop_root`.
+fn fteCommonAncestor(dirs: List<str>, stop_root: str) -> str:
+  first = dirs.get(0) ?: return stop_root
+  let cur = first
+  for d in dirs:
+    while cur != "" and d != cur and not d.startsWith(cur + "/"):
+      parent = fxParentOf(cur)
+      if parent == cur:
+        now cur = ""
+        break
+      now cur = parent
+  if cur == "" or (cur != stop_root and not cur.startsWith(stop_root + "/")): return stop_root
+  cur
+
+// Whether `path` exists on disk, treating an `IoError` as `false`.
+fn fteFileExists[fs.read](path: str) waits -> bool:
+  res <= fs.exists(path)
+  res is bool and res
+
+// Enclosing package root for `owned_real_dirs`: walks upward from their common
+// ancestor toward `list_root`, stopping at the first directory that holds
+// `package.lsc` or `deps.lsc`, or `list_root` when none is found.
+fn ftePackageRoot[fs.read](owned_real_dirs: List<str>, list_root: str) waits -> str:
+  start = fteCommonAncestor(owned_real_dirs, list_root)
+  let dir = start
+  while dir != "" and (dir == list_root or dir.startsWith(list_root + "/")):
+    has_pkg <= fteFileExists(diagJoin(dir, "package.lsc"))
+    has_deps <= fteFileExists(diagJoin(dir, "deps.lsc"))
+    if has_pkg or has_deps: return dir
+    if dir == list_root: break
+    parent = fxParentOf(dir)
+    if parent == dir: break
+    now dir = parent
+  list_root
+
+// Whether directory entry `name` is a VCS, build-output, or scratch folder
+// skipped during the enclosing-package caller scan.
+fn fteSkipDirName(name: str) -> bool:
+  (name.startsWith(".") or name == "target" or name == "node_modules" or name.startsWith("bazel-"))
+
+// Whether `sub_dir` equals or contains any owned directory of the checked
+// program.
+fn fteContainsOwnedDir(sub_dir: str, owned_real_dirs: List<str>) -> bool:
+  for od in owned_real_dirs:
+    if od == sub_dir or od.startsWith(sub_dir + "/"): return true
+  false
+
+// Walks `pkg_root` for `.lsc` files outside `checked_files` (skipping hidden,
+// build-output, and independent sub-package directories that have their own
+// `package.lsc` / `deps.lsc` and hold no owned directory) and records their
+// identifier tokens by real directory. Returns an error message on I/O failure
+// so tightening fails closed rather than dropping callers blindly.
+fn fteCollectPackageTokens[fs.read](
+  pkg_root: str
+  checked_files: Map<str, bool>
+  owned_real_dirs: List<str>
+) waits -> Map<str, List<str>> | str:
+  mut out = Map<str, List<str>>()
+  if pkg_root == "": return out
+  mut seen_dirs = Map<str, bool>()
+  mut pending: List<(str, int)> = [(pkg_root, 0)]
+  while pending.length() > 0:
+    item = now pending.pop() ?: break
+    (dir, depth) = item
+    real_dir_res <= fs.realPath(dir)
+    dir_real = if real_dir_res is str: real_dir_res else: dir
+    if seen_dirs.has(dir_real): continue
+    now seen_dirs[dir_real] = true
+    names <= fs.list(dir_real)
+    if names is IoError:
+      return f'cannot list package directory `${shownPath(dir_real)}`: ${names.message}'
+    for name in names.sorted():
+      path = diagJoin(dir_real, name)
+      info <= fs.info(path)
+      if info is IoError:
+        return f'cannot inspect package entry `${shownPath(path)}`: ${info.message}'
+      if info.kind == "dir":
+        if fteSkipDirName(name): continue
+        if depth >= 64: continue
+        if not fteContainsOwnedDir(path, owned_real_dirs):
+          sub_pkg <= fteFileExists(diagJoin(path, "package.lsc"))
+          sub_deps <= fteFileExists(diagJoin(path, "deps.lsc"))
+          if sub_pkg or sub_deps: continue
+        now pending.push((path, depth.add(1, saturate)))
+      elif info.kind == "file" and name.endsWith(".lsc"):
+        if name == "package.lsc" or name == "deps.lsc": continue
+        f_real_res <= fs.realPath(path)
+        f_real = if f_real_res is str: f_real_res else: path
+        if checked_files.has(f_real): continue
+        text <= fs.readTextStrict(f_real)
+        if text is IoError:
+          return f'cannot read package file `${shownPath(f_real)}`: ${text.message}'
+        fteRecordFileIdents(text, dir_real, mut out)
+  out
+
+// Every item that each declaration of `program` names in what it exports,
+// extending `fxNamedBy` with generic trait bounds (`"bound"` kids) and typed
+// constant declarations (`program.consts`).
+fn fteNamedBy(program: Program) -> Map<str, List<str>>:
+  mut out = fxNamedBy(program)
+  mut owners = Map<str, List<str>>()
+  for ids in [program.structs, program.interfaces, program.aliases, program.services]:
+    for id in ids:
+      n = program.nodes.get(id) ?: continue
+      now owners[n.text] = program.names.get(id) ?: []
+  for ids in [
+    program.functions
+    program.structs
+    program.interfaces
+    program.aliases
+    program.services
+  ]:
+    for id in ids:
+      n = program.nodes.get(id) ?: continue
+      owner = if n.kind == "fn" and n.text.contains("."): n.text.split(".").get(0) ?: "" else: ""
+      generics = (program.names.get(id) ?: []).concat(owners.get(owner) ?: [])
+      mut extra: List<str> = []
+      for kid in n.kids:
+        k = program.nodes.get(kid) ?: continue
+        if k.kind != "bound": continue
+        for bk in k.kids:
+          packageTypesIn(program, bk, generics, mut extra)
+      if extra.length() == 0: continue
+      key = if owner != "": owner else: n.text
+      mut have: List<str> = out.get(key) ?: []
+      for f in extra:
+        if not have.contains(f): now have.push(f)
+      now out[key] = have
+  for id in program.consts:
+    n = program.nodes.get(id) ?: continue
+    mut found: List<str> = []
+    for kid in n.kids:
+      k = program.nodes.get(kid) ?: continue
+      if k.kind == "type": packageTypesIn(program, kid, [], mut found)
+    if found.length() == 0: continue
+    key = fxDeclLinkedName(program, id)
+    mut have: List<str> = out.get(key) ?: []
+    for f in found:
+      if not have.contains(f): now have.push(f)
+    now out[key] = have
+  out
+
+// Computes the tightening plan for a checked program: cross-directory callers
+// from `fxCollectUses` (shared with `--rule package-only`), optional `sibling`
+// entries in `uses_list`, unchecked package-file tokens (`ext_tokens`), safety
+// floors from `uses_list` / `exports.lsc` / `include_kept` / entry points /
+// non-owned modules, and a monotone `{0, 1, 2}` fixed point over
+// `fteNamedBy(program)`.
+fn ftePlan(
+  program: Program
+  typed: Typed
+  loaded: Loaded | null
+  pub_uses: List<(int, str, int)>
+  real_dirs: List<str>
+  shown_dirs: List<str>
+  owned_mods: List<bool>
+  has_exports_file: List<bool>
+  uses_list: FxUsesList
+  ext_tokens: Map<str, List<str>>
+  include_kept: bool
+  target: str
+  allow_package_only: bool
+) -> FtePlan:
+  prefixes = program.module_prefixes
+  mut init = Map<str, int>()
+  for entry in program.public:
+    if isPackageMark(entry):
+      name = packageMarkName(entry)
+      if (init.get(name) ?: 0) < 1: now init[name] = 1
+    else:
+      now init[entry] = 2
+  // Cross-directory callers within the checked program (via shared collector).
+  mut sibling_use = Map<str, bool>()
+  mut foreign_use = Map<str, bool>()
+  if l := loaded:
+    if l.units.length() > 1:
+      uses = fxCollectUses(l, program, typed, pub_uses)
+      for use in uses:
+        (target_mod, item_name, from_mod) = use
+        if target_mod == from_mod: continue
+        there = l.units.get(target_mod) ?: continue
+        user = l.units.get(from_mod) ?: continue
+        linked = fxLinkedName(prefixes, target_mod, item_name)
+        if there.package == user.package:
+          now sibling_use[linked] = true
+        else:
+          now foreign_use[linked] = true
+  // Collect every top-level declaration node with `init > 0` (including case
+  // holders for fixed-point flow; only non-synthetic source items are emitted
+  // as candidates and counted in per-directory summaries).
+  mut decl_node = Map<str, int>()
+  mut decl_mod = Map<str, int>()
+  mut source_items: List<str> = []
+  mut seen_source = Map<str, bool>()
+  for ids in [
+    program.functions
+    program.structs
+    program.interfaces
+    program.aliases
+    program.services
+    program.consts
+  ]:
+    for id in ids:
+      n = program.nodes.get(id) ?: continue
+      if n.kind == "fn" and n.text.contains("."): continue
+      linked = fxDeclLinkedName(program, id)
+      vis = init.get(linked) ?: 0
+      if vis == 0: continue
+      m = fxNodeModule(program, id)
+      if m < 0: continue
+      if not decl_node.has(linked):
+        now decl_node[linked] = id
+        now decl_mod[linked] = m
+      if not isCaseHolder(linked) and not fcaSyntheticName(linked) and not seen_source.has(linked):
+        now seen_source[linked] = true
+        now source_items.push(linked)
+  // Direct visibility floors before signature-reachability propagation.
+  mut need = Map<str, int>()
+  mut skipped_set = Map<str, bool>()
+  for linked, vis in init.entries():
+    m = decl_mod.get(linked) ?: -1
+    let floor = 0
+    if m < 0 or not (owned_mods.get(m) ?: false):
+      now floor = vis
+    else:
+      real_dir = real_dirs.get(m) ?: ""
+      rel = fxRelDir(uses_list.root, real_dir)
+      if rel == "":
+        now floor = vis
+      else:
+        is_kept = fteInKeep(uses_list.keep, rel) or (has_exports_file.get(m) ?: false)
+        if is_kept and not include_kept:
+          now floor = vis
+          if seen_source.has(linked): now skipped_set[shown_dirs.get(m) ?: "."] = true
+        else:
+          base_name = fxBaseName(prefixes, m, linked)
+          decl_id = decl_node.get(linked) ?: -1
+          has_export = if decl_id >= 0:
+            (
+              if dn := program.nodes.get(decl_id):
+                annotationOn(program, dn, "export") is Node
+              else:
+                false
+            )
+          else:
+            false
+          if fteProtectedEntry(m, base_name, target) or has_export:
+            now floor = vis
+          elif foreign_use.has(linked):
+            now floor = vis
+          else:
+            key = rel + "\u{0}" + base_name
+            if vis == 2 and uses_list.foreign.has(key): now floor = 2
+            has_sibling = (
+              sibling_use.has(linked)
+              or uses_list.sibling.has(key)
+              or fteHasExternalIdent(ext_tokens, real_dir, base_name)
+            )
+            if has_sibling:
+              sibling_floor = if allow_package_only: (if vis < 1: vis else: 1) else: vis
+              if sibling_floor > floor: now floor = sibling_floor
+    if floor > vis: now floor = vis
+    if floor > 0: now need[linked] = floor
+  // Monotone signature-reachability fixed point over `{0, 1, 2}`.
+  named = fteNamedBy(program)
+  mut queue: List<str> = [for k in need.keys().sorted(): k]
+  let qi = 0
+  while qi < queue.length():
+    u = queue.get(qi) ?: break
+    now qi = qi.add(1, saturate)
+    u_need = need.get(u) ?: 0
+    if u_need == 0: continue
+    for v in named.get(u) ?: []:
+      v_init = init.get(v) ?: 0
+      if v_init == 0: continue
+      want = if u_need < v_init: u_need else: v_init
+      cur = need.get(v) ?: 0
+      if want > cur:
+        now need[v] = want
+        now queue.push(v)
+  // Build candidates and per-directory export statistics for owned modules.
+  mut candidates: List<FteCandidate> = []
+  mut dir_before = Map<str, int>()
+  mut dir_after = Map<str, int>()
+  mut dir_removed = Map<str, int>()
+  mut dir_narrowed = Map<str, int>()
+  for linked in source_items:
+    m = decl_mod.get(linked) ?: continue
+    if not (owned_mods.get(m) ?: false): continue
+    from_vis = init.get(linked) ?: 0
+    if from_vis == 0: continue
+    to_vis = need.get(linked) ?: 0
+    dir = shown_dirs.get(m) ?: "."
+    now dir_before[dir] = (dir_before.get(dir) ?: 0).add(1, saturate)
+    if to_vis > 0:
+      now dir_after[dir] = (dir_after.get(dir) ?: 0).add(1, saturate)
+    else:
+      now dir_removed[dir] = (dir_removed.get(dir) ?: 0).add(1, saturate)
+    if from_vis == 2 and to_vis == 1:
+      now dir_narrowed[dir] = (dir_narrowed.get(dir) ?: 0).add(1, saturate)
+    if to_vis < from_vis:
+      node_id = decl_node.get(linked) ?: -1
+      if node_id >= 0:
+        now candidates.push(
+          FteCandidate(node: node_id, name: linked, module: m, from_vis: from_vis, to_vis: to_vis)
+        )
+  mut dir_stats: List<FteDirStat> = []
+  for dir in dir_before.keys().sorted():
+    before = dir_before.get(dir) ?: 0
+    if before == 0: continue
+    now dir_stats.push(
+      FteDirStat(
+        dir: dir
+        before: before
+        after: dir_after.get(dir) ?: 0
+        removed: dir_removed.get(dir) ?: 0
+        narrowed: dir_narrowed.get(dir) ?: 0
+      )
+    )
+  FtePlan(
+    candidates: candidates
+    dir_stats: dir_stats
+    skipped_kept_dirs: skipped_set.keys().sorted()
+  )
+
+// Extends deletion end offset across horizontal whitespace (`' '` or `'\t'`)
+// up to `next_start` when both tokens share a line and contain no comments
+// between them.
+fn fteTrimGap(bytes: Bytes, from_line: int, to_line: int, end: int, next_start: int) -> int:
+  if from_line != to_line or next_start <= end or next_start > bytes.length(): return end
+  let i = end
+  while i < next_start:
+    b = byteAt(bytes, i)
+    if b != 32 and b != 9: return end
+    now i = i.add(1, saturate)
+  next_start
+
+// Locates the exact byte span of `pub` or `pub(package)` before the
+// declaration at `local_line:col` and returns the replacement `FxSpan`, or a
+// reason string when the visibility modifier cannot be placed safely.
+fn ftePlaceAt(
+  tokens: RfTokens
+  bytes: Bytes
+  starts: List<int>
+  local_line: int
+  col: int
+  from_vis: int
+  to_vis: int
+) -> FxSpan | str:
+  at = tokens.atPos(local_line, col)
+  if at < 0: return "header token not found"
+  let decl = at
+  while decl > 0:
+    prev = tokens.list.get(decl.sub(1, saturate)) ?: break
+    if prev.line != local_line or not fteDeclKeyword(prev.text): break
+    now decl = decl.sub(1, saturate)
+  decl_tok = tokens.list.get(decl) ?: return "declaration token out of range"
+  // Match `pub(package)` immediately before `decl` (either `from_vis == 1`, or
+  // `to_vis == 0` when `packageVisibilityOn()` is off and `pub(package)` was
+  // recorded as `pub`).
+  has_pkg = (
+    decl >= 4
+    and (tokens.list.get(decl.sub(4, saturate))?.kind ?: "") == "name"
+    and (tokens.list.get(decl.sub(4, saturate))?.text ?: "") == "pub"
+    and (tokens.list.get(decl.sub(3, saturate))?.kind ?: "") == "("
+    and (tokens.list.get(decl.sub(2, saturate))?.kind ?: "") == "name"
+    and (tokens.list.get(decl.sub(2, saturate))?.text ?: "") == "package"
+    and (tokens.list.get(decl.sub(1, saturate))?.kind ?: "") == ")"
+  )
+  if has_pkg and to_vis == 0:
+    p0 = tokens.list.get(decl.sub(4, saturate)) ?: return "missing `pub` token"
+    p3 = tokens.list.get(decl.sub(1, saturate)) ?: return "missing `)` token"
+    start = fxSpanOf(bytes, starts, p0).start
+    close_end = fxSpanOf(bytes, starts, p3).end
+    decl_span = fxSpanOf(bytes, starts, decl_tok)
+    end = fteTrimGap(bytes, p3.line, decl_tok.line, close_end, decl_span.start)
+    return FxSpan(start: start, end: end, text: "")
+  if from_vis == 1: return "expected `pub(package)` immediately before declaration"
+  if from_vis == 2:
+    if decl < 1: return "missing `pub` before declaration"
+    pub_tok = tokens.list.get(decl.sub(1, saturate)) ?: return "missing `pub` token"
+    if pub_tok.kind != "name" or pub_tok.text != "pub":
+      return "expected `pub` immediately before declaration"
+    pub_span = fxSpanOf(bytes, starts, pub_tok)
+    if to_vis == 1: return FxSpan(start: pub_span.start, end: pub_span.end, text: "pub(package)")
+    decl_span = fxSpanOf(bytes, starts, decl_tok)
+    end = fteTrimGap(bytes, pub_tok.line, decl_tok.line, pub_span.end, decl_span.start)
+    return FxSpan(start: pub_span.start, end: end, text: "")
+  "unsupported visibility transition"
+
+// Places all candidate visibility edits across owned files, deduplicating
+// identical `(file, start)` spans and sorting deterministically by
+// `(file, line, col)`.
+fn ftePlaceAndSort(
+  program: Program
+  candidates: List<FteCandidate>
+  files: List<FlFile>
+  loaded: Loaded | null
+) -> FteScanResult:
+  if candidates.length() == 0: return FteScanResult(sites: [], unplaced: [])
+  mut file_tokens = Map<int, RfTokens>()
+  mut file_lex_err = Map<int, str>()
+  mut raw_sites: List<FteSite> = []
+  mut raw_unplaced: List<FcaUnplaced> = []
+  mut seen_at = Map<str, bool>()
+  for cand in candidates:
+    n = program.nodes.get(cand.node) ?: continue
+    (file_idx, local_line) = fcaPlaceOf(loaded, n.line)
+    file = files.get(file_idx) ?: continue
+    if not file.own: continue
+    if not file_tokens.has(file_idx) and not file_lex_err.has(file_idx):
+      lexed = fcaTokens(file.text)
+      if lexed is Diagnostic:
+        now file_lex_err[file_idx] = f'file failed to lex: ${lexed.message}'
+      else:
+        now file_tokens[file_idx] = lexed
+    if lex_why := file_lex_err.get(file_idx):
+      now raw_unplaced.push(
+        FcaUnplaced(
+          node: cand.node
+          name: cand.name
+          file: file_idx
+          line: local_line
+          col: n.col
+          why: lex_why
+        )
+      )
+      continue
+    tokens = file_tokens.get(file_idx) ?: continue
+    placed = ftePlaceAt(
+      tokens
+      file.bytes
+      file.starts
+      local_line
+      n.col
+      cand.from_vis
+      cand.to_vis
+    )
+    if placed is str:
+      now raw_unplaced.push(
+        FcaUnplaced(
+          node: cand.node
+          name: cand.name
+          file: file_idx
+          line: local_line
+          col: n.col
+          why: placed
+        )
+      )
+      continue
+    pos_key = f'${file_idx}:${placed.start}'
+    if seen_at.has(pos_key): continue
+    now seen_at[pos_key] = true
+    now raw_sites.push(
+      FteSite(
+        node: cand.node
+        name: cand.name
+        file: file_idx
+        line: local_line
+        col: n.col
+        start: placed.start
+        end: placed.end
+        replacement: placed.text
+        from_vis: cand.from_vis
+        to_vis: cand.to_vis
+      )
+    )
+  mut site_keyed = Map<int, int>()
+  mut site_keys: List<int> = []
+  let idx = 0
+  for s in raw_sites:
+    key = fcaSortKey(s.file, s.line, s.col, site_keyed)
+    now site_keyed[key] = idx
+    now site_keys.push(key)
+    now idx = idx.add(1, saturate)
+  mut sorted_sites: List<FteSite> = []
+  for key in site_keys.sorted():
+    if s := raw_sites.get(site_keyed.get(key) ?: -1): now sorted_sites.push(s)
+  mut unplaced_keyed = Map<int, int>()
+  mut unplaced_keys: List<int> = []
+  let uidx = 0
+  for u in raw_unplaced:
+    key = fcaSortKey(u.file, u.line, u.col, unplaced_keyed)
+    now unplaced_keyed[key] = uidx
+    now unplaced_keys.push(key)
+    now uidx = uidx.add(1, saturate)
+  mut sorted_unplaced: List<FcaUnplaced> = []
+  for key in unplaced_keys.sorted():
+    if u := raw_unplaced.get(unplaced_keyed.get(key) ?: -1): now sorted_unplaced.push(u)
+  FteScanResult(sites: sorted_sites, unplaced: sorted_unplaced)
+
+// Applies `sites` to `text`, preserving canonical formatting when `text` was
+// already formatted (`lsc fmt`), and verifying the rewritten source still
+// lexes and parses cleanly.
+fn fteRewriteText(text: str, sites: List<FteSite>) -> str | Diagnostic:
+  if sites.length() == 0: return text
+  mut spans: List<FxSpan> = []
+  for s in sites:
+    now spans.push(FxSpan(start: s.start, end: s.end, text: s.replacement))
+  rewritten = fxApplySpans(text, spans)
+  let output = rewritten
+  was = format(text)
+  if was is str and was == text:
+    formatted = format(rewritten)
+    if formatted is str: now output = formatted
+  tokens = lex(output)!
+  _ = parse(tokens)!
+  output
+
+// Formats one deterministic per-directory export summary line.
+fn fteDirSummaryLine(stat: FteDirStat) -> str:
+  if stat.narrowed > 0:
+    return f'${stat.dir}: ${stat.before} -> ${stat.after} exported (-${stat.removed}, ${stat.narrowed} narrowed to pub(package))'
+  f'${stat.dir}: ${stat.before} -> ${stat.after} exported (-${stat.removed})'
+
+// Visibility keyword label for notes.
+fn fteVisLabel(vis: int) -> str:
+  if vis == 2: return "pub"
+  if vis == 1: return "pub(package)"
+  "private"
+
+// Computes the exit code for `tightenExportsTool`: any unplaced declaration or
+// write failure exits 1 in both `--check` and write modes; `--check` exits 3
+// when sites would be tightened; write mode exits 3 when `--exit-changed` is
+// set and files changed.
+fn fteExitCode(
+  check: bool
+  exit_changed: bool
+  failed: bool
+  changed: bool
+  unplaced: int
+  sites: int
+) -> int in 0..255:
+  if check:
+    if unplaced > 0: return 1
+    if sites > 0: return 3
+    return 0
+  if failed or unplaced > 0: return 1
+  if changed and exit_changed: return 3
+  0
+
+// Formats the pluralized count of skipped kept directories.
+fn fteKeptDirsCount(n: int) -> str:
+  if n == 1: return "1 kept directory"
+  f'${n} kept directories'
+
+// Prints each unplaced declaration to standard error.
+fn fteReportUnplaced[log](files: List<FlFile>, linked: Linked | null, unplaced: List<FcaUnplaced>):
+  for u in unplaced:
+    file = files.get(u.file) ?: continue
+    shown = shownPath(file.path)
+    display = fcaShownName(linked, u.name)
+    log.error(f'${shown}:${u.line}:${u.col}: not repaired: cannot tighten `${display}`: ${u.why}')
+
+// `lsc fix --tighten-exports`, for `fixTool` (fix.lsc): `given` is the
+// command's words, `paths` its sources, `deps` its `--dep` folders, `target`
+// the target the program is checked for, and `include_kept` whether `keep`
+// directories and directories containing `exports.lsc` are also tightened.
+fn tightenExportsTool[args, clock, env, fs.read, fs.write, log, task](
+  given: List<str>
+  paths: List<str>
+  deps: List<(str, str)>
+  target: str
+  check: bool
+  exit_changed: bool
+  include_kept: bool
+  mut notes: DiagNotes
+) waits -> int in 0..255:
+  if not tightenExportsOn():
+    log.error("lsc fix --tighten-exports: off (`LSC_TIGHTEN_EXPORTS=off`); no edits made")
+    return 0
+  owned_check <= flLoadOwned(
+    paths
+    deps
+    target
+    "lsc fix --tighten-exports: the program does not check, so it tightens no exports: fix the error below, then run it again"
+    mut notes
+    tests: true
+  )
+  if owned_check is int: return owned_check
+  found = owned_check.found
+  files = owned_check.files
+  program = found.program
+  let mut real_dirs: List<str> = []
+  let mut shown_dirs: List<str> = []
+  let mut owned_mods: List<bool> = []
+  let mut pub_uses: List<(int, str, int)> = []
+  let anchor_dir = fxDirOf(paths.get(0) ?: ".")
+  if loaded := found.loaded:
+    now real_dirs <= fxRealDirs(loaded)
+    for unit in loaded.units:
+      d = fxUnitDir(unit)
+      now shown_dirs.push(if d == "": "." else: shownPath(d))
+      now owned_mods.push(not unit.logical and unit.package == "")
+    first_dir = fxUnitDir(loaded.units.get(0) ?: noModuleUnit())
+    if first_dir != "": now anchor_dir = first_dir
+  else:
+    raw_dir = fxDirOf(paths.get(0) ?: ".")
+    real <= fs.realPath(raw_dir)
+    now real_dirs.push(if real is str: real else: raw_dir)
+    now shown_dirs.push(shownPath(raw_dir))
+    now owned_mods.push(true)
+  uses_env = fixVariable("LSC_PACKAGE_USES")
+  uses_list <= fxFindUses(anchor_dir)
+  if uses_list is null:
+    if uses_env != "":
+      return noted(
+        mut notes
+        f'lsc fix --tighten-exports: cannot read `LSC_PACKAGE_USES` file `${uses_env}`'
+        false
+      )
+    return noted(
+      mut notes
+      f'lsc fix --tighten-exports: no `lightscript.package-uses` file found above `${shownPath(anchor_dir)}`; set `LSC_PACKAGE_USES` or place `lightscript.package-uses` at the repo root'
+      false
+    )
+  if loaded := found.loaded:
+    if loaded.units.length() > 1:
+      root_tree = syntax((loaded.units.get(0) ?: noModuleUnit()).text)
+      if root_tree is Diagnostic:
+        return noted(
+          mut notes
+          f'lsc fix --tighten-exports: root module failed to parse: ${root_tree.message}'
+          false
+        )
+      linking <= linkLoadedWith(anchor_dir, loaded, root_tree, null, true, true)
+      if linking is Diagnostic:
+        if isAside(linking):
+          log(f'${paths.get(0) ?: "."}: stands aside: ${linking.message}')
+          return standsAside()
+        return noted(
+          mut notes
+          f'lsc fix --tighten-exports: module link failed: ${linking.message}'
+          false
+        )
+      if linking is CompileError: return noted(mut notes, linking.message, false)
+      now pub_uses = linking.linked.pub_uses
+  mut has_exports_file: List<bool> = []
+  mut owned_real_dirs: List<str> = []
+  let mi = 0
+  for rd in real_dirs:
+    has_exp <= fteFileExists(diagJoin(rd, "exports.lsc"))
+    now has_exports_file.push(has_exp)
+    if owned_mods.get(mi) ?: false: now owned_real_dirs.push(rd)
+    now mi = mi.add(1, saturate)
+  mut checked_files = Map<str, bool>()
+  for file in files:
+    f_real_res <= fs.realPath(file.path)
+    f_real = if f_real_res is str: f_real_res else: file.path
+    now checked_files[f_real] = true
+  pkg_root <= ftePackageRoot(owned_real_dirs, uses_list.root)
+  ext_tokens <= fteCollectPackageTokens(pkg_root, checked_files, owned_real_dirs)
+  if ext_tokens is str: return noted(mut notes, f'lsc fix --tighten-exports: ${ext_tokens}', false)
+  plan = ftePlan(
+    program
+    found.typed
+    found.loaded
+    pub_uses
+    real_dirs
+    shown_dirs
+    owned_mods
+    has_exports_file
+    uses_list
+    ext_tokens
+    include_kept
+    target
+    packageOnlyOn()
+  )
+  scan = ftePlaceAndSort(program, plan.candidates, files, found.loaded)
+  sites = scan.sites
+  unplaced = scan.unplaced
+  let planned_private = 0
+  let planned_pkg = 0
+  for s in sites:
+    if s.to_vis == 0:
+      now planned_private = planned_private.add(1, saturate)
+    elif s.to_vis == 1:
+      now planned_pkg = planned_pkg.add(1, saturate)
+  if check:
+    for s in sites:
+      file = files.get(s.file) ?: continue
+      shown = shownPath(file.path)
+      display = fcaShownName(found.linked, s.name)
+      if s.to_vis == 0:
+        log.error(
+          f'${shown}:${s.line}: note: `${display}` would drop `${fteVisLabel(s.from_vis)}` (zero cross-directory callers)'
+        )
+      else:
+        log.error(f'${shown}:${s.line}: note: `${display}` would narrow `pub` to `pub(package)`')
+    for stat in plan.dir_stats:
+      log.error(fteDirSummaryLine(stat))
+    if plan.skipped_kept_dirs.length() > 0:
+      log.error(
+        f'lsc fix --tighten-exports: note: skipped ${fteKeptDirsCount(plan.skipped_kept_dirs.length())} (`keep` or `exports.lsc`); pass `--include-kept` to tighten inside them too'
+      )
+    fteReportUnplaced(files, found.linked, unplaced)
+    log.error(
+      f'lsc fix --tighten-exports: ${sites.length()} would be tightened (${planned_private} private, ${planned_pkg} pub(package))'
+    )
+    return fteExitCode(true, exit_changed, false, false, unplaced.length(), sites.length())
+  log_off = fxLogOff()
+  let log_dir = ""
+  if not log_off: now log_dir <= fxLogDir(given)
+  mut report = fixReport(false, false, false, log_dir, 0, log_off)
+  let failed = false
+  let changed = false
+  let tightened = 0
+  let wrote_private = 0
+  let wrote_pkg = 0
+  let file_idx = 0
+  for file in files:
+    mut file_sites: List<FteSite> = []
+    for s in sites:
+      if s.file == file_idx: now file_sites.push(s)
+    now file_idx = file_idx.add(1, saturate)
+    if file_sites.length() == 0: continue
+    shown = shownPath(file.path)
+    rewritten = fteRewriteText(file.text, file_sites)
+    if rewritten is Diagnostic:
+      log.error(
+        f'lsc fix --tighten-exports: ${shown}: rewritten file failed to parse: ${rewritten.message}'
+      )
+      now failed = true
+      continue
+    if rewritten == file.text: continue
+    mut rules = FixRules(...fixRules([]), track: true)
+    now rules.atFiles([(shown, file.text)])
+    now rules.wroteAll("tighten-exports")
+    now rules.atFiles([(shown, rewritten)])
+    fxKeepRuleNotes(mut report, mut rules)
+    replaced <= fxReplaceFile(report, file.path, rewritten)
+    if failure := replaced:
+      log.error(f'lsc fix --tighten-exports: ${failure}')
+      now failed = true
+      continue
+    fxNoteFile(mut report, shown, "fixed", file.text, rewritten, true, false)
+    for s in file_sites:
+      now tightened = tightened.add(1, saturate)
+      if s.to_vis == 0:
+        now wrote_private = wrote_private.add(1, saturate)
+      elif s.to_vis == 1:
+        now wrote_pkg = wrote_pkg.add(1, saturate)
+    now changed = true
+  for stat in plan.dir_stats:
+    log.error(fteDirSummaryLine(stat))
+  if plan.skipped_kept_dirs.length() > 0:
+    log.error(
+      f'lsc fix --tighten-exports: note: skipped ${fteKeptDirsCount(plan.skipped_kept_dirs.length())} (`keep` or `exports.lsc`); pass `--include-kept` to tighten inside them too'
+    )
+  fteReportUnplaced(files, found.linked, unplaced)
+  now report.edits = tightened
+  mut summary: List<str> = []
+  if tightened > 0:
+    now summary.push(
+      f'lsc fix: tighten-exports at ${fxPlural(tightened, "place")}: tightens exported declarations to the narrowest needed visibility'
+    )
+  await fxFinishWith(report, given, deps, summary)
+  log.error(
+    f'lsc fix --tighten-exports: ${tightened} tightened (${wrote_private} private, ${wrote_pkg} pub(package))'
+  )
+  fteExitCode(false, exit_changed, failed, changed, unplaced.length(), sites.length())

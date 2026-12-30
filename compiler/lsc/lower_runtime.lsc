@@ -2,15 +2,21 @@
 // methods and the `rt.*` primitives of docs/runtime-in-lightscript.md,
 // section 2, as ops, where the Rust lsc made LLVM.
 //
-// The allocator primitives use heap.lsc's stopgap heap. `rt.release` calls
+// The allocator primitives use heap.lsc's program heap. `rt.release` calls
 // its `release`, which frees a buffer without a drop callback at its last
-// reference (heap.lsc, `releaseOps`); in the tasks unit, a block of the
-// stack arena, a stack segment or a task's handle, goes back to the
-// arena instead, after a handle's drop callback runs (`releaseSegment`).
+// reference (heap.lsc, `releaseOps`); in the core unit (`handleDrop`,
+// `removeRegister`) a buffer with one runs it first, here, in line
+// (`releaseDropping`), and elsewhere the release keeps it (heap.lsc,
+// `keptBlockOps`); in the tasks unit, a block of the stack arena, a stack
+// segment or a task's handle, goes back to the arena instead, after a
+// handle's drop callback runs, and its heap blocks run theirs in line too
+// (`releaseSegment`).
 // `rt.releaseInto` is `rt.release`. `rt.dropNow` only evaluates its
-// arguments: it serves drop callbacks, and only `releaseSegment` runs one,
-// for a task's or a channel's handle. What another buffer's callback
-// would release stays.
+// arguments: lsc's maps give the map unit no element callbacks
+// (lower_maps.lsc), so it has none to run. A drop callback is the
+// function's index in the program's table of drop functions, which
+// `rt.drop(f)` gives (drop_table.lsc), and each call through one checks
+// it first (`dropCallOps`).
 
 import codegen
 
@@ -323,8 +329,38 @@ fn lowerPrimitive(
     v = now l.value()
     now l.add(codegen.FuncAddr(dst: v, callee: callee))
     return v
+  // `rt.drop(f)`: drop callback `f`'s word for a block's header (offset
+  // 24, `rt.alloc`'s second argument) or another drop word, its index in
+  // the program's table of drop functions plus 1 (drop_table.lsc), which
+  // only `rt.callDrop` and lsc's releases call through.
+  if m == "drop":
+    named = l.nodes.get(args.get(0) ?: -1) ?: return codegen.missing("a drop callback")
+    callee = l.functions.get(named.text) ?: return codegen.missing(f'the function `${named.text}`')
+    v = now l.value()
+    now l.add(codegen.DropIndex(dst: v, callee: callee))
+    return v
   operands = lowerOperands(mut l, f, args)!
   first = operands.get(0) ?: nothing()
+  // `rt.callDrop(drop, data, length, pending)`: the call of the drop
+  // callback that word `drop` names (`rt.drop`), checked against the
+  // table first (`dropCallOps`); a word that is no index into it, 0
+  // included, stops the program (`badDropStop`).
+  if m == "callDrop":
+    word = now l.value()
+    now l.add(codegen.Copy(dst: word, src: first))
+    bad = now l.fresh()
+    called = now l.fresh()
+    dropCallOps(mut l, word, bad)
+    result = now l.value()
+    now l.add(
+      codegen.CallAddr(dst: result, target: word, args: operands.slice(1, operands.length()) ?: [])
+    )
+    now l.add(codegen.Jump(label: called))
+    now l.add(codegen.Place(label: bad))
+    badDropStop(mut l, codegen.Lit(value: 0), word)
+    now l.add(codegen.Place(label: called))
+    now l.release(mark)
+    return nothing()
   // `rt.tryAlloc` gives 0 where the heap refuses, or is short and cannot
   // take its reserve back, and never spends the reserve (heap.lsc's
   // `tryAllocHelper`, runtime/heap.lsc's `lsc.alloc_fallible`).
@@ -413,7 +449,7 @@ fn lowerPrimitive(
     return nothing()
   // `rt.releaseInto(buffer, pending)` is a drop callback's release, whose
   // pending list lets heap.lsc's `drain` free a tree in a loop. The
-  // stopgap heap's release drains its own list, so it is `release`. Of
+  // program heap's release drains its own list, so it is `release`. Of
   // the callbacks that release so, runtime/channels.lsc's `channelDrop`
   // and runtime/processes.lsc's `processDrop` run in an lsc program
   // (`releaseSegment`, `releaseDropping`).
@@ -546,13 +582,21 @@ fn threadAddress(mut l: Lowering, args: List<int>) -> codegen.Operand | codegen.
 // handle would stay; and `release` would put the block on the heap's free
 // lists.
 //
-// A block of the stopgap heap with a drop callback, such as a channel's
+// A block of the program heap with a drop callback, such as a channel's
 // handle, runs its callback at the last reference too (`releaseDropping`).
+//
+// An arena block whose count the subtraction found at 0 or with the free
+// marker, a block released after its last reference went, stops the
+// program (`releasedTwiceTestOps`, `releasedTwiceStop`), as heap.lsc's
+// own releases stop. No arena block is static: `contains` holds only for
+// the stack arena's blocks, and a data item or a kept constant is never
+// one, so a static block takes the heap's path, which skips it.
 fn releaseSegment(mut l: Lowering, buffer: codegen.Operand, contains: int, free: int):
   mark = l.values
   skip = now l.fresh()
   heap = now l.fresh()
   bare = now l.fresh()
+  twice = now l.fresh()
   held = now l.value()
   now l.add(codegen.Compare(dst: held, op: "==", a: buffer, b: codegen.Lit(value: 0)))
   now l.add(codegen.Branch(cond: held, label: skip, when: true))
@@ -561,6 +605,9 @@ fn releaseSegment(mut l: Lowering, buffer: codegen.Operand, contains: int, free:
   now l.add(
     codegen.AtomicUpdate(dst: held, op: "-", addr: buffer, value: codegen.Lit(value: 1), width: 8)
   )
+  test = now l.value()
+  for op in releasedTwiceTestOps(held, test, twice):
+    now l.add(op)
   // The count's top bit is the heap's provenance bit (runtime/heap.lsc,
   // `countMask`).
   now l.add(codegen.Arith(dst: held, op: "&", a: held, b: codegen.Lit(value: 9223372036854775807)))
@@ -569,8 +616,10 @@ fn releaseSegment(mut l: Lowering, buffer: codegen.Operand, contains: int, free:
   // The callback takes the data, its length and a pending list, which the
   // tasks unit's only callback, `taskDrop`, leaves empty.
   drop = now l.value()
+  bad = now l.fresh()
   now l.add(codegen.Load(dst: drop, addr: buffer, offset: 24, width: 8, signed: false))
   now l.add(codegen.Branch(cond: drop, label: bare, when: false))
+  dropCallOps(mut l, drop, bad)
   data = now l.value()
   now l.add(codegen.Arith(dst: data, op: "+", a: buffer, b: codegen.Lit(value: 40)))
   length = now l.value()
@@ -584,6 +633,12 @@ fn releaseSegment(mut l: Lowering, buffer: codegen.Operand, contains: int, free:
   now l.add(codegen.Store(addr: buffer, offset: 16, value: codegen.Lit(value: 0), width: 8))
   now l.add(codegen.Call(dst: held, callee: free, args: [buffer]))
   now l.add(codegen.Jump(label: skip))
+  now l.add(codegen.Place(label: twice))
+  releasedTwiceStop(mut l, buffer, held)
+  now l.add(codegen.Jump(label: skip))
+  now l.add(codegen.Place(label: bad))
+  badDropStop(mut l, buffer, drop)
+  now l.add(codegen.Jump(label: skip))
   now l.add(codegen.Place(label: heap))
   releaseDropping(mut l, buffer)
   now l.add(codegen.Place(label: skip))
@@ -591,7 +646,7 @@ fn releaseSegment(mut l: Lowering, buffer: codegen.Operand, contains: int, free:
 
 // The release of `buffer`, a block of lsc's heap that is not null, that
 // runs its drop callback at the last reference, as heap.lsc's `drain`
-// runs it for the Rust lsc; the stopgap heap's release never does
+// runs it for the Rust lsc; the program heap's release never does
 // (heap.lsc, `releaseOps`). A block with no callback goes to `release`.
 // The callback takes the data, its length and a pending list. Then the
 // block has no callback and one reference, which `release` frees. The
@@ -608,19 +663,35 @@ fn releaseSegment(mut l: Lowering, buffer: codegen.Operand, contains: int, free:
 //    run the streams' `handleDrop`.
 // Each of these releases only buffers that lsc or the callback's unit
 // counts, so none frees a buffer that a place still reads.
+//
+// A static block keeps its count, as heap.lsc's `releaseFrontOps` keeps
+// it (`skipStaticOps`), though none of these handles is one; a count the
+// subtraction found at 0 or with the free marker stops the program
+// (`releasedTwiceTestOps`, `releasedTwiceStop`), as that release stops.
+// Once the callback ran, the count is 1 and `release` frees the block,
+// so a release after that finds 0 there and stops.
 fn releaseDropping(mut l: Lowering, buffer: codegen.Operand):
   mark = l.values
   skip = now l.fresh()
   plain = now l.fresh()
+  twice = now l.fresh()
+  bad = now l.fresh()
   held = now l.value()
   drop = now l.value()
+  test = now l.value()
   now l.add(codegen.Load(dst: drop, addr: buffer, offset: 24, width: 8, signed: false))
   now l.add(codegen.Branch(cond: drop, label: plain, when: false))
+  now l.add(codegen.Load(dst: held, addr: buffer, offset: 0, width: 8, signed: false))
+  for op in skipStaticOps(held, test, skip):
+    now l.add(op)
   now l.add(
     codegen.AtomicUpdate(dst: held, op: "-", addr: buffer, value: codegen.Lit(value: 1), width: 8)
   )
+  for op in releasedTwiceTestOps(held, test, twice):
+    now l.add(op)
   now l.add(codegen.Compare(dst: held, op: "!=", a: held, b: codegen.Lit(value: 1)))
   now l.add(codegen.Branch(cond: held, label: skip, when: true))
+  dropCallOps(mut l, drop, bad)
   bytes = now l.value()
   now l.add(codegen.Arith(dst: bytes, op: "+", a: buffer, b: codegen.Lit(value: 40)))
   size = now l.value()
@@ -634,7 +705,64 @@ fn releaseDropping(mut l: Lowering, buffer: codegen.Operand):
   now l.add(
     codegen.Call(dst: held, callee: l.helpers.add(releaseHelper(), saturate), args: [buffer])
   )
+  now l.add(codegen.Jump(label: skip))
+  now l.add(codegen.Place(label: twice))
+  releasedTwiceStop(mut l, buffer, held)
+  now l.add(codegen.Jump(label: skip))
+  now l.add(codegen.Place(label: bad))
+  badDropStop(mut l, buffer, drop)
   now l.add(codegen.Place(label: skip))
+  now l.release(mark)
+
+// The stop of `releaseSegment` and `releaseDropping` where the release
+// found count `old` on `buffer` at 0 or with the free marker
+// (`releasedTwiceTestOps`). In a checked build it is the checked heap's
+// `heapFault` for a release (kind 1), as `countCheckOps` stops heap.lsc's
+// releases there, so the line names the block, its size and the
+// function; in any other build, heap.lsc's `releasedTwice`, whose line
+// says to build with `--checked-heap` to see where. Neither returns.
+fn releasedTwiceStop(mut l: Lowering, buffer: codegen.Operand, old: codegen.Operand):
+  mark = l.values
+  stopped = now l.value()
+  if l.budgets.heap.on:
+    fault = l.helpers.add(heapFaultHelper(), saturate)
+    now l.add(codegen.Call(dst: stopped, callee: fault, args: [codegen.Lit(value: 1), buffer, old]))
+  else:
+    twice = l.helpers.add(releasedTwiceHelper(), saturate)
+    now l.add(codegen.Call(dst: stopped, callee: twice, args: []))
+  now l.release(mark)
+
+// The check of drop word `drop`, a value, not 0, before a call through it
+// (heap.lsc, `dropTargetOps`): it goes to label `bad` where the word is no
+// index into the program's table of drop functions, and else makes value
+// `drop` the function's address, for the `CallAddr` that follows.
+fn dropCallOps(mut l: Lowering, drop: int, bad: int):
+  table = now l.value()
+  count = now l.value()
+  slot = now l.value()
+  for op in dropTargetOps(drop, table, count, slot, bad):
+    now l.add(op)
+
+// The stop of a release that found drop word `word`, no index into the
+// program's table of drop functions, at offset 24 of `buffer`'s header
+// (`dropCallOps`). In a checked build it is the checked heap's
+// `heapFault` as kind 2, as heap.lsc's drains stop there, so the line
+// names the block, its size, the word and the function; in any other
+// build, or where there is no block to name (`buffer` the literal 0, from
+// `rt.callDrop`), heap.lsc's `badDropIndex`, whose line says to build
+// with `--checked-heap` to see where. Neither returns.
+fn badDropStop(mut l: Lowering, buffer: codegen.Operand, word: codegen.Operand):
+  mark = l.values
+  stopped = now l.value()
+  blockless = buffer is codegen.Lit
+  if l.budgets.heap.on and not blockless:
+    fault = l.helpers.add(heapFaultHelper(), saturate)
+    now l.add(
+      codegen.Call(dst: stopped, callee: fault, args: [codegen.Lit(value: 2), buffer, word])
+    )
+  else:
+    bad = l.helpers.add(badDropIndexHelper(), saturate)
+    now l.add(codegen.Call(dst: stopped, callee: bad, args: []))
   now l.release(mark)
 
 // The program stops as lsc.must stops it (runtime/heap.lsc, `lsc.heap_stop`):

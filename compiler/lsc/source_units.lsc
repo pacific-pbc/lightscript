@@ -1,0 +1,389 @@
+// Original source envelopes, not formatter spans or generated AST functions.
+// See docs/source-units.md for the versioned ownership and supported domain.
+import sha256
+import json
+
+error struct UnitRangeError:
+  // Stable category. No source, selector text or parser diagnostic is echoed.
+  code: str
+
+struct UnitSelector:
+  kind: str
+  name: str
+  owner: List<str> = []
+
+struct UnitRange:
+  kind: str
+  name: str
+  owner: List<str>
+  start: int
+  end: int
+
+fn unitKinds() -> List<str>:
+  [
+    "fn"
+    "const"
+    "type"
+    "unit"
+    "struct"
+    "error struct"
+    "interface"
+    "error interface"
+    "service"
+    "describe"
+    "it"
+  ]
+
+// Checked character-column to original-byte conversion. Never walks across LF
+// or accepts a UTF-8 continuation byte as a boundary.
+fn unitByteAt(bytes: Bytes, lines: List<int>, line: int, col: int) -> int | UnitRangeError:
+  if line < 1 or col < 1: return UnitRangeError(code: "mapping")
+  let at = lines.get(line.sub(1, saturate)) ?: return UnitRangeError(code: "mapping")
+  let column = 1
+  while column < col:
+    if at >= bytes.length() or byteAt(bytes, at) == 10 or byteAt(bytes, at) == 13:
+      return UnitRangeError(code: "mapping")
+    now at = at.add(1, saturate)
+    while at < bytes.length() and byteAt(bytes, at) >= 128 and byteAt(bytes, at) < 192:
+      now at = at.add(1, saturate)
+    now column = column.add(1, saturate)
+  if at > bytes.length(): return UnitRangeError(code: "mapping")
+  at
+
+// Helper-only bounds. No file-byte or file-token cap: ordinary large files
+// remain supported. Native recursive entries carry a separate active budget.
+fn unitInputBounds(tokens: List<Token>) -> null | UnitRangeError:
+  let depth = 0
+  for t in tokens:
+    if ["(", "[", "{"].contains(t.kind): now depth = depth.add(1, saturate)
+    if depth > 128: return UnitRangeError(code: "resource-limit")
+    if [")", "]", "}"].contains(t.kind): now depth = depth.sub(1, saturate)
+  null
+
+// Native finishing walks expression trees recursively. A flat additive or
+// postfix chain can make a deep tree without deep parsing. Check its graph
+// iteratively before finishing, including forward child links, without clipping.
+fn unitNodeBounds(nodes: List<Node>, from: int = 0) -> null | UnitRangeError:
+  mut depths = Map<int, int>()
+  mut active = Set<int>()
+  let active_count = 0
+  let root = from
+  while root < nodes.length():
+    mut todo: List<(int, bool)> = [(root, false)]
+    while todo.length() > 0:
+      (id, closing) = now todo.pop() ?: break
+      if depths.has(id): continue
+      node = nodes.get(id) ?: return UnitRangeError(code: "mapping")
+      if closing:
+        let depth = 1
+        for kid in node.kids:
+          if kid < 0: continue
+          child = depths.get(kid) ?: return UnitRangeError(code: "mapping")
+          now depth = depth.max(child.add(1, saturate))
+        if depth > 128: return UnitRangeError(code: "resource-limit")
+        now depths[id] = depth
+        now active.remove(id)
+        now active_count = active_count.sub(1, saturate)
+      else:
+        if active.has(id): return UnitRangeError(code: "mapping")
+        if active_count >= 128: return UnitRangeError(code: "resource-limit")
+        now active.add(id)
+        now active_count = active_count.add(1, saturate)
+        now todo.push((id, true))
+        for kid in node.kids:
+          if kid >= 0 and not depths.has(kid): now todo.push((kid, false))
+    now root = root.add(1, saturate)
+  null
+
+fn unitParseError(failure: Diagnostic) -> UnitRangeError:
+  UnitRangeError(code: if failure.code == "source-unit-depth": "resource-limit" else: "parse")
+
+// One cut per gap, using original bytes only. Comment records may have been
+// moved by liftDocstrings; native trivia helpers recognize multiline endings.
+fn unitGapStart(
+  bytes: Bytes
+  previous_end: int
+  first_start: int
+  first_col: int
+) -> int | UnitRangeError:
+  let line = lineEnd(bytes, previous_end).add(1, saturate).min(bytes.length())
+  let cut = first_start
+  let outer = false
+  while line < first_start:
+    let at = line
+    while at < first_start and [32, 9, 13].contains(byteAt(bytes, at)):
+      now at = at.add(1, saturate)
+    if byteAt(bytes, at) == 10:
+      now line = at.add(1, saturate)
+      continue
+    if at >= first_start: break
+    if (
+      byteAt(bytes, at) != 35
+      and not (byteAt(bytes, at) == 47 and byteAt(bytes, at.add(1, saturate)) == 47)
+      and not (
+        byteAt(bytes, at) == 39
+        and byteAt(bytes, at.add(1, saturate)) == 39
+        and byteAt(bytes, at.add(2, saturate)) == 39
+      )
+    ):
+      return UnitRangeError(code: "ownership")
+    col = at.sub(line, saturate).add(1, saturate)
+    if col <= first_col:
+      if not outer: now cut = line
+      now outer = true
+    elif outer:
+      return UnitRangeError(code: "ownership")
+    let end = lineEnd(bytes, at)
+    if blockMark(bytes, at):
+      close = blockClose(bytes, end)
+      if close < 0: return UnitRangeError(code: "ownership")
+      now end = lineEnd(bytes, close)
+    elif byteAt(bytes, at) == 39:
+      close = docstringClose(bytes, at.add(3, saturate))
+      if close < 0: return UnitRangeError(code: "ownership")
+      now end = lineEnd(bytes, close.add(3, saturate))
+    if end > first_start: return UnitRangeError(code: "ownership")
+    now line = end.add(1, saturate).min(bytes.length())
+  cut
+
+struct UnitCatalog:
+  ranges: List<UnitRange>
+  nested_tests: List<(str, str)>
+  methods: List<str>
+
+// All original top-level envelopes. Imports/scopes participate in the partition
+// even though they cannot be selected. Full strict parse precedes any result.
+fn unitCatalogDetails(source: str) -> UnitCatalog | UnitRangeError:
+  bytes = source.bytes()
+  tokens = lexWith(source, 1, 1, true, false, 128)
+  if tokens is Diagnostic: return unitParseError(tokens)
+  unitInputBounds(tokens)!
+  lines = rfLineStarts(bytes)
+  mut starts: List<int> = []
+  let previous_end = 0
+  mut brackets: List<str> = []
+  for t in tokens:
+    at = unitByteAt(bytes, lines, t.line, t.col)!
+    if t.kind == "eof":
+      (if at != bytes.length(): return UnitRangeError(code: "mapping"))
+    else:
+      written = t.text.bytes()
+      end = at.add(written.length(), saturate)
+      if written.length() == 0:
+        // closeGroups alone inserts an empty close, at the last real byte end.
+        open = now brackets.pop() ?: ""
+        if t.kind != ")" or open != "~" or at != previous_end:
+          return UnitRangeError(code: "mapping")
+      else:
+        if at < previous_end or end > bytes.length(): return UnitRangeError(code: "mapping")
+        if (bytes.slice(at, end) ?: Bytes()) != written: return UnitRangeError(code: "mapping")
+        if ["(", "[", "{"].contains(t.kind):
+          now brackets.push(if isGroupOpen(t): "~" else: t.kind)
+        elif [")", "]", "}"].contains(t.kind):
+          open = now brackets.pop() ?: ""
+          expected = if t.kind == ")": "(" elif t.kind == "]": "[" else: "{"
+          if open != expected: return UnitRangeError(code: "parse")
+        now previous_end = end
+    now starts.push(at)
+  mut p = Parser(...parserOf(tokens, true, false), unit_limit: 128)
+  parsed = parseItems(mut p, true)
+  if p.unit_failed: return UnitRangeError(code: "resource-limit")
+  if parsed is Diagnostic: return unitParseError(parsed)
+  if parsed.original_units.length() != parsed.spans.length(): return UnitRangeError(code: "mapping")
+  unitNodeBounds(p.nodes)!
+  mut methods: List<str> = []
+  for node in p.nodes:
+    if node.kind == "fn" and node.text.contains("."):
+      parts = node.text.split(".")
+      now methods.push(parts.get(parts.length().sub(1, saturate)) ?: node.text)
+  finished = finishProgram(mut p, parsed, true, spelledLines(tokens))
+  if p.unit_failed: return UnitRangeError(code: "resource-limit")
+  if p.group_error is Diagnostic: return UnitRangeError(code: "parse")
+  if finished is Diagnostic: return unitParseError(finished)
+  (program, layout) = finished
+  docs = strayDocstring(tokens, program)
+  if docs is Diagnostic: return UnitRangeError(code: "parse")
+  mut boundaries: List<int> = []
+  let previous_token_end = 0
+  let previous_start = -1
+  for u in parsed.original_units:
+    span = u.span
+    if span.start < previous_token_end or span.end <= span.start or span.end >= tokens.length():
+      return UnitRangeError(code: "mapping")
+    first = tokens.get(span.start) ?: return UnitRangeError(code: "mapping")
+    let start = lines.get(first.line.sub(1, saturate)) ?: return UnitRangeError(code: "mapping")
+    if boundaries.length() > 0:
+      previous = (
+        parsed.original_units.get(boundaries.length().sub(1, saturate))
+        ?: return UnitRangeError(code: "mapping")
+      )
+      let last_index = previous.span.end.sub(1, saturate)
+      while (tokens.get(last_index) ?: eofToken()).text == "" and last_index > previous.span.start:
+        now last_index = last_index.sub(1, saturate)
+      last = tokens.get(last_index) ?: return UnitRangeError(code: "mapping")
+      last_at = starts.get(last_index) ?: return UnitRangeError(code: "mapping")
+      last_end = last_at.add(last.text.bytes().length(), saturate)
+      if start < last_end:
+        now start = starts.get(span.start) ?: return UnitRangeError(code: "mapping")
+      now start = unitGapStart(bytes, last_end, start, first.col)!
+    if boundaries.length() == 0: now start = 0
+    if start <= previous_start: return UnitRangeError(code: "mapping")
+    now boundaries.push(start)
+    now previous_start = start
+    now previous_token_end = span.end
+  mut out: List<UnitRange> = []
+  let i = 0
+  for u in parsed.original_units:
+    start = boundaries.get(i) ?: return UnitRangeError(code: "mapping")
+    end = boundaries.get(i.add(1, saturate)) ?: bytes.length()
+    last_index = u.span.end.sub(1, saturate)
+    last = tokens.get(last_index) ?: return UnitRangeError(code: "mapping")
+    last_start = starts.get(last_index) ?: return UnitRangeError(code: "mapping")
+    if end < last_start.add(last.text.bytes().length(), saturate) or start >= end:
+      return UnitRangeError(code: "mapping")
+    now out.push(UnitRange(kind: u.kind, name: u.name, owner: [], start: start, end: end))
+    now i = i.add(1, saturate)
+  // Every attached documentation line must remain inside an original envelope.
+  for line in layout.doc_lines:
+    at = unitByteAt(bytes, lines, line, 1)!
+    let owned = false
+    for u in out:
+      if at >= u.start and at < u.end: now owned = true
+    if not owned: return UnitRangeError(code: "mapping")
+  mut nested_tests: List<(str, str)> = []
+  let block_id = 0
+  for block in parsed.test_blocks:
+    if not parsed.test_roots.contains(block_id):
+      now nested_tests.push((if block.it: "it" else: "describe", block.text))
+    now block_id = block_id.add(1, saturate)
+  UnitCatalog(ranges: out, nested_tests: nested_tests, methods: methods)
+
+fn unitCatalog(source: str) -> List<UnitRange> | UnitRangeError:
+  catalog = unitCatalogDetails(source)!
+  catalog.ranges
+
+fn unitRanges(source: str, selector: UnitSelector) -> List<UnitRange> | UnitRangeError:
+  // Even an unsupported selector never yields a prefix parse or a promotion.
+  catalog = unitCatalogDetails(source)!
+  if selector.owner.length() != 0 or not unitKinds().contains(selector.kind):
+    return UnitRangeError(code: "unsupported-selector")
+  mut found: List<UnitRange> = []
+  for u in catalog.ranges:
+    if u.kind == selector.kind and u.name == selector.name: now found.push(u)
+  if found.length() == 0:
+    if selector.kind == "fn" and catalog.methods.contains(selector.name):
+      return UnitRangeError(code: "owner-required")
+    if catalog.nested_tests.contains((selector.kind, selector.name)):
+      return UnitRangeError(code: "nested-unsupported")
+    return UnitRangeError(code: "absent")
+  if found.length() > 1: return UnitRangeError(code: "ambiguous")
+  found
+
+// A plural query in the supported top-level domain, not a unique identity.
+// Validate the complete source before filtering, even for an empty result.
+fn unitNamedRanges(
+  source: str
+  name: str
+  owner: List<str> = []
+) -> List<UnitRange> | UnitRangeError:
+  catalog = unitCatalogDetails(source)!
+  if owner.length() != 0: return UnitRangeError(code: "unsupported-selector")
+  mut found: List<UnitRange> = []
+  for u in catalog.ranges:
+    if unitKinds().contains(u.kind) and u.name == name: now found.push(u)
+  found
+
+fn unitsUsage() -> str:
+  "usage: lsc source-ranges <file> --select <kind>:<name> --json\n       lsc source-ranges <file> --kind <kind> --name <exact-name> --json\n       lsc source-ranges <file> --name <exact-name> --json\n  name alone returns all supported top-level matches, including duplicates; zero is []\n  original UTF-8 byte ranges only; top-level identities, no source slices\n  methods and nested tests are unsupported; select their explicit whole container\n  limits: active parser/literal nesting and expression-tree depth 128; no truncation"
+
+struct UnitsWords:
+  path: str
+  selector: UnitSelector
+  name_only: bool
+
+fn unitsWords(words: List<str>) -> UnitsWords | UnitRangeError:
+  let path = ""
+  let kind = ""
+  let name = ""
+  let selected = false
+  let kind_given = false
+  let named = false
+  let as_json = false
+  mut owner: List<str> = []
+  let i = 0
+  while i < words.length():
+    word = words.get(i) ?: ""
+    now i = i.add(1, saturate)
+    if word == "--json":
+      if as_json: return UnitRangeError(code: "usage")
+      now as_json = true
+    elif ["--select", "--kind", "--name", "--owner"].contains(word):
+      value = words.get(i) ?: return UnitRangeError(code: "usage")
+      now i = i.add(1, saturate)
+      if word == "--owner":
+        now owner.push(value)
+      elif word == "--select":
+        if selected or kind_given or named: return UnitRangeError(code: "usage")
+        split = value.indexOf(":") ?: return UnitRangeError(code: "usage")
+        now kind = value.slice(0, split) ?: ""
+        now name = value.slice(split.add(1, saturate), value.length()) ?: ""
+        now named = true
+        now selected = true
+      elif word == "--kind":
+        if selected or kind_given: return UnitRangeError(code: "usage")
+        now kind_given = true
+        now kind = value
+      else:
+        if selected or named: return UnitRangeError(code: "usage")
+        now name = value
+        now named = true
+    else:
+      if word.startsWith("-") or path != "": return UnitRangeError(code: "usage")
+      now path = word
+  if path == "" or not named or not as_json: return UnitRangeError(code: "usage")
+  if (selected or kind_given) and kind == "": return UnitRangeError(code: "usage")
+  UnitsWords(
+    path: path
+    selector: UnitSelector(kind: kind, name: name, owner: owner)
+    name_only: not selected and not kind_given
+  )
+
+struct UnitsMetadata:
+  schema_version: int
+  compiler_version: str
+  source_sha256: str
+  source_bytes: int
+  ranges: List<UnitRange>
+
+fn unitsJson(source: Bytes, version: str, ranges: List<UnitRange>) -> str | json.JsonError:
+  json.encode<UnitsMetadata>(
+    UnitsMetadata(
+      schema_version: 1
+      compiler_version: version
+      source_sha256: sha256.sha256Hex(source)
+      source_bytes: source.length()
+      ranges: ranges
+    )
+  )
+
+fn unitsTool[args, fs.read, log](words: List<str>) waits -> int in 0..255 | null:
+  if words == ["--help"] or words == ["-h"]:
+    log(unitsUsage())
+    return null
+  parsed = unitsWords(words)
+  if parsed is UnitRangeError: return failed(unitsUsage(), false)
+  read <= fs.readBytes(parsed.path)
+  if read is IoError: return failed("lsc source-ranges: read", false)
+  text = read.text()
+  if text is not str: return failed("lsc source-ranges: encoding", false)
+  ranges = if parsed.name_only:
+    unitNamedRanges(text, parsed.selector.name, parsed.selector.owner)
+  else:
+    unitRanges(text, parsed.selector)
+  if ranges is UnitRangeError: return failed("lsc source-ranges: " + ranges.code, false)
+  version <= versionLine()
+  if version is CompileError: return failed("lsc source-ranges: version", false)
+  output = unitsJson(read, version, ranges)
+  if output is json.JsonError: return failed("lsc source-ranges: encoding", false)
+  log(output)
+  null

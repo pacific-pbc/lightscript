@@ -276,9 +276,10 @@ decode time for comparison:
 
 ## lsc
 
-1. `lsc check --lib lib/gzip` prints what the Rust lsc prints
-   (tests/compiler_lsc_n13_tools.rs), and lsc's node target writes
-   the Rust lsc's JavaScript for a program that imports `lsc/gzip`.
+1. `lsc check --lib lib/gzip` printed what the Rust lsc prints
+   (tests/compiler_lsc_n13_tools.rs, gone from main), and lsc's node target wrote
+   the Rust lsc's JavaScript for a program that imports `lsc/gzip` while that
+   test compared them.
 2. lsc stands aside at lib/gzip/tests, which reads its standard input
    through `stdio.input.reader()`, as it does at any Stream's Reader.
 3. lsc's native target cannot build a program that imports `lsc/gzip`
@@ -288,7 +289,7 @@ decode time for comparison:
    call that takes none, a type's literal and a method of a value
    included (compiler/lsc/parser.lsc, `labelHelp`, which typer.lsc
    gives a call's refused labels; six cases in
-   tests/compiler_lsc_n13_tools.rs,
+   tests/compiler_lsc_n13_tools.rs, gone from main,
    `lsc2_check_prints_the_help_lines_lsc_prints`).
 5. Round 3's copy of a constant list literal (Size and speed) is the Rust lsc's
    native code generator only. lsc's native lowering is unchanged: its

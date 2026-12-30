@@ -17,14 +17,14 @@ now be built on top of the tape; it is planned, not built.
 1. The package: `lib/json/package.lsc`, name `lsc/json`, version `0.2.0`,
    no capabilities. Code imports it as `json`.
 2. Reading.
-   1. `json.parse(text: String) -> Doc | JsonError`, strict RFC 8259:
+   1. `json.parse(text: str) -> Doc | JsonError`, strict RFC 8259:
       1. no comments, no trailing commas, no leading `+`, no leading
          zeros, no `NaN` or `Infinity`;
       2. whitespace is space, tab, LF and CR only;
       3. exactly one value, with only whitespace after it.
    2. `JsonError` is an error struct with `at: int` (the byte offset),
-      `message: String`, such as ``expected `,` or `]` after a list item``,
-      and, since S1-21, `path: String`, the JSONPath of the value the
+      `message: str`, such as ``expected `,` or `]` after a list item``,
+      and, since S1-21, `path: str`, the JSONPath of the value the
       error is about, such as `$.items[3].name` (see "Typed decode and
       encode" below). A literal names it, as any struct literal names
       each field: `json.JsonError(at: 0, message: m, path: "")` is an
@@ -61,7 +61,7 @@ now be built on top of the tape; it is planned, not built.
    3. Typed reads return the value or a `JsonError` that names the kind
       found:
       1. `doc.bool(i) -> bool | JsonError`;
-      2. `doc.string(i) -> String | JsonError`, unescaped;
+      2. `doc.string(i) -> str | JsonError`, unescaped;
       3. `doc.float(i) -> float64 | JsonError`;
       4. `doc.int(i) -> int | JsonError`, only for number text that is an
          exact integer in the `int` range (`3`, `-7`, `1e3` is not
@@ -71,12 +71,12 @@ now be built on top of the tape; it is planned, not built.
       1. `doc.len(i) -> int` for a list or an object, `0` otherwise;
       2. `doc.items(i) -> List<int>`, the child node indices of a list, or
          of an object's values, in order;
-      3. `doc.keys(i) -> List<String>` for an object;
-      4. `doc.members(i) -> List<(String, int)>`, each member's decoded
+      3. `doc.keys(i) -> List<str>` for an object;
+      4. `doc.members(i) -> List<(str, int)>`, each member's decoded
          key and value node, in order, in one pass, for an object;
-      5. `doc.memberIndex(i) -> Map<String, int>`, each decoded key to its
+      5. `doc.memberIndex(i) -> Map<str, int>`, each decoded key to its
          last member's node, built in one pass when called;
-      6. `doc.get(i, key: String) -> int | null`, the value node for `key`
+      6. `doc.get(i, key: str) -> int | null`, the value node for `key`
          in an object (its last member, when the key repeats), `null` if
          absent or if `i` is not an object. It scans the object's members,
          so a loop of lookups over every key of a wide object is quadratic:
@@ -87,15 +87,22 @@ now be built on top of the tape; it is planned, not built.
       `doc.getString(i, key)`, `doc.getFloat(i, key)`, `doc.getInt(i,
       key)`, `doc.getBool(i, key)`. A missing key is a `JsonError` that
       names the key.
-   6. `doc.text(i) -> String`: the exact source text of node `i`, for
+   6. `doc.text(i) -> str`: the exact source text of node `i`, for
       copying a sub-value into output unchanged.
 4. Writing.
-   1. `json.quote(s: String) -> String`: a JSON string literal. Escape
+   1. `json.quote(s: str) -> str`: a JSON string literal. Escape
       `"`, `\`, and each control character below U+0020; use `\n`, `\r`,
       `\t`, `\b`, `\f` where they exist, `\u00xx`, in lower-case hex,
       otherwise. Non-ASCII text
-      passes through as UTF-8.
-   2. `json.number(x: float64) -> String | JsonError`: M24's shortest text,
+      passes through as UTF-8. `json.encode<T>` writes strings the same
+      way, so U+0008 and U+000C are `\b` and `\f`, never `\u0008` or
+      `\u000c`: a byte-pinned format whose hand writer wrote the long form
+      differs there and only there, and no option writes it until a format
+      that holds those characters needs one.
+      `json.quoteInto(s: str, mut out: Bytes)` appends
+      `json.quote(s)`'s bytes to `out`, with no `str` made, for a writer
+      that builds its output in a buffer.
+   2. `json.number(x: float64) -> str | JsonError`: M24's shortest text,
       with an integral value printed without `.0` (`3`, not `3.0`). NaN and
       the infinities are a `JsonError`.
    3. `jsonWriter()`, a builder for one value:
@@ -106,10 +113,131 @@ now be built on top of the tape; it is planned, not built.
          `now w.bool(b)`, `now w.null()`, `now w.raw(text)` (text that is
          already JSON, such as `doc.text(i)`);
       5. `w.text()` gives the compact JSON (no spaces), with the commas
-         and colons placed.
+         and colons placed;
+      6. `now w.rawValue(r)` writes a `json.Raw`: one whose proof still
+         covers its bytes (item 15) is placed with no scan, any other as
+         `raw` places its text;
+      7. `json.jsonRawWriter()` is the same builder, which also proves
+         what it writes: `w.finishRaw()` gives its text as a `json.Raw`
+         ("Model rules", item 15).
    4. Misuse (a value where a key is due, `end` with nothing open, `text`
       with a container still open) is a `JsonError` from the call that
       misuses it, or from `text()`. Choose which and document it.
+
+## Lossless edits: `json.edit`
+
+`json.edit(text) -> Editor | JsonError` parses strict JSON, rejecting duplicate
+decoded keys at every depth. An editor preserves the original text and queues
+disjoint replacements; it never decodes/re-encodes unselected values.
+
+```lsc
+import lsc/json
+
+fn prepend(text: str, value: str) -> str | json.JsonError | json.DecodeError:
+  ed = json.edit(text)!
+  existing = ed.get(json.codec<List<str>>(), ["sets"])!
+  if existing.contains(value): return text
+  changed = ed.insert(json.codec<str>(), ["sets"], 0, value)!
+  changed.render()
+```
+
+Every editing operation returns a **new** `Editor | JsonError`: bind it and propagate
+errors. Even `ed.setRaw(path, raw)!` as a standalone statement drops the successful
+new editor: `!` handles errors, not assignment, and the compiler permits this.
+Rendering the old editor then returns old bytes without an error. For a sequence:
+
+```lsc
+fn replaceCount(text: str) -> str | json.JsonError:
+  let ed = json.edit(text)!
+  now ed = ed.set(json.codec<int>(), ["count"], 2)!
+  ed.render()
+```
+
+Alternatively bind a fresh name as in the examples above. Ignoring a failed
+operation then rendering an earlier editor does not apply that operation.
+Operations are pure, without IO or waits. File reads,
+atomic writes, modes and Markdown fence extraction remain caller-owned.
+
+| Method | Result / meaning |
+| --- | --- |
+| `node(path: List<str \| int>)` | Original `Doc` node index or `JsonError` |
+| `get(codec: Codec<T>, path)` | Original typed `T`, `DecodeError` or `JsonError` |
+| `set(codec, path, value)` / `setRaw(path, raw)` | Replace an existing value |
+| `insert(codec, path, at, value)` / `insertRaw(path, at, raw)` | Insert an array element at `0..length` |
+| `add(codec, path, key, value, before: str \| null)` / `addRaw(path, key, raw, before: str \| null)` | New object member before an original key; `before: null` appends |
+| `remove(path)` | Remove a non-root value/member |
+| `render()` | Complete text or `JsonError`, strictly rechecked before return |
+
+Both `add` and `addRaw` require `before` explicitly: `null` appends, and a
+string inserts before that original key. For example:
+
+```lsc
+fn appendCount(text: str) -> str | json.JsonError:
+  ed = json.edit(text)!
+  changed = ed.add(json.codec<int>(), [], "count", 1, before: null)!
+  changed.render()
+```
+
+Use `before: "existing-key"` to insert before that key. Neither method declares
+a default; the raw and typed calls have the same explicit placement contract.
+
+`[]` addresses the root; a string step is a decoded object key and an integer
+step a zero-based array index. Wrong kinds, missing keys and invalid indexes
+fail. `ed.doc` is the original document for existing low-level Doc reads.
+**All paths and reads refer to that original snapshot**, never pending edits.
+Render then call `json.edit` again to address inserted values or shifted indexes.
+Existing Doc/read APIs are unchanged.
+
+Set replaces only the value span, preserving key spelling, colon trivia and
+outer/root whitespace. Typed values use the existing codec's encoding; raw
+values AND codec-produced text are strictly parsed at operation time and
+keep internal bytes, with outer whitespace removed. Even `Raw.verbatim` must have unique keys here. An
+identical-byte set renders unchanged but still conflicts with another write
+to the same value; semantic equality is not inferred (`1.00` set to integer
+1 becomes `1`, while unselected `1.00` stays exact).
+
+Insertion copies the local original whitespace separator, not a guessed
+indentation: before a child, insert `item,separator` at its start; append
+`,separatoritem` at the last value end. The separator is whitespace after the
+preceding comma; prepending uses the first inter-item comma if there are
+at least two original children, otherwise opening-delimiter whitespace.
+New object entries copy their anchor sibling's complete colon/trivia span
+(last sibling for append), or use bare `:` for an empty object. Empty containers insert the item
+immediately after the opening delimiter, preserving interior whitespace after
+it: `[ ]` becomes `[item ]`. Existing closing whitespace and final newlines
+are retained; no new newline is synthesized.
+
+Removing first/middle items removes through the following item's start,
+including following comma/trivia. Removing the last of several removes from
+the preceding value's end through this value's end. Removing the sole item
+removes just that item's span, retaining both surrounding whitespace runs:
+`[ 1 ]` becomes `[  ]`. This is a deterministic local footprint, not a claim
+of globally shortest diff or pretty formatting.
+
+Overlapping footprints, two insertions at one byte, insertions strictly
+inside a set replacement, insertions touching a deletion's closed boundaries,
+changes under a replaced/removed ancestor, and two adds of the same decoded
+key fail. Set endpoints permit insertion, deterministically before a
+replacement at the same start or after one ending there. An original key cannot be added
+even if queued for removal. Adjacent removals may conflict because they own
+the same comma; use successive snapshots for such combinations. Disjoint
+operations render identically in any order.
+
+Errors use existing `JsonError {at,message,path}`; operation coordinates are
+in the original source. Overlap conflicts point at the new footprint's start;
+a duplicate added key points at its containing object. Missing `before` points
+at the object with the requested missing-key path. Raw/codec text validation
+coordinates are local to that replacement; codec-returned errors keep their own coordinates;
+final-parse coordinates are in the rendered result.
+Typed decode errors keep `DecodeError`. Existing parser nesting limit 512
+applies to the combined output. There is no new size/edit-count cap. Memory
+holds source, parsed nodes, queued spans and replacements, output and its
+validation parse. Queuing can be quadratic in edit count; sibling/path
+lookup scans containers. This is not a streaming or large-file performance
+promise. Treat editor representation fields as implementation details, just
+as Doc fields: public fields are not an adversarial in-process boundary.
+
+Tests: `lsc test lib/json` (native editor and typed adapter contracts).
 
 ## Tests
 
@@ -133,7 +261,7 @@ now be built on top of the tape; it is planned, not built.
 
 ## Implementation notes
 
-1. `Doc` holds the source `String` and a `List` of node records: kind,
+1. `Doc` holds the source `str` and a `List` of node records: kind,
    byte start, byte end, and the index of the next sibling, so `items` and
    `get` skip a subtree in one step.
 2. Strings unescape on read, not at parse time; the parse checks that
@@ -156,14 +284,14 @@ now be built on top of the tape; it is planned, not built.
    `json.JsonWriter` is the type used in annotations, as in
    `fn asset(mut w: json.JsonWriter)`. Other writer calls follow the
    specified API.
-4. `String` already guarantees UTF-8, so malformed bytes cannot reach
-   `parse(String)`. The additional `parseBytes(Bytes)` entry point checks
+4. `str` already guarantees UTF-8, so malformed bytes cannot reach
+   `parse(str)`. The additional `parseBytes(Bytes)` entry point checks
    UTF-8 and reports `JsonError` with the original byte offset. It rejects
    overlong encodings, encoded surrogates, truncated sequences, stray
    continuation bytes, and code points above U+10FFFF.
 5. No Unicode-scalar constructor exists. Unescaping constructs UTF-8 bytes
    with `Bytes.fromU32Be`, slices the encoded bytes, then converts to
-   `String`. No decoded strings are allocated during parsing.
+   `str`. No decoded strings are allocated during parsing.
 6. The builtin float parser rejects plain integer text. `Doc.float`
    appends `.0` to an integer token before conversion. No integer-text
    parser exists; `Doc.int` accumulates negative digits with checked
@@ -275,7 +403,7 @@ now be built on top of the tape; it is planned, not built.
    and by its decoded text only where two hashes are equal; from an
    object's 32nd key through a map of hash to member too. No key but an
    escaped one is decoded, so the walk builds no string per key, which a
-   `Map<String, int>` of decoded keys per object did: on a 7.26 MB text of
+   `Map<str, int>` of decoded keys per object did: on a 7.26 MB text of
    400 `json.Raw` payloads, that walk was most of `json.decode<T>`'s time
    (Nov 25; tests: lib/json/rawfits.test.lsc, "jsonRepeatedKeys", which
    holds it to that map's answer).
@@ -294,8 +422,8 @@ now be built on top of the tape; it is planned, not built.
 
 The stdlib roadmap's batch S1-20 and the friction log's Compiler item 3:
 `doc.getString(node, key) ?: ""` does not compile, because `?:` replaces
-only `null` and `getString` gives `String | JsonError`. A large downstream project wrote
-`value = doc.getString(...)` then `if value is String: value else: ""`
+only `null` and `getString` gives `str | JsonError`. A large downstream project wrote
+`value = doc.getString(...)` then `if value is str: value else: ""`
 (or the same for `getInt` and `getBool`) 34 times in 24 files, many of
 them helpers such as `field(doc, key, fallback)` in
 `recordings/ingest/common.lsc` and `app/tools/engine.lsc`, and wrote
@@ -317,7 +445,7 @@ them helpers such as `field(doc, key, fallback)` in
 2. The names follow the roadmap's convention C2: `getX` for a required
    value, `getXOr` for a default, `optX` for a nullable one. The fallback
    is a positional parameter, as in `getStringOr(i, key, fallback)`.
-3. `get` used to decode every member's key into a new String on every
+3. `get` used to decode every member's key into a new `str` on every
    lookup. It now compares the key's source bytes with the wanted key's
    bytes, stopping at the first byte that differs. Bytes before a key's
    first `\` are the key's own, so only a key that has an escape is
@@ -331,7 +459,7 @@ them helpers such as `field(doc, key, fallback)` in
    10.1 to 13.8 s down to 3.2 to 6.5 s. Parsing is unchanged.
 5. The checker names the new readers. For `v ?: fallback`, where `v` is a
    call of `getX` or `optX` on a type that also has `getXOr`, an error at
-   that `?:` (a type mismatch, or `log.out` of a union) gets a first
+   that `?:` (a type mismatch, or `log` — originally `log.out` — of a union) gets a first
    `help:` line with the call rewritten with its own arguments, as in
    `doc.getStringOr(0, "k", "")` and `doc.optString(0, "k")! ?: ""`. An
    unknown method of `Doc` names `lsc doc json`.
@@ -348,7 +476,7 @@ items below on its errors and on unknown fields describe S1-21 as built.
 
 The stdlib roadmap's batch S1-21, on the interim ruling:
 `json.decode<T>(text) -> T | JsonError` and
-`json.encode<T>(value) -> String | JsonError`, written by the compiler,
+`json.encode<T>(value) -> str | JsonError`, written by the compiler,
 with unknown fields refused and a `T | null` field allowed to be absent.
 A large downstream project reads a struct from JSON by hand, with one `getString` or
 `getInt` per field and one error check each.
@@ -395,11 +523,34 @@ A large downstream project reads a struct from JSON by hand, with one `getString
    1. A struct is an object with one member per field, written in the
       struct's field order. Generic structs are written once per list of
       type arguments; a recursive struct's decoder calls itself.
-   2. `List<T>` is a list; `Map<String, T>` an object, in the Map's
-      order. A key of `String in a..b` must have a length in bytes in
+   2. `List<T>` is a list; `Map<str, T>` an object, in the Map's
+      order. A key of `str in a..b` must have a length in bytes in
       that range, else it is an error at the key (``$.toolong: expected a
       key of 1..5 bytes, found 7 bytes``). A Map keyed by anything else
-      has no JSON form.
+      has no JSON form. A `str in a..b` value is the same, an error at
+      the string. An open range, `str in a..`, bounds only the
+      length's low end: the high end is a plain `str`'s, which the
+      root's `@wire(max_bytes:)` or the caller's read bounds.
+      `List<T> in a..b`, written after the `>`, is a list of `a` to `b`
+      items, and `List<T> in a..` of at least `a`; any other count is an
+      error at the list (``$.few: expected a list of 1..3 items, found 0
+      items``), and the items are still read, for their problems. It
+      holds beside an element's range: `List<int in 0..9> in 1..` refuses
+      `[]` at the list and `[10]` at the item. Under `@wire(items:
+      lenient)` a list whose count is out of range is refused whole, at
+      the list, and so is one whose items that read, once the others are
+      dropped, are fewer than `a` (``found 0 items that read``). The range
+      is the JSON form's: the checker reads the type as `List<T>`, so
+      `encode` writes the list the value holds, whatever its length.
+      A field's default on a ranged list (the field's own or one nested
+      in it, as `List<List<int> in 1..>`, and a parameter's too) is a list literal whose count is in the range, which the compiler checks (``the default of field
+      `xs` has 0 items, outside the list's range 1..``); any other
+      default, whose count is known only when the program runs, is a
+      compile error, while `null`, or a value of another member as `"a"`
+      for `List<T> in 1.. | str`, has no count to check. So decode of a missing member, and the schema's
+      `default`, stay inside the range.
+      `in` binds tighter than `|`: `List<T> in 1.. | null` is a nullable
+      ranged list, as `str in 1.. | null` is a nullable ranged string.
    3. `T | null` is `T` or `null`. As S1-21 was built, any other union
       had no JSON form: a tagged form needed a decision on the tag's name
       and place, which the interim ruling did not make. Since Nov 5 2026 a union of
@@ -409,7 +560,8 @@ A large downstream project reads a struct from JSON by hand, with one `getString
       refuses them), in the type's range. Overflow is an error, never a
       wrap or a clamp. `-0` is 0 for the unsigned types. A range type's
       error names the range whatever failed, as in ``expected an int in
-      0..100, found number 1.5``.
+      0..100, found number 1.5``. An open range, `int in 0..`, ends at
+      the type's largest value.
    5. `float64` takes any number in its finite range: `1e400` is an
       error. `float32` takes one that rounds to a finite `float32`. A
       number too small for the type rounds to 0 and keeps its sign:
@@ -418,7 +570,7 @@ A large downstream project reads a struct from JSON by hand, with one `getString
       (a `float32` as its own shortest text, `0.1`); NaN and the
       infinities are an error, since JSON has none.
    6. `Bytes` are a base64 string, RFC 4648 section 4, padded. Refusing
-      Bytes would have pushed every caller to a String field and a second
+      Bytes would have pushed every caller to a `str` field and a second
       decode step; base64 is what JSON APIs use, and a `List<uint8>` field
       is still there for a list of numbers. lib/json writes and reads it
       with the builtins `b.base64()` and `Bytes.fromBase64(s)` (S2-10),
@@ -441,7 +593,7 @@ A large downstream project reads a struct from JSON by hand, with one `getString
       struct named `Reader` has a JSON form as any struct does. A `Set<T>` is refused for now, since a JSON list may repeat an
       element: the help says to use `List<T>` and convert with `Set(list)`
       or `s.toList()`. Each is a compile error at the call, naming the
-      field path to the type, as in ``field `x` of `P`: `int | String`
+      field path to the type, as in ``field `x` of `P`: `int | str`
       has no JSON form``.
    8. A struct that holds a larger instance of itself, as
       `struct Grow<T>: kids: List<Grow<List<T>>>`, would need a codec for
@@ -567,7 +719,7 @@ A large downstream project reads a struct from JSON by hand, with one `getString
        key map passed to `decode`), which the interim ruling did not make. Until then,
        read such a struct with the untyped `Doc` accessors, or accept the
        warning.
-    2. Tuples, and Map keys other than `String`: refused with help (3.7
+    2. Tuples, and Map keys other than `str`: refused with help (3.7
        above). Tagged unions are built ("Tagged unions" below).
     3. lsc writes the codecs (8 above), tagged unions and `Secret<T>`
        included, and field defaults too, byte for byte as the Rust lsc does
@@ -650,7 +802,8 @@ its Takeaway 3 (every problem, with a path): `json.decode<T>(text)` gives
       more problems from it, a missing field included). It fails the
       decode even inside a `@wire(items: lenient)` item, which is dropped
       (an `item_dropped` warning) and whose repeat is told like a scan's. A repeated key that names no field is ignored like any
-      unknown key, as `serde_json` ignores it, unless the struct says
+      unknown key, as `serde_json` ignores it, unless the struct has an
+      `@extra` field, which refuses it (`duplicate_key`), or says
       `@wire(repeats: reject)`: then its first member that names no field
       scans the object once for any repeat, and each such member's value
       is scanned for repeats inside it; under `@wire(unknown: reject)` it
@@ -658,11 +811,14 @@ its Takeaway 3 (every problem, with a path): `json.decode<T>(text)` gives
       union, a tolerant member refuses a repeated tag member too.
    3. A `Map` refuses every repeated key, and so does each object in a
       `json.Raw` value, since neither has a field to read it by.
-   4. An object that no reader above reads (a member no field names, an
-      unread member of a union whose tag names no struct) is not looked at,
+   4. An object that no reader above reads (a member no field names,
+      except in a struct with an `@extra` field, which reads it as the
+      field's `T` or scans it for a `json.Raw`; an unread member of a union
+      whose tag names no struct) is not looked at,
       except under a member no field names of a struct that says
-      `@wire(repeats: reject)`, whose value is scanned for repeats (a
-      strict struct with the label scans those values too).
+      `@wire(repeats: reject)`, whose value is scanned for repeats (an
+      `absent: reject` struct with the label scans those values too; an
+      `unknown: reject` one refuses the member itself).
    Two values for one key are read differently by different parsers, which
    is why strict structs, maps and raw values keep refusing them. A change
    from before: a tolerant struct no longer refuses a repeated key of an
@@ -733,8 +889,8 @@ its Takeaway 3 (every problem, with a path): `json.decode<T>(text)` gives
       whether `encode` writes the fields that hold a secret: "Secrets on
       the wire" below.
 
-   `unknown: keep` is an error that says it is not built yet. `@tag` and
-   `@extra` stay reserved.
+   `unknown: keep` is an error that points at `@extra` ("Members no field
+   names" below), which keeps them. `@tag` stays reserved.
 8. Absent fields (B6): a missing member takes its field's default (friction
    log, compiler 14; `lsc/fw-decls`), in a struct and in a tagged
    union's member. A `T | null` field with a default takes the default
@@ -749,6 +905,78 @@ its Takeaway 3 (every problem, with a path): `json.decode<T>(text)` gives
    rewrite; `tests/errors/wire-*.lsc` hold `@wire`'s errors for the Rust lsc and
    lsc.
 
+## Members no field names: `@extra` (Dec 2 2026)
+
+One field of a struct may be marked `@extra`: a `Map<str, T>` (any `T`
+with a JSON form) or a `json.Raw` holding an object. It is how a struct
+keeps the members it doesn't name (what `unknown: keep` was reserved
+for), and how it writes members whose names are data: Notion's block
+form names a member after the block's type, and a record a program
+holds as text can be tagged with members of its own.
+
+```lsc
+// run: lsc run --dev main.lsc
+import lsc/json
+
+struct Block:
+  object: str
+  type: str
+  @extra
+  body: Map<str, json.Raw>
+
+fn main[log]() -> null | json.JsonError | json.DecodeError:
+  mut body = Map<str, json.Raw>()
+  now body["paragraph"] = json.Raw.of("{\"rich_text\":[]}")!
+  log(json.encode<Block>(Block(object: "block", type: "paragraph", body: body))!)
+  b = json.decode<Block>("{\"object\":\"block\",\"type\":\"quote\",\"quote\":{}}")!
+  log(b.body.has("quote"))
+  null
+```
+
+1. Encode writes the field's entries as the struct's own members, at the
+   field's place among the others, so the order of fields says whether
+   they go in front of the named members or after them. An empty map or
+   `{}` writes nothing. A `json.Raw` writes each member's value as its
+   bytes, and its key as encode quotes one.
+2. A key that equals a named member's JSON name (or, in a tagged union's
+   member, the tag's) is an encode error, a `JsonError`, checked before
+   any member is written, so the output never repeats a key; so is a
+   `json.Raw` that is not one object within the depth left. So a struct
+   with an `@extra` field can fail to encode, and its `json.encode` gives
+   `str | JsonError`, never the plain `str` of a type that can't fail
+   ("Which encodes can fail" below).
+3. Decode puts every member the struct doesn't name into the field. In a
+   `Map<str, T>`, a member whose value is not a `T` is a problem at its
+   path, as a field of the wrong type is; `@wire(items: lenient)` on the
+   field drops it with an `item_dropped` warning instead, as for any
+   map. A `json.Raw` keeps each member's bytes, its key as encode quotes
+   one. A tolerant struct refuses a second member of one name
+   (`duplicate_key`), as it refuses a field's second member.
+4. Compile errors: two `@extra` fields; `@extra` with `@wire(unknown:
+   reject)`, which refuses the members it keeps; `@extra` in a `shape:
+   array` struct, whose members are positions; `@extra` on a field of
+   another type; `@wire("name")`, `omit:`, `group:` or `bad:` on the
+   field, which is no member of its own; and `@extra` anywhere but on a
+   struct's field.
+5. `lsc schema` writes no property for the field: a `Map<str, T>` gives
+   `additionalProperties` the schema of `T`, and a `json.Raw` leaves the
+   other members open, as JSON Schema does by default.
+6. `@extra` passes members through unchecked beyond JSON syntax: a
+   `json.Raw` is one object with no repeated key, and its contents are not
+   checked against any schema. `secrets:` applies to `Secret<T>` values
+   only: an `@extra` field of `Map<str, Secret<T>>` is left out of encode
+   unless the struct says `@wire(secrets: send)`, as any field that holds
+   a secret is, while a plain `json.Raw`'s text is written as it is,
+   whatever it holds.
+7. `json.fields<T>()` lists no member for the field, and a host decoder
+   (the engine's `JSON.parse` on node) does not read a struct that has
+   one.
+8. Tests: tests/json_typed.rs, `extra_writes_and_reads_the_members_no_field_names`
+   (native) and tests/node_json_typed.rs, `extra_on_node`
+   (tests/json_typed/model_extra.lsc); `extra_makes_encode_fallible`;
+   tests/json_schema.rs, `an_extra_field_is_additional_properties`; and
+   tests/errors/model-extra-*.lsc.
+
 ## Tagged unions (Nov 5 2026)
 
 The typed-decode-errors design (B4), as the
@@ -759,11 +987,11 @@ object whose tag member names its struct, so `json.decode<T>` and
 ```
 @wire("visa")
 struct Card:
-  number: String
+  number: str
 
 @wire(case: camel)
 struct BankAccount:
-  routing_number: String
+  routing_number: str
 
 struct Cash {}
 
@@ -784,7 +1012,7 @@ type Payment = Card | BankAccount | Cash
 2. Encode writes the tag first. Decode reads the tag wherever it is in
    the object, then reads the member it names from that object; the
    member's `@wire(unknown: reject)` does not count the tag.
-3. A union may be a field, a `List<U>`, a `Map<String, U>`, `U | null`
+3. A union may be a field, a `List<U>`, a `Map<str, U>`, `U | null`
    (decided: `null` or the object, at no extra cost) and the type at the
    top, as `json.decode<Payment>(text)`.
 4. Problems, with B2's codes as Catalog's `decodeEnum` uses them, each at
@@ -815,7 +1043,7 @@ type Payment = Card | BankAccount | Cash
    union is written in place, as `Box<int> | Cash`, or reached through a
    generic struct's field, as `Page<Payment>`. A member that is an
    instance of a generic struct has the struct's tag value, so two
-   instances of one struct in one union, as `Box<int> | Box<String>`,
+   instances of one struct in one union, as `Box<int> | Box<str>`,
    have one tag value and are refused.
 7. Refused at the call, each with what to write instead: a member that
    is not a struct (`int | Card`: "put `int` in a struct of its own, as
@@ -841,7 +1069,7 @@ type Payment = Card | BankAccount | Cash
    string that is not empty, are errors. `@tag` is an error that points
    at `@wire(tag:)`. A union without `@wire(tag:)` that holds no
    tagged union is checked at its call only, so a union a program never
-   encodes, such as `Box<int> | Box<String>`, compiles as before.
+   encodes, such as `Box<int> | Box<str>`, compiles as before.
 9. `@wire("visa")` on a struct that no union holds is allowed, and
    means nothing there: the tag value belongs to the struct, so a library
    can name it for the unions its importers declare, and the struct
@@ -886,7 +1114,7 @@ struct Op:
 // {"path":"/a","effect":"write"}
 ```
 
-1. A case may be a field, a `List<T>`, a `Map<String, T>`'s value,
+1. A case may be a field, a `List<T>`, a `Map<str, T>`'s value,
    `T | null` and the type at the top, as `json.decode<Effect>(text)`.
 2. Decode reads a string that names a case of the type. A value that is
    not a string is `wrong_type`, and another string `out_of_range`,
@@ -895,14 +1123,60 @@ struct Op:
    checks the name, then builds the case from its number, which no
    program can read (lib/json's `typedCase`).
 3. A union of types of cases, `type Either = Effect | Access`, is a
-   name too, which says the type. Where a name is a case of two of
-   them, the union has no JSON form: `.read` of `Effect` and of `Access`
+   name too, which says the type. Where two of them share a JSON name,
+   the union has no JSON form: `.read` of `Effect` and of `Access`
    would read back as one, so the error says to rename one case or put
-   each type in a struct field of its own.
+   each type in a struct field of its own. Where the shared name comes
+   from a `@wire`, as with `.pr_merged @wire("pr-merged")` and
+   `.x @wire("pr-merged")`, the error names that JSON name and says to
+   give one case another `@wire` name too.
 4. A union that mixes cases with other types, `Circle | .empty`, has no
    JSON form yet, and neither has a Map keyed by a case, as for any key
-   that is not a String: the help says to convert each key with
+   that is not a `str`: the help says to convert each key with
    `.text()`.
+
+### A case's JSON name: `@wire("...")` (Dec 3 2026)
+
+A case whose JSON value is not a case name, as a model's reply enum
+`pr-merged` or `missing top item`, says its JSON name after it:
+
+```lsc
+type Status = .open | .pr_merged @wire("pr-merged") | .closed
+
+type Reason = (
+  .missing_top_item @wire("missing top item")
+  | .stale
+)
+
+// json.encode<Status>(.pr_merged) is "pr-merged"
+```
+
+1. Encode writes the JSON name; decode reads it, and only it: the
+   case's own name, `"pr_merged"`, is `out_of_range` like any other
+   string the type lacks, and `expected` lists the JSON names, ``one of
+   `open`, `pr-merged`, `closed` ``. A case with no `@wire` is its own
+   name, as before. This holds wherever a case travels (a field, a
+   `List`, a `Map`'s values, `T | null`, the top, a union of types of
+   cases, whose names must differ by their JSON names) and in
+   `json.Codec<T>`, on native and node, and `lsc schema` lists the JSON
+   names in the `enum`. `x.text()` still gives the case's own name, and
+   `T.parse(s)` likewise matches only the declared case name (`x.text()`),
+   never `@wire`, while `json.decode<T>` reads `@wire`.
+2. The annotation goes after the case, on its line, in the one-line
+   form and after any `|` of the multi-line one. It is `@wire` with one
+   string: any other annotation or argument is a compile error, as are
+   two cases with one JSON name and a JSON name that is another case's
+   own name, which would read as either.
+3. The parser keeps the name on the case's node (`Parser.caseWire`,
+   `caseWiresDistinct`); `declareCases` (cases.lsc) puts the cases' JSON
+   names, where any case gives one, on the holder's field, which the
+   codecs read as `CodecStruct.case_wires` (`holderWires`). A type with
+   no `@wire` has none, so its codecs are the same code as before.
+   Tests: `tests/json_typed.rs`, `a_case_wire_name_is_its_json_name`
+   and `a_case_wire_name_of_another_module_is_its_json_name`; node in
+   `tests/node_json_typed.rs`, `case_wire_names_on_node`; the schema in
+   `tests/json_schema.rs`, `a_case_wire_name_is_in_the_schema_enum`;
+   the errors in `tests/errors/case-wire-*.lsc`.
 
 ## JSON Schema: `lsc schema` (Nov 5 2026)
 
@@ -937,7 +1211,7 @@ pub fn newNoteSchema() -> str:
       itself or a type the program does not decode. With it the module
       holds those types only. `T` is written as the root module writes
       it: `Note`, `List<models.Tag>`, `"int in 0..10"`,
-      `"Secret<String> | null"`; a module by the name its import binds
+      `"Secret<str> | null"`; a module by the name its import binds
       (`router.Request` for `http/router`) or its path as messages show
       it, and a dependency by the name the program gives it. A type that
       is not one, a module the program does not have, and a type with no
@@ -982,7 +1256,7 @@ pub fn newNoteSchema() -> str:
    1. A struct is an `object` with a property per field, by its JSON name
       (`@wire`), and `required` for each field that is not `T | null` and
       has no default. A field's default is its `default`, as the JSON
-      that `json.encode` writes of it: a number, a String, a bool,
+      that `json.encode` writes of it: a number, a string, a bool,
       `null`, `[]` or `{}`, a constant's value too.
       `additionalProperties: false` only under `@wire(unknown: reject)`:
       decode ignores an unknown member otherwise, so the schema must not
@@ -993,14 +1267,16 @@ pub fn newNoteSchema() -> str:
       the same in every function of the module.
    3. Integers: `integer`, with the type's bounds, narrowed by a range
       type's: `uint8` is `minimum` 0 and `maximum` 255, `int in 0..100`
-      0 and 100. A `float32` is a `number` with `exclusiveMinimum` and
+      0 and 100, and `int in 0..` 0 and `int`'s largest. A `float32` is a `number` with `exclusiveMinimum` and
       `exclusiveMaximum` ±3.4028235677973366e38, where a number starts to
       round past the largest `float32`; a `float64` a `number`.
    4. `T | null` adds `"null"` to the type, as `{"type":["integer",
       "null"]}`, or is `anyOf` a `$ref` and `{"type":"null"}`.
-      `List<T>` is an `array` with `items`, and `Map<String, V>` an
+      `List<T>` is an `array` with `items`, then `minItems` a where a is
+      above 0 and `maxItems` b for `List<T> in a..b` (no `maxItems` for
+      `List<T> in a..`), and `Map<str, V>` an
       `object` with `additionalProperties` (and `propertyNames` for a key
-      of `String in a..b`). `Bytes` is a `string` with `contentEncoding`
+      of `str in a..b`). `Bytes` is a `string` with `contentEncoding`
       `base64` and the `pattern` of padded base64.
    5. A tagged union ("Tagged unions" above) is `oneOf`
       its members, in order. Each is an `object` whose first property is
@@ -1035,14 +1311,24 @@ pub fn newNoteSchema() -> str:
 5. Where JSON Schema has no word for a rule, the schema takes every text
    that decode takes, and a few that decode refuses, never the other
    way, so a client that checks a request first never refuses one the
-   server takes. `tests/json_schema.rs` has an example of each:
+   server takes. Two exceptions are run-time schemas, `json.schema<T>()`
+   written in place (next section): `inline: true` and `strict:` write a
+   struct that is read leniently in its strict form, and `strict: ...`,
+   for a model's structured outputs, also requires every member,
+   defaulted ones too. Both are by design: the provider is the checker in
+   front, and what it makes the model write decodes, apart from an enum
+   value's capitalization, which Anthropic does not guarantee. A tool
+   input's mode (`input:`, not built yet) will be another.
+   `tests/json_schema.rs` has an example of each:
    1. `1.0` and `1e1` are integers to JSON Schema; decode takes only an
       integer token.
-   2. `String in a..b` counts bytes, while `minLength` and `maxLength`
+   2. `str in a..b` counts bytes, while `minLength` and `maxLength`
       count characters, one to four bytes each in UTF-8: the schema says
       `maxLength` b and `minLength` a/4 rounded up, which is a for 0 and
-      1. So `String in 4..8` has `minLength` 1, and takes `"abc"`, which
-      decode refuses; the upper bound holds text in ASCII exactly.
+      1. So `str in 4..8` has `minLength` 1, and takes `"abc"`, which
+      decode refuses; the upper bound holds text in ASCII exactly. An
+      open range, `str in a..`, has `minLength` alone: no
+      `maxLength`, as a plain `str` has none.
    3. Base64 whose unused bits are not zero, which `Bytes.fromBase64`
       refuses.
    4. A repeated key, which decode refuses in a strict struct, a map, a
@@ -1123,6 +1409,150 @@ pub fn newNoteSchema() -> str:
    a combined build reads. A stand-aside of `sources` writes its reason on
    standard error and nothing on standard output, which is only the list.
 
+## An explicit field-coverage relationship (Dec 14 2026)
+
+Prefer importing the producer's type (or an alias) over copying its declaration.
+When two JSON object structs really must be declared separately, bind their
+**direct field names** explicitly:
+
+```lsc
+fn checkProtocolCoverage():
+  json.assertFieldsCovered<SendAttribution, RequestAttribution>()
+```
+
+Compilation refuses if `RequestAttribution` is missing any declared JSON field
+of `SendAttribution`, including nullable and defaulted fields. It checks even
+when `checkProtocolCoverage` is never called. The call takes two concrete types,
+no values, returns `null`, and does no runtime scanning. Aliases, instantiated
+generic structs, imported types, `@wire("name")` and `@wire(case: camel)` use the
+same resolved field names as typed JSON. Extra named projection fields are fine;
+order does not matter. Array-shaped structs, nonstructs and an `@extra` bag on
+either side are refused: a dynamic bag is not proof of declared field coverage.
+
+This is **not schema equality, type compatibility or value preservation**. A
+same-named field of another type passes. Omit/default/check/group/read policies
+are not compared. Only the root's declared names count (including fields holding
+secrets, whether or not an encoder sends them). Nested projections need their
+own assertion; recursive models get no recursive compatibility claim, and union
+exhaustiveness remains the ordinary union check. An intentional subset must not
+assert full coverage. There is no automatic relationship between unrelated
+structs and no claim that conversion code uses the projection you named.
+
+## A type's JSON Schema at run time: `json.schema<T>()` (Dec 3 2026)
+
+A program that sends a model the schema of the reply it
+decodes gets it from the reply's type, so the two can't drift:
+
+```lsc
+import lsc/json
+
+type Verdict = .approve | .block
+
+struct Finding:
+  path: str
+  line: int
+  problem: str
+
+struct Review:
+  verdict: Verdict
+  summary: str
+  findings: List<Finding>
+
+schema = json.schema<Review>(strict: anthropic)   // a json.Raw
+```
+
+1. What it gives. A `json.Raw` that carries its proof (it encodes with no
+   scan), made when the program is linked, as `json.fields<T>()` is: no
+   reflection at run time. `.text()` gives the `str`. In a request struct,
+   a `json.Raw` member goes as it is. A type with no call compiles to the
+   same code as before.
+2. No option: `lsc schema`'s text for `T`, byte for byte ("JSON Schema"
+   above), `$defs` and all.
+3. `inline: true`: in place. Every struct and tagged union is written
+   where it is used, with no `$defs` and no `$ref`; members come in
+   declared order; each object's keywords come as `type`,
+   `additionalProperties`, `required`, `properties` (then `description`
+   and the field's own keywords such as `default`), the order of the
+   hand-written schema trees the programs moving onto this wrote.
+   `additionalProperties: false` only under `@wire(unknown: reject)`, as
+   `lsc schema` writes it, and an `@extra` `Map<str, T>` field is
+   `additionalProperties: <T's schema>`. An integer has `minimum` and
+   `maximum` only where a range type states them (`int in 0..100`; `int in
+   0..` has `minimum` alone) or a sized integer has its width (`uint8`):
+   a plain `int`'s ±2^63 tells a model nothing. A field's default is its
+   `default`, its `///` comment its `description`. A `| null` struct is
+   `"type":["object","null"]`. A struct read leniently is written in its
+   strict form, the form a model should write. A type that holds itself
+   is a compile error at the call naming the type: in place, it would read
+   "any object" where it recurses. So is a schema of more than 50,000
+   schemas written in place (each schema object, such as a struct, a
+   field's type, a list's items or a map's values; a union counts once,
+   its members by their fields), here and under
+   `strict:`: a type is written again at each place
+   it is used, so a few types that each use the next in several fields
+   multiply (six structs of ten fields of the next are 211,111). The count
+   is checked as the schema is written, so the build stops at the bound
+   rather than writing the whole text first; `lsc schema`'s text, with no
+   option, writes each type once in `$defs` and has no such bound.
+4. `strict: anthropic` or `strict: openai`: in place, as `inline: true`
+   writes (so `inline: true` beside it changes nothing), for that
+   provider's structured outputs (the Claude API's
+   `output_config.format`, OpenAI's Responses API with `strict: true`).
+   Every object says `additionalProperties: false`; every member is in
+   `required` (a `T | null` member keeps `null` in its type); no
+   `default` is written. So the schema is stricter than decode, which
+   still reads what the model writes (item 5 of "JSON Schema" names this
+   exception). Anthropic's structured outputs do not promise an enum
+   value's capitalization, while decode of a case type is exact, so under
+   `strict: anthropic` a reply may write `"Approve"` for `.approve` and
+   fail decode as `out_of_range` at that path; the caller may retry.
+   1. A narrowing keyword the provider doesn't take goes in the field's
+      `description`, after a `///` comment it has, in parentheses, and
+      decode still enforces the full type. Anthropic takes none of
+      `minimum`, `maximum`, `minLength` and `maxLength`, and `minItems`
+      only as 0 or 1; OpenAI takes `minimum`, `maximum`, `minItems` and
+      `maxItems` but not `minLength` and `maxLength`. So under `strict:
+      anthropic`, `score: int in 0..100` with `/// From 0 to 100.` is
+      `{"type":"integer","description":"From 0 to 100. (an integer from
+      0 to 100)"}`, `List<str> in 1..` keeps `"minItems":1`, and `List<str>
+      in 2..4` is `"description":"a list of 2 to 4 items"`; under either,
+      `str in 1..280` is `"description":"a string of 1 to 280 bytes of
+      UTF-8"` (decode counts bytes). A reply that breaks a carried bound
+      is taken by the provider and refused by decode as `out_of_range` at
+      its path, after the request was paid for; a re-ask is the caller's
+      choice.
+   2. A compile error at the call, naming the shape: a root that is not a
+      struct (both take only an object at the root), a `Map`, an `@extra`
+      field, a `json.Raw`, a tagged union (`oneOf`), `Bytes`, a
+      `float32`'s bounds, a `shape: array` struct, a `Secret` (neither
+      documents `writeOnly`) and a type that holds itself.
+   3. The provider's caps, checked at the call so a schema past one fails
+      the build, not the request. Anthropic: at most 16 members whose type
+      is a list such as `["string","null"]` (its limit is per request, so
+      this checks the one schema). OpenAI: at most 5000 object
+      properties, objects nested 10 deep (the root is 1), 1000 enum values,
+      15,000 characters across one enum of more than 250 values, and
+      120,000 characters of property names and enum and const values.
+   The keyword tables and caps were read from each provider's structured
+   outputs page on Dec 3 2026 (Anthropic's "JSON Schema limitations" and
+   "Schema complexity limits"; OpenAI's "Supported schemas"). A provider
+   that loosens a rule is a one-line change here and a release.
+5. The options are literals: `inline: true` or `false`, `strict:
+   anthropic` or `openai` as written, since the call becomes a constant
+   at link time. Anything else is a compile error, as is `inline: false`
+   beside `strict:`, and a type parameter (`json.schema<T>()` inside
+   generic code: call it where the type is known and pass the `Raw` in;
+   a `json.Codec<T>` carries no schema). `input:`, a tool input's schema,
+   is the next step.
+6. Tests: tests/json_typed.rs `json_schema_writes_a_types_schema_in_place`
+   (tests/json_typed/schema_call.lsc and its golden `.out`, native; node
+   in tests/node_json_typed.rs `json_schema_on_node`), with the notedb
+   gate's model review schema byte for byte, and
+   `json_schema_refuses_at_the_call`; tests/json_schema.rs
+   `json_schema_without_options_is_lsc_schemas_text`, which prints the
+   mixed and tagged programs' schemas through the call and through `lsc
+   schema`'s module and compares them.
+
 ## Secrets on the wire (Nov 5 2026)
 
 Step 3 of the typed-decode-errors design,
@@ -1130,7 +1560,7 @@ designed in the secret-type design (S8).
 `Secret<T>` is in docs/reference.md, "Secrets" (`lsc doc secrets`).
 
 1. `json.decode<T>` reads a `Secret<T>` as a `T` and wraps it, so
-   `password: Secret<String in 12..256>` takes a JSON string of 12 to 256
+   `password: Secret<str in 12..256>` takes a JSON string of 12 to 256
    bytes. A problem's `got` is the JSON kind, as everywhere. A problem
    inside a secret is told at the secret: its `path` and `at` are the
    secret's, and its message names what the type takes and the JSON kind
@@ -1183,7 +1613,7 @@ designed in the secret-type design (S8).
    written. A nested struct follows its own `@wire`, and so does each
    member of a tagged union.
 3. `json.encode<T>` of a `T` that holds a secret outside any struct, as
-   `json.encode<Secret<String>>(s)`, is a compile error: no struct says to
+   `json.encode<Secret<str>>(s)`, is a compile error: no struct says to
    send it. Encode `s.reveal()` instead.
 4. The Rust lsc (src/catalog.rs, `check_wire`) and lsc (compiler/lsc/catalog.lsc,
    `checkWire`) check `secrets:` with the same messages:
@@ -1367,39 +1797,56 @@ tests/json_typed/codecs/).
 
 10. `@wire(shape: array)` (slice 3) on a struct:
     encode writes it as a JSON array, one item per field in the order
-    declared, every position, so a value has one byte form; decode reads
+    declared, every position but a trailing run left out by `omit:`
+    (below), so a value has one byte form; decode reads
     it the same way, by the object rules applied to positions. A trailing
     position the list lacks takes the field's initializer or `null`, else
     is `missing_field` at its index (`/marks/3/3`), and `absent: reject`
-    makes every position required; an item past the last field is
+    makes every position without `omit:` required; an item past the last field is
     ignored, as an unknown member is, and under `unknown: reject` the
     first is `unknown_field` (`/5`). A problem's path names the index,
     and its message adds the field's name, ``$.marks[3][2] (`value`):
     expected an int, found a string`` (`TypedSink.labelled`). Field and
-    struct checks work as for an object, at positions. `omit:`, `group:`,
-    a field's `@wire("name")` and `case:` are compile errors (leaving a
-    trailing position out at its default is a follow-up), and so is a
-    field that holds a secret unless the struct says `secrets: send`,
-    since leaving it out would shift every later position; such a struct
+    struct checks work as for an object, at positions. `@wire(omit:
+    default)` and `@wire(omit: null)` leave out trailing positions: only a
+    trailing run of fields may say `omit:` (a field without it after one
+    with it is a compile error, at the first `omit:`), encode leaves out
+    the longest trailing run of them that is at its omit values, and
+    writes one at its omit value before a written one, so a later
+    position stays put (`[a, b?, c?]` with `b` at its default and `c` not
+    writes `b`). Decode reads a short list by the trailing-position rule
+    above (`absent: reject` exempts `omit:` fields), and outside a
+    lenient read (`read: lenient`, `nested: lenient`) a list whose last
+    item is an `omit:` field at its omit value is `written_default` at
+    that item, so `[a, def_b, c]` reads and `[a, def_b]` does not, and
+    each value keeps one byte form. `group:`, a field's `@wire("name")`
+    and `case:` are compile errors, and so is a field that holds a secret
+    unless the struct says `secrets: send`, since leaving it out would
+    shift every later position; such a struct
     can't be a member of a tagged union, whose tag has nowhere to go
     (`json.decode` of the union is refused). `lsc schema` writes `{"type":
     "array", "prefixItems": [...], "minItems": r, "maxItems": n}`, each
     prefix item the member's schema titled by its field's name, `r` the
-    positions up to the last the decoder requires, and `"items": false`
+    positions up to the last the decoder requires (never an `omit:`
+    one, `absent: reject` or not), `n` every field, and `"items": false`
     only under `unknown: reject`. Declaration order is now the format, and
-    two `String` members swapped would compile, so the fingerprint records
+    two `str` members swapped would compile, so the fingerprint records
     `shape: array` and each member's position (`member "kind": str,
-    position: 1`), and `lsc test` fails a program it compiles (each
+    position: 1`), with any `omit:` beside it (`member "walk": int = 0,
+    omit: default, position: 2`), so adding or removing one fails the
+    lock's check, and `lsc test` fails a program it compiles (each
     test's program whose sources declare such a struct, and each source a
     lock names) that decodes or encodes one no `wire.lock` of its own package (the lock's
     rule: beside package.lsc, or beside the source) records, a lock or
     none, with help to write it
     (`wireArrayFailure` in compiler/lsc/fingerprint.lsc); a reorder then
     fails the lock's check, naming the moved members. A downstream watcher's
-    `Mark` is the case. Tests: tests/json_typed/model_array.lsc on native
-    and node, tests/errors/model-array-*.lsc and
+    `Mark` is the case. Tests: tests/json_typed/model_array.lsc and
+    model_array_omit.lsc (a chat source's cursor rows among them) on
+    native and node, tests/errors/model-array-*.lsc and
     model-shape-not-array.lsc, and `tests/json_schema.rs`
     (`a_shape_array_struct_has_a_prefix_items_schema`,
+    `a_shape_array_struct_with_trailing_omits_has_its_schema_and_fingerprint`,
     `lsc_test_fails_on_a_shape_array_model_no_lock_records`).
 
     ```lsc
@@ -1476,22 +1923,51 @@ tests/json_typed/codecs/).
     optional = [for f in json.fields<Release>(): if f.omit != "": f.name]
     ```
 15. `json.Raw` (slice 4) holds one JSON value's exact bytes, for a
-    field the program carries and never reads. `json.Raw.of(text)` is
-    the one way to make one: it takes the text without the JSON
+    field the program carries and never reads. `json.Raw.of(text)`
+    makes one: it takes the text without the JSON
     whitespace around it, and refuses one that is not one JSON value or
     holds an object that repeats a key, with a `JsonError` that gives a
-    byte offset and quotes none of the text; `Raw`'s `fn new` takes a
-    type only lsc/json makes, so no literal builds one. A program can
-    still write a `mut` binding's `source`, since fields are not
-    read-only, so encode checks in full unless `source` is still the text
-    `Raw.of` proved (below). `.text()` gives the bytes. As a field: decode keeps the
+    byte offset and quotes none of the text. `json.Raw.verbatim(text)`
+    keeps every byte instead, the whitespace around and inside the value
+    and any repeated key, and refuses only a text that is not one JSON
+    value or nests past 512, with the same kind of `JsonError` (one
+    `jsonRawFits` pass; `parse` only to say where a refused text fails).
+    It carries no proof and is marked (`Raw.exact`): encode checks it
+    only to be one value within the depth left, with no second scan while
+    `source` is still the text its pass found and the depth that pass
+    found fits (`Raw.scanned`, `jsonRawFitsDepth`), writes it unchanged, and
+    sets `TypedOut.raw_deepest` past 512, so a `json.encodeRaw<T>` result
+    that holds one carries no proof (`typedRawProven`), since a proof
+    promises unique keys, and is itself verbatim, so it encodes as a
+    member of another struct the same way, whatever the type holds: a
+    type that holds itself or can nest past 512 has no static bound, so
+    its `encodeRaw<T>` result proves the depth its own encode reached
+    (`TypedOut.deepest_reached`), and is itself verbatim, no proof, when
+    the encode wrote a `Raw.verbatim` member, encoding as a member
+    the same way; `outRaw` runs no `parse` on a
+    verbatim member. An `@extra` field still refuses a repeated key and is
+    written member by member (`typedExtraRaw`): only the bytes of each
+    member's value are kept, not the whitespace or key spelling around
+    them. `JsonWriter.rawValue` writes it as `raw` does;
+    `JsonRawWriter.rawValue` still refuses its repeated keys. Its bytes
+    are exact in compact output, and in indented output with
+    `keep_verbatim: true` ("Verbatim members kept under `indent:`",
+    below); otherwise `spaced:` and `indent:` lay out its whitespace as
+    any `Raw`'s. A decode of the output into a `Raw` field still refuses
+    a repeated key. `Raw`'s `fn new` takes a type only
+    lsc/json makes, so no literal builds one. A program can still write a
+    `mut` binding's `source`, since fields are not read-only, so encode
+    checks in full unless `source` is still the text `Raw.of` proved
+    (below). `.text()` gives the bytes. As a field: decode keeps the
     member's value's bytes as the text has them, whitespace inside it
     included, any JSON kind (`typedRaw`); a repeated key inside it is
     decode's `duplicate_key`, as anywhere. Encode writes them unchanged
-    (`TypedOut.outRaw`) after checking they are one value that fits in
-    the nesting depth left at their place, which `Raw.of` can't know, and
-    that no object in them repeats a key, so encode never writes what
-    decode refuses; a failure is told at the field and quotes no bytes.
+    (`TypedOut.outRaw`) after checking they are one value that fits in the
+    nesting depth left at their place, which `Raw.of` can't know, and that
+    no object in them repeats a key, so encode never writes what decode
+    refuses, apart from a `Raw.verbatim` member (above), whose repeated
+    keys it writes as they are; a failure is told at the field and quotes
+    no bytes.
     Both checks, and `Raw.of`'s, are one pass that builds no document:
     `jsonRawFitsUnique`, `jsonRawFits`'s scan with each open object's keys
     in a `JsonKeySet`, which compares them by an FNV-1a hash taken as the
@@ -1503,7 +1979,7 @@ tests/json_typed/codecs/).
     encode stays because a program can write a `mut` binding's `source`:
     a field is not read-only. But `Raw.of` keeps what it proved, a
     `RawProof` (a type only lsc/json makes) holding the text it took, the
-    same String as `source`, and its nesting depth, so encode writes a
+    same `str` as `source`, and its nesting depth, so encode writes a
     `Raw` whose `source` still equals that text with one compare of the
     bytes and no scan, where the depth fits the depth left (Nov 26
     2026, bench/json-encode's `reply` on a CI host: encoding a made `Raw`
@@ -1523,13 +1999,60 @@ tests/json_typed/codecs/).
     shallower than its type's bound falls back to the full check. A `T`
     that can fail only by a float, a `Raw` or a `@check`, and holds no
     cycle within 512 levels, gives `Raw | JsonError` with a proof of its
-    own too, and no scan of its text: an encode that did not fail wrote one value whose objects
-    repeat no key, each `Raw` member checked as it was written, and its
-    depth is the larger of the type's bound, with `Raw`s and floats as 0,
+    own too, and no scan of its text: an encode that did not fail wrote
+    one value whose objects repeat no key, each `Raw` member checked as
+    it was written, unless it holds a `Raw.verbatim` member, when it
+    gets no proof (`typedRawProven`); and its depth is the larger of
+    the type's bound, with `Raw`s and floats as 0,
     and the deepest `Raw` member as written (`codecRawBound`,
     `TypedOut.raw_deepest`), so a proved `Raw` member's proof carries
-    through. Any other `T`, one that holds itself among them, gives
-    `Raw | JsonError` through `Raw.of`. Tests: tests/json_typed/encode_raw.lsc, native and node. Two `Raw`s are equal when their bytes are, proof or
+    through. A recursive `T`, one that holds itself, can nest past 512, or
+    holds an `@extra` field, among them, proves the depth its own encode
+    reached (`TypedOut.deepest_reached`, `typedExtraRaw` recording an
+    `@extra` field's members' depth), and gets a
+    verbatim `Raw` when the encode wrote a `Raw.verbatim` member. Tests:
+    tests/json_typed/encode_raw.lsc, native and node.
+    `json.jcsRaw(doc, i)` gives `json.jcs(doc, i)`'s canonical text
+    (RFC 8785, integers only) as a `Raw` with a proof of its own: the text
+    is one value whose objects repeat no key by construction, since `jcs`
+    refuses a key named twice, and its depth is the node's real container
+    depth (0 for a scalar), counted in the same walk as the text, with no
+    second pass. So a program that canonicalizes a parsed value and answers
+    with it holds it as a `Raw` member, written with no scan, where it
+    spliced the text in by hand, or paid for `Raw.of(text)`'s scan and an
+    error path it had no use for. Near 512 the exact depth decides: written
+    where it fits, refused by the full check where it does not. Its
+    refusals are `jcs`'s, and `jcs` is unchanged. Tests:
+    tests/json_typed/jcs_raw.lsc, native and node, and lib/json/tests'
+    `jcsRawCases`. `json.jsonRawWriter()` is a `JsonWriter` that proves
+    what it writes, its own type (`JsonRawWriter`), so a plain writer's
+    code is as it was and asking a plain writer for a proven `Raw` is a
+    compile error rather than a scan hidden in a call (`json.Raw.of(w.text()!)`
+    names that scan where it is paid). It refuses a key already written in
+    the same open object (`duplicate object key: "k"`, sticky, as the
+    writer's other failures are), keeping each open object's keys in a
+    `JsonKeySet` over its own output, as `Raw.of`'s scan does, so a key is
+    compared by hash and by text only where two hashes match; checks a
+    `raw(text)` value's objects for a repeated key too
+    (`jsonRawFitsUniqueWith`, one pass); and keeps the deepest its
+    containers nested. `w.finishRaw()` → `json.Raw | JsonError` then gives
+    `text()`'s bytes with a proof of its own, its depth exact unless a
+    `rawValue` placed an `encodeRaw` result, whose bound it carries. Where one
+    object's keys clash past the key set's limit, `text()` decides by
+    `parseStrict`'s walk instead. Its text is byte for byte a plain
+    writer's for the same calls. So a program that builds a row with a
+    writer and answers with it inside a larger value holds the row as a
+    `Raw` member, written with no scan, where it spliced `w.text()` in by
+    hand, or paid for `Raw.of`'s scan. `w.rawValue(r)`, on both writers,
+    writes a `Raw` whose proof still covers its `source` and fits the
+    depth left with one compare of the bytes and no scan, as encode does,
+    and any other through `raw(text)`'s checks; in a proving writer the
+    proof's depth counts toward its own. Tests: lib/json/tests'
+    `rawWriterCases` (native and node: every writer case gives the plain
+    writer's text or failure, with a proof whose depth is what `Raw.of`
+    finds), lib/json/rawwriter.test.lsc (which path a `Raw` takes, with
+    proofs made untrue on purpose) and tests/json_typed/writer_raw.lsc,
+    native and node. Two `Raw`s are equal when their bytes are, proof or
     not. `json.Raw | null` reads a member that is `null` as `null`;
     `omit: null` works on it, and `omit: default` is a compile error,
     since two byte forms of one value differ. The root's `max_bytes` and
@@ -1580,7 +2103,7 @@ tests/json_typed/codecs/).
     a field in a `group:`. Encode is unchanged; `lsc schema` keeps the
     field's type, as for `bad: absent` (item 5.8 of "JSON Schema"); the
     fingerprint adds `, bad: null`. A session manifest is the
-    case: its `creator: String = ""` reads a `null` creator as `""`, as
+    case: its `creator: str = ""` reads a `null` creator as `""`, as
     its hand reader did, and still refuses a manifest whose creator is of
     another type. Tests: tests/json_typed/model_bad_null.lsc on native and
     node, tests/errors/model-bad-null-*.lsc, and
@@ -1714,7 +2237,10 @@ tagged union those reach.
 3. **`lsc expand <file> [--type T] [--target wire|check]`** prints the code
    lsc derives from the program's models, the codecs `link` writes, the
    same bytes for the same input (compiler/lsc/expand_tool.lsc). It
-   opens with the aliases the code names (`type TypedJson0 = Release`)
+   opens with the aliases the code names
+   (`type TypedJsonH0123456789abcdef = Release`: a codec body or alias is
+   named by a hash of its type, `typedDecode3` and `TypedJson3` under
+   `LSC_CODEC_NAMES=count`)
    and the `@check` functions it calls by another name, then each target:
    `wire`, each model's entry, decoder and encoder, then the readers and
    writers of member types that are no model, which models share; and
@@ -1769,18 +2295,30 @@ type parameter is refused. Generic code takes a codec value instead.
 
 1. lsc/json declares `pub interface Codec<T>` (lib/json/typed.lsc), with
    `decode(self, text: str) -> T | DecodeError`,
+   `decodeDoc(self, doc: Doc, i: int) -> T | DecodeError`,
    `encode(self, value: T) -> str | JsonError`,
    `encodeSpaced(self, value: T) -> str | JsonError` (below, "Spaced
    output"; a method of its own, since an interface method's parameter
-   takes no default) and
+   takes no default),
    `encodeIndented(self, value: T, indent: int) -> str | JsonError`
-   (below, "Indented output").
+   (below, "Indented output"),
+   `encodeInlineLeaves(self, value: T, indent: int) -> str | JsonError`
+   (below, "Scalar lists and objects on one line"),
+   `encodeCompactItems(self, value: T, indent: int) -> str | JsonError`
+   (below, "One list item a line"),
+   `encodeKeepVerbatim(self, value: T, indent: int) -> str | JsonError`,
+   `encodeInlineLeavesKeepVerbatim(self, value: T, indent: int) -> str | JsonError` and
+   `encodeCompactItemsKeepVerbatim(self, value: T, indent: int) -> str | JsonError`
+   (below, "Verbatim members kept under `indent:`"), and, since Dec 3 2026, `tagKey(self) ->
+   str | null` and `tagValues(self) -> List<(str, str)>` (item 7).
 2. `json.codec<Config>()` links as `json.decode<Config>` does
    (`Linker.typedCall`): it requests `Config`'s decode and encode entries,
    then a request with `value` set (`codecValueRequest`). json_codec.lsc
    (`codecValueSource`) writes, beside the entries, a struct of no fields,
-   `TypedCodec<n>`, that implements `Codec<Config>` with four methods that
-   call those entries, and a function `typedCodec<n>()` that gives it as a
+   `TypedCodec<n>`, that implements `Codec<Config>` with methods that
+   call those entries (and, for the three `keep_verbatim` methods of a
+   type that can fail, as any that can hold a `Raw` can, its full encoder
+   against `TypedOut` with `keep_verbatim` set), and a function `typedCodec<n>()` that gives it as a
    `Codec<Config>`; the call becomes a call of that function. So a codec
    decodes and encodes exactly as the concrete calls do, by construction,
    and both back ends dispatch it as any interface value. A codec's
@@ -1814,6 +2352,32 @@ type parameter is refused. Generic code takes a codec value instead.
    range checks, `fn new` checks and `@wire(unknown: reject)` included,
    on native (`tests/golden.rs`) and node (`tests/golden_node.rs`); the
    refusals are in `tests/json_typed.rs`.
+7. The tags (Dec 3 2026). Generic code that dispatches on a tagged
+   union, as lsc/flags' `chosen` does, needs the tag member's name and
+   each member's tag value, which `@wire` may change from the defaults.
+   A codec reports both: `tagKey() -> str | null`, the union's tag
+   member (its `@wire(tag: "...")`, else `type`), null for any other
+   type; and `tagValues() -> List<(str, str)>`, each member's source name
+   and its tag value, in the order declared: for a tagged union of
+   structs, each struct's name (without its module or type arguments)
+   and its `@wire("...")`, else its name in snake_case ("Tagged unions",
+   item 1); for a type of cases or a union of them, each case's own name
+   and its JSON name ("A case's JSON name"); none for any other type,
+   `T | null` of a union included, whose codec also writes `null`.
+   `tagKey` gives `str | null`, not `""` for none, as the codec's other
+   methods give a union where there may be no answer, so generic code
+   writes `if key := codec.tagKey():`. json_codec.lsc
+   (`codecTagsSource`, `codecTagPairs`) writes both as constants into
+   `TypedCodec<n>`, from the shape the encoder is written from (the
+   union's `CodecShape.name` and `wire`, `codecWireNames` for cases), so
+   the report is what `encode` writes; a route's either codec reports
+   neither. Only the codec structs gain the two methods (`json.codec<T>()`'s
+   and lsc/web's reply and either codecs): a program with none gets no new
+   code, and a codec's `decode` and `encode` are as before. Tests:
+   `tests/json_typed/codec_tags.lsc` (`tests/json_typed.rs`,
+   `a_codec_reports_its_tag_key_and_tag_values`; node in
+   `tests/node_json_typed.rs`, `codec_tags_on_node`), which checks for
+   each type that `encode` writes each member's reported tag value.
 
 ## Spaced output: `json.encode<T>(value, spaced: true)` (Nov 24 2026)
 
@@ -1873,18 +2437,284 @@ unindented, as json.dumps does; a negative `n` counts as 0. Numbers are
    encode_indent.out); `encode_takes_spaced_or_indent_not_both`: the
    compile error.
 
+## Scalar lists and objects on one line: `inline_leaves: true` (Dec 2 2026)
+
+`json.encode<T>(value, indent: n, inline_leaves: true)` lays the text out
+as `indent: n` does, except that each list or object whose items are all
+scalars (strings, numbers, bools and nulls) stays on one line, spaced:
+
+```json
+{
+  "name": "disk",
+  "tags": ["ops", "disk"],
+  "limits": {"critical": 3, "warn": 1},
+  "points": [
+    {"critical": 1, "warn": 0},
+    {"critical": 2, "warn": -1}
+  ],
+  "holder": {
+    "xs": []
+  }
+}
+```
+
+Files that people read and edit, such as registries and release
+manifests, keep small lists and objects of scalars on one line, so a
+program that wrote one had to lay its text out by hand.
+
+1. A list or object that holds a list or an object, an empty one
+   included, is laid out as `indent:` lays it out; an empty one stays
+   `{}` or `[]`. A string's contents are left as they are, and a
+   `json.Raw` member, compact or spaced, comes out the same.
+2. `inline_leaves:` goes only after `indent:`: alone, after `spaced:` or
+   before `indent:` it is a compile error that shows the call to write.
+   It takes a `bool`, and `inline_leaves: false` gives `indent:`'s bytes.
+3. The linker (modules.lsc, `typedCall`) requests an entry that takes the
+   int and the bool (`typedEncodeLeavesText<n>`, `CodecRequest.leaves`),
+   which json_codec.lsc writes as the plain entry and then lib/json's
+   `typedIndentedLeaves`: one pass (`typedLeafOpens`) marks each `{` and
+   `[` that holds no `{` or `[`, and a second lays the text out.
+4. A `json.Codec<T>` gives the same through `encodeInlineLeaves(value, n)`
+   (and `encodeInlineLeavesKeepVerbatim(value, n)` with `keep_verbatim:
+   true`); `encodeIndented(value, n)` keeps `indent:`'s layout.
+5. tests/json_typed.rs, `encode_inline_leaves_keeps_scalar_containers_on_one_line`
+   (native) and tests/node_json_typed.rs, `encode_inline_leaves_on_node`:
+   the text equals a reference writer's for the same values
+   (tests/json_typed/encode_leaves.out); `encode_inline_leaves_goes_after_indent`:
+   the compile error.
+
+## Verbatim members kept under `indent:`: `keep_verbatim: true` (Dec 11 2026)
+
+`json.encode<T>(value, indent: n, keep_verbatim: true)` lays the text out
+as `indent: n` does, except that each `json.Raw.verbatim` member is
+written byte for byte, its own whitespace (around it and inside it) and
+any repeated key included, so a program can pretty-print a document that
+holds verbatim values and get those bytes back exactly. With
+`Registry(version: 1, targets: [Raw.verbatim(a), Raw.verbatim(b)])`:
+
+```json
+{
+  "version": 1,
+  "targets": [
+    {"name":"a","host":"h"},
+    {"name":"b","host":"h2"}
+  ]
+}
+```
+
+Without it, `indent:` lays a verbatim member out as any `Raw`'s, as
+before (the `json.Raw.verbatim` item above).
+
+1. Only `Raw.verbatim` members, and a `json.encodeRaw<T>` result that
+   holds one (itself verbatim), keep their bytes. A `Raw.of` member, a
+   decoded `Raw` and an `@extra` field's members are laid out as before.
+   The rest of the text, strings included, is `indent:`'s, and a list
+   or object that holds a verbatim list or object is laid out over lines,
+   as any that holds one. A decode of the output into a `Raw` field gives
+   the member's bytes back (its value's bytes; decode still refuses a
+   repeated key in it).
+2. `keep_verbatim:` goes last: after `indent:`, or after `indent:` and
+   `inline_leaves:` or `compact_items:` (`json.encode<T>(value, indent: 2,
+   inline_leaves: true, keep_verbatim: true)`, which keeps lists and
+   objects of scalars on one line too, and a verbatim scalar inside one as
+   it is). Alone, after `spaced:`, or before `indent:`, `inline_leaves:` or
+   `compact_items:` it is a compile error that shows the call to write; a
+   fourth label after `indent:` and `inline_leaves:` that is not
+   `keep_verbatim:` (a typo of it) is an unexpected argument label, and so
+   is one after `indent:` and `compact_items:` (`compact_items:` beside
+   `inline_leaves:` gets `compact_items:`'s own error, "One list item a
+   line", item 3). It takes a `bool`, and `keep_verbatim: false` gives the
+   text the call gives without it, byte for byte. A struct or field that
+   says `@wire(layout:)` keeps its layout, and a verbatim member inside it
+   is written as it is.
+3. The linker (modules.lsc, `typedCall`) requests an entry that takes the
+   bool last (`typedEncodeKeptText<n>`, `typedEncodeLeavesKeptText<n>`
+   with `inline_leaves:`, or `typedEncodeItemsKeptText<n>` with
+   `compact_items:`; `CodecRequest.verbatim`). json_codec.lsc writes
+   it as the plain entry with its `TypedOut.keep_verbatim` set, so
+   `outRaw` records where each verbatim member's bytes start and end
+   (`TypedOut.verbatim_spans`, as `str.length()` counts), and then lib/json's
+   `typedIndentedKept` (or `typedLaidKept`, for a type with a layout
+   plan, or `typedLaidItems` under `compact_items:`) copies those bytes and lays out the rest. A type that can't hold
+   a `Raw` (a sure encode, `str`) gives `indent:`'s text.
+4. `spaced:` and `json.Codec<T>`'s `encodeIndented(value, n)`,
+   `encodeInlineLeaves(value, n)` and `encodeCompactItems(value, n)` still
+   lay a verbatim member out; a `json.Codec<T>` keeps each `Raw.verbatim`
+   member through `encodeKeepVerbatim(value, n)`,
+   `encodeInlineLeavesKeepVerbatim(value, n)` and
+   `encodeCompactItemsKeepVerbatim(value, n)` (tests/json_typed.rs,
+   `codec_layout_methods_match_encode_calls`; node in
+   tests/node_json_typed.rs, `codec_layout_on_node`).
+5. lib/json/keepverbatim.test.lsc pins the spans and the layout's bytes
+   (text before the member that is not ASCII included);
+   tests/json_typed.rs, `encode_keep_verbatim_keeps_raw_verbatim_bytes`
+   (native) and tests/node_json_typed.rs, `encode_keep_verbatim_on_node`
+   pin `json.encode<T>`'s bytes (tests/json_typed/encode_keep_verbatim.out);
+   `encode_keep_verbatim_goes_last_after_indent`: the compile error. The
+   existing pins (raw_verbatim.out, encode_indent.out, encode_leaves.out,
+   encode_layout.out) are unchanged.
+6. One element a line for a list of plain values (not `Raw`) under
+   `indent:` is not part of this option; a list of verbatim lists or
+   objects gives that layout, as above, and `compact_items: true` ("One
+   list item a line", below) gives it for any list.
+
+## One list item a line: `compact_items: true` (Dec 11 2026)
+
+`json.encode<T>(value, indent: n, compact_items: true)` lays the text out
+as `indent: n` does, except that each list has its items one a line, each
+item written compact. With `Registry(version: 1, targets: [a, b])`, each
+target a struct:
+
+```json
+{
+  "version": 1,
+  "targets": [
+    {"name":"a","host":"h","tags":["x","y"]},
+    {"name":"b","host":"h2","tags":[]}
+  ]
+}
+```
+
+1. Why this shape: a file of records shows one record a line, so a diff
+   shows each change as one line (a registry file written by hand in
+   that shape is what this option replaces). `inline_leaves:`
+   already keeps a list of scalars on one line; what no option gave was
+   one record a line. So every list's items go one a line, a list of
+   scalars too (`"names": [\n    "a",\n    "b"\n  ]`, as `indent:` has
+   it), and the item is compact, not spaced: the bytes `json.encode<T>`
+   writes for it alone.
+2. Each item is written compact: `,` and `:` with no space, a list or
+   object inside it on the same line, the whitespace a `json.Raw` item
+   brought dropped, strings as they are. An empty list stays `[]`.
+   Objects (structs and maps) are laid out as `indent:` lays them out,
+   and a list that is an object's member has its items one a line at
+   that depth. A value whose struct or field says `@wire(layout: compact
+   | spaced)` keeps that layout, on its line.
+3. It goes after `indent:`, in place of `inline_leaves:` (the two choose
+   different layouts for a list of scalars, so not both), and before
+   `keep_verbatim:`: `json.encode<T>(value, indent: 2, compact_items:
+   true, keep_verbatim: true)` writes a `Raw.verbatim` item as it is.
+   Alone, after `spaced:`, before `indent:` or beside `inline_leaves:` it
+   is a compile error that shows the call to write. It takes a `bool`,
+   and `compact_items: false` gives `indent:`'s text, byte for byte.
+4. The linker (modules.lsc, `typedCall`) requests an entry that takes the
+   bool third (`typedEncodeItemsText<n>`, or `typedEncodeItemsKeptText<n>`
+   with `keep_verbatim:`; `CodecRequest.items`); json_codec.lsc gives its
+   text through lib/json's `typedLaidItems`, which walks it as
+   `typedLaidKept` does (with the type's layout plan, or none) and writes
+   each item of a list it lays out over lines in the walk's one-line
+   compact mode.
+5. A `json.Codec<T>` gives the same through `encodeCompactItems(value, n)`
+   and `encodeCompactItemsKeepVerbatim(value, n)`.
+6. lib/json/compactitems.test.lsc pins `typedLaidItems`'s bytes;
+   tests/json_typed.rs, `encode_compact_items_puts_each_list_item_on_its_own_line`
+   (native) and tests/node_json_typed.rs, `encode_compact_items_on_node`
+   pin `json.encode<T>`'s bytes (tests/json_typed/encode_compact_items.out);
+   `encode_compact_items_goes_after_indent`: the compile errors. The
+   existing pins are unchanged.
+
+## One member's layout: `@wire(layout: compact | spaced)` (Dec 2 2026)
+
+A call's options choose the layout of the whole document. A struct, or
+one field, may say how its own value is laid out instead, whatever the
+call's mode:
+
+- `@wire(layout: compact)`: on one line, with `,` and `:`;
+- `@wire(layout: spaced)`: on one line, with `, ` and `: `.
+
+Under an `indent:` call, that is how a member stays on its key's line;
+under a compact call, `spaced` spaces that member alone. So a byte-pinned
+format that mixes layouts is said by its types, and no hand pass over the
+encoder's text is needed. A release manifest, `indent: 2` with a few
+members on one line:
+
+```lsc
+// run: lsc run --dev main.lsc
+import lsc/json
+
+struct AssetOf:
+  asset: str
+  bytes: int
+
+struct Target:
+  target: str
+  @wire(layout: spaced)
+  installer: AssetOf
+
+fn main[log]():
+  t = Target(target: "x86_64-unknown-linux-gnu", installer: AssetOf(asset: "lsc-install", bytes: 5))
+  log(json.encode<Target>(t, indent: 2))
+```
+
+prints
+
+```json
+{
+  "target": "x86_64-unknown-linux-gnu",
+  "installer": {"asset": "lsc-install", "bytes": 5}
+}
+```
+
+1. Everything inside a laid value that says nothing itself is laid the
+   same way; a nested struct or field that says its own layout takes it
+   (a `compact` member inside a `spaced` one is compact). A field's
+   layout wins over its type's for that value. Both values write one
+   line: only the call's `indent:` opens lines, so there is no value that
+   opens them inside a one-line member.
+2. Under `inline_leaves: true`, a value with a layout keeps it: a
+   `spaced` member is what `inline_leaves` would write for one of
+   scalars, and a `compact` member stays compact.
+3. A layout binds every use of the type: a struct laid `compact` is
+   compact in every document that holds it. A program that writes one
+   type in two formats keeps a wrapper type for the second, or puts the
+   layout on the field rather than the struct.
+4. Decode ignores layout. All of `json.Codec<T>`'s encode methods
+   (`encode`, `encodeSpaced`, `encodeIndented`, `encodeInlineLeaves`,
+   `encodeCompactItems`, `encodeKeepVerbatim`,
+   `encodeInlineLeavesKeepVerbatim`, `encodeCompactItemsKeepVerbatim`)
+   apply it too, in their own modes. `json.encodeRaw<T>`
+   gives the compact text: a `json.Raw` is a value, laid out by the
+   document it goes into. A `json.Raw` inside a laid member is written in
+   that member's form, its own whitespace dropped.
+5. How it is built: json_codec.lsc gives a type that holds a struct or
+   field with a layout a plan (`codecLaidPlan`: a node per struct, union,
+   list and map type, each member's node and mode by its quoted JSON
+   name), and its encode entries pass the encoder's compact text through
+   lib/json's `typedLaid` with the plan and the call's mode, one pass that
+   switches mode as it enters and leaves a member. A type with no layout
+   anywhere in it gets no plan, and its entries are the code they were,
+   so its speed and output are unchanged.
+6. The values are `compact` and `spaced` only; any other is a compile
+   error. A value that opens lines inside a one-line document, or that
+   writes a `json.Raw` member's bytes unchanged under any mode, is added
+   with the first format that needs it.
+7. A pair or a tuple on the wire is a `@wire(shape: array)` struct
+   ("Model rules" above, item 10), as `["pr-1", 3]` for `pr: str` and
+   `count: int`; `@wire(layout: spaced)` on it writes `["pr-1", 3]` in
+   a compact document.
+8. Tests: tests/json_typed.rs, `layout_lays_a_member_out_on_one_line_over_the_calls_mode`
+   (native) and tests/node_json_typed.rs, `encode_layout_on_node`
+   (tests/json_typed/encode_layout.lsc); and
+   `layout_writes_every_recorded_release_manifest_byte_for_byte`, which
+   decodes each recorded release manifest with a copy of the release
+   tool's manifest structs, `layout: spaced` on the four members
+   its hand pass keeps on one line, and encodes it with `indent: 2`, byte
+   for byte (tests/json_typed/manifests.lsc).
+
 ## Which encodes can fail: `str` for a type that can't (Nov 25 2026)
 
 The encode-sure design, phase 1.
 
-1. The encoder (lib/json/typed.lsc, `TypedOut`) fails in four cases and
+1. The encoder (lib/json/typed.lsc, `TypedOut`) fails in five cases and
    nowhere else: a float that is NaN or infinite (`outFloat`,
    `outFloat32`); a `json.Raw` checked again (`outRaw`); a model's
    `@check` that refuses (`outCheck`, `outCheckAt`, `outRefusal`,
-   `outRefusalIn`); and more than 512 open containers (`outTooDeep`).
+   `outRefusalIn`); more than 512 open containers (`outTooDeep`); and a
+   struct's `@extra` field holding a key its struct names, or a
+   `json.Raw` that is no object (`typedExtraKey`, `typedExtraRaw`).
    Inside a `Secret`, any of these is told at it.
 2. So `json.encode<T>(value)`, with `spaced:` and `indent:`, gives `str`
-   when `T` holds no float, no `Raw` and no `@check`, nests at most 512
+   when `T` holds no float, no `Raw`, no `@check` and no `@extra`, nests at most 512
    containers and does not hold itself (json_codec.lsc,
    `codecEncodeSure`). Any other `T`, and every `json.Codec<T>` method,
    gives `str | JsonError`, as before. A `T` that gains such a field turns
@@ -1912,7 +2742,7 @@ The encode-sure design, phase 1.
    `json.encode<P>(p).length()`, is not one. `lsc fix` takes each out
    where it can place it (`needless-bang`, `needless-catch`,
    `dead-type-test`); a branch that reads the error checks with the value
-   a `JsonError` there, so its body adds no second error. An `is String`
+   a `JsonError` there, so its body adds no second error. An `is str`
    / `is str` test of such a value, always true (`is not`: always false),
    stays legal: `lsc check` warns of it (redundant_coalesce.lsc,
    `encodeBridgeWarnings`), a build or run prints none (run.lsc,

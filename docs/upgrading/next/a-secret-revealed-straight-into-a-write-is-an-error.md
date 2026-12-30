@@ -46,3 +46,7 @@ This is scrub-on-write's compile-time rule.
    value goes out as it is
    (docs/upgrading/next/a-registered-secret-on-standard-output-is-refused.md).
    tests/help/secret-reveal-*.lsc hold each error and its fix.
+4. Since then, `log.outSecret` and the `reveal-out-secret` rule are gone
+   (docs/upgrading/next/old-log-writes-and-waited-log-lines-are-errors.md,
+   item 1.3): the help names `_ <= stdio.output.writeSecret(...)` with the
+   line's bytes as one `Secret`, and `lsc fix` makes no edit for it.

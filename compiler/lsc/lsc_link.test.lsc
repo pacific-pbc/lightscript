@@ -1,0 +1,854 @@
+// Unit tests of lsc's objects and linker (lsco_x86_64.lsc, lsc_link.lsc):
+// a program's start and parts, written as objects and linked, are the
+// code generator's own executable, byte for byte, with thread-local
+// storage and without, with values in registers and without, for any
+// count of parts, and with a kept part's pre-encoded FDEs; the file runs
+// on x86_64 Linux; and the linker refuses each malformed object and each
+// link it can't make, saying why. `lsc test compiler/lsc` runs them
+// (tests/compiler_lsc_unit.rs).
+import codegen
+import elf
+import x86_64
+
+error struct LinkCheckFail:
+  message: str
+
+fn linkFail(message: str) -> LinkCheckFail:
+  LinkCheckFail(message: message)
+
+fn linkV(n: int) -> codegen.Operand:
+  n
+
+fn linkLit(n: int) -> codegen.Operand:
+  codegen.Lit(value: n)
+
+fn linkEnter(index: int, params: int, values: int) -> codegen.Op:
+  codegen.Enter(index: index, params: params, values: values, kept: values, noinline: true)
+
+// A program of `fillers` functions besides its three, so that it cuts into
+// several parts: `main` (0) calls `count` (a loop to 10, through two of
+// the ops' labels), then `say` (which prints a string and returns its data
+// item's address), loads the item's first byte, 23, takes `count`'s
+// address (a rip-relative `lea`), and, where `tls`, adds the first byte of
+// its thread-local item, 31. It exits with 33, or 64.
+fn linkProgram(tls: bool, fillers: int) -> codegen.Code:
+  count = fillers.add(1, saturate)
+  say = fillers.add(2, saturate)
+  mut ops: List<codegen.Op> = [linkEnter(0, 0, 4)]
+  now ops.push(codegen.Call(dst: 0, callee: count, args: [linkLit(10)]))
+  now ops.push(codegen.Call(dst: 1, callee: say, args: []))
+  now ops.push(codegen.Load(dst: 2, addr: linkV(1), offset: 0, width: 1, signed: false))
+  now ops.push(codegen.Arith(dst: 0, op: "+", a: linkV(0), b: linkV(2)))
+  now ops.push(codegen.FuncAddr(dst: 3, callee: count))
+  if tls:
+    now ops.push(codegen.ThreadAddr(dst: 1, index: 0))
+    now ops.push(codegen.Load(dst: 2, addr: linkV(1), offset: 0, width: 1, signed: false))
+    now ops.push(codegen.Arith(dst: 0, op: "+", a: linkV(0), b: linkV(2)))
+  now ops.push(codegen.Return(value: linkV(0)))
+  let filler = 1
+  while filler <= fillers:
+    now ops.push(linkEnter(filler, 0, 1))
+    now ops.push(codegen.Copy(dst: 0, src: linkLit(filler)))
+    now ops.push(codegen.Arith(dst: 0, op: "*", a: linkV(0), b: linkLit(3)))
+    now ops.push(codegen.Return(value: linkV(0)))
+    now filler = filler.add(1, saturate)
+  // count(n): value 1 counts up to value 0.
+  now ops.push(linkEnter(count, 1, 3))
+  now ops.push(codegen.Copy(dst: 1, src: linkLit(0)))
+  now ops.push(codegen.Place(label: 0))
+  now ops.push(codegen.Compare(dst: 2, op: ">=", a: linkV(1), b: linkV(0)))
+  now ops.push(codegen.Branch(cond: linkV(2), label: 1, when: true))
+  now ops.push(codegen.Arith(dst: 1, op: "+", a: linkV(1), b: linkLit(1)))
+  now ops.push(codegen.Jump(label: 0))
+  now ops.push(codegen.Place(label: 1))
+  now ops.push(codegen.Return(value: linkV(1)))
+  // say(): prints the string, then returns the data item's address.
+  now ops.push(linkEnter(say, 0, 1))
+  now ops.push(codegen.PrintString(index: 0))
+  now ops.push(codegen.DataAddr(dst: 0, index: 0))
+  now ops.push(codegen.Return(value: linkV(0)))
+  codegen.Code(
+    ops: ops
+    labels: 2
+    funcs: fillers.add(3, saturate)
+    main: 0
+    status: true
+    strings: ["linked".bytes()]
+    data: [Bytes([23, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3])]
+    tls: if tls: [Bytes([31, 0, 0, 0, 0, 0, 0, 0]), Bytes([9])] else: []
+    write_failed: -1
+    entries: false
+    sites: []
+  )
+
+// The objects of `c`, its ops encoded in about `jobs` parts, as a build
+// writes them.
+fn linkObjectsOf[task](
+  c: codegen.Code
+  jobs: int
+  regalloc: bool
+) waits -> List<Bytes> | codegen.CodegenError | x86_64.LabelError:
+  start = codegen.x86Start(c)!
+  made <= x86EncodedParts(start, c, jobs, regalloc)
+  mut parts = made!
+  objects <= lscoObjectsInTasks(start, mut parts, codegen.x86NoFde(c.ops))
+  objects
+
+// The file lsc's linker writes from `objects`.
+fn linkFileOf[task](objects: List<Bytes>) waits -> Bytes | codegen.CodegenError | elf.ElfError:
+  linking <= lscLinkedX86(objects)
+  linked = linking!
+  written <= lscWriteX86(linked, 1, false)
+  written
+
+// Runs `image` and checks its exit status, on x86_64 Linux only; its
+// temporary folder goes whatever the run gives.
+fn linkRun[fs.write, proc](
+  name: str
+  image: Bytes
+  status: int
+) waits -> (null | LinkCheckFail | IoError | TreeError):
+  if env.platform != "linux" or env.machine != "x86_64": return null
+  dir <= fs.makeTempDir("lsc-link-")!
+  got <= linkRunAt(dir + "/" + name, name, image, status)
+  _ <= fs.removeTree(dir)!
+  got
+
+fn linkRunAt[fs.write, proc](
+  path: str
+  name: str
+  image: Bytes
+  status: int
+) waits -> (null | LinkCheckFail | IoError):
+  _ <= fs.writeBytes(path, image, createNew: true, mode: 0o700)!
+  ran <= proc.output(path, args: [], timeout_ms: 5000)!
+  if ran.status != status: return linkFail(f'${name}: expected exit ${status}, got ${ran.status}')
+  if not ran.stdout.startsWith("linked".bytes()):
+    return linkFail(f'${name}: expected to print `linked`, printed `${ran.stdout.hex()}`')
+  null
+
+// An object made by hand, for the linker's refusals: the start object
+// where `record` is a list, its record's numbers as the file holds them
+// (each below 128, so a length and that many bytes is a list of them
+// too), else a part's; with `text` pinned `phase` past `align`, the
+// global definitions `defs`, the frame marks `marks` and pre-encoded FDEs
+// `pre`, the locals `locals` (each one's offset plus 1, or 0), and the
+// relocations `relocs`, three numbers each as the file holds them (the
+// field's distance past the one before, the end past the field less 4,
+// and the symbol).
+fn linkHandOf(
+  record: List<int> | null
+  globals: int
+  align: int
+  phase: int
+  text: Bytes
+  defs: List<LscoDef>
+  marks: List<int>
+  pre: codegen.X86PreFdes
+  locals: List<int>
+  relocs: List<int>
+) -> Bytes:
+  mut out = Bytes()
+  lscoHeader(mut out, globals)
+  if fields := record:
+    lscoPushFlag(mut out, true)
+    for n in fields:
+      lscoPush(mut out, n)
+  else:
+    lscoPushFlag(mut out, false)
+  lscoPush(mut out, align)
+  lscoPush(mut out, phase)
+  lscoPushBytes(mut out, text)
+  lscoPushDefs(mut out, defs)
+  lscoPushUnwind(mut out, marks, pre)
+  lscoPush(mut out, locals.length())
+  for local in locals:
+    lscoPush(mut out, local)
+  lscoPush(mut out, relocs.length() / 3)
+  for n in relocs:
+    lscoPush(mut out, n)
+  out
+
+// `linkHandOf` with no frame marks or FDEs: a start object (`root`) with no
+// functions, data, thread-local storage or spans, or a part's.
+fn linkHand(
+  root: bool
+  globals: int
+  align: int
+  phase: int
+  text: Bytes
+  defs: List<LscoDef>
+  locals: List<int>
+  relocs: List<int>
+) -> Bytes:
+  record: List<int> | null = if root: [0, 0, 0, 0, 0] else: null
+  linkHandOf(record, globals, align, phase, text, defs, [], codegen.X86PreFdes(), locals, relocs)
+
+// A start object of 2 globals whose record is `record`, its text `ret`
+// pinned where a text without thread-local storage starts (240, 48 past
+// 64).
+fn linkHandStart(record: List<int>) -> Bytes:
+  linkHandOf(record, 2, 64, 48, Bytes([0xc3]), [], [], codegen.X86PreFdes(), [], [])
+
+// A part object of 2 globals, its text `ret` on 32 bytes, with frame
+// marks `marks` and pre-encoded FDEs `pre`.
+fn linkHandUnwind(marks: List<int>, pre: codegen.X86PreFdes) -> Bytes:
+  linkHandOf(null, 2, 32, 0, Bytes([0xc3]), [], marks, pre, [], [])
+
+// The start object the refusals link with: `ret`, global 0, pinned where
+// a text without thread-local storage starts (240, 48 past 64).
+fn linkHandRoot() -> Bytes:
+  linkHand(true, 2, 64, 48, Bytes([0xc3]), [LscoDef(id: 0, tag: lscoInText(), offset: 0)], [], [])
+
+// A part object of 2 globals: `call` to the symbol `ref` (2n for local n,
+// 2n + 1 for global n), with locals `locals`, defining `defs`.
+fn linkHandCall(ref: int, locals: List<int>, defs: List<LscoDef>) -> Bytes:
+  linkHand(false, 2, 32, 0, Bytes([0xe8, 0, 0, 0, 0, 0xc3]), defs, locals, [1, 0, ref])
+
+// A part object of `globals` globals on 32 bytes: `call` to the symbol
+// `ref` (2n + 1 for global n), defining global `id` at its start.
+fn linkHandCalling(globals: int, id: int, ref: int) -> Bytes:
+  linkHand(
+    false
+    globals
+    32
+    0
+    Bytes([0xe8, 0, 0, 0, 0, 0xc3]),
+    [LscoDef(id: id, tag: lscoInText(), offset: 0)],
+    [],
+    [1, 0, ref]
+  )
+
+// A failure unless lsc's linker refuses `objects` with a reason that holds
+// `part`.
+fn linkRefused[task](what: str, objects: List<Bytes>, part: str) waits -> null | LinkCheckFail:
+  got <= lscLinkX86(objects)
+  if got is not LscoError: return linkFail(f'${what}: lsc\'s linker linked it')
+  if not got.message.contains(part):
+    return linkFail(f'${what}: expected a reason with `${part}`, got `${got.message}`')
+  null
+
+// A failure unless lsc's linker refuses `objects` with any one of them
+// cut short anywhere or one byte longer.
+fn linkTruncations[task](objects: List<Bytes>) waits -> null | LinkCheckFail:
+  let k = 0
+  while k < objects.length():
+    whole = objects.get(k) ?: Bytes()
+    let cut = 0
+    while cut < whole.length():
+      mut cut_objects = objects
+      now cut_objects[k] = whole.slice(0, cut) ?: Bytes()
+      got <= lscLinkX86(cut_objects)
+      if got is not LscoError:
+        return linkFail(f'object ${k} cut to ${cut} of its ${whole.length()} bytes linked')
+      now cut = cut.add(1, saturate)
+    mut longer = whole
+    now longer.push(0)
+    mut long_objects = objects
+    now long_objects[k] = longer
+    await linkRefused(f'object ${k} with a byte more', long_objects, "1 bytes past its end")!
+    now k = k.add(1, saturate)
+  null
+
+// `start` with its data `data`.
+fn linkStartData(start: codegen.X86Start, data: Bytes) -> codegen.X86Start:
+  mut out = start
+  now out.data = data
+  out
+
+fn linkKeptMap(units: List<codegen.X86KeptUnit>) -> Map<str, Bytes>:
+  mut out = Map<str, Bytes>()
+  for unit in units:
+    now out[unit.key] = unit.entry
+  out
+
+describe "lsc's objects and linker":
+  it "link a program's parts into the code generator's own file, byte for byte, and it runs" [
+    task
+    fs.write
+    proc
+    env
+  ]:
+    for tls in [false, true]:
+      for regalloc in [false, true]:
+        for jobs in [1, 3, 8]:
+          what = f'tls ${tls}, regalloc ${regalloc}, ${jobs} jobs'
+          c = linkProgram(tls, 12)
+          own = codegen.x86Linked(codegen.x86Image(c, regalloc)!)
+          if own is not Bytes: return linkFail(f'${what}: the code generator\'s link failed')!
+          made <= linkObjectsOf(c, jobs, regalloc)
+          objects = made!
+          // The start's object, then one a part: several parts call
+          // across objects, and the 8-job cut parts the fillers.
+          if jobs == 8 and objects.length() < 4:
+            return linkFail(f'${what}: only ${objects.length()} objects')!
+          file <= linkFileOf(objects)
+          linked = file!
+          if linked != own: return linkFail(f'${what}: lsc\'s linker wrote another file')!
+          await linkRun("linked", linked, if tls: 64 else: 33)!
+
+  it "pin each function's offset in its 64-byte line, text at 240 or 352" [task]:
+    for tls in [false, true]:
+      c = linkProgram(tls, 12)
+      image = codegen.x86Image(c, true)!
+      mut code = image.code
+      mut labels = image.labels
+      prep = codegen.x86LinkCodeIn(mut code, mut labels, image)!
+      want_start = if tls: 352 else: 240
+      if prep.layout.text_offset != want_start:
+        return linkFail(f'tls ${tls}: the text starts at ${prep.layout.text_offset}')!
+      made <= linkObjectsOf(c, 8, true)
+      linking <= lscLinkedX86(made!)
+      linked = linking!
+      if linked.layout.text_addr != prep.layout.text_addr:
+        return linkFail(f'tls ${tls}: the text is at ${linked.layout.text_addr}')!
+      if linked.entries != prep.entries:
+        return linkFail(f'tls ${tls}: the functions\' entries are not the code generator\'s')!
+      // Each function's place in its line, by its address: the code
+      // generator puts every one on `funcAlign`, 64 bytes, from the
+      // address, which the parts' pins hold however far into its line the
+      // text starts.
+      for entry in linked.entries:
+        line = linked.layout.text_addr.add(entry, saturate) % 64
+        if line != 0: return linkFail(f'tls ${tls}: a function starts ${line} bytes into its line')!
+
+  it "carry a kept part's pre-encoded FDEs and frame marks to their places in the text" [task]:
+    c = linkProgram(true, 4)
+    n = c.ops.length()
+    start = codegen.x86Start(c)!
+    prefix = codegen.x86KeepPrefix("lsc_link.test", true, start)
+    first = codegen.x86PartKept(
+      start
+      c
+      0
+      n
+      true
+      codegen.X86Keep(mode: "on", prefix: prefix, kept: Map<str, Bytes>())
+    )!
+    second = codegen.x86PartKept(
+      start
+      c
+      0
+      n
+      true
+      codegen.X86Keep(mode: "on", prefix: prefix, kept: linkKeptMap(first.stored))
+    )!
+    if second.part.pre_fdes.entries.length() == 0:
+      return linkFail("the kept part has no pre-encoded FDEs")!
+    no_fde = codegen.x86NoFde(c.ops)
+    joined = codegen.x86Joined(start, [second.part], no_fde)!
+    own = codegen.x86Linked(joined)
+    if own is not Bytes: return linkFail("the code generator's link failed")!
+    mut parts = [second.part]
+    made <= lscoObjectsInTasks(start, mut parts, no_fde)
+    objects = made!
+    linking <= lscLinkedX86(objects)
+    linked = linking!
+    if (
+      linked.pre_fdes.entries != joined.pre_fdes.entries
+      or linked.pre_fdes.ends != joined.pre_fdes.ends
+    ):
+      return linkFail("the pre-encoded FDEs are not at the join's places")!
+    if linked.pre_fdes.data != joined.pre_fdes.data:
+      return linkFail("the pre-encoded FDEs' bytes differ")!
+    if linked.frame_marks.sorted() != joined.frame_marks.sorted():
+      return linkFail("the frame marks are not at the join's places")!
+    file <= lscWriteX86(linked, 1, false)
+    written = file!
+    if written != own: return linkFail("lsc's linker wrote another file")!
+    // Their FDEs' bytes, cut short anywhere, are refused too.
+    await linkTruncations(objects)!
+
+  it "link from objects unless LSC_OBJECT_LINK is off":
+    row = lscSwitchRow("LSC_OBJECT_LINK")
+    if onOffSwitchOn(row, "off"): return linkFail("`off` keeps lsc's linker on")!
+    if not onOffSwitchOn(row, "on"): return linkFail("`on` turns lsc's linker off")!
+    if not onOffSwitchOn(row, ""): return linkFail("unset turns lsc's linker off")!
+
+  it "name the kill switch in the build's error" [task]:
+    got <= lscLinkedX86([])
+    if got is not codegen.CodegenError: return linkFail("no objects linked")!
+    if not got.message.contains("there are no objects to link"):
+      return linkFail(f'the error is not the linker\'s: `${got.message}`')!
+    if not got.message.contains("`LSC_OBJECT_LINK=off` links it as before"):
+      return linkFail(f'the error does not name the kill switch: `${got.message}`')!
+
+  it "refuse every truncation of an object, and a byte past its end" [task]:
+    made <= linkObjectsOf(linkProgram(true, 2), 2, true)
+    await linkTruncations(made!)!
+
+  it "refuse a bad magic, version, arch, number or flag" [task]:
+    root = linkHandRoot()
+    alone <= lscLinkX86([root])
+    _ = alone!
+    mut magic = root
+    _ = now magic.set(0, 0x4d)
+    await linkRefused("magic", [magic], "not a .lsco object")!
+    mut version = root
+    _ = now version.set(4, 2)
+    await linkRefused("version", [version], "the .lsco version 2 is not 1")!
+    mut arch = root
+    // The arch's length, then its bytes from byte 9: `x86_64` made `x86_65`.
+    _ = now arch.set(14, 0x35)
+    await linkRefused("arch", [arch], "not for `x86_64-linux`")!
+    // The count of globals, 2 at byte 21, in two bytes where one does.
+    mut longer = root.slice(0, 21) ?: Bytes()
+    now longer.append(Bytes([0x82, 0x00]))
+    now longer.append(root.slice(22, root.length()) ?: Bytes())
+    await linkRefused("a number in a longer form", [longer], "longer than it needs")!
+    // The count of globals made 2^31, five bytes where one was.
+    mut huge = root.slice(0, 21) ?: Bytes()
+    now huge.append(Bytes([0x80, 0x80, 0x80, 0x80, 0x08]))
+    now huge.append(root.slice(22, root.length()) ?: Bytes())
+    await linkRefused("a number of 2^31", [huge], "the count of globals is 2^31 or more (byte 21)")!
+    mut flag = root
+    _ = now flag.set(22, 2)
+    await linkRefused("the start flag", [flag], "the start flag, 2, is past 1")!
+
+  it "refuse a link it can't make, saying why" [task]:
+    root = linkHandRoot()
+    at_zero = [LscoDef(id: 1, tag: lscoInText(), offset: 0)]
+    good = linkHandCall(1, [], at_zero)
+    two <= lscLinkX86([root, good])
+    _ = two!
+    await linkRefused("no objects", [], "no objects")!
+    await linkRefused("a part first", [good, root], "the start object must come first")!
+    await linkRefused("two starts", [root, root], "the start object must come first")!
+    await linkRefused(
+      "a start off its pin",
+      [linkHand(true, 2, 64, 0, Bytes([0xc3]), [], [], [])]
+      "pinned 0 past 64, cannot start the text at 240"
+    )!
+    await linkRefused(
+      "another count of globals",
+      [root, linkHand(false, 3, 32, 0, Bytes([0xc3]), [], [], [])]
+      "it has 3 globals, where the start object has 2"
+    )!
+    await linkRefused("a global defined twice", [root, good, good], "global 1 is defined twice")!
+    await linkRefused(
+      "a global no object defines",
+      [root, linkHandCall(3, [], [])]
+      "names global 1, which no object defines"
+    )!
+    await linkRefused(
+      "a local never placed",
+      [root, linkHandCall(0, [0], at_zero)]
+      "names local 0, which it never placed"
+    )!
+    await linkRefused(
+      "a local not listed",
+      [root, linkHandCall(2, [1], at_zero)]
+      "names local 1, past its 1"
+    )!
+    await linkRefused(
+      "a global past the count",
+      [root, linkHandCall(5, [], at_zero)]
+      "names global 2, past its 2"
+    )!
+    await linkRefused(
+      "a relocation past the text",
+      [root, linkHand(false, 2, 32, 0, Bytes([0xe8, 0, 0]), at_zero, [], [0, 0, 1])]
+      "ends at 4, past its 3 bytes of text"
+    )!
+    await linkRefused(
+      "a definition past the text",
+      [root, linkHandCall(1, [], [LscoDef(id: 1, tag: lscoInText(), offset: 7)])]
+      "a definition's offset, 7, is past 6"
+    )!
+    await linkRefused(
+      "a definition in data a part does not hold",
+      [root, linkHandCall(1, [], [LscoDef(id: 1, tag: lscoInData(), offset: 0)])]
+      "in data it does not hold"
+    )!
+    await linkRefused(
+      "a definition past the globals",
+      [root, linkHandCall(1, [], [LscoDef(id: 2, tag: lscoInText(), offset: 0)])]
+      "it defines global 2, past its 2"
+    )!
+    // A start whose data is one byte: a definition at its end links, one
+    // past it does not.
+    data_record = [0, 1, 0, 0, 0, 0]
+    at_end = [LscoDef(id: 1, tag: lscoInData(), offset: 1)]
+    past_end = [LscoDef(id: 1, tag: lscoInData(), offset: 2)]
+    none = codegen.X86PreFdes()
+    ret = Bytes([0xc3])
+    data_end <= lscLinkX86([linkHandOf(data_record, 2, 64, 48, ret, at_end, [], none, [], [])])
+    _ = data_end!
+    await linkRefused(
+      "a definition past the data",
+      [linkHandOf(data_record, 2, 64, 48, ret, past_end, [], none, [], [])]
+      "a definition's offset, 2, is past 1"
+    )!
+    await linkRefused(
+      "an alignment not a power of two",
+      [root, linkHand(false, 2, 24, 0, Bytes([0xc3]), [], [], [])]
+      "alignment 24 is not a power of two"
+    )!
+    await linkRefused(
+      "a phase past its alignment",
+      [root, linkHand(false, 2, 32, 32, Bytes([0xc3]), [], [], [])]
+      "phase 32 is not below its alignment 32"
+    )!
+
+  it "refuse a start object whose record is out of its bounds" [task]:
+    // Each record: the function count, the data (a length and its bytes),
+    // the thread-local flag (then the image and the thread pointer's
+    // global), the spans (a count, then each one's start, end, outermost
+    // flag and rows: a count, then each row's place, register, offset and
+    // rbp flag) and the functions with no FDE (a count, then each one).
+    one_fde <= lscLinkX86([linkHandStart([1, 0, 0, 0, 1, 0])])
+    _ = one_fde!
+    await linkRefused(
+      "a thread pointer past the globals",
+      [linkHandStart([0, 0, 1, 1, 0, 2, 0, 0])]
+      "the thread pointer's global 2 is not one of its 2"
+    )!
+    await linkRefused(
+      "a row's register",
+      [linkHandStart([0, 0, 0, 1, 0, 1, 0, 1, 0, 5, 8, 0, 0])]
+      "a row's register 5 is not 6 or 7"
+    )!
+    await linkRefused(
+      "a row's offset",
+      [linkHandStart([0, 0, 0, 1, 0, 1, 0, 1, 0, 6, 4, 0, 0])]
+      "a row's offset 4 is not 8 to 64"
+    )!
+    await linkRefused(
+      "a function with no FDE past the functions",
+      [linkHandStart([1, 0, 0, 0, 1, 1])]
+      "a function with no FDE, 1, is past 0"
+    )!
+    await linkRefused(
+      "a span past the text",
+      [linkHandStart([0, 0, 0, 1, 0, 2, 0, 0, 0])]
+      "a span from 0 to 2 lies outside its 1 bytes of text"
+    )!
+    await linkRefused(
+      "a span that ends before it starts",
+      [linkHandStart([0, 0, 0, 1, 1, 0, 0, 0, 0])]
+      "a span from 1 to 0 lies outside its 1 bytes of text"
+    )!
+    await linkRefused(
+      "a row outside its span",
+      [linkHandStart([0, 0, 0, 1, 0, 1, 0, 1, 2, 6, 8, 0, 0])]
+      "a row at 2 lies outside its span from 0 to 1"
+    )!
+
+  it "move a part's frame marks and FDEs to its place, and refuse them past its text" [task]:
+    root = linkHandRoot()
+    fde = codegen.X86PreFdes(entries: [0], ends: [1], data: Bytes([0]))
+    // The root's `ret` at 240; the part on 32 bytes, at 256, offset 16.
+    linking <= lscLinkX86([root, linkHandUnwind([0], fde)])
+    linked = linking!
+    if linked.frame_marks != [16]:
+      return linkFail(f'${linked.frame_marks.length()} marks, not at 16')!
+    if linked.pre_fdes.entries != [16] or linked.pre_fdes.data != Bytes([0]):
+      return linkFail("the FDE is not at 16, its byte its own")!
+    await linkRefused(
+      "a frame mark past the text",
+      [root, linkHandUnwind([2], codegen.X86PreFdes())]
+      "a frame mark, 2, is past 1"
+    )!
+    await linkRefused(
+      "an FDE past the text",
+      [root, linkHandUnwind([], codegen.X86PreFdes(entries: [1], ends: [1], data: Bytes([0])))]
+      "an FDE's entry 1 lies past its 1 bytes of text"
+    )!
+    await linkRefused(
+      "an unknown section",
+      [root, linkHandCall(1, [], [LscoDef(id: 1, tag: 3, offset: 0)])]
+      "a definition has the unknown section 3"
+    )!
+    await linkRefused(
+      "a local placed past the text",
+      [root, linkHandCall(0, [8], [LscoDef(id: 1, tag: lscoInText(), offset: 0)])]
+      "a local's place, 8, is past 7"
+    )!
+
+  it "refuse a displacement beyond 32 bits":
+    // A part's `call` to global 1, its text from byte 26 (the header's 22
+    // bytes, the start flag, the pin's two and the text's length), its
+    // locals from byte 35 (past the text's 6, no definitions, no marks
+    // and no FDEs), placed at 0.
+    object = linkHandCall(3, [], [])
+    at = LscPlaced(base: 0, size: 6, text_at: 26, at: 35)
+    near = lscPatched(object, 1, at, [0, 100])
+    if near is not Bytes: return linkFail(f'the near call did not patch: ${near.message}')!
+    if near.i32Le(1) != int32(95): return linkFail("the near call's field is not 100 - 5")!
+    far = lscPatched(object, 1, at, [0, 0x80000010])
+    if far is not LscoError: return linkFail("the far call patched")!
+    if not far.message.contains("is 2147483659 bytes from its symbol, beyond 32 bits"):
+      return linkFail(f'expected the 32-bit refusal, got `${far.message}`')!
+
+  it "refuse to write an object the code generator could not have made" [task]:
+    c = linkProgram(true, 2)
+    start = codegen.x86Start(c)!
+    made <= x86EncodedParts(start, c, 1, true)
+    parts = made!
+    part = parts.get(0) ?: return linkFail("no part")!
+    globals = x86_64.labelCount(start.labels)
+    mut shifted = part.labels
+    now shifted.from = globals.add(1, saturate)
+    mut off = part
+    now off.labels = shifted
+    mut off_parts = [off]
+    written <= lscoObjectsInTasks(start, mut off_parts, codegen.x86NoFde(c.ops))
+    if written is not codegen.CodegenError: return linkFail("a part off its start was written")!
+    if (
+      not written.message.contains(
+        "its object could not be written: the part's own labels start at"
+      )
+    ):
+      return linkFail(f'expected the labels\' refusal, got `${written.message}`')!
+    if not written.message.contains("`LSC_OBJECT_LINK=off`"):
+      return linkFail("the error does not name the kill switch")!
+    tls = start.tls ?: return linkFail("the start has no thread-local storage")!
+    mut no_pointer = start
+    mut g = start.g
+    now g.tcb = null
+    now no_pointer.g = g
+    no_data = linkStartData(start, Bytes())
+    no_image = linkStartData(start, start.data.slice(0, tls.offset) ?: Bytes())
+    outside = "the thread-local image lies outside the data"
+    for (
+      what,
+      s,
+      want
+    ) in [
+      ("no thread pointer", no_pointer, "thread-local storage and no thread pointer"),
+      ("no data", no_data, outside),
+      ("no image", no_image, outside)
+    ]:
+      got = lscoOfStart(s, [])
+      if got is not LscoError: return linkFail(f'${what}: the start was written')!
+      if not got.message.contains(want): return linkFail(f'${what}: got `${got.message}`')!
+    // Fixups out of order, and one that ends inside its field.
+    label = x86_64.Label(id: 0)
+    overlapping = [
+      x86_64.Fixup(field: 8, end: 12, label: label)
+      x86_64.Fixup(field: 10, end: 14, label: label)
+    ]
+    inside = [x86_64.Fixup(field: 0, end: 3, label: label)]
+    for (
+      fixups,
+      want
+    ) in [
+      (overlapping, "the fixup at 10 comes before the end of the one before it, 12"),
+      (inside, "the fixup at 0 ends at 3, inside its field")
+    ]:
+      mut labels = x86_64.labels()
+      now labels.fixups = fixups
+      mut out = Bytes()
+      got = lscoPushRelocs(mut out, labels, 1)
+      if got is not LscoError: return linkFail(f'`${want}` was written')!
+      if not got.message.contains(want):
+        return linkFail(f'expected `${want}`, got `${got.message}`')!
+
+  it "patch a call to a local and a global as S + A - P, each part on its pin" [task]:
+    root = linkHandRoot()
+    // A part on 32 bytes, 8 past: `call` its own local 0, at byte 5; then
+    // one, 32 bytes on, `call` global 1, the first part's byte 0.
+    first = linkHand(
+      false
+      2
+      32
+      8
+      Bytes([0xe8, 0, 0, 0, 0, 0xc3]),
+      [LscoDef(id: 1, tag: lscoInText(), offset: 0)],
+      [6],
+      [1, 0, 0]
+    )
+    second = linkHand(false, 2, 32, 0, Bytes([0xe8, 0, 0, 0, 0, 0xc3]), [], [], [1, 0, 3])
+    linking <= lscLinkX86([root, first, second])
+    linked = linking!
+    // The text starts at 240: the root's byte at 0; the first part at 8
+    // past 256, offset 24; the second at 288, offset 48.
+    text = lscLinkedText(linked)
+    if text.length() != 54: return linkFail(f'the text is ${text.length()} bytes')!
+    // From the first's `call`'s end, 29, to its local at 24 + 5: 0.
+    if text.i32Le(25) != int32(0):
+      return linkFail("the local call's field is not 0")!
+    // From the second's `call`'s end, 53, to global 1 at 24: -29.
+    if text.i32Le(49) != int32(-29):
+      return linkFail("the global call's field is not -29")!
+    if linked.layout.text_addr != 0x400000 + 240: return linkFail("the text is not at 240")!
+
+  it "link many parts, read and patched in runs, into the code generator's own file, its unwind tables made in parts" [
+    task
+  ]:
+    // 300 fillers: over 256 functions, so the unwind tables are made in
+    // parts too, and enough parts for many runs of several objects.
+    for tls in [false, true]:
+      c = linkProgram(tls, 300)
+      own = codegen.x86Linked(codegen.x86Image(c, true)!)
+      if own is not Bytes: return linkFail(f'tls ${tls}: the code generator\'s link failed')!
+      made <= linkObjectsOf(c, 120, true)
+      objects = made!
+      if objects.length() < 100: return linkFail(f'tls ${tls}: only ${objects.length()} objects')!
+      linking <= lscLinkedX86(objects)
+      linked = linking!
+      for (jobs, verify) in [(1, false), (4, false), (16, true)]:
+        written <= lscWriteX86(linked, jobs, verify)
+        file = written!
+        if file != own:
+          return linkFail(
+            f'tls ${tls}, ${jobs} jobs, verify ${verify}: lsc\'s linker wrote another file'
+          )!
+
+  it "place many hand-made parts in runs, and refuse the first bad one in their order, in the reader's words" [
+    task
+  ]:
+    // 300 parts after the start, each defining its own global and calling
+    // the one before's (the start's, for the first), every third with a
+    // frame mark and an FDE whose byte is its own.
+    n = 300
+    globals = n.add(1, saturate)
+    root = linkHand(
+      true
+      globals
+      64
+      48
+      Bytes([0xc3]),
+      [LscoDef(id: 0, tag: lscoInText(), offset: 0)],
+      [],
+      []
+    )
+    call = Bytes([0xe8, 0, 0, 0, 0, 0xc3])
+    mut objects = [root]
+    let k = 1
+    while k <= n:
+      defs = [LscoDef(id: k, tag: lscoInText(), offset: 0)]
+      relocs = [1, 0, k.sub(1, saturate).mul(2, saturate).add(1, saturate)]
+      if k % 3 == 0:
+        fde = codegen.X86PreFdes(entries: [0], ends: [1], data: Bytes([(k % 256).to(uint8, wrap)]))
+        now objects.push(linkHandOf(null, globals, 32, 0, call, defs, [5], fde, [], relocs))
+      else:
+        now objects.push(
+          linkHandOf(null, globals, 32, 0, call, defs, [], codegen.X86PreFdes(), [], relocs)
+        )
+      now k = k.add(1, saturate)
+    linking <= lscLinkX86(objects)
+    linked = linking!
+    text = lscLinkedText(linked)
+    // The start's `ret` at 240; part k on 32 bytes at 256 + 32 (k - 1),
+    // offset 16 + 32 (k - 1).
+    want_size = 16 + 32 * (n - 1) + 6
+    if text.length() != want_size:
+      return linkFail(f'the text is ${text.length()} bytes, not ${want_size}')!
+    now k = 1
+    mut want_marks: List<int> = []
+    mut want_entries: List<int> = []
+    mut want_data = Bytes()
+    while k <= n:
+      base = 16 + 32 * (k - 1)
+      target = if k == 1: 0 else: base - 32
+      field = text.i32Le(base + 1) ?: return linkFail(f'part ${k}: no field')!
+      if int(field) != target - (base + 5):
+        return linkFail(f'part ${k}: its call\'s field is ${field}, not ${target - (base + 5)}')!
+      if k % 3 == 0:
+        now want_marks.push(base + 5)
+        now want_entries.push(base)
+        now want_data.push((k % 256).to(uint8, wrap))
+      now k = k.add(1, saturate)
+    if linked.frame_marks != want_marks:
+      return linkFail("the frame marks are not at their parts' places")!
+    if linked.pre_fdes.entries != want_entries or linked.pre_fdes.data != want_data:
+      return linkFail("the FDEs are not at their parts' places, each byte its own")!
+    // A global defined twice, by a part many runs past the first: the
+    // reader's own words.
+    dup = linkHandOf(
+      null
+      globals
+      32
+      0
+      call,
+      [
+        LscoDef(id: 50, tag: lscoInText(), offset: 0)
+        LscoDef(id: 200, tag: lscoInText(), offset: 0)
+      ],
+      []
+      codegen.X86PreFdes(),
+      [],
+      [1, 0, 399]
+    )
+    mut twice = objects
+    if twice.length() <= 250: return linkFail("too few objects")!
+    now twice[200] = dup
+    got_twice <= lscLinkX86(twice)
+    if got_twice is not LscoError: return linkFail("a global defined twice linked")!
+    if got_twice.message != "object 200: global 50 is defined twice":
+      return linkFail(f'a global defined twice: got `${got_twice.message}`')!
+    // A part cut short before it, and another count of globals after it:
+    // the first in their order is the error.
+    whole = objects.get(150) ?: Bytes()
+    mut bad = twice
+    if bad.length() <= 250: return linkFail("too few objects")!
+    // Cut in its text, which the first pass reads.
+    now bad[150] = whole.slice(0, 28) ?: Bytes()
+    now bad[250] = linkHand(false, 7, 32, 0, Bytes([0xc3]), [], [], [])
+    got_bad <= lscLinkX86(bad)
+    if got_bad is not LscoError: return linkFail("a part cut short linked")!
+    if not got_bad.message.startsWith("object 150: "):
+      return linkFail(f'a part cut short: got `${got_bad.message}`')!
+    mut other = objects
+    if other.length() <= 250: return linkFail("too few objects")!
+    now other[250] = linkHand(false, 7, 32, 0, Bytes([0xc3]), [], [], [])
+    got_other <= lscLinkX86(other)
+    if got_other is not LscoError: return linkFail("another count of globals linked")!
+    want_other = "object 250: it has 7 globals, where the start object has 301 (byte 22)"
+    if got_other.message != want_other:
+      return linkFail(f'another count of globals: got `${got_other.message}`')!
+    // Pass 2: global 300 left undefined, and two parts in different runs
+    // calling it, 120 and 260; the first in their order is the error, in
+    // the patching's words, then the second alone.
+    mut undefined = objects
+    if undefined.length() <= 300: return linkFail("too few objects")!
+    no_fdes = codegen.X86PreFdes()
+    now undefined[300] = linkHandOf(null, globals, 32, 0, call, [], [], no_fdes, [], [1, 0, 599])
+    one_bad = linkHandCalling(globals, 120, 601)
+    now undefined[260] = linkHandCalling(globals, 260, 601)
+    mut both = undefined
+    if both.length() <= 300: return linkFail("too few objects")!
+    now both[120] = one_bad
+    got_both <= lscLinkX86(both)
+    if got_both is not LscoError: return linkFail("a call to an undefined global linked")!
+    want_both = f'object 120: the relocation at 1 names global 300, which no object defines (byte ${one_bad.length()})'
+    if got_both.message != want_both:
+      return linkFail(f'two calls to an undefined global: got `${got_both.message}`')!
+    got_later <= lscLinkX86(undefined)
+    if got_later is not LscoError: return linkFail("a later call to an undefined global linked")!
+    later_want = "object 260: the relocation at 1 names global 300, which no object defines"
+    if not got_later.message.startsWith(later_want):
+      return linkFail(f'a later call to an undefined global: got `${got_later.message}`')!
+
+  it "read a number the fast way only in its shortest form below 2^31" [task]:
+    for (
+      bytes,
+      want
+    ) in [
+      (Bytes([0]), 1),
+      (Bytes([127]), 127 * 8 + 1),
+      (Bytes([0x80, 0x01]), 128 * 8 + 2),
+      (Bytes([0xff, 0xff, 0xff, 0xff, 0x07]), 2147483647 * 8 + 5),
+      // 2^31, a longer form than 0 needs, and truncations.
+      (Bytes([0x80, 0x80, 0x80, 0x80, 0x08]), -1),
+      (Bytes([0x80, 0x00]), -1),
+      (Bytes([0xff, 0x80, 0x80, 0x80, 0x00]), -1),
+      (Bytes([0x80]), -1),
+      (Bytes([0xff, 0xff, 0xff, 0xff, 0xff, 0x01]), -1),
+      (Bytes(), -1)
+    ]:
+      got = lscoVarAt(bytes, 0)
+      if got != want: return linkFail(f'`${bytes.hex()}` reads as ${got}, not ${want}')!
+      // Where `lscoTake` reads it, the same number and length.
+      mut r = LscoReader(bytes: bytes, at: 0, object: 0)
+      taken = lscoTake(mut r, "a number")
+      if want < 0:
+        (if taken is not LscoError: return linkFail(f'`${bytes.hex()}`: the reader took it')!)
+      else:
+        if taken is LscoError: return linkFail(f'`${bytes.hex()}`: ${taken.message}')!
+        if taken.mul(8, saturate).add(r.at, saturate) != want:
+          return linkFail(f'`${bytes.hex()}`: the reader took ${taken}, ${r.at} bytes')!
+    // At an offset, as the linker reads it inside an object.
+    if lscoVarAt(Bytes([9, 9, 0x81, 0x01]), 2) != 129 * 8 + 2:
+      return linkFail("a number at byte 2 is not 129 in 2 bytes")!

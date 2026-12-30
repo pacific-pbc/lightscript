@@ -1,4 +1,4 @@
-//! A time limit on a test's child process that a loaded box does not trip
+//! A time limit on a test's child process that a loaded box does not trip.
 //! A limit by the clock failed under load: a 2.3 s
 //! `lsc build` passed 20 s in a full `CI=1` run at load 33-71 on a build host.
 //! The tests that run beside a child slow it down by the clock, but they
@@ -20,6 +20,10 @@
 //! passed. tests/m26.rs reads a child's CPU time with wait4 in the same
 //! way.
 #![allow(dead_code)]
+
+#[path = "../support/waitid.rs"]
+#[allow(clippy::duplicate_mod)]
+mod waitid;
 
 use std::ffi::OsStr;
 use std::os::raw::c_long;
@@ -343,7 +347,7 @@ const SIGXCPU: i32 = 24;
 /// second, and hyperthreads that share a core each take more CPU time.
 /// tests/support/shared_build.rs builds once more after one: on Nov 8
 /// 2026 one lsc build passed its clock limit at a load of up to 135 on
-/// a 48-core host (998 s by the clock), and 557 tests of its suite
+/// a 48-core host (998 s by the clock), and 557 tests of that run's suite
 /// failed with its report.
 /// A child that a fault signal killed, whose error starts with
 /// `FAULT_MARKER`, is no time-out, whatever CPU time it took.
@@ -776,8 +780,10 @@ pub const FAULT_MARKER: &str = "crashed by a fault signal:";
 /// child that dies by a fault signal on purpose, through
 /// `run_keeping_faults`: tests/compiler_lsc_signal_stacks.rs's control,
 /// whose program's signal frames land on its stack segments without
-/// SA_ONSTACK; tests/runtime_read_bytes_limit.rs's crash children; and
-/// tests/shared_build_tries.rs's `spinfault` build.
+/// SA_ONSTACK; tests/runtime_read_bytes_limit.rs's crash children;
+/// tests/shared_build_tries.rs's `spinfault` build; and
+/// tests/compiler_lsc_checked_heap.rs's store into the read-only table of
+/// drop functions (`the_drop_table_is_read_only`).
 #[cfg(not(target_os = "macos"))]
 const FAULT_SIGNALS: [(i32, &str); 6] =
     [(4, "SIGILL"), (5, "SIGTRAP"), (6, "SIGABRT"), (7, "SIGBUS"), (8, "SIGFPE"), (11, "SIGSEGV")];
@@ -875,14 +881,7 @@ fn reap(pid: i32, status: &mut i32, usage: &mut ResourceUsage) -> Result<(), Str
 /// its process id, which is its group's, stays its own.
 #[cfg(target_os = "linux")]
 pub fn exited(pid: i32) -> std::io::Result<bool> {
-    let mut info = SigInfo::default();
-    // SAFETY: waitid(2) writes at most a siginfo_t into `info`, which has
-    // its size and alignment, and reads nothing else of ours.
-    if unsafe { waitid(P_PID, pid as u32, &mut info, WEXITED | WNOHANG | WNOWAIT) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // With WNOHANG and the child still running, waitid leaves `pid` 0.
-    Ok(info.pid == pid)
+    waitid::exited_unreaped(pid)
 }
 
 /// Only Linux starts a child in a group of its own (`run_group`).
@@ -978,44 +977,9 @@ fn group_members(_group: i32) -> Result<Vec<String>, String> {
     Ok(Vec::new())
 }
 
-/// Linux's siginfo_t on 64-bit machines, 128 bytes: for a child that has
-/// changed state, its process id follows the signal, error and code
-/// numbers and 4 bytes of padding.
-#[cfg(target_os = "linux")]
-#[repr(C, align(8))]
-#[derive(Default)]
-struct SigInfo {
-    signal: i32,
-    error: i32,
-    code: i32,
-    padding: i32,
-    pid: i32,
-    rest: [i32; 27],
-}
-
-#[cfg(target_os = "linux")]
-const _: () = assert!(std::mem::size_of::<SigInfo>() == 128);
-
-// On 32-bit Linux `si_pid` follows the code at byte 12, so `SigInfo`
-// would read the wrong field, and a run would last to its backstop.
-#[cfg(target_os = "linux")]
-const _: () = assert!(std::mem::size_of::<usize>() == 8, "SigInfo is 64-bit Linux's siginfo_t");
-
 /// ECHILD, "no child processes": waitid's error for a child that is not
 /// this process's to wait for, on Linux and macOS.
 const ECHILD: i32 = 10;
-
-/// waitid(2)'s `idtype` for one process, on Linux.
-#[cfg(target_os = "linux")]
-const P_PID: i32 = 1;
-
-/// waitid(2)'s option to report children that have ended, on Linux.
-#[cfg(target_os = "linux")]
-const WEXITED: i32 = 4;
-
-/// waitid(2)'s option to leave the child unreaped, on Linux.
-#[cfg(target_os = "linux")]
-const WNOWAIT: i32 = 0x0100_0000;
 
 /// Has the kernel send the child SIGKILL when the thread that started it
 /// ends (`PR_SET_PDEATHSIG`), which `run_timed` outlives only after it
@@ -1123,8 +1087,6 @@ unsafe extern "C" {
     fn prctl(option: i32, ...) -> i32;
     #[cfg(target_os = "linux")]
     fn getppid() -> i32;
-    #[cfg(target_os = "linux")]
-    fn waitid(idtype: i32, id: u32, info: *mut SigInfo, options: i32) -> i32;
     #[cfg(target_os = "linux")]
     fn killpg(group: i32, signal: i32) -> i32;
 }

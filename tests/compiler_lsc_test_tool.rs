@@ -4,9 +4,12 @@
 //! with the Rust lsc's sources; each test keeps the
 //! fixed lines and outcomes it asked of lsc.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc.rs"]
 mod shared_lsc;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -281,15 +284,6 @@ fn package(tree: &Path, name: &str, caps: &str) {
     write(tree, &format!("{name}/kept.txt"), "kept\n");
 }
 
-/// Whether `node` answers. Off CI its absence skips the node runs; on CI
-/// (`CI` set) it fails, as in tests/golden_node.rs.
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
-
 /// The top of each test file below: `same` fails a test when `actual` is
 /// not `expected`.
 const SAME: &str = "error struct PartsCheck:\n  message: str\n\nfn same(what: str, actual: str, expected: str) -> null | PartsCheck:\n  if actual == expected: return null\n  PartsCheck(message: f'${what}: expected ${expected}, got ${actual}')\n\n";
@@ -502,6 +496,31 @@ fn a_tests_build_takes_no_grant_in_any_form() {
         "lsc --tests loose -o builds with no grant\n{}",
         shown(&out)
     );
+}
+
+/// `lsc check --grant` refuses a target a file's name marks, as it refuses
+/// `--target`: `.script.lsc` and `.dom.lsc` set the target only
+/// after the `--target` check, so the grant check reads the marked target
+/// too (check_tool.lsc, `launchGrantsMarkedRefusal`).
+#[test]
+fn check_refuses_a_grant_for_a_marked_target() {
+    let scratch = fresh("grant-marked");
+    let tree = scratch.0.join("tree");
+    write(&tree, "page.dom.lsc", "fn main[log]():\n  log(\"hi\")\n");
+    write(&tree, "tool.script.lsc", "fn main[log]():\n  log(\"hi\")\n");
+    for (file, target) in [("page.dom.lsc", "dom"), ("tool.script.lsc", "script")] {
+        let out = run_in(&tree, lsc(), &["check", "--grant", "log", file], &scratch.0);
+        let all = text(&out.stdout) + &text(&out.stderr);
+        let want = format!(
+            "`--grant` holds a native program so far: these files build for `{target}` by their names (.{target}.lsc)"
+        );
+        assert!(
+            !out.status.success() && all.contains(&want),
+            "lsc check --grant log {} is refused\n{}",
+            file,
+            shown(&out)
+        );
+    }
 }
 
 /// A test block in a plain file of an imported folder: lsc refuses it in

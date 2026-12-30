@@ -393,9 +393,9 @@ fn a_region_the_stage_is_not_bound_to_is_an_error() {
     assert!(!work.join("program").exists());
 }
 
-/// A carried stage whose file is renamed over while it runs, as a follower host installs each release: `lsc test`, one test at a time, runs
-/// `test_a_rename.lsc`, which renames the next release (`another_region`)
-/// over the running stage's path, then checks, builds and runs
+/// A carried stage whose file is renamed over while it runs, as a follower host installs each release:
+/// `lsc test`, one test at a time, runs `test_a_rename.lsc`, which renames the next release
+/// (`another_region`) over the running stage's path, then checks, builds and runs
 /// `test_b_after.lsc`, which imports the `lsc` library the stage carries.
 /// Its children start as the very program that runs (/proc/self/exe) and
 /// read its region from the running file, so they build; a child started
@@ -508,9 +508,11 @@ const HELLO: &str = "fn main[log]():\n  log(\"hello\")\n";
 /// `cache_said`, which says what the cache did with its defaults; and the
 /// Rust lsc's clang settings, which `lsc run` warns of, so its standard
 /// error holds only the cache's line.
-const CACHE_SETTINGS: [&str; 13] = [
+const CACHE_SETTINGS: [&str; 15] = [
     "LSC_RUN_CACHE",
+    "LSC_RUN_CACHE_READ",
     "LSC_BUILD_CACHE",
+    "LSC_BUILD_CACHE_READ",
     "LSC_RUN_CACHE_MAX_BYTES",
     "LSC_BUILD_CACHE_MAX_BYTES",
     "LSC_CHECK_CACHE",
@@ -1496,6 +1498,11 @@ fn no_op_build_faults(compiler: &Path, directory: &Path, name: &str, cache: &Pat
         .env("LSC_DIAGNOSTICS_LOG", "off")
         .env("XDG_CACHE_HOME", cache)
         .env("LSC_BUILD_CACHE_LOG", "1")
+        // Started as `lsc` without `LSC_TEST_COMPILER`, lsc builds in a child
+        // and returns once it writes its status, without reaping it, so
+        // wait4 would miss the child's faults (compiler/lsc/front.lsc,
+        // `childWaitOn`).
+        .env("LSC_CHILD_WAIT", "on")
         .args(["build", name, "-o", stem])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -1534,8 +1541,23 @@ fn no_op_build_faults(compiler: &Path, directory: &Path, name: &str, cache: &Pat
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    let wall = started.elapsed();
     let said = drain.join().unwrap();
     assert_eq!(status, 0, "the no-op build of {name}: {said}");
+    // Under a tenth of the wall time as CPU time means the build's work ran
+    // in a process wait4 did not count, and its faults read near zero.
+    let cpu = Duration::from_secs(usage.user.seconds as u64)
+        + Duration::from_micros(usage.user.microseconds as u64)
+        + Duration::from_secs(usage.system.seconds as u64)
+        + Duration::from_micros(usage.system.microseconds as u64);
+    // Only where lsc wraps the build (`LSC_TEST_COMPILER` unset): set, it runs in
+    // the process itself, and a loaded host can read low CPU for real work.
+    let wrapped = std::env::var_os("LSC_TEST_COMPILER").is_none_or(|named| named.is_empty());
+    assert!(
+        !wrapped || cpu >= wall / 10,
+        "the no-op build of {name}: read {cpu:?} of CPU time for a build that took {wall:?} by the clock: \
+         its work ran somewhere this test does not count (lsc's child, with LSC_CHILD_WAIT ignored?)"
+    );
     assert!(said.lines().any(|line| line == "lsc build: cache hit"), "the no-op build of {name}: {said}");
     // ru_minflt, the fifth field after the times.
     usage.other_fields[4]
@@ -1544,9 +1566,9 @@ fn no_op_build_faults(compiler: &Path, directory: &Path, name: &str, cache: &Pat
 /// A carried stage reads its own file, the whole executable (home.lsc,
 /// `carriedTexts`), once per load, not once for each carried file the
 /// load reads (`carriedTextsOnce`; modules.lsc, `loadPackagesWith`). Read
-/// once per file, the 75 MB release took 2.7 s rather than 0.4 s to load a large program in a no-op build, nearly all of it the kernel's faulting in a fresh
-/// buffer 29 times. A no-op build of a program with six carried imports
-/// may take no more faults than one with one, give or take half a read of
+/// once per file, the 75 MB release took 2.7 s rather than 0.4 s to load a large program in a no-op build,
+/// nearly all of it the kernel's faulting in a fresh buffer 29 times. A no-op build of a program with six
+/// carried imports may take no more faults than one with one, give or take half a read of
 /// the file. On a host whose transparent huge pages are `always`, a read
 /// faults in far fewer pages, so the test would pass with the bug back;
 /// it never fails because of them.

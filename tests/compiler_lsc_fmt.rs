@@ -194,3 +194,71 @@ fn lsc_writes_the_file_a_dot_slash_path_names_as_lsc_does() {
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
+
+/// A leading `+` continues the first argument, including when the next
+/// label looks like a built-in method's. Check, write and execution must
+/// agree, with optional commas and nested member receivers alike.
+#[test]
+fn lsc_formats_member_calls_with_leading_plus_without_changing_the_program() {
+    let base = scratch("member-leading-plus");
+    for (index, (callee, body, separator)) in [
+        ("pair.peer.write", "eventOne\n    + eventTwo", ""),
+        ("pair.peer.write", "eventOne\n    + eventTwo", ","),
+        ("pair.peer.write", "eventOne\n    + eventTwo\n    + eventThree", ""),
+        ("pair.peer.write", "eventOne()\n    + eventTwo()", ""),
+        ("peer.write", "eventOne\n    + eventTwo", ""),
+        ("write", "eventOne\n    + eventTwo", ""),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let dir = base.join(index.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = format!(
+            "struct Peer:\n  fn write(self, body: str, timeout_ms: int) -> str:\n    body + timeout_ms.text()\n\nstruct Pair:\n  peer: Peer\n\nfn write(body: str, timeout_ms: int) -> str:\n  body + timeout_ms.text()\n\nfn eventOne() -> str:\n  \"one\"\n\nfn eventTwo() -> str:\n  \"two\"\n\nfn main[log]():\n  peer = Peer()\n  pair = Pair(peer: peer)\n  eventOne = \"one\"\n  eventTwo = \"two\"\n  eventThree = \"three\"\n  log({callee}(\n    {body}{separator}\n    timeout_ms: 1000\n  ))\n"
+        );
+        // Function operands use distinct local names so they remain calls.
+        let source = if body.contains("()") {
+            source.replace("eventOne()", "makeOne()").replace("eventTwo()", "makeTwo()")
+        } else {
+            source
+        };
+        let file = dir.join("main.lsc");
+        std::fs::write(&file, &source).unwrap();
+        let before =
+            within_limit(Command::new(lsc()).args(["run", "--no-fix", "main.lsc"]), &dir, "run before fmt");
+        assert!(before.status.success(), "before: {}", String::from_utf8_lossy(&before.stderr));
+        let expected = if body.contains("eventThree") { "onetwothree1000\n" } else { "onetwo1000\n" };
+        assert_eq!(String::from_utf8_lossy(&before.stdout), expected);
+        let check = within_limit(
+            Command::new(lsc()).args(["fmt", "--check", "main.lsc"]),
+            &dir,
+            "fmt --check before write",
+        );
+        assert_eq!(check.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&check.stderr).contains("lsc fmt --write"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), source);
+        let write =
+            within_limit(Command::new(lsc()).args(["fmt", "--write", "main.lsc"]), &dir, "fmt --write");
+        assert!(write.status.success(), "write: {}", String::from_utf8_lossy(&write.stderr));
+        let formatted = std::fs::read(&file).unwrap();
+        assert_ne!(formatted, source.as_bytes());
+        let check = within_limit(
+            Command::new(lsc()).args(["fmt", "--check", "main.lsc"]),
+            &dir,
+            "fmt --check after write",
+        );
+        assert!(check.status.success(), "check: {}", String::from_utf8_lossy(&check.stderr));
+        let again = within_limit(
+            Command::new(lsc()).args(["fmt", "--write", "main.lsc"]),
+            &dir,
+            "idempotent fmt --write",
+        );
+        assert!(again.status.success());
+        assert_eq!(std::fs::read(&file).unwrap(), formatted);
+        let after =
+            within_limit(Command::new(lsc()).args(["run", "--no-fix", "main.lsc"]), &dir, "run after fmt");
+        assert!(after.status.success(), "after: {}", String::from_utf8_lossy(&after.stderr));
+        assert_eq!(after.stdout, before.stdout);
+    }
+}

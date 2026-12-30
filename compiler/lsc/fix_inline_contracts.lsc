@@ -1,0 +1,430 @@
+// `lsc fix --inline-contracts [--hot-leaves <file>] [--check] [--exit-changed] <source>...`:
+// opt-in codemod that annotates cross-module visible (`pub`, `pub(package)`,
+// and methods on `pub` / `pub(package)` structs) functions requiring explicit
+// `@inline` contracts under 2CNVAS B2-B3:
+//   1. Exported block functions (last parameter is a block type,
+//      `blockParamNode(program, fid) >= 0` in blocks.lsc).
+//   2. Exported generator functions (returns `Seq<T>` and yields outside
+//      nested closures, via `typed.sigs` and `yieldCount` in inline.lsc).
+//   3. Exported profiled hot leaves named in `--hot-leaves <file>`, validated
+//      against the native `inlineLeaves` leaf set (`lowerCheckedProgram` in
+//      units.lsc -> `LinkedUnits.leaves`, stripping `<...>` instance arguments
+//      so instantiated generic leaves match their declaration name).
+//
+// Ordinary exported leaves not listed in `--hot-leaves` remain normal calls so
+// `@inline` does not leak ordinary helper bodies across `.lsci` boundaries.
+// `--hot-leaves` entries that match an owned declaration but cannot be marked
+// (private, gpu, service method, or not a leaf under native lowering for the
+// lowering target) are noted with the reason, and entries matching no owned
+// declaration are reported as a summary count. Plain `lsc fix` never runs it.
+import codegen
+
+// The tool spec for `fcaRunTool` (fix_contracts.lsc).
+fn ficToolSpec() -> FcaToolSpec:
+  FcaToolSpec(
+    flag: "--inline-contracts"
+    rule_name: "inline-contracts"
+    annotation: "@inline"
+    summary_desc: "adds explicit `@inline` to cross-module inline contracts"
+  )
+
+// Parsed `--hot-leaves` profile: ordered deduplicated entry names as written,
+// plus a lookup from both each trimmed name and its `ficLeafBaseName` back to
+// every matching profile entry so duplicate instances (e.g. `math::id<01ab>`
+// and `math::id<02cd>`) and aliases (`arith::plus` and `arith.plus`) all count
+// as matched.
+struct FicHotProfile:
+  entries: List<str>
+  lookup: Map<str, List<str>>
+
+// One `--hot-leaves` entry that matched an owned declaration but was skipped.
+struct FicHotSkipped:
+  entry: str
+  name: str
+  file: int
+  line: int
+  col: int
+  why: str
+
+// Scan result for `--inline-contracts`: the shared `FcaScanResult` plus
+// `--hot-leaves` diagnostic details (`hot_skipped` and `hot_unmatched`).
+struct FicScanOutput:
+  scan: FcaScanResult
+  hot_skipped: List<FicHotSkipped>
+  hot_unmatched: int
+
+// Empty `--hot-leaves` profile.
+fn ficNoHotProfile() -> FicHotProfile:
+  FicHotProfile(entries: [], lookup: Map<str, List<str>>())
+
+// Native target triple used by `ficLeavesOf` and reported in non-leaf notes.
+fn ficLeafTarget() -> str:
+  hostTarget() ?: "x86_64-linux"
+
+// `n` ASCII spaces for matching a declaration's leading indentation.
+fn ficSpaces(n: int) -> str:
+  mut out = Bytes.withCapacity(n)
+  let i = 0
+  while i < n:
+    now out.push(32)
+    now i = i.add(1, saturate)
+  out.textLossy()
+
+// Strips balanced `<...>` generic instance type arguments from a lowered
+// function name (`instances.lsc`, `instanceName`): `"math::id<01ab>"` becomes
+// `"math::id"`, and `"math::Box<!3>.get"` becomes `"math::Box.get"`.
+fn ficLeafBaseName(name: str) -> str:
+  if not name.contains("<"): return name
+  bytes = name.bytes()
+  mut out = Bytes.withCapacity(bytes.length())
+  let depth = 0
+  for b in bytes:
+    if b == 60:
+      // '<'
+      now depth = depth.add(1, saturate)
+    elif b == 62:
+      // '>'
+      if depth > 0:
+        now depth = depth.sub(1, saturate)
+    elif depth == 0:
+      now out.push(b)
+  out.textLossy()
+
+// Adds `entry` to `lookup[key]` without duplicating entries already recorded
+// under `key`.
+fn ficAddLookup(mut lookup: Map<str, List<str>>, key: str, entry: str):
+  if key == "": return
+  mut list = lookup.get(key) ?: []
+  if not list.contains(entry):
+    now list.push(entry)
+    now lookup[key] = list
+
+// Parses a `--hot-leaves` profile file: one function name per line, trimming
+// whitespace and ignoring blank lines and `#` / `//` comments. Indexes both
+// the trimmed name and its `ficLeafBaseName` to every entry that names it so
+// declaration names (`math::add`, `math.add`, `Box.get`) and multiple raw
+// lowered leaf telemetry instances (`math::id<01ab>`, `math::id<02cd>`) all
+// match cleanly.
+fn ficParseHotLeaves(text: str) -> FicHotProfile:
+  mut entries: List<str> = []
+  mut seen = Map<str, bool>()
+  mut lookup = Map<str, List<str>>()
+  for raw in text.split("\n"):
+    line = raw.trim()
+    if line == "" or line.startsWith("#") or line.startsWith("//"): continue
+    if not seen.has(line):
+      now seen[line] = true
+      now entries.push(line)
+    ficAddLookup(mut lookup, line, line)
+    base = ficLeafBaseName(line)
+    ficAddLookup(mut lookup, base, line)
+  FicHotProfile(entries: entries, lookup: lookup)
+
+// Returns every profile entry in `hot_profile` naming the declaration with
+// `linked_name` or `shown_name`, preserving order without duplicates.
+fn ficMatchedHotEntries(hot_profile: FicHotProfile, linked_name: str, shown_name: str) -> List<str>:
+  mut out: List<str> = []
+  for key in [linked_name, shown_name]:
+    if list := hot_profile.lookup.get(key):
+      for e in list:
+        if not out.contains(e): now out.push(e)
+  out
+
+// Whether declaration `fid` (with linked name `linked_name`) is a generator:
+// returns a `Seq` according to `typed.sigs` and holds at least one `yield`
+// outside nested closures (`inline.lsc`, `yieldCount` / `functionBody`).
+fn ficIsGenerator(program: Program, typed: Typed, fid: int, linked_name: str) -> bool:
+  sig = typed.sigs.get(linked_name) ?: return false
+  if typed.env.info(sig.ret.ty).kind != "Seq": return false
+  yieldCount(program.nodes, functionBody(program.nodes, fid)) > 0
+
+// Where to insert `@inline` for the `fn` declaration whose `fn` keyword sits
+// at `local_line:col`: immediately before its leading `pub`, `pub(package)`,
+// or `fn` token, matching the declaration's indentation when it begins a line
+// (or inserting `@inline ` inline when another token precedes it on the same
+// line). Returns a reason string if the header cannot be placed.
+fn ficPlaceAt(
+  tokens: RfTokens
+  bytes: Bytes
+  starts: List<int>
+  local_line: int
+  col: int
+) -> FcaPlaced | str:
+  fn_idx = tokens.atPos(local_line, col)
+  if fn_idx < 0 or fxKind(tokens, fn_idx) != "fn": return "header token does not match `fn`"
+  fn_tok = tokens.list.get(fn_idx) ?: return "header token out of range"
+  let decl_idx = fn_idx
+  if fn_idx >= 1:
+    if prev := tokens.list.get(fn_idx.sub(1, saturate)):
+      if prev.line == fn_tok.line:
+        if prev.kind == "name" and prev.text == "pub":
+          now decl_idx = fn_idx.sub(1, saturate)
+        elif prev.kind == ")" and fn_idx >= 4:
+          cand = fn_idx.sub(4, saturate)
+          if fxPastVisibility(tokens, cand) == fn_idx:
+            if c := tokens.list.get(cand):
+              if c.line == fn_tok.line: now decl_idx = cand
+  decl_tok = tokens.list.get(decl_idx) ?: return "declaration token out of range"
+  offset = fxSpanOf(bytes, starts, decl_tok).start
+  insert = if decl_tok.first:
+    f'@inline\n${ficSpaces(decl_tok.col.sub(1, saturate))}'
+  else:
+    "@inline "
+  FcaPlaced(offset: offset, insert: insert)
+
+// Derives the native `inlineLeaves` leaf set for a checked program via the
+// shared `lowerCheckedProgram` helper (units.lsc) on the host native target
+// (`ficLeafTarget()`) under `defaultBudgets()` (dev-mode budgets;
+// `leafLimit = 24` / `stubLimit = 12` in `compiler/codegen/inline.lsc`).
+// Never the lowering switches in the environment (lsc_switches.lsc,
+// `withLoweringSwitchesFromEnv`), on purpose: this command writes committed
+// source, so the same source and profile give the same edits in every
+// shell. `@inline` only matters under the shipped default
+// `LSC_INLINE_INTRA_FILE=on`; under its kill switch `off` the build inlines
+// across files without it, and a leaf set taken there would annotate a
+// function whose only call is to a sibling file's leaf, which the default
+// build never makes a leaf. tests/fix_inline_contracts.rs holds it to that.
+// Returns each leaf's base declaration name (`ficLeafBaseName`) so both
+// concrete leaves and instantiated generic leaves (`name<...>`) match their
+// source declarations.
+fn ficLeavesOf[args, fs.read, task](
+  program: Program
+  typed: Typed
+  loaded: Loaded | null
+  anchor_path: str
+) waits -> Map<str, bool> | str:
+  units <= readUnits(anchor_path)
+  if units is CompileError: return units.message
+  target = ficLeafTarget()
+  budgets = defaultBudgets()
+  places = if given := loaded:
+    SourcePlaces(files: given.files, starts: given.starts)
+  else:
+    SourcePlaces(files: [anchor_path], starts: [1])
+  lowered <= lowerCheckedProgram(program, typed, target, units, false, budgets, places, true)
+  if lowered is Diagnostic: return lowered.message
+  if lowered is codegen.CodegenError: return lowered.message
+  mut leaves = Map<str, bool>()
+  for name in lowered.done.leaves:
+    now leaves[ficLeafBaseName(name)] = true
+  leaves
+
+// Appends one `FicHotSkipped` record for each `--hot-leaves` entry in `hits`
+// that matched an owned declaration at `line:col` without qualifying.
+fn ficPushSkips(
+  mut raw_skipped: List<FicHotSkipped>
+  hits: List<str>
+  name: str
+  loaded: Loaded | null
+  line: int
+  col: int
+  why: str
+):
+  if hits.length() == 0: return
+  (file_idx, local_line) = fcaPlaceOf(loaded, line)
+  for entry in hits:
+    now raw_skipped.push(
+      FicHotSkipped(entry: entry, name: name, file: file_idx, line: local_line, col: col, why: why)
+    )
+
+// Scans owned declarations of a checked program for cross-module visible
+// declarations missing `@inline`:
+//   - exported block functions (`blockParamNode(program, fid) >= 0`),
+//   - exported generators (`ficIsGenerator`), and
+//   - exported profiled hot leaves (`hot_profile` names the declaration and
+//     `leaf_bases` confirms it is an `inlineLeaves` leaf).
+// Records a skip note for every `--hot-leaves` entry that matches an owned
+// declaration without qualifying (private, gpu, service method, or not a leaf
+// under native lowering for `leaf_target`) and counts entries matching no
+// owned declaration.
+fn ficScanWith(
+  program: Program
+  typed: Typed
+  hot_profile: FicHotProfile
+  leaf_bases: Map<str, bool>
+  leaf_target: str
+  files: List<FlFile>
+  loaded: Loaded | null
+  linked: Linked | null
+  owned: List<(int, int)>
+) -> FicScanOutput:
+  (public, _) = ifacePublicMaps(program)
+  has_hot = hot_profile.entries.length() > 0
+  if public.length() == 0 and not has_hot:
+    return FicScanOutput(
+      scan: FcaScanResult(sites: [], unplaced: [])
+      hot_skipped: []
+      hot_unmatched: 0
+    )
+  mut candidates: List<FcaCandidate> = []
+  mut raw_skipped: List<FicHotSkipped> = []
+  mut matched_entries = Map<str, bool>()
+  for fid in program.functions:
+    if not fcaOwnedNode(owned, fid): continue
+    f = program.nodes.get(fid) ?: continue
+    if f.kind != "fn": continue
+    if fcaSyntheticName(f.text): continue
+    linked_name = ifaceLinkedName(program, fid)
+    let hits: List<str> = []
+    if has_hot:
+      shown_name = fcaShownName(linked, linked_name)
+      now hits = ficMatchedHotEntries(hot_profile, linked_name, shown_name)
+      for hit in hits:
+        now matched_entries[hit] = true
+    if annotationOnId(program, fid, "inline") >= 0: continue
+    if fnIsGpu(f.value):
+      ficPushSkips(mut raw_skipped, hits, linked_name, loaded, f.line, f.col, "gpu function")
+      continue
+    if not ifaceFnIsPublic(public, linked_name):
+      ficPushSkips(mut raw_skipped, hits, linked_name, loaded, f.line, f.col, "private")
+      continue
+    is_block = blockParamNode(program, fid) >= 0
+    is_gen = not is_block and ficIsGenerator(program, typed, fid, linked_name)
+    let is_hot_leaf = false
+    if not is_block and not is_gen and hits.length() > 0:
+      now is_hot_leaf = leaf_bases.get(linked_name) ?: false
+      if not is_hot_leaf:
+        ficPushSkips(
+          mut raw_skipped
+          hits
+          linked_name
+          loaded
+          f.line
+          f.col
+          f'not a leaf under native lowering for ${leaf_target}'
+        )
+    if not is_block and not is_gen and not is_hot_leaf: continue
+    kind = if linked_name.contains("."): "method" else: "fn"
+    now candidates.push(FcaCandidate(node: fid, name: linked_name, kind: kind))
+  // Service methods live on `program.services` (not `program.functions`); check
+  // them against `--hot-leaves` so profile entries naming service methods emit
+  // a `service method` skip note instead of counting as unmatched.
+  if has_hot:
+    for sid in program.services:
+      if not fcaOwnedNode(owned, sid): continue
+      svc = program.nodes.get(sid) ?: continue
+      for kid in svc.kids:
+        if not fcaOwnedNode(owned, kid): continue
+        m = program.nodes.get(kid) ?: continue
+        if m.kind != "fn": continue
+        if fcaSyntheticName(m.text): continue
+        linked_name = ifaceLinkedName(program, kid)
+        shown_name = fcaShownName(linked, linked_name)
+        hits = ficMatchedHotEntries(hot_profile, linked_name, shown_name)
+        for hit in hits:
+          now matched_entries[hit] = true
+        if hits.length() == 0: continue
+        if annotationOnId(program, kid, "inline") >= 0: continue
+        ficPushSkips(mut raw_skipped, hits, linked_name, loaded, m.line, m.col, "service method")
+  scan = fcaPlaceAndSort(program, candidates, files, loaded): (t, b, s, l, c, _) =>
+    ficPlaceAt(t, b, s, l, c)
+  // Sort `--hot-leaves` skip notes deterministically by `(file, line, col)`.
+  mut skip_keyed = Map<int, int>()
+  mut skip_keys: List<int> = []
+  let sidx = 0
+  for s in raw_skipped:
+    key = fcaSortKey(s.file, s.line, s.col, skip_keyed)
+    now skip_keyed[key] = sidx
+    now skip_keys.push(key)
+    now sidx = sidx.add(1, saturate)
+  mut sorted_skipped: List<FicHotSkipped> = []
+  for key in skip_keys.sorted():
+    if s := raw_skipped.get(skip_keyed.get(key) ?: -1): now sorted_skipped.push(s)
+  let unmatched = 0
+  for entry in hot_profile.entries:
+    if not matched_entries.has(entry): now unmatched = unmatched.add(1, saturate)
+  FicScanOutput(scan: scan, hot_skipped: sorted_skipped, hot_unmatched: unmatched)
+
+// Scans owned declarations of a checked program; only lowers for `ficLeavesOf`
+// when `hot_profile` is non-empty.
+fn ficScan[args, fs.read, task](
+  program: Program
+  typed: Typed
+  hot_profile: FicHotProfile
+  files: List<FlFile>
+  loaded: Loaded | null
+  linked: Linked | null
+  owned: List<(int, int)>
+  anchor_path: str
+) waits -> FicScanOutput | str:
+  leaf_target = ficLeafTarget()
+  let leaf_bases = Map<str, bool>()
+  if hot_profile.entries.length() > 0:
+    leaves <= ficLeavesOf(program, typed, loaded, anchor_path)
+    if leaves is str: return leaves
+    now leaf_bases = leaves
+  ficScanWith(program, typed, hot_profile, leaf_bases, leaf_target, files, loaded, linked, owned)
+
+// Formats `--hot-leaves` skip notes and unmatched-entry count for stderr.
+fn ficHotNoteLines(files: List<FlFile>, out: FicScanOutput) -> List<str>:
+  mut lines: List<str> = []
+  for s in out.hot_skipped:
+    file = files.get(s.file) ?: continue
+    shown = shownPath(file.path)
+    now lines.push(
+      f'${shown}:${s.line}: note: `--hot-leaves` entry `${s.entry}` not annotated: ${s.why}'
+    )
+  if out.hot_unmatched > 0:
+    noun = if out.hot_unmatched == 1: "entry" else: "entries"
+    now lines.push(
+      f'lsc fix --inline-contracts: ${out.hot_unmatched} `--hot-leaves` ${noun} matched no owned declaration'
+    )
+  lines
+
+// `lsc fix --inline-contracts`, for `fixTool` (fix.lsc): `given` is the
+// command's words, `paths` its sources, `deps` its `--dep` folders, `target`
+// the target the program is checked for, and `hot_leaves_path` the optional
+// `--hot-leaves <file>` profile path (empty when omitted).
+fn inlineContractsTool[args, clock, env, fs.read, fs.write, log, task](
+  given: List<str>
+  paths: List<str>
+  deps: List<(str, str)>
+  target: str
+  check: bool
+  exit_changed: bool
+  hot_leaves_path: str
+  mut notes: DiagNotes
+) waits -> int in 0..255:
+  let hot_profile = ficNoHotProfile()
+  if hot_leaves_path != "":
+    read <= fs.readTextStrict(hot_leaves_path)
+    if read is str:
+      now hot_profile = ficParseHotLeaves(read)
+    else:
+      log.error(f'lsc fix --inline-contracts: cannot read `--hot-leaves` file `${hot_leaves_path}`')
+      return 1
+  owned_check <= flLoadOwned(
+    paths
+    deps
+    target
+    "lsc fix --inline-contracts: the program does not check, so it adds no `@inline`: fix the error below, then run it again"
+    mut notes
+  )
+  if owned_check is int: return owned_check
+  found = owned_check.found
+  files = owned_check.files
+  anchor = paths.get(0) ?: ""
+  out <= ficScan(
+    found.program
+    found.typed
+    hot_profile
+    files
+    found.loaded
+    found.linked
+    owned_check.owned
+    anchor
+  )
+  if out is str:
+    log.error(f'lsc fix --inline-contracts: could not compute leaf plan: ${out}')
+    return 1
+  await fcaRunTool(
+    ficToolSpec()
+    given
+    deps
+    files
+    found.linked
+    out.scan
+    check
+    exit_changed
+    ficHotNoteLines(files, out)
+  )

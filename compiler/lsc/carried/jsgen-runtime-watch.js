@@ -1487,7 +1487,7 @@ function $watchSchedule(w) {
 // The bound is the host's max_queued_events where it is below 16,384, its
 // default, else 16,384, read once at the first hint counted
 // (`$watchQueueBound`): a lower one is where the kernel drops events
-// first, and a higher one would let a turn hold the loop longer (below).
+// first, and a higher one would let a turn hold the loop longer (above).
 let $watchKernelQueue = 0;
 const $watchDefaultQueue = 16384;
 // Where `$watchQueueBound` reads the host's bound. A `let`, so that

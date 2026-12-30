@@ -65,17 +65,16 @@ fn lsc_test(root: &Path, cache: &Path, args: &[&str], targets: &[String]) -> Out
         .env("LSC_DIAGNOSTICS_LOG", "off")
         .env_remove("LSC_RUN_CACHE")
         .env_remove("LSC_RUN_CACHE_LOG")
+        .env_remove("LSC_RUN_CACHE_READ")
         .checked_output()
 }
 
-/// compiler/lsc's test files run in `LSC_UNIT_SHARDS` shards, each its
-/// own `lsc test` of its share of the files (`lsc_unit_share`) with a
-/// cache home of its own. As one `lsc test compiler/lsc` they built in
-/// about 50 s and then ran their 2,293 tests in one program for 362 to
-/// 376 s, cold cache or warm (a run on an 8-core build host, Nov 28 2026), and
-/// took 441 to 522 s in our CI's whole-suite pull runs, where they started
-/// late and ended their slice each time (the long poles of the whole-suite runs). Each shard
-/// builds the folder again (about 60 s), the trade for the shorter tail.
+/// compiler/lsc's test files run in eight shards, each with its own
+/// cold cache and build. The Dec 29 2026 build-host measurement found
+/// 781 s of file execution and a 67 s build for the whole folder. The
+/// longest file took 217.2 s in the later cold-shard profile (205.7 s
+/// in the whole-folder run). More shards cannot split that file, but each
+/// would pay for another compiler test build.
 /// Kill switch: `LSC_UNIT_SHARDS=whole` runs the whole folder in shard 0,
 /// as before, and the other shards pass with nothing to do. For our CI
 /// that is a line `LSC_UNIT_SHARDS = "whole"` in .cargo/config.toml's
@@ -83,16 +82,55 @@ fn lsc_test(root: &Path, cache: &Path, args: &[&str], targets: &[String]) -> Out
 /// any other; locally, set it in the shell.
 const LSC_UNIT_SHARDS: usize = 8;
 
-/// compiler/lsc's test files that ran longest alone, with their seconds
-/// (a run on a build host, Nov 28 2026): `lsc_unit_share` deals them first, each
-/// to the share with the least so far, and every other file after them at
-/// one second each. A file missing from here only loses its weight.
+/// File execution seconds, rounded up, from `lsc test --file-times` on
+/// eight-core Linux PR reservations, Dec 29 2026. The whole-folder profile
+/// uses default workers; canonical_instance_name, lsco_v2_cli,
+/// stdio_inherited and query_stdio use the later cold-shard 6/7 profile
+/// with CI's two workers and one check job. That profile exposes compiler
+/// builds that the whole-folder run's shared cache had warmed. Files below
+/// 1.5 s keep weight one. `lsc_unit_share` deals longest first to the least
+/// loaded share. These exclude the test-program build each shard also pays.
 const LSC_UNIT_SLOW: &[(&str, u32)] = &[
-    ("link_item_names.test.lsc", 81),
-    ("checked_codec.test.lsc", 12),
-    ("compile_cli.test.lsc", 11),
+    ("canonical_instance_name.test.lsc", 218),
+    ("lsco_v2_cli.test.lsc", 134),
+    ("stdio_inherited.test.lsc", 92),
+    ("query_stdio.test.lsc", 78),
+    ("check_file.test.lsc", 65),
+    ("waits_declared.test.lsc", 62),
+    ("compile_cli.test.lsc", 56),
+    ("check_file_json_encode.test.lsc", 45),
+    ("coverage_cli.test.lsc", 38),
+    ("append_chains.test.lsc", 20),
+    ("fix_unplaced.test.lsc", 18),
+    ("check_file_json.test.lsc", 16),
+    ("sym_arena_tree.test.lsc", 16),
+    ("checked_codec.test.lsc", 11),
+    ("proc_pipes.test.lsc", 9),
+    ("daemon_intradir_deps.test.lsc", 8),
+    ("embedded_units.test.lsc", 8),
+    ("server.test.lsc", 7),
+    ("union_unify.test.lsc", 7),
+    ("falsifier_switches.test.lsc", 6),
+    ("query.test.lsc", 6),
+    ("release_outline.test.lsc", 6),
+    ("check_file_proc_hash.test.lsc", 5),
+    ("reach.test.lsc", 5),
+    ("retain_outline.test.lsc", 5),
+    ("static_if.test.lsc", 5),
+    ("type_ref.test.lsc", 5),
+    ("assign_in_place.test.lsc", 4),
+    ("cache_prune.test.lsc", 4),
+    ("link_patch.test.lsc", 4),
+    ("run_flight.test.lsc", 4),
     ("append_rest.test.lsc", 3),
+    ("bind_batch.test.lsc", 3),
+    ("fix_inline_contracts.test.lsc", 3),
+    ("query_confinement.test.lsc", 3),
+    ("source_units.test.lsc", 3),
+    ("fix_waits_sig.test.lsc", 2),
     ("method_kinds.test.lsc", 2),
+    ("operation_lists.test.lsc", 2),
+    ("run_build_cache.test.lsc", 2),
 ];
 
 /// The test files of compiler/lsc that shard `shard` of `shards` runs:
@@ -165,9 +203,9 @@ lsc_unit_shards!(
     the_lsc_unit_tests_pass_shard_7: 7,
 );
 
-/// The shards take each of compiler/lsc's test files once, each of
-/// `LSC_UNIT_SLOW`'s files is on a shard of its own among them, and
-/// `link_item_names.test.lsc`, which ran 81 s alone, is alone on its shard.
+/// The shards take every compiler test file exactly once, no shard is
+/// empty, and each weight names an existing file once with positive time.
+/// The longest file stays alone; other weighted files may share a shard.
 #[test]
 fn the_lsc_unit_shards_take_each_test_file_once() {
     assert_eq!(LSC_UNIT_LISTED, (0..LSC_UNIT_SHARDS).collect::<Vec<_>>());
@@ -187,12 +225,15 @@ fn the_lsc_unit_shards_take_each_test_file_once() {
     }
     let shards: Vec<Vec<String>> =
         (0..LSC_UNIT_SHARDS).map(|k| lsc_unit_share(&all, k, LSC_UNIT_SHARDS)).collect();
-    let shard_of_file = |name: &str| shards.iter().position(|share| share.iter().any(|f| f == name)).unwrap();
-    let mut slow_shards: Vec<usize> = LSC_UNIT_SLOW.iter().map(|(name, _)| shard_of_file(name)).collect();
-    slow_shards.sort();
-    slow_shards.dedup();
-    assert_eq!(slow_shards.len(), LSC_UNIT_SLOW.len(), "two of LSC_UNIT_SLOW's files share a shard");
-    assert_eq!(shards[shard_of_file("link_item_names.test.lsc")], ["link_item_names.test.lsc"]);
+    assert!(shards.iter().all(|share| !share.is_empty()), "an empty compiler unit shard");
+    let mut weighted: Vec<&str> = LSC_UNIT_SLOW.iter().map(|(name, _)| *name).collect();
+    weighted.sort_unstable();
+    weighted.dedup();
+    assert_eq!(weighted.len(), LSC_UNIT_SLOW.len(), "a file is weighted twice");
+    assert!(LSC_UNIT_SLOW.iter().all(|(_, seconds)| *seconds > 0), "a zero execution weight");
+    let longest = LSC_UNIT_SLOW.iter().max_by_key(|(_, seconds)| seconds).unwrap().0;
+    let longest_share = shards.iter().find(|share| share.iter().any(|name| name == longest)).unwrap();
+    assert_eq!(longest_share, &[longest]);
 }
 
 /// The dealing: longest first, each to the least loaded share. With `a`
@@ -370,11 +411,6 @@ fn the_list_check_names_a_test_file_whose_tests_are_not_listed() {
 const NOT_GAPS: &[(&str, &str, &str)] = &[
     (
         "lower_io.lsc",
-        "proc.attach is not built for macOS yet",
-        "the runtime's refusal text (runtime/io.lsc, `heldRefused`), not lsc's gap",
-    ),
-    (
-        "lower_io.lsc",
         "macOS can't signal a process bound to its identity yet",
         "the runtime's refusal text (runtime/io.lsc, `heldRefused`), not lsc's gap",
     ),
@@ -398,7 +434,6 @@ const NOT_GAPS: &[(&str, &str, &str)] = &[
         "is designed for the serialization milestone S1 and not built yet",
         "the Rust lsc refused it too: src/catalog.rs",
     ),
-    ("catalog.lsc", "`@wire(unknown: keep)` is not built yet", "the Rust lsc refused it too: src/catalog.rs"),
     (
         "catalog_serve.lsc",
         "which Catalog does not serve for an enum yet",
@@ -455,16 +490,20 @@ const NOT_GAPS: &[(&str, &str, &str)] = &[
         "has no JSON form yet: it mixes cases with other types",
         "the Rust lsc refused it too: src/json_codec.rs",
     ),
-    ("launch_grants.lsc", "is no launch grant yet", "lsc's own refusal, as its last Rust release gave it"),
+    (
+        "launch_grants.lsc",
+        "is no launch grant yet",
+        "the Rust lsc refused it too: src/check/launch_grants.rs",
+    ),
     (
         "launch_grants.lsc",
         "which a grant cannot do yet",
-        "lsc's own refusal, as its last Rust release gave it",
+        "the Rust lsc refused it too: src/check/launch_grants.rs",
     ),
     (
         "launch_grants.lsc",
         "one capability over several paths is not built yet",
-        "lsc's own help line, as its last Rust release gave it",
+        "the Rust lsc's help line too: src/check/launch_grants.rs",
     ),
     ("lexer.lsc", "units on floats are not supported yet", "the Rust lsc refused it too: src/lexer.rs"),
     (

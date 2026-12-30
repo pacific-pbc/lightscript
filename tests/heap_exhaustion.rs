@@ -503,21 +503,10 @@ fn a_budget_heap_fits_a_block_at_its_own_size_when_mapping_fails() {
     assert!(exhausted > 0, "no limit ran out of address space with budget left");
 }
 
-/// An earlier probe as it was found (at
-/// 2030fabe): `proc.output` of `head -c N /dev/zero`, N shifting from
-/// 8,000 to 280,000 bytes, 5,000 calls one at a time under a 64 MiB
-/// budget, so about 300 KB is live. Each call's output buffer grows by
-/// doubling, so its blocks take many sizes; without size classes under a
-/// budget (lsc's heap.lsc, `midClasses`) each new size bumps new bytes.
-/// Run r10477r10 (a PR build host, Nov 17): this head grew `mem.taken()` by
-/// 15.7 MB (16.5 MB built `--scheduled`), and stayed there to 20,000 calls;
-/// main (90e298e1) by 37 to 47 MB, and on without bound under larger budgets
-/// (135 MB at 20,000 calls under 512 MiB); this head with
-/// `midClasses(memory)` set to `memory == 0` by 54 to 59 MB, so this test
-/// fails with both. No call failed on any. A checked build (`--checked-heap`)
-/// grows about 48 MB here, over the 32 MiB bound, so this is not one of
-/// tests/programs, which tests/compiler_lsc_checked_runs.rs runs checked
-/// too.
+/// Keep the original subprocess workload as a functional budget check.
+/// Its pipe-read boundaries depend on scheduling even with fixed child
+/// sizes, so its allocator footprint is not a stable size-class oracle.
+/// The direct allocation probe below checks that property separately.
 const SHIFTING_OUTPUTS: &str = r#"fn run[proc](n: int) -> int:
   out <= proc.output("/usr/bin/head", args: ["-c", n.text(), "/dev/zero"], timeout_ms: 30000)
   if out is IoError: return -1
@@ -544,16 +533,58 @@ fn main[log, proc, mem]():
 "#;
 
 #[test]
-fn a_budget_heap_keeps_shifting_outputs_in_size_classes() {
+fn a_budget_heap_collects_shifting_subprocess_outputs() {
     let executable = build("shifting-outputs", SHIFTING_OUTPUTS, "64_mib");
     let output = Command::new(&executable).output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{:?}: {}", output.status, String::from_utf8_lossy(&output.stderr));
     let words: Vec<&str> = stdout.split_whitespace().collect();
     assert_eq!(words.len(), 4, "{stdout}");
-    let grown: u64 = words[1].parse().unwrap();
     assert_eq!(words[3], "0", "calls failed: {stdout}");
-    assert!(grown <= 32 << 20, "mem.taken() grew {grown} bytes over 5,000 calls: {stdout}");
+}
+
+/// Ascending output capacities share one mid-size class. Each round keeps
+/// a larger barrier alive before dropping its output, so reclaim cannot
+/// merge adjacent output holes to rescue an allocator without classes.
+/// Reading the output after creating the barrier keeps their lifetimes
+/// overlapping; reading all barriers at the end keeps those holes apart.
+/// With a 64 MiB budget, three Dec 6 Linux runs grew 21,057,536 bytes
+/// each; setting heap.lsc's `midClasses(memory)` to `memory == 0` grew
+/// 37,816,320 each. Keep the original 32 MiB bound, without pipe timing.
+/// This is plain/unchecked, not a tests/programs checked-heap probe.
+const SHIFTING_CLASS_BLOCKS: &str = r#"fn round(n: int in 65536..69632) -> (Bytes, bool):
+  mut output = Bytes.withCapacity(n)
+  now output.append(Bytes([7, 8, 9]))
+  mut barrier = Bytes.withCapacity(80000)
+  now barrier.append(Bytes([4, 5, 6]))
+  ok = output.get(0) == 7 and output.get(2) == 9
+  (barrier, ok)
+
+fn main[log, mem]():
+  mut held: List<Bytes> = []
+  let failed = 0
+  start = mem.taken()
+  for i in 0.until(256):
+    (barrier, ok) = round(65536 + 16 * i)
+    if not ok: now failed = failed.add(1, saturate)
+    now held.push(barrier)
+  for barrier in held:
+    if barrier.get(0) != 4 or barrier.get(2) != 6:
+      now failed = failed.add(1, saturate)
+  print(f'grown ${mem.taken().sub(start, saturate)} failed ${failed}')
+"#;
+
+#[test]
+fn a_budget_heap_keeps_shifting_outputs_in_size_classes() {
+    let executable = build("shifting-classes", SHIFTING_CLASS_BLOCKS, "64_mib");
+    let output = Command::new(&executable).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{:?}: {}", output.status, String::from_utf8_lossy(&output.stderr));
+    let words: Vec<&str> = stdout.split_whitespace().collect();
+    assert_eq!(words.len(), 4, "{stdout}");
+    let grown: u64 = words[1].parse().unwrap();
+    assert_eq!(words[3], "0", "buffer content changed: {stdout}");
+    assert!(grown <= 32 << 20, "mem.taken() grew {grown} bytes over 256 rounds: {stdout}");
 }
 
 /// A program that wrote through `stdio.output`, which turns

@@ -15,7 +15,7 @@
 //!    again from the stub, with clang's assembler and ld.lld (a linker script
 //!    that places the sections at the same addresses, and `--defsym` for the
 //!    program's symbols), and must not change. Without them this is skipped,
-//!    except in CI (`CI` set), where it fails. `LSC_REWRITE_FIXTURES=1`
+//!    except in CI (`CI` or `LSC_CI_HOME` set and non-empty), where it fails. `LSC_REWRITE_FIXTURES=1`
 //!    writes boot.txt instead.
 //! 3. `== errors`: what the assembler and its link refuse, each naming its
 //!    line, and the farthest each short branch reaches.
@@ -23,6 +23,8 @@
 //! The program runs through `lsc_test_compiler::path()`, and nothing here
 //! reads the Rust lsc's library, so the test outlives it.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
@@ -398,8 +400,8 @@ fn the_expected_bytes_are_what_clang_and_ld_lld_give() {
         && link(&probe_object, &script, &[], &directory.join("probe"))
             .is_ok_and(|output| output.status.success());
     assert!(
-        works || std::env::var_os("CI").is_none(),
-        "`{}` cannot assemble and link for aarch64-none-elf with ld.lld, and `CI` is set",
+        works || !ci::on_ci(),
+        "`{}` cannot assemble and link for aarch64-none-elf with ld.lld, and `CI` or `LSC_CI_HOME` is set",
         clang()
     );
     if !works {

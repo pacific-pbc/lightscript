@@ -13,6 +13,11 @@ fn libraryHandleFields(self: Typer, env: Env, ty: int, at: int) -> null | Diagno
       self.at(at, "an `Rng` has no fields: draw through its methods")
       rngMethodsHelp()
     )
+  if (
+    (name == procGrantsPrefix() + "PipeReader" or name == procGrantsPrefix() + "PipeWriter")
+    and not self.function_name.startsWith(procGrantsPrefix())
+  ):
+    return self.at(at, "a process pipe has no fields: use its directional methods")
   if isSecret(name) and not self.function_name.startsWith("lsc-builtin::secret::"):
     return withHelp(
       self.at(at, "a `Secret` has no fields: its value is read only by `reveal()`")
@@ -78,7 +83,7 @@ fn missingField(
   if k == "Process":
     return withHelp(
       d
-      "a `Process` has the fields `stdin`, `stdout`, `stderr`, `pid`, the child's process id, and `pty`, the master of the terminal `pty:` gives it"
+      "a `Process` has the fields `stdin`, `stdout`, `stderr`, `pid`, the child's process id, `identity`, its spawn-captured string or null, and `pty`, the master of the terminal `pty:` gives it"
     )
   if isCsvOptions(env, ty, fields): return withHelp(d, csvOptionsHelp(name))
   if name == "path" and k == "adt" and lscJsonType(env.info(ty).name) == "DecodeError":
@@ -357,24 +362,23 @@ fn fieldExpr(mut self: Typer, mut env: Env, id: int) -> Typing | Diagnostic:
       if fact := self.flow.fieldFact(found.root, found.path): now range = range.intersect(fact)
   Typing(ty: field.ty, range: range)
 
-// The root binding and path of a field path `s.a.b` whose value changes
-// only when its root binding does: the root is no `mut` binding and no
-// field on the path is `mut`.
+// The root binding and dotted path of a field-node chain `s.a.b` in
+// this typer's scope (no ADT check; callers that need ADT fields call
+// `fieldPath`).
+fn fieldNodeKey(self: Typer, id: int) -> FieldPathKey | null:
+  chain = fieldChainWith(self.program.nodes, self.node_overlay, id) ?: return null
+  local = self.lookup(chain.root) ?: return null
+  FieldPathKey(root: local.id, path: chain.path)
+
+// The root binding and path of a struct field path `s.a.b` that guards
+// can narrow; writes to the root or an overlapping field path end its
+// facts.
 fn fieldPath(self: Typer, mut env: Env, id: int) -> FieldPathKey | null:
-  mut names: List<str> = []
+  key = self.fieldNodeKey(id) ?: return null
   let at = id
   while true:
     n = self.nodeAt(at)
-    if n.kind == "name":
-      local = self.lookup(n.text) ?: return null
-      if local.mut_value: return null
-      let path = ""
-      let i = names.length()
-      while i > 0:
-        now i = i - 1
-        part = names.get(i) ?: ""
-        now path = if path == "": part else: path + "." + part
-      return FieldPathKey(root: local.id, path: path)
+    if n.kind == "name": return key
     if n.kind != "field": return null
     base = self.kid(at, 0)
     base_ty = self.fieldContract(env, self.typeAt(base) ?: return null, n.text)
@@ -382,9 +386,7 @@ fn fieldPath(self: Typer, mut env: Env, id: int) -> FieldPathKey | null:
     let found: FieldInfo | null = null
     for field in now env.fields(base_ty):
       if field.name == n.text and found is null: now found = field
-    field = found ?: return null
-    if field.mutable: return null
-    now names.push(n.text)
+    if found is null: return null
     now at = base
   null
 
@@ -412,17 +414,34 @@ fn narrowField(self: Typer, mut env: Env, side: int, other: int, op: str, flow: 
   now out.setFieldFact(key.root, key.path, narrowed)
   out
 
+// Check the RHS of a struct field write (`now x.f = e` or `now xs[i].f = e`),
+// including `json.Refusal.expected`'s literal requirement and declared range.
+fn checkFieldValue(
+  mut self: Typer
+  mut env: Env
+  owner: int
+  field_name: str
+  value: int
+  goal: Declared
+) -> null | Diagnostic:
+  // A `json.Refusal`'s `expected` is a literal, set this way too
+  // (catalog.lsc, `checkRefusalTexts`).
+  if field_name == "expected" and env.kind(owner) == "adt":
+    if jsonRefusal(self.program, env.info(owner).name) and self.kindAt(value) != "string":
+      return self.at(value, refusalTextMessage())
+  found = (now self.expr(mut env, value, goal.ty))!
+  self.valueFits(env, value, goal, found.ty, found.range)!
+  if env.hasRange(goal.ty) and found.ty != tyNever():
+    v = self.nodeAt(value)
+    self.fitsRange(v.line, v.col, found.range, goal.range, goal.text, boundShape(env, found.ty))!
+  null
+
 // `now x.f.g = e`. The last field must be `mut`, or be a direct field of
 // a `mut` binding: `mut` is shallow.
 fn mutateField(mut self: Typer, mut env: Env, id: int, path: List<str>) -> null | Diagnostic:
   s = self.nodeAt(id)
   local = self.lookup(s.text) ?: return self.unknownName(id, s.text)
   now self.recordBinding(id, local.id)
-  if self.flow.live:
-    mut flow = self.flow
-    now self.flow = deadFlow()
-    now flow.dropFieldFacts(local.id)
-    now self.flow = flow
   if self.inBlock(): callerTask(self, mut env, id, s.text, local.ty)!
   facts = if self.flow.live: self.flow.narrowed else: self.dead_narrowed
   let ty = facts.get(local.id) ?: local.ty
@@ -438,47 +457,25 @@ fn mutateField(mut self: Typer, mut env: Env, id: int, path: List<str>) -> null 
   let i = 0
   for f in path:
     now i = i.add(1, saturate)
-    if env.kind(self.fieldContract(env, ty, f)) == "interface":
-      return self.at(id, "interface fields are read-only")
-    if isSpan(env, ty): return self.at(id, "`Span`'s fields are read-only: make a new `Span`")
-    self.readerFields(env, ty, id)!
-    if env.kind(ty) != "adt":
-      return self.at(id, f'`${place}` is a `${env.text(ty)}`, which has no fields')
-    self.libraryHandleFields(env, ty, id)!
-    caseFields(self, env, ty, f, id)!
-    let found: FieldInfo | null = null
-    for field in now env.fields(ty):
-      if field.name == f and found is null: now found = field
-    if found is null:
-      bad = self.at(id, f'`${env.text(ty)}` has no field `${f}`')
-      known = now env.fields(ty)
-      if isCsvOptions(env, ty, known): return withHelp(bad, csvOptionsHelp(f))
-      help = self.missingFieldHelp(env, ty, known, f, place)
-      if help != "": return withHelp(bad, help)
-      return bad
-    field = found
+    field = (now self.writableField(mut env, ty, f, id, place))!
     if i == path.length():
-      if not (field.mutable or (i == 1 and local.mut_value)):
-        return self.at(
-          id
-          f'cannot mutate `${place}.${f}`: the field is not `mut` and `${place}` is not a `mut` binding'
-        )
+      self.checkWritableFieldMut(env, ty, field, id, place, i == 1, local.mut_value, "")!
       now target = field.declared
       now owner = ty
     now ty = field.declared.ty
     now place = place + "." + f
   goal = target ?: return aside("an empty field path")
   value = self.kid(id, 0)
-  // A `json.Refusal`'s `expected` is a literal, set this way too
-  // (catalog.lsc, `checkRefusalTexts`).
-  if path.last() == "expected" and env.kind(owner) == "adt":
-    if jsonRefusal(self.program, env.info(owner).name) and self.kindAt(value) != "string":
-      return self.at(value, refusalTextMessage())
-  found = (now self.expr(mut env, value, goal.ty))!
-  self.valueFits(env, value, goal, found.ty, found.range)!
-  if env.hasRange(goal.ty) and found.ty != tyNever():
-    v = self.nodeAt(value)
-    self.fitsRange(v.line, v.col, found.range, goal.range, goal.text, boundShape(env, found.ty))!
+  now self.checkFieldValue(mut env, owner, path.last() ?: "", value, goal)!
+  if self.flow.live:
+    (at_line, at_col) = self.afterPos(value)
+    written = joinFieldPath(path)
+    mut flow = self.flow
+    now self.flow = deadFlow()
+    now flow.endFieldFacts(local.id, written, at_line, at_col, s.line)
+    now flow.dropFieldBounds(local.id, written)
+    now flow.dropFieldFactsAt(local.id, written)
+    now self.flow = flow
   null
 
 // L7.4: the one spelling of a `Port`, `Port(n)`: the parser gives it the
@@ -544,6 +541,11 @@ fn structLiteral(
   // Only its module builds an `Rng`.
   if target == rngTypeName() and not self.inRngModule():
     return self.at(id, rngNotAStruct())
+  if (
+    (target == procGrantsPrefix() + "PipeReader" or target == procGrantsPrefix() + "PipeWriter")
+    and not self.function_name.startsWith(procGrantsPrefix())
+  ):
+    return self.at(id, "a process pipe comes from `p.reader(fd)` or `p.writer(fd)`, not a literal")
   if isSecret(target) and not self.function_name.startsWith("lsc-builtin::secret::"):
     return withHelp(self.at(id, secretLiteralError()), secretHelp())
   if isLibraryHandle(target) and not self.function_name.startsWith("lsc-builtin::hash::"):

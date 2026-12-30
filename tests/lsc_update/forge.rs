@@ -181,9 +181,9 @@ fn answer(mut stream: TcpStream, state: &Mutex<State>) {
 /// tests/lsc_pin_upgrade.rs (`LSC_TEST_COMPILER`, else a Rust `lsc` this
 /// cargo build made, where one is built, which Cargo.toml no longer does,
 /// else lsc's stage 2; tests/support/lsc_test_compiler.rs),
-/// and lsc for tests/compiler_lsc_update.rs, which runs both files' tests
-/// again. The fake releases are built by `lsc_test_compiler::path()` either
-/// way (`fake_lsc`).
+/// and lsc-bound (tests/support/lsc.rs) for tests/compiler_lsc_update.rs,
+/// which runs both files' tests again. The fake releases are built by
+/// `lsc_test_compiler::path()` either way (`fake_lsc`).
 pub fn tool() -> PathBuf {
     crate::lsc_under_test()
 }

@@ -65,6 +65,9 @@ mod lsc_test_compiler;
 mod seccomp_filter;
 #[path = "support/syscall_numbers.rs"]
 mod syscall_numbers;
+#[path = "support/waitid.rs"]
+#[allow(clippy::duplicate_mod)]
+mod waitid;
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -139,12 +142,7 @@ mod reaper {
     const PR_SET_CHILD_SUBREAPER: c_int = 36;
     const SYS_PIDFD_OPEN: c_long = 434;
     const SYS_PIDFD_SEND_SIGNAL: c_long = 424;
-    const SYS_WAITID: c_long = crate::syscall_numbers::waitid() as c_long;
-    const P_PIDFD: c_long = 3;
     const NO_SIGNAL: c_long = 0;
-    const WNOHANG: c_long = 1;
-    const WEXITED: c_long = 4;
-    const CLD_EXITED: i32 = 1;
     const ECHILD: i32 = 10;
     const ESRCH: i32 = 3;
     pub const SIGKILL: i32 = 9;
@@ -250,27 +248,29 @@ mod reaper {
         pub fn ended_within(&self, limit: Duration) -> Option<Result<i32, i32>> {
             let start = Instant::now();
             loop {
-                let mut info = [0i32; 32];
-                // SAFETY: waitid writes one 128-byte siginfo into `info`.
-                let got = unsafe {
-                    syscall(
-                        SYS_WAITID,
-                        P_PIDFD,
-                        self.fd as c_long,
-                        info.as_mut_ptr(),
-                        WEXITED | WNOHANG,
-                        0 as c_long,
-                    )
-                };
-                if got == 0 && info[4] != 0 {
-                    // si_code at byte 8, si_status at byte 24.
-                    return Some(if info[2] == CLD_EXITED { Ok(info[6]) } else { Err(info[6]) });
-                }
-                if got != 0 {
-                    // ECHILD can mean the process has not been adopted yet
-                    // or has already been reaped.
-                    let error = std::io::Error::last_os_error().raw_os_error();
-                    assert_eq!(error, Some(ECHILD), "waitid on the pidfd of {} failed", self.pid);
+                match crate::waitid::wait_status(
+                    crate::waitid::P_PIDFD,
+                    self.fd as u32,
+                    crate::waitid::WEXITED | crate::waitid::WNOHANG,
+                ) {
+                    Ok(Some((code, status))) => {
+                        return Some(if code == crate::waitid::CLD_EXITED {
+                            Ok(status)
+                        } else {
+                            Err(status)
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        // ECHILD can mean the process has not been adopted yet
+                        // or has already been reaped.
+                        assert_eq!(
+                            err.raw_os_error(),
+                            Some(ECHILD),
+                            "waitid on the pidfd of {} failed",
+                            self.pid
+                        );
+                    }
                 }
                 if start.elapsed() >= limit {
                     return None;
@@ -387,11 +387,11 @@ fn show[log](label: str, started: Process | IoError):
 
 fn main[proc, clock, log, stdio]():
   tied <= proc.start("/bin/sleep", args: ["300"], env: ["{tied}"], tied: true)
-  await show("tied", tied)
+  show("tied", tied)
   niced <= proc.start("/bin/sleep", args: ["300"], env: ["{niced}"], nice: 19, tied: true)
-  await show("niced", niced)
+  show("niced", niced)
   free <= proc.start("/bin/sleep", args: ["300"], env: ["{free}"], tied: false)
-  await show("free", free)
+  show("free", free)
   log("ready")
   _ <= stdio.input.read(max: 16)
   await clock.sleepMs({rest_ms})
@@ -1318,9 +1318,9 @@ fn main[proc, clock, log, stdio]():
     log("grants failed: " + grants.message)
     return
   tied <= proc.start("/bin/sleep", args: ["300"], env: ["{tied}"], confine: grants, tied: true)
-  await show("tied", tied)
+  show("tied", tied)
   free <= proc.start("/bin/sleep", args: ["300"], env: ["{free}"], confine: grants, tied: false)
-  await show("free", free)
+  show("free", free)
   log("ready")
   _ <= stdio.input.read(max: 16)
   await clock.sleepMs(300000)

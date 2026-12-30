@@ -1,0 +1,541 @@
+// lsc/web's head gate and whole-body deadline (`Connection.head_gate`,
+// `Connection.body_timeout_ms`). A gate answers a request from its head
+// alone, before any body byte is read and with no `100 Continue`; or lets
+// it on, with its own body limit or body deadline. A body that trickles in,
+// a byte every 100 ms so that no read waits its per-read timeout, is cut
+// at the body deadline: lsc/web's 408, or what `read_failed` gives, which
+// also answers a request deadline. The cases run as tasks beside each
+// other, about 1 s in all.
+//
+// lsc test lib/web/deadline/test_head_gate.lsc
+// targets: native
+
+import http
+import web
+
+error struct GateFailure:
+  message: str
+
+fn gateCheck(ok: bool, what: str) -> null | GateFailure:
+  if ok: null else: GateFailure(message: what)
+
+// The answer the gate gives /refuse and /linger, as a server that refuses from
+// the head writes its refusals: reason phrase "Response", `Connection: close` and
+// `Cache-Control: no-store` among the headers.
+fn refusalReply() -> web.Reply:
+  web.Reply(
+    status: 403
+    headers: [
+      http.Header(name: "Content-Type", value: "application/json")
+      http.Header(name: "Connection", value: "close")
+      http.Header(name: "Cache-Control", value: "no-store")
+    ]
+    body: "{\"error\":\"no\"}".bytes()
+  )
+
+fn refusalBytes() -> str:
+  "HTTP/1.1 403 Response\r\nContent-Type: application/json\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: 14\r\n\r\n{\"error\":\"no\"}"
+
+// The gate: /refuse is answered from its head and closed at once, /linger
+// the same with a lingering close; /broken gets an answer lsc/http
+// refuses to write (a header value with a line break); /small may send 4
+// bytes of body and /large 64; /slow has 400 ms for its body; anything
+// else goes on as the connection would take it.
+struct TestGate impl web.HeadGate:
+  fn check(self, head: http.RequestHead) -> web.HeadAnswer | web.HeadAdmit | null:
+    if head.target == "/refuse":
+      return web.HeadAnswer(reply: refusalReply(), reason: "Response", linger: false)
+    if head.target == "/broken":
+      broken = refusalReply().withHeader("X-Why", "no\r\nX-Injected: yes")
+      return web.HeadAnswer(reply: broken, reason: "Response", linger: false)
+    if head.target == "/linger": return web.HeadAnswer(reply: refusalReply(), reason: "Response")
+    if head.target == "/small": return web.HeadAdmit(body_bytes: 4)
+    if head.target == "/large": return web.HeadAdmit(body_bytes: 64)
+    if head.target == "/slow": return web.HeadAdmit(body_timeout_ms: 400)
+    null
+
+// Writes nothing for any failure: as no `read_failed`, apart from the
+// deadlines it now hears of.
+struct Silent impl web.ReadFailed:
+  fn reply(self, failure: web.ReadFailure) -> http.Refusal | null:
+    null
+
+// A JSON API's answer to a deadline: 408 `{"error":"deadline"}`, and
+// `{"error":"read"}` to any other failure.
+struct ApiDeadline impl web.ReadFailed:
+  fn reply(self, failure: web.ReadFailure) -> http.Refusal | null:
+    json = [http.Header(name: "Content-Type", value: "application/json")]
+    if failure.deadline and failure.timed_out and failure.started == true:
+      return http.Refusal(status: 408, headers: json, body: "{\"error\":\"deadline\"}".bytes())
+    http.Refusal(status: 400, headers: json, body: "{\"error\":\"read\"}".bytes())
+
+struct Pair:
+  server: Stream
+  client: Stream
+
+fn loopbackPair[net, listen]() waits -> Pair | IoError:
+  listener <= listen.tcp(Port(0))
+  l = listener!
+  connected <= net.connect("127.0.0.1", l.port(), timeout_ms: 5000)
+  if connected is IoError:
+    now l.close()
+    return connected
+  accepted <= l.accept(timeout_ms: 5000)
+  now l.close()
+  if accepted is IoError:
+    now connected.close()
+    return accepted
+  Pair(server: accepted, client: connected)
+
+// What the client read, whether its stream then ended cleanly, and how
+// long after its first write the end came; for `lateClient`, whether
+// every piece of the body it sent after the answer was written.
+struct Answer:
+  bytes: Bytes
+  clean: bool
+  ms: int
+  body_written: bool = true
+
+// Reads until the server closes, or 5 s pass with nothing.
+fn readToEnd[clock](s: Stream, began: int, first: Bytes) waits -> Answer:
+  mut answer = first
+  while true:
+    got <= s.read(max: 65536, timeout_ms: 5000)
+    if got is Bytes:
+      now answer.append(got)
+    else:
+      return Answer(bytes: answer, clean: got == null, ms: clock.monoMs().sub(began, saturate))
+  Answer(bytes: answer, clean: false, ms: 0)
+
+// Writes `sent` at once, then reads the answer.
+fn plainClient[clock](s: Stream, sent: Bytes) waits -> Answer:
+  began = clock.monoMs()
+  wrote <= s.write(sent, timeout_ms: 5000)
+  if wrote is IoError: return Answer(bytes: Bytes(), clean: false, ms: 0)
+  await readToEnd(s, began, Bytes())
+
+// Sends `head` alone, reads the answer to its end, and only then sends
+// the body the head announced, `pieces` writes of 16 KiB, 5 ms apart: a
+// client still uploading when the answer comes. A server that closed at
+// once has nothing of it unread, so it sends a FIN, and the answer reads
+// whole either way; but the body's writes then meet a reset, where a
+// lingering close reads and drops them.
+fn lateClient[clock](s: Stream, head: Bytes, pieces: int) waits -> Answer:
+  began = clock.monoMs()
+  wrote <= s.write(head, timeout_ms: 5000)
+  if wrote is IoError: return Answer(bytes: Bytes(), clean: false, ms: 0)
+  answer <= readToEnd(s, began, Bytes())
+  piece = "b".repeat(16384).bytes()
+  let ok = true
+  let i = 0
+  while i < pieces:
+    sent <= s.write(piece, timeout_ms: 2000)
+    if sent is IoError: now ok = false
+    await clock.sleepMs(5)
+    now i = i + 1
+  Answer(...answer, body_written: ok)
+
+// Sends a head that waits for `100 Continue`, reads one answer, and sends
+// the body only when that answer is the `100 Continue`; then reads the rest.
+fn continueClient[clock](s: Stream, head: Bytes, body: Bytes) waits -> Answer:
+  began = clock.monoMs()
+  _ <= s.write(head, timeout_ms: 5000)
+  first <= s.read(max: 65536, timeout_ms: 5000)
+  if first is Bytes:
+    if first.textLossy() == "HTTP/1.1 100 Continue\r\n\r\n": _ <= s.write(body, timeout_ms: 5000)
+    return await readToEnd(s, began, first)
+  Answer(bytes: Bytes(), clean: first == null, ms: 0)
+
+// Sends `head`, then `trickle` a byte at a time, each after a read that
+// waits 100 ms for the server's answer; stops sending once the answer
+// starts, and reads it to the end.
+fn trickleClient[clock](s: Stream, head: Bytes, trickle: Bytes) waits -> Answer:
+  began = clock.monoMs()
+  _ <= s.write(head, timeout_ms: 5000)
+  let i = 0
+  while i < trickle.length():
+    got <= s.read(max: 65536, timeout_ms: 100)
+    if got is Bytes: return await readToEnd(s, began, got)
+    if got == null:
+      return Answer(bytes: Bytes(), clean: true, ms: clock.monoMs().sub(began, saturate))
+    _ <= s.write(trickle.slice(i, i + 1) ?: Bytes(), timeout_ms: 5000)
+    now i = i + 1
+  await readToEnd(s, began, Bytes())
+
+// One case: whether `next` gave a request (answered 200 `got <body>`), its
+// `ended`, and what the client read.
+struct Outcome:
+  request: bool
+  ended: str
+  answer: Answer
+
+fn serveOne[clock](mut conn: web.Connection) waits -> bool:
+  got <= now conn.next()
+  if got is web.Request:
+    _ <= now conn.send(got, web.textReply(200, "got " + got.body.textLossy()))
+    return true
+  false
+
+// A connection with a 16-byte body limit and a 1 s per-read timeout, the
+// gate and deadlines given, against the client `kind`: "plain" writes
+// `sent`, "continue" sends `sent` and then `body` after a 100 Continue,
+// "trickle" sends `sent`, then `body` a byte per 100 ms, "late" sends
+// `sent`, reads the answer, then sends 16 pieces of 16 KiB.
+fn gateCase[net, listen, clock, task](
+  gate: web.HeadGate | null
+  body_ms: int in 1..86400000 | null
+  request_ms: int in 1..86400000 | null
+  failed: web.ReadFailed | null
+  kind: str
+  sent: str
+  body: str
+) waits -> Outcome | IoError:
+  pair <= loopbackPair()!
+  limits = http.RequestLimits(...http.requestLimits(), body_bytes: 16, read_timeout_ms: 1000)
+  mut conn = web.connectionWith(
+    pair.server
+    limits
+    request_timeout_ms: request_ms
+    read_failed: failed
+    head_gate: gate
+    body_timeout_ms: body_ms
+  )
+  client = if kind == "continue":
+    task continueClient(pair.client, sent.bytes(), body.bytes())
+  elif kind == "trickle":
+    task trickleClient(pair.client, sent.bytes(), body.bytes())
+  elif kind == "late":
+    task lateClient(pair.client, sent.bytes(), 16)
+  else:
+    task plainClient(pair.client, (sent + body).bytes())
+  served <= serveOne(mut conn)
+  ended = conn.ended
+  now conn.close()
+  answer <= client
+  now pair.client.close()
+  Outcome(request: served, ended: ended, answer: answer)
+
+fn shown(answer: Bytes) -> str:
+  answer.textLossy().takeChars(300)
+
+fn main[net, listen, clock, task]() waits -> null | IoError | GateFailure:
+  gate = TestGate() as web.HeadGate
+  waits = "Expect: 100-continue\r\nConnection: close\r\n"
+  refused = task gateCase(
+    gate
+    null
+    10000
+    null
+    "plain"
+    "POST /refuse HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n" + waits + "\r\n"
+    ""
+  )
+  uploading = "Content-Length: 262144\r\nConnection: close\r\n\r\n"
+  lingered = task gateCase(
+    gate
+    null
+    10000
+    null
+    "late"
+    "POST /linger HTTP/1.1\r\nHost: a\r\n" + uploading
+    ""
+  )
+  cut = task gateCase(
+    gate
+    null
+    10000
+    null
+    "late"
+    "POST /refuse HTTP/1.1\r\nHost: a\r\n" + uploading
+    ""
+  )
+  chunks = "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+  chunked_small = task gateCase(
+    gate
+    null
+    10000
+    null
+    "plain"
+    "POST /small HTTP/1.1\r\nHost: a\r\n" + chunks
+    "5\r\nhello\r\n0\r\n\r\n"
+  )
+  chunked_other = task gateCase(
+    gate
+    null
+    10000
+    null
+    "plain"
+    "POST /other HTTP/1.1\r\nHost: a\r\n" + chunks
+    "14\r\n" + "x".repeat(20) + "\r\n0\r\n\r\n"
+  )
+  chunked_large = task gateCase(
+    gate
+    null
+    10000
+    null
+    "plain"
+    "POST /large HTTP/1.1\r\nHost: a\r\n" + chunks
+    "28\r\n" + "x".repeat(40) + "\r\n0\r\n\r\n"
+  )
+  broken = task gateCase(
+    gate
+    null
+    10000
+    null
+    "plain"
+    "POST /broken HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    ""
+  )
+  continued = task gateCase(
+    gate
+    null
+    10000
+    null
+    "continue"
+    "POST /ok HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n" + waits + "\r\n"
+    "hello"
+  )
+  small = task gateCase(
+    gate
+    null
+    10000
+    null
+    "plain"
+    "POST /small HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n" + waits + "\r\n"
+    ""
+  )
+  large = task gateCase(
+    gate
+    null
+    10000
+    null
+    "plain"
+    "POST /large HTTP/1.1\r\nHost: a\r\nContent-Length: 40\r\nConnection: close\r\n\r\n"
+    "x".repeat(40)
+  )
+  others = task gateCase(
+    gate
+    null
+    10000
+    null
+    "plain"
+    "POST /other HTTP/1.1\r\nHost: a\r\nContent-Length: 40\r\nConnection: close\r\n\r\n"
+    "x".repeat(40)
+  )
+  slow = task gateCase(
+    null
+    500
+    60000
+    null
+    "trickle"
+    "POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: 12\r\nConnection: close\r\n\r\n"
+    "y".repeat(12)
+  )
+  admitted = task gateCase(
+    gate
+    null
+    60000
+    null
+    "trickle"
+    "POST /slow HTTP/1.1\r\nHost: a\r\nContent-Length: 12\r\nConnection: close\r\n\r\n"
+    "y".repeat(12)
+  )
+  silent = task gateCase(
+    null
+    500
+    60000
+    Silent() as web.ReadFailed
+    "trickle"
+    "POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: 12\r\nConnection: close\r\n\r\n"
+    "y".repeat(12)
+  )
+  heads = task gateCase(
+    null
+    null
+    500
+    ApiDeadline() as web.ReadFailed
+    "trickle"
+    "GET /h HTTP/1.1\r\nHost: a\r\nX-Long: "
+    "z".repeat(20)
+  )
+
+  a <= refused
+  b <= lingered
+  c <= continued
+  d <= small
+  e <= large
+  f <= others
+  g <= slow
+  h <= admitted
+  i <= silent
+  j <= heads
+  k <= cut
+  l <= chunked_small
+  m <= chunked_other
+  n <= chunked_large
+  o <= broken
+
+  // (1) Answered from the head: exactly the gate's bytes, with its reason
+  // phrase and no `100 Continue`, long before the 1 s per-read timeout
+  // that waiting for the 10 body bytes would take; closed at once.
+  one = a!
+  gateCheck(not one.request, "the refused request was served")!
+  gateCheck(
+    one.answer.bytes.textLossy() == refusalBytes()
+    f'the refusal read "${shown(one.answer.bytes)}"'
+  )!
+  gateCheck(one.answer.clean, "the refusal did not end cleanly")!
+  gateCheck(one.answer.ms < 700, f'the refusal took ${one.answer.ms} ms: it waited for the body')!
+  gateCheck(one.ended == "answered from the head: 403", f'the refusal ended "${one.ended}"')!
+
+  // (2) With a lingering close, a client still uploading its body when
+  // the answer comes reads the whole answer, then a clean end, and every
+  // write of its body goes through: the server reads and drops them.
+  two = b!
+  gateCheck(not two.request, "the lingered request was served")!
+  gateCheck(
+    two.answer.bytes.textLossy() == refusalBytes()
+    f'the lingered refusal read "${shown(two.answer.bytes)}"'
+  )!
+  gateCheck(two.answer.clean, "the lingered refusal did not end cleanly")!
+  gateCheck(two.answer.body_written, "the lingered refusal reset the client's upload")!
+  gateCheck(
+    two.ended == "answered from the head: 403"
+    f'the lingered refusal ended "${two.ended}"'
+  )!
+
+  // (2b) Closed at once (`linger: false`), the same client still reads
+  // the answer, but its upload meets a reset.
+  cut_at_once = k!
+  gateCheck(
+    cut_at_once.answer.bytes.textLossy() == refusalBytes()
+    f'the refusal closed at once read "${shown(cut_at_once.answer.bytes)}"'
+  )!
+  gateCheck(
+    not cut_at_once.answer.body_written
+    "the refusal closed at once took the whole upload: it lingered"
+  )!
+
+  // (3) A request the gate lets on gets its `100 Continue`, and then its
+  // body is read.
+  three = c!
+  ctext = three.answer.bytes.textLossy()
+  gateCheck(three.request, f'the admitted request was not served: "${three.ended}"')!
+  gateCheck(
+    (
+      ctext.startsWith("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n")
+      and ctext.endsWith("got hello")
+    )
+    f'the admitted request read "${shown(three.answer.bytes)}"'
+  )!
+
+  // (4) The gate's 4-byte limit refuses a 5-byte body from its head:
+  // lsc/web's 413 with the gate's limit, and no `100 Continue`.
+  four = d!
+  dtext = four.answer.bytes.textLossy()
+  gateCheck(not four.request, "the body over the gate's limit was served")!
+  gateCheck(
+    dtext.startsWith("HTTP/1.1 413 ") and dtext.contains("\"limit\":4")
+    f'the gate\'s limit read "${shown(four.answer.bytes)}"'
+  )!
+  gateCheck(four.ended.startsWith("refused: 413 "), f'the gate\'s limit ended "${four.ended}"')!
+
+  // (5) The gate's 64-byte limit takes a 40-byte body past the
+  // connection's 16.
+  five = e!
+  gateCheck(
+    five.request and five.answer.bytes.textLossy().endsWith("got " + "x".repeat(40))
+    f'the gate\'s larger limit read "${shown(five.answer.bytes)}", ended "${five.ended}"'
+  )!
+
+  // (6) A gate that gives null keeps the connection's limit.
+  six = f!
+  ftext = six.answer.bytes.textLossy()
+  gateCheck(
+    not six.request and ftext.startsWith("HTTP/1.1 413 ") and ftext.contains("\"limit\":16")
+    f'the default limit read "${shown(six.answer.bytes)}"'
+  )!
+
+  // (7) A body that trickles in passes no 1 s read timeout and no 60 s
+  // request deadline, but not the 500 ms body deadline: 408.
+  seven = g!
+  gtext = seven.answer.bytes.textLossy()
+  gateCheck(not seven.request, "the trickled body was served")!
+  gateCheck(
+    gtext.startsWith("HTTP/1.1 408 ") and gtext.contains("request_timeout")
+    f'the body deadline read "${shown(seven.answer.bytes)}"'
+  )!
+  gateCheck(
+    seven.ended == "refused: 408 the request body did not arrive within 500 ms"
+    f'the body deadline ended "${seven.ended}"'
+  )!
+  gateCheck(seven.answer.ms < 1500, f'the body deadline came after ${seven.answer.ms} ms')!
+
+  // (8) The gate's own body deadline.
+  eight = h!
+  gateCheck(
+    (
+      not eight.request
+      and eight.ended == "refused: 408 the request body did not arrive within 400 ms"
+    )
+    f'the gate\'s body deadline ended "${eight.ended}"'
+  )!
+
+  // (9) With a `read_failed` that gives null, the body deadline closes
+  // with nothing written.
+  nine = i!
+  gateCheck(
+    nine.answer.bytes.length() == 0
+    f'the silent body deadline read "${shown(nine.answer.bytes)}"'
+  )!
+  gateCheck(
+    nine.ended == "read: the request body did not arrive within 500 ms"
+    f'the silent body deadline ended "${nine.ended}"'
+  )!
+
+  // (10) A request deadline goes to `read_failed` too, as a deadline.
+  ten = j!
+  gateCheck(
+    ten.answer.bytes.textLossy().endsWith("\r\n\r\n{\"error\":\"deadline\"}")
+    f'the request deadline read "${shown(ten.answer.bytes)}"'
+  )!
+  gateCheck(ten.ended.endsWith("; answered 408"), f'the request deadline ended "${ten.ended}"')!
+
+  // (11) A chunked body past the gate's 4-byte limit: lsc/web's 413 with
+  // the gate's limit.
+  eleven = l!
+  ltext = eleven.answer.bytes.textLossy()
+  gateCheck(
+    not eleven.request and ltext.startsWith("HTTP/1.1 413 ") and ltext.contains("\"limit\":4")
+    f'the chunked body past the gate\'s limit read "${shown(eleven.answer.bytes)}"'
+  )!
+
+  // (12) A gate that gives null keeps the connection's 16 bytes for a
+  // chunked body too.
+  twelve = m!
+  mtext = twelve.answer.bytes.textLossy()
+  gateCheck(
+    not twelve.request and mtext.startsWith("HTTP/1.1 413 ") and mtext.contains("\"limit\":16")
+    f'the chunked body past the default limit read "${shown(twelve.answer.bytes)}"'
+  )!
+
+  // (13) A chunked body within the gate's 64 bytes is read whole.
+  thirteen = n!
+  gateCheck(
+    thirteen.request and thirteen.answer.bytes.textLossy().endsWith("got " + "x".repeat(40))
+    f'the chunked body within the gate\'s limit read "${shown(thirteen.answer.bytes)}"'
+  )!
+
+  // (14) An answer lsc/http refuses to write goes out as its plain 500,
+  // and `ended` says what the wire went without, as `send`'s `dropped`
+  // does: the gate's status alone would claim a 403 that never went out.
+  fourteen = o!
+  otext = fourteen.answer.bytes.textLossy()
+  gateCheck(not fourteen.request, "the broken answer's request was served")!
+  gateCheck(
+    otext.startsWith("HTTP/1.1 500 ") and not otext.contains("X-Injected")
+    f'the broken answer read "${shown(fourteen.answer.bytes)}"'
+  )!
+  dropped = "answered from the head: 403; dropped: lsc/http refused the 403 reply"
+  gateCheck(fourteen.ended.startsWith(dropped), f'the broken answer ended "${fourteen.ended}"')!
+  null

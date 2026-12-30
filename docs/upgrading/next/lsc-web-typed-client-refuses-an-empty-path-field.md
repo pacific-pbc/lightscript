@@ -1,7 +1,7 @@
 ---
 kind: behaviour
 fix: none
-pr: lsc/web-derive-fu
+pr: 25383
 ---
 
 # lsc/web: the typed client refuses an empty path field before sending

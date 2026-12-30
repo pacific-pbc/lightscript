@@ -210,8 +210,8 @@ fn collisions_are_reported_without_renaming_the_function() {
     assert_eq!(source.read(), input);
 }
 
-/// The collision stops the fix with no rename, as before. Since a later change the
-/// source-level rewrites still run past such a stop (fix_past_stop.lsc), so
+/// The collision stops the fix with no rename, as before. Since a later change
+/// the source-level rewrites still run past such a stop (fix_past_stop.lsc), so
 /// `() => "local"` becomes `=> "local"` (`zero-param-arrows`); the names
 /// that collide are left as they are.
 #[test]
@@ -481,4 +481,37 @@ fn a_renamed_service_methods_calls_name_their_rule() {
         ],
         "{said}"
     );
+}
+
+/// A snake_case `@check` function that a typed JSON call's codec calls
+/// keeps its name: a program that reads JSON imports lsc/json, so it is a
+/// program of modules, whose own functions `lsc fix` asks to be renamed by
+/// hand. So no fix moves the name a by-type codec hashes for the check
+/// (`typedCheckFnH…`), and the program decodes and refuses as before.
+#[test]
+fn a_snake_case_check_function_a_codec_calls_keeps_its_name() {
+    let input = "import lsc/json\n\nfn is_small(n: int) -> bool:\n  n < 100\n\nstruct Span:\n  @check(is_small, \"a number under 100\")\n  weight: int\n\nfn main[log]():\n  a = json.decode<Span>(\"{\\\"weight\\\": 3}\")\n  if a is Span: log(a.weight.text())\n  b = json.decode<Span>(\"{\\\"weight\\\": 300}\")\n  if b is not Span: log(\"refused\")\n";
+    let source = Source::new("check-fn-codec", input);
+    assert_program_output(&source, "3\nrefused\n");
+    let output = source.run(&[]);
+    let said = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{said}");
+    assert!(said.contains("is_small") && said.contains("manually"), "{said}");
+    assert_eq!(source.read(), input, "{said}");
+    assert_program_output(&source, "3\nrefused\n");
+}
+
+/// A struct of a built-in's name that a typed JSON call reads is renamed
+/// (`MyWatch`), with the call's type argument. By type, its codecs' names
+/// hash the type, so the rename renames them. The built-in rename runs on
+/// its own link before the checked rewrite, so both sides of the fix's
+/// before-and-after check already hold `MyWatch` and the same codec names,
+/// and nothing moves between them. The fixed program decodes.
+#[test]
+fn a_struct_of_a_builtins_name_a_codec_reads_is_renamed() {
+    let input = "import lsc/json\n\nstruct Watch:\n  name: str\n\nfn main[log]():\n  a = json.decode<Watch>(\"{\\\"name\\\": \\\"a\\\"}\")\n  if a is Watch: log(a.name)\n";
+    let source = Source::new("builtin-struct-codec", input);
+    let fixed = source.fix();
+    assert_eq!(fixed, input.replace("Watch", "MyWatch"));
+    assert_program_output(&source, "a\n");
 }

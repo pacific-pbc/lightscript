@@ -20,7 +20,7 @@ pr: 6386
    a run cache that can't be written, a run takes no lease and uses the
    cache as before.
 2. What they see. The run cache holds a `<key>.lock` file, empty, beside
-   each kept program's `<key>.meta`; a prune removes it with its entry,
+   each kept program's meta file (`<key>.<name>.meta`); a prune removes it with its entry,
    and a lock file left alone, as an older lsc's prune leaves one, in its
    turn. A run whose kept program is gone when it is to start, as when
    an older lsc's prune, which takes no lock, removed it after the check,
@@ -36,7 +36,7 @@ pr: 6386
    so the entry is checked and run without one` where the lock file
    can't be opened.
 3. Who it hits. A tool that lists the run cache's folder and expects
-   only `<key>` folders, `<key>.meta` and `.manifest` files there, and a
+   only `<key>` folders, `<key>.<name>.meta` and `.manifest` files there, and a
    runner that matched the phrase to report a test that did not start,
    such as project Q's, which now sees it only on a second
    loss.

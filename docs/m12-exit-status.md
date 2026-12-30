@@ -14,7 +14,7 @@ Tentatively decided Sep 26 2026; it can be overruled
    2. `null`: status 0;
    3. error structs: the program writes the error to standard error and
       exits with status 1. The first line is `Name: message` when the error
-      has a `message: String` field, and `Name` otherwise. Each other field
+      has a `message: str` field, and `Name` otherwise. Each other field
       follows, in declaration order, on a line of its own: two spaces, its
       name, `: ` and its value as `log.debug` writes it, as
       `  at: test_sum.lsc:7` (stdlib S1-27; until then only the first line
@@ -24,9 +24,9 @@ Tentatively decided Sep 26 2026; it can be overruled
       may hold a secret. Control bytes in the message and in each value are
       escaped (`\n`, `\t`, `\xHH`), so each stays one line and carries no
       terminal control sequence. The report of an error whose fields are
-      Strings, integers and bools takes nothing from the heap: a String is
+      `str` values, integers and bools takes nothing from the heap: a `str` is
       written as it is, and an integer's or a bool's text is made on the
-      stack. Another field's text is a new String. The error's trace comes
+      stack. Another field's text is a new `str`. The error's trace comes
       last (docs/reference.md, "Error traces"): one line per place,
       `  at function (file:line)`, escaped in the same way. When the trace
       dropped some places, the line `  ... N more` follows the 16th. An

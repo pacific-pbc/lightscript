@@ -27,9 +27,10 @@ lsc2, the self-hosted compiler, as `lsc`.
    (a snake_case function in a program lsc reads alone, an old size on a
    `#!` line) fails with a line naming it, and records nothing. A
    folder's test files, `x.test.lsc`, are checked with it, a package's
-   too, as `lsc test` builds it. A package with a module that no root
-   reaches stands aside (exit 2) until lsc2 checks it. `--list` prints
-   lsc's table and one more line on standard error.
+   too, as `lsc test` builds it. A package's modules that no root reaches
+   are each checked on their own, with their test files: an error there
+   fails the set and records nothing. `--list` prints lsc's table and one
+   more line on standard error.
 3. Who it hits. A project that bumps to the lsc2 release from a pin
    older than lsc's last Rust release, or with no `lightscript.migrated`.
    The projects our downstream-bump tool moves reach the last Rust

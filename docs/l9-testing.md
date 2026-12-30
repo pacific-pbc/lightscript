@@ -5,10 +5,10 @@ same on native and on node (stdlib roadmap S1-27: `lsc test`
 runs `test_*.lsc`). Until now each test wrote its own `TestFailure` and
 `expect` (lib/path/tests, reference.md's old example); a failure said what
 failed but not where, and showed a compared value only if the test built
-the String by hand. This adds the package and the three language pieces
+the `str` by hand. This adds the package and the three language pieces
 it needs, each usable on its own:
 
-1. `debugText(x)`: the line `log.debug(x)` writes, as a String.
+1. `debugText(x)`: the line `log.debug(x)` writes, as a `str`.
 2. The `Equal` bound: a generic function may compare and show a `T`.
 3. `callerLocation()`: the `file:line` of the call to the function it is
    written in.
@@ -21,30 +21,30 @@ test's verdict.
 ## The package
 
 `lib/testing/package.lsc`: name `lsc/testing`, version `0.2.0`, the
-optional capabilities `listen?` and `random?` (for the free ports, item
-8; an importer that grants neither still has every check), no
-dependencies. lsc carries it: `import lsc/testing`.
+optional capabilities `env?`, `listen?` and `random?` (for `onCi` and the
+free ports, items 9 and 8; an importer that grants none still has every
+check), no dependencies. lsc carries it: `import lsc/testing`.
 
-1. `expect(ok: bool, message: String) -> null | TestFailure`.
+1. `expect(ok: bool, message: str) -> null | TestFailure`.
 2. `expectEqual<T: Equal>(actual: T, expected: T) -> null | NotEqual`.
-3. `error struct TestFailure { message: String, at: String }` and
-   `error struct NotEqual { message: String, at: String, expected:
-   String, actual: String }`; `type Failure = TestFailure | NotEqual`.
+3. `error struct TestFailure { message: str, at: str }` and
+   `error struct NotEqual { message: str, at: str, expected:
+   str, actual: str }`; `type Failure = TestFailure | NotEqual`.
 4. A check gives `null` when it holds, so `testing.expect(...)!` returns
    the failure from `main`, which prints it and exits 1.
 5. `at` is `callerLocation()`: the line of the test that called the check.
    A helper passes its own caller's place as one more argument:
    `testing.expectEqual(xs, xs.sorted(), callerLocation())`.
 6. `NotEqual.expected` and `.actual` are `debugText([x])` without the
-   brackets, so a String is in quotes there and `"1"` reads apart from `1`.
+   brackets, so a `str` is in quotes there and `"1"` reads apart from `1`.
    When both are 40 bytes or less, the message is
    `expected <e>, actual <a>`. Otherwise it is the text from 20 characters
    before the first difference to 20 after the last one, at most 80
    characters, with `…` where the value goes on, and where the difference
    starts: `expected …160, 170, 180…, actual …160, 7, 180… (from printed
    character 76)`. The diff is of the printed text, so it serves a
-   String, a List and a struct alike. For two Strings the place is a
-   character of the String, counted from 1, not of its printed text: the
+   `str`, a List and a struct alike. For two `str` values the place is a
+   character of the `str`, counted from 1, not of its printed text: the
    opening quote is not counted, and an escape such as `\n` or `\u{1b}`
    counts as the one character it stands for, so `(from character 42)`
    is `s.chars()`'s 42nd. Any other value's place is a character of its
@@ -83,10 +83,16 @@ dependencies. lsc carries it: `import lsc/testing`.
    port and the stop after 50, the last two through `listenFreeFrom`, the
    loop with its draws from a seeded `Rng` (`listenFree` seeds one from
    `random` for each call), so the test takes the ports it will draw.
+9. CI environment detection (lib/testing/ci.lsc): `onCi[env]() -> bool`
+   returns `true` when either `CI` or `LSC_CI_HOME` is set and
+   non-empty, reading raw environment bytes so a non-UTF-8 value never
+   fails. It uses the optional `env` capability under the same carried
+   and path-dependency rules as `listenFree`. `lib/testing/ci.test.lsc`
+   tests the pure predicate and `env.with` overrides.
 
 ## `debugText(x)`
 
-A builtin function, as `print` is: `debugText(x) -> String`. It takes any
+A builtin function, as `print` is: `debugText(x) -> str`. It takes any
 value `print` takes (a value that holds data) and gives the line `print`
 and `log.debug` write, without the line feed. It needs no capability and
 works in prod builds. Native lowers it through `print`'s show machinery
@@ -119,9 +125,9 @@ downstream projects and bench use `struct Data`).
 The caller's file and line is the smallest feature that lets a check
 report its caller. `src/modules.rs` (`caller_locations`, at link time)
 gives each free function whose body calls `callerLocation()` a hidden
-last parameter, `caller$location: String`, a name no source can spell, and
+last parameter, `caller$location: str`, a name no source can spell, and
 `callerLocation()` reads it. Each call that passes the visible arguments
-gets one more, a String literal of the call's `file:line`. A call that
+gets one more, a string literal of the call's `file:line`. A call that
 passes one more argument itself passes its own place, as a helper passes
 on its caller's. So no runtime stack walk is needed, and both backends get
 the same text.
@@ -155,10 +161,10 @@ with each other field, in declaration order, on a line of its own:
 escaped as in the message (docs/m12-exit-status.md, rule 1.3). Native calls
 `lsc_main_error` once more for each field with the label and the shown
 text (`src/codegen/entry.rs`, `main_field_text`), so the runtimes are
-unchanged. A String field is passed as it is, and an integer's or a
+unchanged. A `str` field is passed as it is, and an integer's or a
 bool's text is made on the stack, so such a report needs no heap, as M12
-requires of a report without a String (tests/m12_shutdown.rs); any other
-field's text is a new String. Node passes `$mainError` the fields
+requires of a report without a `str` (tests/m12_shutdown.rs); any other
+field's text is a new `str`. Node passes `$mainError` the fields
 (`src/jsgen/entry.rs`, `src/jsgen-runtime-host.js`). A field whose text
 is empty is written `  name:`, with no space after the colon.
 
@@ -222,7 +228,7 @@ every field, through the same `$mainError` and with the same show helpers
 after `main` (compiler/lsc/js.lsc), so the module is the Rust lsc's byte for
 byte; lsc's `IoError` has `kind` and `path` (compiler/lsc/types.lsc),
 so their entries come from its fields as any struct's do. On native, a
-String, integer, bool or `String | null` field (an `IoError`'s `path`),
+`str`, integer, bool or `str | null` field (an `IoError`'s `path`),
 through the `mainError` helper, as the Rust lsc's runtime writes them
 (compiler/lsc/heap.lsc, `mainFieldOps`); any other field that `print`
 shows (a float, Bytes, a list, a map, a tuple, another union or a struct)
@@ -245,8 +251,9 @@ with the Rust lsc's.
    tests/l9_testing.rs runs as those run tests/programs.
 3. tests/compiler_lsc_n7.rs, `lsc_gives_each_call_its_place_as_lsc_does`:
    lsc's native and node programs print the places the Rust `lsc run` prints, for
-   one file and for a program of modules; tests/compiler_lsc_n13.rs holds
-   lsc's node modules, and a library export's, to the Rust lsc's byte for byte.
+   one file and for a program of modules; tests/compiler_lsc_n13.rs held
+   lsc's node modules, and a library export's, to the Rust lsc's byte for byte;
+   that test is gone.
 4. tests/errors/ and tests/help/: each misuse, and each help line's fix.
 5. tests/lsc_test.rs and tests/node_lsc_test.rs: the line under a failed
    check's verdict; src/test_runner.rs's unit test of its parsing.
@@ -257,6 +264,7 @@ with the Rust lsc's.
    whose checks move lines.
 8. tests/compiler_lsc_n9.rs: lsc's field lines (main-error.lsc), and its
    refusal of a field it cannot write yet; tests/compiler_lsc_n13.rs and
-   n13_tools.rs: lsc's node modules, `IoError`'s fields among them
+   n13_tools.rs checked lsc's node modules, `IoError`'s fields among them
    (tests/programs/node-capability-forms.lsc, and the packages whose
-   `main` can return one).
+   `main` can return one); both are gone, and no test in compiler/lsc
+   checks that today.

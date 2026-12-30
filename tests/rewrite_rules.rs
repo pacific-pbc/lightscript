@@ -10,8 +10,8 @@
 //!    tests/rewrite/'s, gives what it says (`--test`).
 //! 3. Every example's programs, before and after, build and run on both
 //!    compilers (the `lsc` under test, tests/support/lsc_test_compiler.rs,
-//!    and lsc) with the same output and exit status: where a rule claims
-//!    to keep what a program does, this tests it.
+//!    and lsc-bound, tests/support/lsc.rs) with the same output and exit
+//!    status: where a rule claims to keep what a program does, this tests it.
 //! 4. The command on a program of modules: `--check`, `--diff`, `--json`,
 //!    a write and a second run, `--list`, and its refusals: a program that
 //!    does not check, a rule that does not exist, a rule file the reader
@@ -238,8 +238,8 @@ fn scratch(name: &str) -> PathBuf {
     directory
 }
 
-/// `program` run by `compiler` (`lsc` or lsc2) as `main.lsc` in `dir`: its
-/// exit status and standard output.
+/// `program` run by `compiler` (`lsc` or lsc-bound) as `main.lsc` in
+/// `dir`: its exit status and standard output.
 fn ran(compiler: &Path, dir: &Path, program: &str) -> (Option<i32>, String) {
     std::fs::write(dir.join("main.lsc"), program).unwrap();
     let printed = run(Command::new(compiler).current_dir(dir).args(["run", "main.lsc"]));
@@ -630,8 +630,8 @@ fn refusals() {
 
 fn main[log]():
   for limit in [4]:
-    _ <= log.out(limit)
-    _ <= log.out(limit)
+    log(limit)
+    log(limit)
 ",
     )
     .unwrap();
@@ -659,8 +659,8 @@ fn main[log]():
 fn main[log]():
   for i in [1]:
     limit = 4
-    _ <= log.out(i)
-  _ <= log.out(limit)
+    log(i)
+  log(limit)
 ",
     )
     .unwrap();

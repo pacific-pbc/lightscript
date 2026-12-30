@@ -26,11 +26,11 @@ pr: 2291
       folder listings anywhere, but its write rules leave out lsc's own
       folder, the folders the starter's `LSC_CONFINE_KEEP_OUT` names,
       without `proc` /sys/fs/cgroup
-      (lsc-confine-leaves-sys-fs-cgroup-out-of-fs-write.md) and,
+      (docs/upgrading/next/lsc-confine-leaves-sys-fs-cgroup-out-of-fs-write.md) and,
       under `lsc run`, the lsc binary's folder
-      (fs-write-under-confine-leaves-out-lscs-own-folder.md, which also
+      (docs/upgrading/next/fs-write-under-confine-leaves-out-lscs-own-folder.md, which also
       gives the exception for its own stdin, stdout and stderr, and
-      lsc-confine-keep-out-leaves-folders-out-of-fs-write.md). Creating,
+      docs/upgrading/next/lsc-confine-keep-out-leaves-folders-out-of-fs-write.md). Creating,
       removing or renaming entries directly in the folders on the way to
       those paths is refused too; the /dev/null and stdio rules above
       still apply, as runtime/sandbox.lsc's module comment explains.

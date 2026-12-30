@@ -5,6 +5,9 @@ programs run faster than Rust's. Debug and non-optimized builds are
 expected to be part of that, but probably not the whole picture. This doc measures where `lsc` spends its compile time,
 compares it with Go on the same programs, and orders the levers.
 
+For the loader's batch-local carried-file selection cache and admitted-module
+identity index, see [Loader listing notes](loader-listing-notes.md).
+
 ## R-day gate
 
 R-day (Nov 14-17) ships the self-hosted lsc as `lsc` only if stage 2, the binary that
@@ -41,11 +44,345 @@ Two things in the harness changed on Nov 7, before run 9:
    migrations, changes 113 of the app's files (112 in runs 6 to 8). So runs
    9 and later build a different app from runs 1 to 8: compare ratios
    across them, not times.
-2. **Each side names its compiler**. The Rust lsc's builds,
-   warm-up, probes and the app's migration run with `LSC_COMPILER=rust`,
-   and each self-hosted lsc's with `LSC_COMPILER=lsc2`, so its front door, once it is installed as `lsc`, can't swap the two. The JSON
-   records each side's sha256 and `--version`. Run 9 ran stage 2 that
-   way, in its build form.
+2. **Each side named its compiler**. In those Nov 2026 R-day gate runs,
+   the Rust lsc's builds, warm-up, probes and the app's migration ran
+   with `LSC_COMPILER=rust`, and each self-hosted lsc's ran with
+   `LSC_COMPILER=lsc2`, so its front door, once installed as `lsc`,
+   could not swap the two (`LSC_COMPILER=lsc2` has since been dropped in
+   favor of `LSC_FRONT_DOOR=off` to bypass the front door, or leaving
+   `LSC_COMPILER` unset when the front door is wanted:
+   docs/upgrading/next/lsc-compiler-drops-lsc2.md). The JSON recorded
+   each side's sha256 and `--version`. Run 9 ran stage 2 that way, in
+   its build form.
+
+**Dec 29 2026, the nightly against Go.** The nightly benchmark (a
+nightly benchmark) of 2:30 AM ET: benchmark host A (m7a.4xlarge), 16
+jobs, release lsc 9fa150fe (main c3521650 then). lsc builds app in a
+median 0.039 s no-op, 1.165 s after the one-function edit and 2.601 s
+cold; Go takes 0.113 s, 1.397 s and 7.712 s on miniflux, a different
+program. So 0.345 times Go's time no-op, 0.337 cold and 0.834 after an
+edit. After an edit that moves ids (T2M), lsc takes 1.163 s, 0.832 times
+Go's edit time. After an edit that adds a function (T2A), lsc takes
+1.046 s, 0.749 times Go's time for the same. On today's larger app (at
+77a3666a), lsc takes 57.350 s after a one-function edit (T2C), 41.052
+times Go's edit time, and 58.080 s after one that moves ids (T2MC),
+41.575 times. The larger app moved from 4c5fb49c to 77a3666a since the
+last entry that named it, so these T2C and T2MC times do not compare
+with earlier ones. Load, read before and after each run, 1.14 to 8.77.
+No run started over the harness's load limit of 8.00, checked before
+each run. Written by the nightly's land step (a script in the nightly
+benchmark).
+
+**Dec 28 2026, the nightly against Go.** The nightly benchmark (a
+nightly benchmark) of 2:30 AM ET: benchmark host A (m7a.4xlarge), 16
+jobs, release lsc c80de6ee (main ef317756 then). lsc builds app in a
+median 0.040 s no-op, 1.122 s after the one-function edit and 2.645 s
+cold; Go takes 0.113 s, 1.420 s and 7.854 s on miniflux, a different
+program. So 0.354 times Go's time no-op, 0.337 cold and 0.790 after an
+edit. After an edit that moves ids (T2M), lsc takes 1.106 s, 0.779 times
+Go's edit time. After an edit that adds a function (T2A), lsc takes
+1.002 s, 0.709 times Go's time for the same. On today's larger app (at
+4c5fb49c), lsc takes 58.272 s after a one-function edit (T2C), 41.037
+times Go's edit time, and 59.134 s after one that moves ids (T2MC),
+41.644 times. The larger app moved from 2f7c40d6 to 4c5fb49c since the
+last entry that named it, so these T2C and T2MC times do not compare
+with earlier ones. Load, read before and after each run, 1.39 to 7.43.
+No run started over the harness's load limit of 8.00, checked before
+each run. Written by the nightly's land step (a script in the nightly
+benchmark).
+
+**Dec 27 2026, the nightly against Go.** The nightly benchmark (a
+nightly benchmark) of 2:30 AM ET: benchmark host A (m7a.4xlarge), 16
+jobs, release lsc 50a7983f (main a16a738e then). lsc builds app in a
+median 0.037 s no-op, 1.106 s after the one-function edit and 2.579 s
+cold; Go takes 0.111 s, 1.397 s and 7.669 s on miniflux, a different
+program. So 0.333 times Go's time no-op, 0.336 cold and 0.792 after an
+edit. After an edit that moves ids (T2M), lsc takes 1.100 s, 0.787 times
+Go's edit time. After an edit that adds a function (T2A), lsc takes
+0.983 s, 0.695 times Go's time for the same. On today's larger app (at
+2f7c40d6), lsc takes 53.432 s after a one-function edit (T2C), 38.248
+times Go's edit time, and 55.221 s after one that moves ids (T2MC),
+39.528 times. The larger app moved from 06908148 to 2f7c40d6 since the
+last entry that named it, so these T2C and T2MC times do not compare
+with earlier ones. Load, read before and after each run, 0.74 to 7.41.
+No run started over the harness's load limit of 8.00, checked before
+each run. Written by the nightly's land step (a script in the nightly
+benchmark).
+
+**Dec 26 2026, the nightly against Go.** The nightly benchmark (a
+nightly benchmark) of 2:30 AM ET: benchmark host A (m7a.4xlarge), 16
+jobs, release lsc 470cdd78 (main 2c85b042 then). lsc builds app in a
+median 0.037 s no-op, 1.120 s after the one-function edit and 2.583 s
+cold; Go takes 0.111 s, 1.406 s and 7.623 s on miniflux, a different
+program. So 0.333 times Go's time no-op, 0.339 cold and 0.797 after an
+edit. After an edit that moves ids (T2M), lsc takes 1.109 s, 0.789 times
+Go's edit time. After an edit that adds a function (T2A), lsc takes
+0.985 s, 0.699 times Go's time for the same. On today's larger app (at
+06908148), lsc takes 52.447 s after a one-function edit (T2C), 37.302
+times Go's edit time, and 53.166 s after one that moves ids (T2MC),
+37.814 times. The larger app moved from e19d9b21 to 06908148 since the
+last entry that named it, so these T2C and T2MC times do not compare
+with earlier ones. Load, read before and after each run, 0.81 to 8.51.
+No run started over the harness's load limit of 8.00, checked before
+each run. Written by the nightly's land step (a script in the nightly
+benchmark).
+
+**Dec 25 2026, the nightly against Go.** The nightly benchmark (a
+nightly benchmark) of 2:30 AM ET: benchmark host A (m7a.4xlarge), 16
+jobs, release lsc c0a00f16 (main 7ae92555 then). lsc builds app in a
+median 0.037 s no-op, 1.119 s after the one-function edit and 2.623 s
+cold; Go takes 0.111 s, 1.439 s and 7.667 s on miniflux, a different
+program. So 0.333 times Go's time no-op, 0.342 cold and 0.778 after an
+edit. After an edit that moves ids (T2M), lsc takes 1.119 s, 0.778 times
+Go's edit time. After an edit that adds a function (T2A), lsc takes
+1.012 s, 0.720 times Go's time for the same. On today's larger app (at
+e19d9b21), lsc takes 65.942 s after a one-function edit (T2C), 45.825
+times Go's edit time, and 65.286 s after one that moves ids (T2MC),
+45.369 times. The larger app moved from 70b466d0 to e19d9b21 since the
+last entry that named it, so these T2C and T2MC times do not compare
+with earlier ones. Load, read before and after each run, 1.50 to 9.09.
+No run started over the harness's load limit of 8.00, checked before
+each run. Written by the nightly's land step (a script in the nightly
+benchmark).
+
+**Dec 24 2026, the nightly against Go.** The nightly benchmark (a
+nightly benchmark) of 2:30 AM ET: benchmark host A (m7a.4xlarge), 16
+jobs, release lsc f2dc4a10 (main f5fbfc20 then). lsc builds app in a
+median 0.037 s no-op, 1.106 s after the one-function edit and 2.599 s
+cold; Go takes 0.110 s, 1.422 s and 7.737 s on miniflux, a different
+program. So 0.336 times Go's time no-op, 0.336 cold and 0.778 after an
+edit. After an edit that moves ids (T2M), lsc takes 1.109 s, 0.780 times
+Go's edit time. After an edit that adds a function (T2A), lsc takes
+1.027 s, 0.721 times Go's time for the same. On today's larger app (at
+70b466d0), lsc takes 58.170 s after a one-function edit (T2C), 40.907
+times Go's edit time, and 58.602 s after one that moves ids (T2MC),
+41.211 times. The larger app moved from 6e65ec49 to 70b466d0 since the
+last entry that named it, so these T2C and T2MC times do not compare
+with earlier ones. Load, read before and after each run, 0.93 to 7.03.
+No run started over the harness's load limit of 8.00, checked before
+each run. Written by the nightly's land step (a script in the nightly
+benchmark).
+
+**Dec 23 2026, the nightly against Go.** The nightly benchmark (a
+nightly benchmark) of 2:30 AM ET: benchmark host A (m7a.4xlarge), 16
+jobs, release lsc cadc9340 (main 5d805fae then). lsc builds app in a
+median 0.037 s no-op, 0.996 s after the one-function edit and 2.485 s
+cold; Go takes 0.111 s, 1.424 s and 7.834 s on miniflux, a different
+program. So 0.333 times Go's time no-op, 0.317 cold and 0.699 after an
+edit. After an edit that moves ids (T2M), lsc takes 0.964 s, 0.677 times
+Go's edit time. After an edit that adds a function (T2A), lsc takes
+1.078 s, 0.761 times Go's time for the same. On today's larger app (at
+6e65ec49), lsc takes 46.573 s after a one-function edit (T2C), 32.706
+times Go's edit time, and 52.981 s after one that moves ids (T2MC),
+37.206 times. The larger app moved from 97598570 to 6e65ec49 since the
+last entry that named it, so these T2C and T2MC times do not compare
+with earlier ones. Load, read before and after each run, 1.22 to 7.87.
+No run started over the harness's load limit of 8.00, checked before
+each run. Written by the nightly's land step (a script in the nightly
+benchmark).
+
+**Dec 22 2026, the nightly against Go.** The nightly benchmark (a
+nightly benchmark) of 2:30 AM ET: benchmark host A (m7a.4xlarge), 16
+jobs, release lsc 2fbc426a (main e6d2c695 then). lsc builds app in a
+median 0.037 s no-op, 0.999 s after the one-function edit and 2.466 s
+cold; Go takes 0.114 s, 1.409 s and 7.815 s on miniflux, a different
+program. So 0.325 times Go's time no-op, 0.316 cold and 0.709 after an
+edit. After an edit that moves ids (T2M), lsc takes 0.976 s, 0.693 times
+Go's edit time. After an edit that adds a function (T2A), lsc takes
+1.094 s, 0.783 times Go's time for the same. On today's larger app (at
+97598570), lsc takes 44.439 s after a one-function edit (T2C), 31.539
+times Go's edit time, and 51.044 s after one that moves ids (T2MC),
+36.227 times. The larger app moved from 289c2dbb to 97598570 since the
+last entry that named it, so these T2C and T2MC times do not compare
+with earlier ones. Load, read before and after each run, 2.16 to 8.60.
+No run started over the harness's load limit of 8.00, checked before
+each run. Written by the nightly's land step (a script in the nightly
+benchmark).
+
+**Dec 21 2026, the nightly against Go.** The nightly benchmark (a
+nightly benchmark) of 2:30 AM ET: benchmark host A (m7a.4xlarge), 16
+jobs, release lsc 7dd6c386 (main 417b6c4b then). lsc builds app in a
+median 0.033 s no-op, 1.004 s after the one-function edit and 2.458 s
+cold; Go takes 0.111 s, 1.385 s and 7.589 s on miniflux, a different
+program. So 0.297 times Go's time no-op, 0.324 cold and 0.725 after an
+edit. After an edit that moves ids (T2M), lsc takes 1.022 s, 0.738 times
+Go's edit time. After an edit that adds a function (T2A), lsc takes
+1.087 s, 0.781 times Go's time for the same. On today's larger app (at
+289c2dbb), lsc takes 44.177 s after a one-function edit (T2C), 31.897
+times Go's edit time, and 50.944 s after one that moves ids (T2MC),
+36.783 times. The larger app moved from f6931baf to 289c2dbb since the
+last entry that named it, so these T2C and T2MC times do not compare
+with earlier ones. Load, read before and after each run, 1.25 to 11.53.
+No run started over the harness's load limit of 8.00, checked before
+each run. Written by the nightly's land step (a script in the nightly
+benchmark).
+
+**Dec 20 2026, the nightly against Go.** The nightly benchmark (a
+nightly benchmark) of 2:30 AM ET: benchmark host A (m7a.4xlarge), 16
+jobs, release lsc 4cff8323 (main d24586c3 then). lsc builds app in a
+median 0.031 s no-op, 0.982 s after the one-function edit and 2.470 s
+cold; Go takes 0.110 s, 1.398 s and 7.610 s on miniflux, a different
+program. So 0.282 times Go's time no-op, 0.325 cold and 0.702 after an
+edit. After an edit that moves ids (T2M), lsc takes 0.949 s, 0.679 times
+Go's edit time. After an edit that adds a function (T2A), lsc takes
+1.080 s, 0.771 times Go's time for the same. On today's larger app (at
+f6931baf), lsc takes 43.853 s after a one-function edit (T2C), 31.368
+times Go's edit time, and 49.773 s after one that moves ids (T2MC),
+35.603 times. The larger app moved from 919cd60b to f6931baf since the
+last entry that named it, so these T2C and T2MC times do not compare
+with earlier ones. Load, read before and after each run, 1.49 to 6.66.
+No run started over the harness's load limit of 8.00, checked before
+each run. Written by the nightly's land step (a script in the nightly
+benchmark).
+
+**Dec 19 2026, the nightly against Go.** The nightly benchmark (a
+nightly benchmark) of 2:30 AM ET: benchmark host A (m7a.4xlarge), 16
+jobs, release lsc 6136b7e1 (main 647f542e then). lsc builds app in a
+median 0.033 s no-op, 0.989 s after the one-function edit and 2.481 s
+cold; Go takes 0.113 s, 1.420 s and 7.682 s on miniflux, a different
+program. So 0.292 times Go's time no-op, 0.323 cold and 0.696 after an
+edit. After an edit that moves ids (T2M), lsc takes 0.977 s, 0.688 times
+Go's edit time. After an edit that adds a function (T2A), lsc takes
+1.070 s, 0.758 times Go's time for the same. On today's larger app (at
+919cd60b), lsc takes 43.285 s after a one-function edit (T2C), 30.482
+times Go's edit time, and 49.917 s after one that moves ids (T2MC),
+35.153 times. The larger app moved from de9d3dc9 to 919cd60b since the
+last entry that named it, so these T2C and T2MC times do not compare
+with earlier ones. Load, read before and after each run, 1.69 to 7.77.
+No run started over the harness's load limit of 8.00, checked before
+each run. Written by the nightly's land step (a script in the nightly
+benchmark).
+
+**Dec 18 2026, the nightly against Go.** The nightly benchmark (a
+nightly benchmark) of 2:30 AM ET: benchmark host A (m7a.4xlarge), 16
+jobs, release lsc 95cb5398 (main cf17dc81 then). lsc builds app in a
+median 0.032 s no-op, 1.042 s after the one-function edit and 2.565 s
+cold; Go takes 0.113 s, 1.419 s and 7.857 s on miniflux, a different
+program. So 0.283 times Go's time no-op, 0.326 cold and 0.734 after an
+edit. After an edit that moves ids (T2M), lsc takes 1.039 s, 0.732 times
+Go's edit time. After an edit that adds a function (T2A), lsc takes
+1.164 s, 0.817 times Go's time for the same. On today's larger app (at
+de9d3dc9), lsc takes 43.316 s after a one-function edit (T2C), 30.526
+times Go's edit time, and 49.270 s after one that moves ids (T2MC),
+34.722 times. The larger app moved from c7f4e524 to de9d3dc9 since the
+last entry that named it, so these T2C and T2MC times do not compare
+with earlier ones. Load, read before and after each run, 1.88 to 9.87.
+No run started over the harness's load limit of 8.00, checked before
+each run. Written by the nightly's land step (a script in the nightly
+benchmark).
+
+**Dec 17 2026, the nightly against Go.** The nightly benchmark (a
+nightly benchmark) of 2:30 AM ET: benchmark host A (m7a.4xlarge), 16
+jobs, release lsc a42496ec (main dc416095 then). lsc builds app in a
+median 0.033 s no-op, 1.078 s after the one-function edit and 2.446 s
+cold; Go takes 0.113 s, 1.440 s and 7.726 s on miniflux, a different
+program. So 0.292 times Go's time no-op, 0.317 cold and 0.749 after an
+edit. After an edit that moves ids (T2M), lsc takes 1.079 s, 0.749 times
+Go's edit time. After an edit that adds a function (T2A), lsc takes
+1.154 s, 0.796 times Go's time for the same. On today's larger app (at
+c7f4e524), lsc takes 41.023 s after a one-function edit (T2C), 28.488
+times Go's edit time, and 46.835 s after one that moves ids (T2MC),
+32.524 times. The larger app moved from 3c01e023 to c7f4e524 since the
+last entry that named it, so these T2C and T2MC times do not compare
+with earlier ones. Load, read before and after each run, 1.40 to 8.00.
+No run started over the harness's load limit of 8.00, checked before
+each run. Written by the nightly's land step (a script in the nightly
+benchmark).
+
+**Dec 15 2026, the nightly against Go.** The nightly benchmark (a
+nightly benchmark) of 2:30 AM ET: benchmark host A (m7a.4xlarge), 16
+jobs, release lsc ad5f31f3 (main b6229704 then). lsc builds app in a
+median 0.033 s no-op, 1.167 s after the one-function edit and 2.546 s
+cold; Go takes 0.112 s, 1.399 s and 7.667 s on miniflux, a different
+program. So 0.295 times Go's time no-op, 0.332 cold and 0.834 after an
+edit. After an edit that moves ids (T2M), lsc takes 1.174 s, 0.839 times
+Go's edit time. After an edit that adds a function (T2A), lsc takes
+1.315 s, 0.940 times Go's time for the same. On today's larger app (at
+3c01e023), lsc takes 62.051 s after a one-function edit (T2C), 44.354
+times Go's edit time, and 67.174 s after one that moves ids (T2MC),
+48.016 times. The larger app moved from 3743ff2e to 3c01e023 since the
+last entry that named it, so these T2C and T2MC times do not compare
+with earlier ones. Host-type break (c7a.4xlarge -> m7a.4xlarge): the
+host type changed since the previous measurement, so these numbers are
+not apples-to-apples with earlier ones. Load, read before and after each
+run, 1.25 to 12.10. No run started over the harness's load limit of
+8.00, checked before each run. Written by the nightly's land step (a
+script in the nightly benchmark).
+
+**Dec 9 2026, the nightly against Go.** The nightly benchmark (a nightly
+benchmark) of 2:30 AM ET: benchmark host A, 16 jobs, release lsc
+3c932e4f (main 23d69f5c then). lsc builds app in a median 0.031 s no-op,
+1.094 s after the one-function edit and 2.436 s cold; Go takes 0.111 s,
+1.372 s and 7.648 s on miniflux, a different program. So 0.279 times
+Go's time no-op, 0.319 cold and 0.797 after an edit. After an edit that
+moves ids (T2M), lsc takes 1.102 s, 0.803 times Go's edit time. After an
+edit that adds a function (T2A), lsc takes 1.216 s, 0.884 times Go's
+time for the same. On today's larger app (at 3743ff2e), lsc takes 36.965
+s after a one-function edit (T2C), 26.942 times Go's edit time, and
+37.153 s after one that moves ids (T2MC), 27.079 times. Load, read
+before and after each run, 2.10 to 10.52. No run started over the
+harness's load limit of 8.00, checked before each run. Written by the
+nightly's land step (a script in the nightly benchmark).
+
+**Dec 7 2026, the nightly against Go.** The nightly benchmark (a nightly
+benchmark) of 2:30 AM ET: benchmark host A, 16 jobs, release lsc
+95d83913 (main aeec7ab5 then). lsc builds app in a median 0.032 s no-op,
+0.967 s after the one-function edit and 2.339 s cold; Go takes 0.113 s,
+1.414 s and 7.808 s on miniflux, a different program. So 0.283 times
+Go's time no-op, 0.300 cold and 0.684 after an edit. After an edit that
+moves ids (T2M), lsc takes 0.973 s, 0.688 times Go's edit time. After an
+edit that adds a function (T2A), lsc takes 1.079 s, 0.759 times Go's
+time for the same. On today's larger app (at 45d73c24), lsc takes 12.949
+s after a one-function edit (T2C), 9.158 times Go's edit time, and
+13.325 s after one that moves ids (T2MC), 9.424 times. Load, read before
+and after each run, 1.25 to 8.45. No run started over the harness's load
+limit of 8.00, checked before each run. Written by the nightly's land
+step (a script in the nightly benchmark).
+
+**Dec 6 2026, the nightly against Go.** The nightly benchmark (a nightly
+benchmark) of 2:30 AM ET: benchmark host A, 16 jobs, release lsc
+9d122573 (main bd5d3bee then). lsc builds app in a median 0.031 s no-op,
+0.998 s after the one-function edit and 2.392 s cold; Go takes 0.111 s,
+1.384 s and 7.623 s on miniflux, a different program. So 0.279 times
+Go's time no-op, 0.314 cold and 0.721 after an edit. After an edit that
+moves ids (T2M), lsc takes 0.996 s, 0.720 times Go's edit time. After an
+edit that adds a function (T2A), lsc takes 1.103 s, 0.796 times Go's
+time for the same. On today's larger app (at 45d73c24), lsc takes 12.379
+s after a one-function edit (T2C), 8.944 times Go's edit time, and
+12.388 s after one that moves ids (T2MC), 8.951 times. Load, read before
+and after each run, 2.42 to 9.06. No run started over the harness's load
+limit of 8.00, checked before each run. Written by the nightly's land
+step (a script in the nightly benchmark).
+
+**Dec 4 2026, the nightly against Go.** The nightly benchmark (a nightly
+benchmark) of 2:30 AM ET: benchmark host A, 16 jobs, release lsc
+12c7ecd7 (main f83b2cad then). lsc builds app in a median 0.036 s no-op,
+0.998 s after the one-function edit and 2.541 s cold; Go takes 0.112 s,
+1.405 s and 7.687 s on miniflux, a different program. So 0.321 times
+Go's time no-op, 0.331 cold and 0.710 after an edit. After an edit that
+moves ids (T2M), lsc takes 0.987 s, 0.702 times Go's edit time. After an
+edit that adds a function (T2A), lsc takes 1.099 s, 0.783 times Go's
+time for the same. On today's larger app (at 45d73c24), lsc takes 12.919
+s after a one-function edit (T2C), 9.195 times Go's edit time, and
+15.130 s after one that moves ids (T2MC), 10.769 times. Load, read
+before and after each run, 0.89 to 9.23. No run started over the
+harness's load limit of 8.00, checked before each run. Written by the
+nightly's land step (a script in the nightly benchmark).
+
+**Dec 2 2026, the nightly against Go.** The nightly benchmark (a nightly
+benchmark) of 2:30 AM ET: benchmark host A, 16 jobs, release lsc
+16452295 (main 496d35dd then). lsc builds app in a median 0.035 s no-op,
+1.059 s after the one-function edit and 2.558 s cold; Go takes 0.111 s,
+1.402 s and 7.724 s on miniflux, a different program. So 0.315 times
+Go's time no-op, 0.331 cold and 0.755 after an edit. After an edit that
+moves ids (T2M), lsc takes 1.041 s, 0.743 times Go's edit time. After an
+edit that adds a function (T2A), lsc takes 1.165 s, 0.823 times Go's
+time for the same. On today's larger app (at 45d73c24), lsc takes 13.455
+s after a one-function edit (T2C), 9.597 times Go's edit time, and
+15.846 s after one that moves ids (T2MC), 11.302 times. Load, read
+before and after each run, 0.79 to 8.00. No run started over the
+harness's load limit of 8.00, checked before each run. Written by the
+nightly's land step (a script in the nightly benchmark).
 
 **Dec 1 2026, the nightly against Go.** The nightly benchmark (a nightly
 benchmark) of 2:30 AM ET: benchmark host A, 16 jobs, release lsc
@@ -818,16 +1155,23 @@ after one unmeasured check per side primes its cache), an edit (one
 string changed: for app, a copy of the function T2 appends to
 app/model/types.lsc, whose string changes each round, since the gate
 takes its own out when it ends; for the PR tool, `toolLine()`'s
-string), and cold (an emptied `XDG_CACHE_HOME`). There are 5
+string), and cold (an emptied `XDG_CACHE_HOME`). Those Nov 2026 gate runs ran 5
 interleaved rounds, each compiler in turn with the first alternating,
-in most of the gate's environment: `LSC_COMPILER` naming the side, a
+in most of the gate's environment: `LSC_COMPILER=lsc2` for stage 2
+(the Rust lsc's side named none; `LSC_COMPILER=lsc2` has since been
+dropped in favor of `LSC_FRONT_DOOR=off` to bypass the front door, or
+leaving `LSC_COMPILER` unset when the front door is wanted:
+docs/upgrading/next/lsc-compiler-drops-lsc2.md), a
 private `XDG_CACHE_HOME` and `TMPDIR` per side, and `LSC_CLANG_JOBS=16`
 for the Rust lsc. Through run 16 a shell script kept out of the repo
 timed these by hand with `/usr/bin/time` (wall; CPU is user + system).
 From run 17 the gate times them itself, as targets C1, C2 and C5 (app)
 and P1, P2 and P5 (the PR tool), with the builds' verdict rule
 (the harness's "R-day gate" notes, item 9), and the
-run's `-gate.json` holds their rows. Through run 16, each
+run's `-gate.json` holds their rows. From Dec 2026, P1, P2 and
+P5 check the release tool (`lsc-release.lsc`) instead of the PR tool,
+and later in Dec 2026 the decision tool (`decision.lsc`), with P2
+editing a string in an appended edit function. Through run 16, each
 run's rows are in the harness's results folder, as
 `<host>-<stamp>-check.tsv`.
 
@@ -1320,10 +1664,29 @@ lsc prints one line, `lsc: LSC_BUILD_CACHE_READ=<dir> is not used:
 <why>`, and builds without it. An entry there is checked as one of yours
 is, by its meta file's version, size and modification time (not the
 inode, as such a layer is a copy), so whatever copies a cache into a
-layer must keep its files' times (`cp -p`). A bad entry is a miss. It is
+layer must keep its files' times (`cp -p`). A bad entry is a miss. It
+must copy the lowering cache's G markers (meta version
+`lsc2-lower-g-marker 1`) with its runs: a build after a closure hit
+looks up its G's marker, in your cache and then the layer, and where
+neither holds one it lowers every run afresh without looking the runs up
+(`LSC_LOWER_TAINTED_KEYS`), so a layer with runs but no markers loses
+such a build its hits. It is
 for CI runs that start with an empty home: a downstream CI's pull runs read
 the cache its tip runs publish, root-owned, instead of copying up to
 8 GiB into each run's home.
+
+`LSC_RUN_CACHE_READ=<dir>` adds the same read-only layer for `lsc/run/`, read
+by `lsc run` and `lsc test` after the private cache misses: each entry folder
+(`<key>`), meta file (`<key>.<name>.meta`) and executable (`<key>/<name>`) must be
+another user's with no symlinks and no group or other write, and each
+executable must have neither setuid nor setgid bits and be executable by
+others (`0o001`). Refused layer entries are logged with their path and reason
+under `LSC_RUN_CACHE_LOG=1` and are quiet by default. Matching binaries run
+directly from the layer with no copy, lock, lease, mtime touch or prune inside
+it; keep each published snapshot directory in place until no live run that
+opened it can still read it (if a layer binary vanishes anyway, `lsc run` and
+`lsc test` rebuild it once). `LSC_RUN_CACHE=off` and `lsc run --os-sandbox`
+ignore it.
 
 `LSC_BUILD_CACHE_KEY_DUMP=<folder>` writes each build's key bytes, and the
 build keys `lsc run` works out, to `<folder>/<key>.key` (mode 0600, new
@@ -1831,7 +2194,7 @@ Wall time of one build, median of 3 runs:
 
 | Name | Source | Lines with packages | IR lines | IR bytes | Runtime share of the IR bytes |
 |---|---|---|---|---|---|
-| hello | `log.out("hello, world")` | 2 | 9,430 | 185,768 | about 98% |
+| hello | `log("hello, world")`, measured as its step A form | 2 | 9,430 | 185,768 | about 98% |
 | bench | lib/json/tests/benchmark | 963 | 27,423 | 647,524 | 57% |
 | json | lib/json/tests | 1,476 | 43,531 | 1,176,825 | 30% |
 | jsonpath | lib/jsonpath/tests | 12,258 | 166,152 | 4,802,407 | 8.4% |
@@ -2342,7 +2705,7 @@ fn main[args, fs, log]() -> null | IoError:
 
 2. The programs:
    1. hello is a file `hello.lsc`:
-      `fn main[log]():` then `  log.out("hello, world")`.
+      `fn main[log]():` then `  log("hello, world")`.
    2. jsonpath builds from a copy of lib/jsonpath/tests, with absolute dep
       paths in package.lsc, then `lsc pkg lock`.
    3. Run bench as `bench input.jsonl out.jsonl`.
@@ -2441,7 +2804,7 @@ fn main[args, fs, clock, log]() -> null | IoError:
 
 10. The checker (section 4.6):
     1. lib/regex's seven .lsc files, with a main.lsc of
-       `fn main[log]():` then `  log.out("x")`, in a new directory:
+       `fn main[log]():` then `  log("x")`, in a new directory:
        `lsc check <dir>`.
     2. The variants edit vm.lsc in a copy: `reAdd`'s body replaced by its
        last value; its innermost `while true` removed; its phase-0 block

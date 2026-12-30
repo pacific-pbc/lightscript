@@ -1,4 +1,7 @@
 //! The pure LightScript JSON package, exercised through the package-aware CLI.
+
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
@@ -301,8 +304,7 @@ fn every_member_of_a_wide_object_is_read_in_linear_time() {
 /// lsc/json's `quote`). It also checks that the export refuses the string.
 #[test]
 fn quote_on_node_writes_a_lone_surrogate_as_u_fffd() {
-    if Command::new("node").arg("--version").output().is_err() {
-        assert!(std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
+    if !ci::node_available() {
         return;
     }
     let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))

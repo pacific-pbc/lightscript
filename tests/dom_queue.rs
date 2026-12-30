@@ -25,6 +25,34 @@
 //! 5. `nobody`: alice queues a send offline; the page reloads while
 //!    `/api/me` does not answer, says so, sends nothing, and leaves alice's
 //!    queue in storage.
+//! 6. `race`: two copies of the queue, read at once, each queue a
+//!    send (`r1`, `r2`) and save at the same time, offline: storage keeps
+//!    both (the later save finds the earlier one there, reads it and
+//!    merges), the page shows both waiting, and once online each is sent
+//!    once, with nothing logged.
+//! 7. `blocked`: before the module runs, the driver opens
+//!    `lsc-storage` and holds it, with no `versionchange` handler, and asks
+//!    to delete it, so the page's own open queues behind a delete that
+//!    never ends and IndexedDB never answers it. The page's first load
+//!    gives up at the storage deadline (5 s of the page's clock), says why
+//!    on the page and once on the console, and the screen keeps taking
+//!    events: 70 clicks, then a change to online that it shows.
+//! 8. `saves`: `saveQueue`'s rounds after the first, offline. A
+//!    page that ignores the queue its first save gave back saves again
+//!    and storage keeps both sends; a queue that did not come from
+//!    storage reads it before it writes and keeps what it holds; a store
+//!    where another page saves before each write gives up after 8 rounds
+//!    with an `outbox.QueueError`; a load that drops another owner's
+//!    queue, where this owner's other page saves between the read and
+//!    the write, gives back that page's queue and leaves it in storage.
+//!    Online, the three sends go once each, with nothing logged.
+//! 9. `held`: once the page has loaded, the driver holds a
+//!    read-write transaction on the page's stores, as another tab whose
+//!    transaction never ends. A save and a remove each give up at the
+//!    storage deadline with "IndexedDB gave no answer in 5 s", the save
+//!    saying the value may still be written and the remove that it may
+//!    still be done, and the console says so once. When the hold ends
+//!    the page saves and sends, once.
 //!
 //! The reload, owner and nobody pages load twice in one Chrome run: the
 //! driver reloads the page, keeping its report in sessionStorage.
@@ -46,6 +74,10 @@
 
 #[path = "support/chrome.rs"]
 mod chrome;
+#[path = "support/ci.rs"]
+mod ci;
+#[path = "support/dom_server.rs"]
+mod dom_server;
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
@@ -53,8 +85,7 @@ mod lsc_test_compiler;
 #[path = "support/cdp.rs"]
 mod cdp;
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use dom_server::Reply;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
@@ -145,107 +176,64 @@ struct Site {
 }
 
 fn serve(site: Arc<Site>) -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { continue };
-            let site = Arc::clone(&site);
-            std::thread::spawn(move || respond(stream, &site));
-        }
-    });
-    port
-}
-
-fn respond(mut stream: TcpStream, site: &Site) {
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    let mut head = Vec::new();
-    let mut chunk = [0u8; 4096];
-    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return,
-            Ok(n) => head.extend_from_slice(&chunk[..n]),
-        }
-        if head.len() > 1 << 16 {
-            return;
-        }
-    }
-    let head = String::from_utf8_lossy(&head).to_string();
-    let mut parts = head.split(' ');
-    let method = parts.next().unwrap_or("").to_string();
-    let target = parts.next().unwrap_or("");
-    let path = target.split('?').next().unwrap_or("").to_string();
-    let key = head
-        .lines()
-        .find_map(|l| {
-            let (name, value) = l.split_once(':')?;
-            name.trim().eq_ignore_ascii_case("idempotency-key").then(|| value.trim().to_string())
-        })
-        .unwrap_or_default();
-    let (status, content_type, body): (&str, &str, Vec<u8>) = match (method.as_str(), path.as_str()) {
-        (_, "/queue.mjs") => ("200 OK", "text/javascript; charset=utf-8", site.module.clone()),
-        (_, "/measure.mjs") => {
-            ("200 OK", "text/javascript; charset=utf-8", site.measure.lock().unwrap().clone())
-        }
-        (_, "/measure") => ("200 OK", "text/html; charset=utf-8", MEASURE.as_bytes().to_vec()),
-        ("POST", "/api/send") => {
-            let first = {
-                let mut sends = site.sends.lock().unwrap();
-                sends.push(key);
-                sends.len() == 1
-            };
-            let mode = site.mode.lock().unwrap().clone();
-            match (mode.as_str(), first) {
-                ("retry", true) => ("503 Service Unavailable", "application/json", b"{}".to_vec()),
-                // No answer at all: the connection closes.
-                ("drop", true) => return,
-                ("refuse", _) => ("422 Unprocessable Content", "application/json", b"{}".to_vec()),
-                _ => ("200 OK", "application/json", b"{}".to_vec()),
+    dom_server::listen(move |req, stream| {
+        let key = req.header("idempotency-key").unwrap_or_default().to_string();
+        let reply = match (req.method.as_str(), req.path.as_str()) {
+            (_, "/queue.mjs") => Reply::ok("text/javascript; charset=utf-8", site.module.clone()),
+            (_, "/measure.mjs") => {
+                Reply::ok("text/javascript; charset=utf-8", site.measure.lock().unwrap().clone())
             }
-        }
-        (_, "/api/me") => {
-            let me = site.me.lock().unwrap().clone();
-            if me.is_empty() {
-                ("503 Service Unavailable", "text/plain", b"no session".to_vec())
-            } else {
-                ("200 OK", "text/plain", me.into_bytes())
+            (_, "/measure") => Reply::ok("text/html; charset=utf-8", MEASURE.as_bytes()),
+            ("POST", "/api/send") => {
+                let first = {
+                    let mut sends = site.sends.lock().unwrap();
+                    sends.push(key);
+                    sends.len() == 1
+                };
+                let mode = site.mode.lock().unwrap().clone();
+                match (mode.as_str(), first) {
+                    ("retry", true) => {
+                        Reply::status("503 Service Unavailable", "application/json", b"{}".as_slice())
+                    }
+                    // No answer at all: the connection closes.
+                    ("drop", true) => return,
+                    ("refuse", _) => {
+                        Reply::status("422 Unprocessable Content", "application/json", b"{}".as_slice())
+                    }
+                    _ => Reply::ok("application/json", b"{}".as_slice()),
+                }
             }
-        }
-        (_, "/api/become/bob") => {
-            *site.me.lock().unwrap() = "bob".to_string();
-            ("200 OK", "text/plain", b"ok".to_vec())
-        }
-        (_, "/api/become/nobody") => {
-            site.me.lock().unwrap().clear();
-            ("200 OK", "text/plain", b"ok".to_vec())
-        }
-        (_, "/api/sends") => ("200 OK", "text/plain", site.sends.lock().unwrap().join(" ").into_bytes()),
-        (_, "/pause") => {
-            std::thread::sleep(Duration::from_millis(20));
-            ("200 OK", "text/plain", b"ok".to_vec())
-        }
-        (_, p) if p.starts_with("/page/") => {
-            let mode = &p["/page/".len()..];
-            let headers = if mode == "nogrant" { "" } else { r#"data-lsc-headers="Idempotency-Key""# };
-            let page = PAGE
-                .replace("@MODE@", mode)
-                .replace("@HEADERS@", headers)
-                .replace("@DRIVER@", include_str!("dom_queue/driver.js"));
-            ("200 OK", "text/html; charset=utf-8", page.into_bytes())
-        }
-        _ => ("404 Not Found", "text/plain", b"no".to_vec()),
-    };
-    let mut out = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",
-        body.len()
-    );
-    if content_type.starts_with("text/html") {
-        out.push_str(&format!("Content-Security-Policy: {CSP}\r\n"));
-    }
-    out.push_str("\r\n");
-    let mut bytes = out.into_bytes();
-    bytes.extend_from_slice(&body);
-    stream.write_all(&bytes).ok();
+            (_, "/api/me") => {
+                let me = site.me.lock().unwrap().clone();
+                if me.is_empty() {
+                    Reply::status("503 Service Unavailable", "text/plain", b"no session".as_slice())
+                } else {
+                    Reply::ok("text/plain", me.into_bytes())
+                }
+            }
+            (_, "/api/become/bob") => {
+                *site.me.lock().unwrap() = "bob".to_string();
+                Reply::ok("text/plain", b"ok".as_slice())
+            }
+            (_, "/api/become/nobody") => {
+                site.me.lock().unwrap().clear();
+                Reply::ok("text/plain", b"ok".as_slice())
+            }
+            (_, "/api/sends") => Reply::ok("text/plain", site.sends.lock().unwrap().join(" ").into_bytes()),
+            (_, "/pause") => Reply::ok("text/plain", b"ok".as_slice()).delay(Duration::from_millis(20)),
+            (_, p) if p.starts_with("/page/") => {
+                let mode = &p["/page/".len()..];
+                let headers = if mode == "nogrant" { "" } else { r#"data-lsc-headers="Idempotency-Key""# };
+                let page = PAGE
+                    .replace("@MODE@", mode)
+                    .replace("@HEADERS@", headers)
+                    .replace("@DRIVER@", include_str!("dom_queue/driver.js"));
+                Reply::ok("text/html; charset=utf-8", page.into_bytes())
+            }
+            _ => Reply::not_found(),
+        };
+        let _ = reply.write_to(stream, CSP);
+    })
 }
 
 fn element_text<'a>(dom: &'a str, start: &str) -> &'a str {
@@ -284,6 +272,10 @@ fn a_send_queued_offline_waits_and_goes_once_online() {
         ("nogrant", "chrome-nogrant", 3),
         ("owner", "chrome-owner", 7),
         ("nobody", "chrome-nobody", 7),
+        ("race", "chrome-race", 6),
+        ("blocked", "chrome-blocked", 4),
+        ("saves", "chrome-saves", 12),
+        ("held", "chrome-held", 7),
     ] {
         site.sends.lock().unwrap().clear();
         *site.mode.lock().unwrap() = mode.to_string();
@@ -381,18 +373,7 @@ fn measure_a_save_at_the_cap_in_chrome() {
             *site.measure.lock().unwrap() = module.clone();
             for rate in [1, 4, 6] {
                 let load = load_average();
-                // Once more without the sandbox if a Linux kernel refuses
-                // Chrome's, as tests/dom_islands.rs does.
-                let mut got = Err(String::new());
-                for sandbox in [true, false] {
-                    let mut cdp = cdp::Cdp::start(&chrome, &dir, sandbox, deadline);
-                    got = measure_once(&mut cdp, &base, rate);
-                    let stderr = cdp.stop();
-                    if !(sandbox && got.is_err() && stderr.contains("No usable sandbox")) {
-                        got = got.map_err(|e| format!("{e}\nstderr:\n{stderr}"));
-                        break;
-                    }
-                }
+                let got = cdp::Cdp::run(&chrome, &dir, deadline, |cdp| measure_once(cdp, &base, rate));
                 match got {
                     Ok(line) => eprintln!("round {round} cap {cap} cpu {rate}x load {load}: {line}"),
                     Err(e) => panic!("round {round} cap {cap} cpu {rate}x: the measure page failed: {e}"),

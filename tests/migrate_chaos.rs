@@ -8,8 +8,8 @@
 //! The checks count what the switch sends to the shared queue (`shares`, `locals`), not the migrations: a
 //! migration needs another worker to run the task, and on a host with one free CPU the worker that sent it
 //! takes it back first. Pinned to one CPU, both tests made 0 migrations in every run, and our CI's loaded
-//! runs made 0 to 10 against a floor of 20 (Nov 24 to 26); the sends were the same pinned or not. The
-//! migrations are still printed.
+//! runs of the local-wake test made 0 to 10 against its floor of 20 (Nov 24 to 26); the sends
+//! changed little pinned or not. The migrations are still printed.
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;

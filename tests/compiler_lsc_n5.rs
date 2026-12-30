@@ -10,8 +10,8 @@
 //!    error: lsc takes no N5 path there, since every build for them is
 //!    scheduled (`what_lsc_cannot_lower_is_refused`).
 //! 2. On x86_64 Linux: lsc's build of tests/programs/hello.lsc, and the
-//!    shipped `lsc`'s (lsc2 as lsc2 builds itself), end as the design asks with a closed pipe or a closed standard output; and lsc2's temporaries fill
-//!    the red zone below rsp and go no lower.
+//!    shipped `lsc`'s (lsc2 as lsc2 builds itself), end as the design asks with a closed pipe or a closed
+//!    standard output; and lsc2's temporaries fill the red zone below rsp and go no lower.
 //! 3. With `--target arm64-linux` (N11): everywhere, lsc
 //!    writes an arm64 ELF executable for each program.
 //! 4. With `--target arm64-macos`: everywhere, lsc writes
@@ -23,6 +23,8 @@
 //! of the `pass` errors with `lsc check`'s, went with the Rust lsc's
 //! sources.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc.rs"]
 mod shared_lsc;
 
@@ -314,7 +316,7 @@ mod on_x86_64_linux {
     #[test]
     fn temporaries_below_rsp_fill_the_red_zone_and_no_more() {
         let found = Command::new("objdump").arg("--version").output().is_ok_and(|o| o.status.success());
-        assert!(found || std::env::var_os("CI").is_none(), "`objdump` is not on PATH, and `CI` is set");
+        assert!(found || !crate::ci::on_ci(), "`objdump` is not on PATH, and `CI` or `LSC_CI_HOME` is set");
         if !found {
             eprintln!("skipping the red zone check: `objdump` is not on PATH");
             return;
@@ -398,7 +400,7 @@ fn lsc_compiles_every_subset_program_for_arm64_linux() {
 /// makes it, or after the loads of runtime/darwin.lsc's `asm` block, and
 /// none is Linux's `svc #0`. compiler/macho's test checks the layout and the signature that
 /// `macho.executable` writes. Nothing here runs the programs: they run on
-/// the Mac mini (lsc-apple's half of that work).
+/// the Mac mini.
 #[test]
 fn lsc_compiles_every_subset_program_for_arm64_macos() {
     use std::os::unix::fs::PermissionsExt;

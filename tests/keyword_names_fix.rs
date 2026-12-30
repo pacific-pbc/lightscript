@@ -262,8 +262,8 @@ fn lsc_fix_renames_each_shape_the_whole_way() {
         // both: each `(` follows `fn name` across them.
         (
             "header-capabilities",
-            "fn show[log](task: int):\n  log(task.text())\n\nfn main[log]():\n  await show(2)\n",
-            "fn show[log](job: int):\n  log(job.text())\n\nfn main[log]():\n  await show(2)\n",
+            "fn show[log](task: int):\n  log(task.text())\n\nfn main[log]():\n  show(2)\n",
+            "fn show[log](job: int):\n  log(job.text())\n\nfn main[log]():\n  show(2)\n",
             "2\n",
         ),
         (
@@ -274,8 +274,8 @@ fn lsc_fix_renames_each_shape_the_whole_way() {
         ),
         (
             "header-both",
-            "fn tell<T: Equal>[log](task: T, n: int):\n  log(n.text())\n\nfn main[log]():\n  await tell(1, 5)\n",
-            "fn tell<T: Equal>[log](job: T, n: int):\n  log(n.text())\n\nfn main[log]():\n  await tell(1, 5)\n",
+            "fn tell<T: Equal>[log](task: T, n: int):\n  log(n.text())\n\nfn main[log]():\n  tell(1, 5)\n",
+            "fn tell<T: Equal>[log](job: T, n: int):\n  log(n.text())\n\nfn main[log]():\n  tell(1, 5)\n",
             "5\n",
         ),
     ];

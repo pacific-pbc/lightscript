@@ -4,6 +4,8 @@
 //! byte for byte, plain and under `tests/golden_node.rs`'s poisoned prelude.
 //! Only the root module's own `pub fn`s are JS exports.
 
+#[path = "support/ci.rs"]
+mod ci;
 mod cpu_limit;
 
 #[path = "support/code_mask.rs"]
@@ -13,6 +15,7 @@ mod line_in;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use line_in::line_in;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -29,14 +32,6 @@ const LIMIT: Duration = Duration::from_secs(20);
 fn within_limit(command: &mut Command) -> Output {
     let what = format!("{command:?}");
     cpu_limit::run(command.stdin(Stdio::null()), LIMIT).unwrap_or_else(|error| panic!("{what} {error}"))
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 fn lsc(dir: &Path, args: &[&str]) -> Output {
@@ -229,7 +224,7 @@ fn app(name: &str) -> PathBuf {
 #[test]
 fn a_program_of_packages_and_modules_matches_native() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = app("parity");
@@ -313,7 +308,7 @@ fn exporting_another_modules_type_is_a_named_error() {
 #[test]
 fn main_results_match_native_status_and_standard_error() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let programs: &[(&str, &str, i32)] = &[
@@ -371,7 +366,7 @@ fn main_results_match_native_status_and_standard_error() {
 #[test]
 fn main_results_with_live_services_keep_natives_order() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let service = "service Echo:\n  let calls: int in 0..1000 = 0\n\n  fn echo(n: int in 0..100) -> int in 0..100:\n    if calls < 1000: now calls = calls + 1\n    n\n\n";
@@ -425,7 +420,7 @@ fn main_results_with_live_services_keep_natives_order() {
 #[test]
 fn lib_json_tests_on_node() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("lib/json/tests");
@@ -446,7 +441,7 @@ fn lib_json_tests_on_node() {
 #[test]
 fn a_capability_free_program_imports_lib_json() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let json = Path::new(env!("CARGO_MANIFEST_DIR")).join("lib/json");
@@ -489,7 +484,7 @@ fn a_capability_free_program_imports_lib_json() {
 #[test]
 fn an_imported_librarys_main_never_touches_the_hosts_stderr_or_status() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let lib = "pub fn double(n: int in 0..100) -> int: n * 2\n\n";
@@ -534,7 +529,7 @@ const MAINS: &[(&str, &str)] = &[
 #[test]
 fn a_program_in_a_worker_never_sets_the_hosts_status() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let host = "import { Worker } from \"node:worker_threads\";\nprocess.exitCode = 3;\nconst w = new Worker(new URL(\"./program.mjs\", import.meta.url));\nw.on(\"exit\", (code) => process.stdout.write(\"worker \" + code + \" host \" + process.exitCode + \"\\n\"));\n";
@@ -572,7 +567,7 @@ fn a_program_in_a_worker_never_sets_the_hosts_status() {
 #[test]
 fn exports_named_after_runtime_globals_shadow_nothing() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let names = [
@@ -696,7 +691,7 @@ fn signaling_nan_bits_differ_from_native_only_where_documented_warm() {
 
 fn signaling_nan_bits(name: &str, before: &str, first: &str) {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let body = "  print(float32.fromBits(0x7F800001).bits())\n  print(float32.fromBits(0x7FC00001).bits())\n  x = float64.fromBits(0x7FF0000000000001)\n  print(x.bits())\n  print(id(x).bits())\n  print(Box(v: x).v.bits())\n  mut b = Bytes.withCapacity(8)\n  now b.pushF64Be(x)\n  print((b.f64Be(0) ?: 0.0).bits())\n  xs = [x]\n  print((xs.get(0) ?: 0.0).bits())\n";
@@ -807,7 +802,7 @@ const LIST_HELPERS: &str = "fn main[log]():
 #[test]
 fn list_helpers_run_no_prototype_code_on_node() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = workspace("list-helpers", &[("helpers.lsc", LIST_HELPERS)]);
@@ -901,7 +896,7 @@ fn chain_poisoned(script: &Path) -> PathBuf {
 #[test]
 fn made_list_helpers_keep_their_checks_on_node() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = workspace("made-lists", &[("made.lsc", MADE_LISTS)]);
@@ -939,7 +934,7 @@ fn a_float_read_carries_no_int_read() {
     assert!(js.contains("function $bytesReadNarrow("), "no narrow read in the module");
     assert!(!js.contains("function $bytesReadInt("), "a float read carried `$bytesReadInt`");
     if !node_available() {
-        eprintln!("skipping the node run: `node` is not on PATH");
+        eprintln!("skipping the node run: `node` does not run here");
         return;
     }
     let node = within_limit(Command::new("node").arg(&script).current_dir(&dir));
@@ -964,7 +959,7 @@ const WARM32: &str = "fn warm32() -> int:\n  let i = 0\n  let hits = 0\n  while 
 #[test]
 fn float32_nan_payloads_survive_optimized_code() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let lines = "fn wire(v: float32) -> str:\n  mut c = Bytes.withCapacity(8)\n  now c.pushF32Le(v)\n  now c.pushF32Be(v)\n  c.hex()\n\nfn lines[log]():\n  print(float32.fromBits(0x7FC00001).bits())\n  print(float32.fromBits(0x7FC0BEEF).bits())\n  print(float32.fromBits(0xFFFFFFFF).bits())\n  print(float32.fromBits(0x7F800001).bits())\n  print(wire(float32.fromBits(0x7FC0BEEF)))\n  print(wire(float32.fromBits(0xFFFFFFFF)))\n  print(wire(float32.fromBits(0x7FC00001)))\n  mut d = Bytes.withCapacity(4)\n  now d.pushF32Be(float32.fromBits(0x7FC0BEEF))\n  print((d.f32Be(0) ?: 0.0).bits())\n\n";
@@ -1136,7 +1131,7 @@ fn store_app(name: &str, grant: &str) -> PathBuf {
 #[test]
 fn a_package_never_given_fs_holds_none_on_node() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     // `task` is granted, `fs?` is not: `fs` is withheld from `store`.
@@ -1149,4 +1144,85 @@ fn a_package_never_given_fs_holds_none_on_node() {
     let native = same_on_node(&dir, "app");
     assert_eq!(text(&native.stdout), "save: wrote\nearly: present\nmaybe: read\ntask: read\n");
     assert!(dir.join("a.txt").exists(), "a.txt was not written where `fs?` is granted");
+}
+
+/// A dead, nongeneric imported function still gets codegenerated, including
+/// its interface table. That table must not root the dead method, its generic
+/// instantiation, string/bytes caches, or runtime. The live conversion proves
+/// the inverse on both JS targets. The DOM module is executed under node by
+/// calling its generated main directly (no browser/grant emulation).
+#[test]
+fn dead_imported_vtables_drop_their_methods_on_node_and_dom() {
+    if !node_available() {
+        return;
+    }
+    let source = r#"import payload
+
+fn main() -> int in 0..255:
+  if payload.liveBox() == "live:ok": return 0
+  1
+"#;
+    let payload = r#"interface Voice:
+  label: str
+  fn say(self) -> str
+
+struct DeadVoice impl Voice:
+  label: str
+
+  fn say(self) -> str:
+    deadIdentity("JSSHAKE_DEAD_VTABLE_SENTINEL".bytes().hex())
+
+struct LiveVoice impl Voice:
+  label: str
+
+  fn say(self) -> str:
+    "ok"
+
+fn deadIdentity<T>(v: T) -> T:
+  v
+
+pub fn unusedBox() -> str:
+  voice: Voice = DeadVoice(label: "dead:") as Voice
+  voice.label + voice.say()
+
+pub fn liveBox() -> str:
+  voice: Voice = LiveVoice(label: "live:") as Voice
+  voice.label + voice.say()
+"#;
+    let dir = workspace("shake-vtables", &[("app/main.lsc", source), ("app/payload/payload.lsc", payload)]);
+    for target in ["node", "dom"] {
+        let out = format!("{target}.mjs");
+        let mut args = vec!["build", "--target", target];
+        if target == "node" {
+            args.push("--main");
+        }
+        args.extend(["app", "-o", &out]);
+        let build = lsc(&dir, &args);
+        assert!(build.status.success(), "{target}: {}", text(&build.stderr));
+        let script = dir.join(out);
+        let js = std::fs::read_to_string(&script).unwrap();
+        for dead in [
+            "DeadVoice",
+            "unusedBox",
+            "deadIdentity",
+            "JSSHAKE_DEAD_VTABLE_SENTINEL",
+            "$literalBytes",
+            "function $bytesHex(",
+        ] {
+            assert!(!js.contains(dead), "{target} retained {dead}");
+        }
+        assert!(js.contains("LiveVoice"), "{target} dropped the live table marker");
+        assert!(js.contains("m_say: "), "{target} dropped the live method entry");
+        assert!(js.contains("g_label: (p) => p.label"), "{target} dropped the live getter");
+        assert_eq!(js.matches(" = $vtable(").count(), 1, "{target}: live table only");
+        if target == "dom" {
+            // The normal DOM boot cannot open a browser grant in node. The
+            // generated main still exercises the actual table/getter/method.
+            std::fs::write(&script, format!("{js}\nif ($f_main() !== 0n) throw new Error('live boxed dispatch failed');\nconsole.log('live boxed dispatch');\n")).unwrap();
+        }
+        let run = within_limit(Command::new("node").arg(&script).current_dir(&dir));
+        assert!(run.status.success(), "{target}: {}", text(&run.stderr));
+        let want = if target == "dom" { "live boxed dispatch\n" } else { "" };
+        assert_eq!(text(&run.stdout), want, "{target}");
+    }
 }

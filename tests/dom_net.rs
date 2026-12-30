@@ -13,7 +13,9 @@
 //!    redirect is never followed; a declared reply header whose value is
 //!    not ASCII is an error; `net.get` keeps its meaning. A form's
 //!    line breaks go out as CRLF, as a browser's form submission writes
-//!    them.
+//!    them. A stop of a task that waits on `page.send` gives
+//!    `CancelledError` and aborts the request: the server sees the client
+//!    close the connection before the body's end (`CLOSED`).
 //! 3. A page whose script declares a header no page may send or read
 //!    does not start `main`, and the console says why.
 //! 4. Checker: `net.request` is lsc/page's alone, and `page.send` is a
@@ -29,24 +31,38 @@
 //!    inside a character too, refuses any other reply and a second
 //!    reader, and ends with an `IoError` on bad UTF-8, a line over 1 MiB,
 //!    a close, or the end of the task that opened it; a page holds 16
-//!    open bodies.
+//!    open bodies. `page.close`, and a stop of the task that reads a
+//!    body, abort its request: the server sees the client close the
+//!    connection before the body's end (`CLOSED`).
+//! 7. tests/dom_net/send_bytes.dom.lsc: `page.sendBytes` gives a reply's
+//!    body as `Bytes`, exactly as it came (0x00 0xFF 0x80, and a body over
+//!    64 KiB), and every status as a `BytesReply`; a body over 16 MiB is
+//!    `tooLarge`; it keeps `page.send`'s grants, refusals and redirect
+//!    rule, through the same membrane code; and a stop of its task gives
+//!    `CancelledError` and aborts the request: the server sees the client
+//!    close the connection before the body's end (`CLOSED`).
 //!
 //! No page records a CSP violation. Skipped where there is no Chrome,
 //! except on a CI runner (tests/support/chrome.rs).
 
 #[path = "support/chrome.rs"]
 mod chrome;
+#[path = "support/ci.rs"]
+mod ci;
+#[path = "support/dom_server.rs"]
+mod dom_server;
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use dom_server::Reply;
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn scratch(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -118,7 +134,7 @@ window.addEventListener("unhandledrejection", (e) => console.error("unhandled: "
 "#;
 
 /// What the page's script grants when `main` runs.
-const GRANTS: &str = r#"data-lsc-reads="/api/fields /api/me401 /api/me403 /api/moved /api/utf8" data-lsc-posts="/api/send?discussion=msg_* /api/json /api/scan" data-lsc-headers="Accept LSC-Fields" data-lsc-reply-headers="LSC-Account""#;
+const GRANTS: &str = r#"data-lsc-reads="/api/fields /api/me401 /api/me403 /api/moved /api/utf8 /api/slowsend /api/closed/api/slowsend" data-lsc-posts="/api/send?discussion=msg_* /api/json /api/scan" data-lsc-headers="Accept LSC-Fields" data-lsc-reply-headers="LSC-Account""#;
 
 struct Answer {
     status: &'static str,
@@ -142,7 +158,18 @@ struct Seen {
     target: String,
     headers: Vec<(String, String)>,
     body: String,
+    /// For an answer with `then` pieces: how many ms after its head the
+    /// client closed the connection, as a fetch's abort does, before the
+    /// pieces were all sent.
+    closed_ms: Option<u128>,
 }
+
+/// A request for `CLOSED` followed by another path, as
+/// `/api/closed/api/slowtile`, is answered `closed` once the client has
+/// closed the connection of that path's request before its `then` pieces
+/// were all sent, or `open` if it has not after 5 s: a page asks it to
+/// see whether a stop aborted its fetch.
+const CLOSED: &str = "/api/closed";
 
 impl Seen {
     fn header(&self, name: &str) -> Option<&str> {
@@ -150,70 +177,12 @@ impl Seen {
     }
 }
 
-/// Serves `routes` by path (the query left off) on a loopback port, one
-/// thread per connection, and logs each request.
+/// Serves `routes` by path (the query left off) on a loopback port via
+/// `tests/support/dom_server.rs` and logs each request.
 fn serve(routes: HashMap<String, Answer>) -> (u16, Arc<Mutex<Vec<Seen>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
     let routes = Arc::new(routes);
     let log = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&log);
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { continue };
-            let routes = Arc::clone(&routes);
-            let seen = Arc::clone(&seen);
-            std::thread::spawn(move || respond(stream, &routes, &seen));
-        }
-    });
-    (port, log)
-}
-
-fn respond(mut stream: TcpStream, routes: &HashMap<String, Answer>, log: &Mutex<Vec<Seen>>) {
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    let mut bytes = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let end = loop {
-        if let Some(at) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-            break at;
-        }
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return,
-            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
-        }
-        if bytes.len() > 1 << 16 {
-            return;
-        }
-    };
-    let head = String::from_utf8_lossy(&bytes[..end]).to_string();
-    let mut lines = head.split("\r\n");
-    let first = lines.next().unwrap_or("");
-    let mut words = first.split(' ');
-    let method = words.next().unwrap_or("").to_string();
-    let target = words.next().unwrap_or("").to_string();
-    let headers: Vec<(String, String)> = lines
-        .filter_map(|l| l.split_once(':'))
-        .map(|(n, v)| (n.trim().to_string(), v.trim().to_string()))
-        .collect();
-    let length = headers
-        .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.parse::<usize>().ok())
-        .unwrap_or(0);
-    let mut body = bytes[end + 4..].to_vec();
-    while body.len() < length {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => body.extend_from_slice(&chunk[..n]),
-        }
-    }
-    let path = target.split('?').next().unwrap_or("").to_string();
-    log.lock().unwrap().push(Seen {
-        method,
-        target,
-        headers,
-        body: String::from_utf8_lossy(&body).to_string(),
-    });
     let missing = Answer {
         status: "404 Not Found",
         headers: "",
@@ -221,28 +190,81 @@ fn respond(mut stream: TcpStream, routes: &HashMap<String, Answer>, log: &Mutex<
         body: b"no".to_vec(),
         then: Vec::new(),
     };
-    let found = routes.get(&path).unwrap_or(&missing);
-    let length = if found.then.is_empty() {
-        format!("Content-Length: {}\r\n", found.body.len())
-    } else {
-        String::new()
-    };
-    let mut out = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\n{length}Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n{}",
-        found.status, found.content_type, found.headers
-    );
-    if found.content_type.starts_with("text/html") {
-        out.push_str(&format!("Content-Security-Policy: {CSP}\r\n"));
-    }
-    out.push_str("\r\n");
-    let mut reply = out.into_bytes();
-    reply.extend_from_slice(&found.body);
-    stream.write_all(&reply).ok();
-    for (wait, piece) in &found.then {
-        std::thread::sleep(Duration::from_millis(*wait));
-        if stream.write_all(piece).is_err() {
-            break;
+    let port = dom_server::listen(move |req, stream| {
+        let index = {
+            let mut seen = seen.lock().unwrap();
+            seen.push(Seen {
+                method: req.method,
+                target: req.target,
+                headers: req.headers,
+                body: String::from_utf8_lossy(&req.body).to_string(),
+                closed_ms: None,
+            });
+            seen.len() - 1
+        };
+        if let Some(of) = req.path.strip_prefix(CLOSED) {
+            let body = if closed_by_client(&seen, of, Duration::from_secs(5)) { "closed" } else { "open" };
+            let _ = Reply::ok("text/plain", body.as_bytes()).write_to(stream, "");
+            return;
         }
+        let found = routes.get(&req.path).unwrap_or(&missing);
+        let mut reply =
+            Reply::status(found.status, found.content_type, found.body.as_slice()).raw_headers(found.headers);
+        reply.send_length = found.then.is_empty();
+        let _ = reply.write_to(stream, CSP);
+        let head_sent = Instant::now();
+        for (wait, piece) in &found.then {
+            if client_closed(stream, Duration::from_millis(*wait)) {
+                seen.lock().unwrap()[index].closed_ms = Some(head_sent.elapsed().as_millis());
+                return;
+            }
+            if stream.write_all(piece).is_err() {
+                break;
+            }
+        }
+    });
+    (port, log)
+}
+
+/// Waits `wait` for the client to close the connection: whether it did.
+/// Anything the client sends meanwhile is dropped.
+fn client_closed(stream: &mut TcpStream, wait: Duration) -> bool {
+    use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+    let end = Instant::now() + wait;
+    let mut chunk = [0u8; 4096];
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        stream.set_read_timeout(Some(left)).ok();
+        match stream.read(&mut chunk) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            // The wait ran out (or a signal came): wait again.
+            Err(e) if matches!(e.kind(), WouldBlock | TimedOut | Interrupted) => {}
+            Err(_) => return true,
+        }
+    }
+}
+
+/// Whether, within `within`, the client closed the connection of a
+/// request for `path` before its `then` pieces were all sent.
+fn closed_by_client(log: &Mutex<Vec<Seen>>, path: &str, within: Duration) -> bool {
+    let end = Instant::now() + within;
+    loop {
+        let closed = log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.target.split('?').next() == Some(path) && s.closed_ms.is_some());
+        if closed {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -365,6 +387,14 @@ fn page_send_posts_forms_sets_declared_headers_and_reads_every_status_in_chrome(
     routes.insert("/api/scan".to_string(), answer("204 No Content", "", b""));
     routes.insert("/api/moved".to_string(), answer("302 Found", "Location: /api/fields\r\n", b""));
     routes.insert("/api/utf8".to_string(), answer("200 OK", "LSC-Account: h\u{e9}llo\r\n", b"ok"));
+    // A head at once, then a body that ends only after 5 s: the page stops
+    // the task that waits for it long before, and the stop's abort closes
+    // the connection, which the server logs (`closed_ms`) and the page
+    // then reads through `/api/closed/api/slowsend`.
+    routes.insert(
+        "/api/slowsend".to_string(),
+        Answer { then: vec![(5000, b"}".to_vec())], ..answer("200 OK", "", b"{") },
+    );
     let (port, log) = serve(routes);
 
     let (root, console, _) = run_page(&chrome, &dir, port, "/send");
@@ -387,6 +417,8 @@ fn page_send_posts_forms_sets_declared_headers_and_reads_every_status_in_chrome(
         "_method: error sandbox page.send /api/send?discussion=msg_1: a form field named _method would send a method the page does not declare",
         "redirect: error sandbox page.send /api/moved: the server redirected, which a page's net never follows",
         "net.get: error permission",
+        "stopped: cancelled cancelled",
+        "abort: closed",
         "done",
     ];
     let got: Vec<&str> = root.lines().collect();
@@ -408,9 +440,17 @@ fn page_send_posts_forms_sets_declared_headers_and_reads_every_status_in_chrome(
             "GET /api/utf8",
             "GET /api/moved",
             "GET /api/me403",
+            "GET /api/slowsend",
+            "GET /api/closed/api/slowsend",
         ],
         "the requests the server saw"
     );
+    // The stop aborted the fetch: the client closed the slow reply's
+    // connection before its 5 s piece was due. Without the abort, the
+    // page's `/api/closed` read holds Chrome open past that piece, and the
+    // line is `abort: open`.
+    let slow = api[9];
+    assert!(slow.closed_ms.is_some_and(|ms| ms < 5000), "the stopped send's connection: {slow:?}");
     let send = api[0];
     assert_eq!(send.header("content-type"), Some("application/x-www-form-urlencoded"), "{send:?}");
     // Each line break as CRLF, as a browser's form submission writes it.
@@ -554,7 +594,7 @@ fn page_stream_reads_events_as_asked_and_ends_with_its_task_in_chrome() {
         "/stream".to_string(),
         page_answer(
             "/stream.mjs",
-            r#"data-lsc-reads="/api/scan/* /api/plain /api/badutf8 /api/long /api/slow /api/short" data-lsc-posts="/api/scan" data-lsc-headers="Accept Last-Event-ID" data-lsc-reply-headers="LSC-Run""#,
+            r#"data-lsc-reads="/api/scan/* /api/plain /api/badutf8 /api/long /api/slow /api/slowread /api/short /api/closed/api/slow /api/closed/api/slowread" data-lsc-posts="/api/scan" data-lsc-headers="Accept Last-Event-ID" data-lsc-reply-headers="LSC-Run""#,
         ),
     );
     routes.insert(
@@ -598,6 +638,12 @@ fn page_stream_reads_events_as_asked_and_ends_with_its_task_in_chrome() {
         "/api/slow".to_string(),
         events("", b"data: hi\n\n", vec![(3000, b"data: late\n\n".to_vec())]),
     );
+    // The stopped reader's stream: its own route, so that only the
+    // reader's stop can close it, and a late piece after 5 s.
+    routes.insert(
+        "/api/slowread".to_string(),
+        events("", b"data: hi\n\n", vec![(5000, b"data: late\n\n".to_vec())]),
+    );
     routes.insert("/api/short".to_string(), events("", b"short", Vec::new()));
     let (port, log) = serve(routes);
 
@@ -621,8 +667,10 @@ fn page_stream_reads_events_as_asked_and_ends_with_its_task_in_chrome() {
         "close: true again false",
         "after close: error invalid page.events: the body is closed, or ended with the task that opened it",
         "after close again: error invalid page.events: the body is closed, or ended with the task that opened it",
+        "close abort: closed",
         "opener ended: error invalid page.events: this reply's body is taken already, or closed",
         "reader stopped: close false",
+        "reader abort: closed",
         "name: b and 32 hex digits of 32",
         "guessed: close false, events error invalid page.events: this reply's body is taken already, or closed",
         "forged: error invalid page.events: no reader took this body: read it with page.events or page.text",
@@ -651,6 +699,132 @@ fn page_stream_reads_events_as_asked_and_ends_with_its_task_in_chrome() {
     assert_eq!(attach.header("last-event-id"), Some("6"), "{attach:?}");
     assert_eq!(attach.header("accept"), Some("text/event-stream"), "{attach:?}");
     assert_eq!(api.iter().filter(|c| c.as_str() == "GET /api/short").count(), 19, "{api:?}");
+    // `page.close` and the reader's stop each aborted their fetch: the
+    // client closed the connection before the late piece was due, as the
+    // page's `close abort` and `reader abort` lines read back.
+    for (path, due) in [("/api/slow", 3000), ("/api/slowread", 5000)] {
+        let got: Vec<&Seen> = seen.iter().filter(|s| s.target == path).collect();
+        assert_eq!(got.len(), 1, "{path}: {api:?}");
+        assert!(got[0].closed_ms.is_some_and(|ms| ms < due), "{path}'s connection: {:?}", got[0]);
+    }
+}
+
+#[test]
+fn page_send_bytes_reads_binary_bodies_and_every_status_under_send_s_rules_in_chrome() {
+    let Some(chrome) = chrome::chrome() else {
+        eprintln!("no Chrome or Chromium found: page.sendBytes's browser test is skipped");
+        return;
+    };
+    let dir = scratch("send-bytes");
+    std::fs::write(dir.join("send_bytes.dom.lsc"), include_str!("dom_net/send_bytes.dom.lsc")).unwrap();
+    passes(&dir, &["build", "--target", "dom", "-o", "send_bytes.dom.mjs", "send_bytes.dom.lsc"]);
+    let module = std::fs::read(dir.join("send_bytes.dom.mjs")).unwrap();
+    let mut routes = HashMap::new();
+    routes.insert(
+        "/bytes".to_string(),
+        page_answer(
+            "/bytes.mjs",
+            r#"data-lsc-reads="/api/tile /api/long /api/missing /api/broken /api/big /api/moved /api/oddheader /api/slowtile /api/closed/api/slowtile" data-lsc-posts="/api/tiles /api/tiles/none" data-lsc-headers="Accept" data-lsc-reply-headers="LSC-Account""#,
+        ),
+    );
+    routes.insert(
+        "/bytes.mjs".to_string(),
+        Answer {
+            status: "200 OK",
+            headers: "",
+            content_type: "text/javascript; charset=utf-8",
+            body: module,
+            then: Vec::new(),
+        },
+    );
+    let tile = |status: &'static str, headers: &'static str, body: &[u8]| Answer {
+        content_type: "application/x-protobuf",
+        ..answer(status, headers, body)
+    };
+    // Bytes that are not UTF-8: a lone NUL, 0xFF and a stray continuation byte.
+    routes.insert(
+        "/api/tile".to_string(),
+        tile("200 OK", "LSC-Account: pat\r\nX-Hidden: secret\r\n", b"\x00\xff\x80"),
+    );
+    // Over 64 KiB, so the browser hands it over in pieces.
+    let long: Vec<u8> = (0..200_000usize).map(|i| ((i * 7) % 256) as u8).collect();
+    routes.insert("/api/long".to_string(), tile("200 OK", "", &long));
+    routes.insert("/api/tiles".to_string(), tile("201 Created", "", b"\xc3\x28"));
+    routes.insert("/api/tiles/none".to_string(), tile("204 No Content", "", b""));
+    routes.insert(
+        "/api/broken".to_string(),
+        tile("500 Internal Server Error", "LSC-Account: pat\r\n", b"\xff"),
+    );
+    // One byte past 16 MiB.
+    routes.insert("/api/big".to_string(), tile("200 OK", "", &vec![0u8; 16 * 1024 * 1024 + 1]));
+    routes.insert("/api/moved".to_string(), tile("302 Found", "Location: /api/tile\r\n", b""));
+    routes.insert("/api/oddheader".to_string(), tile("200 OK", "LSC-Account: h\u{e9}llo\r\n", b"\x00"));
+    // A head at once, then a body that ends only after 5 s: the page stops
+    // the task that waits for it long before, and the stop's abort closes
+    // the connection, which the server logs (`closed_ms`) and the page
+    // then reads through `/api/closed/api/slowtile`.
+    routes.insert(
+        "/api/slowtile".to_string(),
+        Answer { then: vec![(5000, b"\x02".to_vec())], ..tile("200 OK", "", b"\x01") },
+    );
+    let (port, log) = serve(routes);
+
+    let (root, console, _) = run_page(&chrome, &dir, port, "/bytes");
+    let want = [
+        "tile: 200 ok=true 00ff80 account=pat hidden=- headers=1",
+        "long: 200 ok=true 200000 bytes account=- hidden=- headers=0 patterned=true",
+        "post: 201 ok=true c328 account=- hidden=- headers=0",
+        "204: 204 ok=true  account=- hidden=- headers=0",
+        "404: 404 ok=false 6e6f account=- hidden=- headers=0",
+        "500: 500 ok=false ff account=pat hidden=- headers=1",
+        "big: error tooLarge page.sendBytes /api/big: the reply is over 16 MiB",
+        "redirect: error sandbox page.sendBytes /api/moved: the server redirected, which a page's net never follows",
+        "odd header: error invalidData page.sendBytes /api/oddheader: reply header LSC-Account's value holds more than printable ASCII, space and tab",
+        "undeclared path: error sandbox page.sendBytes: GET /api/secret is not a path the page declares in data-lsc-reads",
+        "undeclared header: error sandbox page.sendBytes /api/tile: header X-Other is not one the page declares in data-lsc-headers",
+        "put: error sandbox page.sendBytes: PUT is not a method a page sends: GET (data-lsc-reads), POST (data-lsc-posts), PATCH (data-lsc-patches) or DELETE (data-lsc-deletes)",
+        "post to a read: error sandbox page.sendBytes: POST /api/tile is not a path the page declares in data-lsc-posts",
+        "get body: error invalid page.sendBytes: a GET of /api/tile carries no body",
+        "stopped: cancelled cancelled",
+        "abort: closed",
+        "done",
+    ];
+    let got: Vec<&str> = root.lines().collect();
+    assert_eq!(got, want, "the page's report (console: {console})");
+
+    let seen = log.lock().unwrap().clone();
+    let api: Vec<&Seen> = seen.iter().filter(|s| s.target.starts_with("/api/")).collect();
+    let calls: Vec<String> = api.iter().map(|s| format!("{} {}", s.method, s.target)).collect();
+    // Each refused request made none; the stopped one was sent once.
+    assert_eq!(
+        calls,
+        [
+            "GET /api/tile",
+            "GET /api/long",
+            "POST /api/tiles",
+            "POST /api/tiles/none",
+            "GET /api/missing",
+            "GET /api/broken",
+            "GET /api/big",
+            "GET /api/moved",
+            "GET /api/oddheader",
+            "GET /api/slowtile",
+            "GET /api/closed/api/slowtile",
+        ],
+        "the requests the server saw"
+    );
+    // The stop aborted the fetch: the client closed the tile's connection
+    // before its 5 s piece was due. Without the abort, the page's
+    // `/api/closed` read holds Chrome open past that piece, and the line
+    // is `abort: open`.
+    let slow = api[9];
+    assert!(slow.closed_ms.is_some_and(|ms| ms < 5000), "the stopped tile's connection: {slow:?}");
+    let first = api[0];
+    assert_eq!(first.header("accept"), Some("application/x-protobuf"), "{first:?}");
+    assert_eq!(first.header("sec-fetch-mode"), Some("same-origin"), "{first:?}");
+    let posted = api[2];
+    assert_eq!(posted.header("content-type"), Some("application/x-www-form-urlencoded"), "{posted:?}");
+    assert_eq!(posted.body, "z=3", "{posted:?}");
 }
 
 /// `net.request` is lsc/page's alone, as `dom.take` is, and `page.send`
@@ -677,6 +851,20 @@ fn net_request_is_lsc_page_s_and_page_send_a_page_s() {
     )
     .unwrap();
     passes(&dir, &["check", "ok.dom.lsc"]);
+    // `page.sendBytes`'s `net.requestBytes` is lsc/page's too.
+    std::fs::write(
+        dir.join("raw_bytes.dom.lsc"),
+        "fn main[dom, net]():\n  got <= net.requestBytes(\"GET\", \"/a\", \"none\", \"\", [], [])\n  if got is IoError: dom.writeText(got.message)\n",
+    )
+    .unwrap();
+    refuses(&dir, &["check", "raw_bytes.dom.lsc"], "`net.requestBytes` is lsc/page's, and `main` is not");
+    refuses(&dir, &["check", "raw_bytes.dom.lsc"], "page.sendBytes(page.Request(");
+    std::fs::write(
+        dir.join("ok_bytes.dom.lsc"),
+        "import lsc/page\n\nfn main[dom, net]():\n  r <= page.sendBytes(page.Request(path: \"/a\"))\n  if r is IoError: dom.writeText(r.message) else: dom.writeText(f'${r.status} ${r.body.hex()} ${r.ok()}')\n",
+    )
+    .unwrap();
+    passes(&dir, &["check", "ok_bytes.dom.lsc"]);
     // F11's operations are lsc/page's too.
     std::fs::write(
         dir.join("chunk.dom.lsc"),

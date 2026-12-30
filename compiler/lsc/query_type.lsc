@@ -1,0 +1,156 @@
+import json
+
+// A type query reads the checker's expression and binding tables. The parser's
+// kept call spans cover punctuation inside a call; exact token ownership wins
+// over a containing span, so `f(x)` at `x` gives x's type, not f's result.
+struct QueryTypedAt:
+  id: int
+  ty: int
+  kind: str
+
+fn querySpanContains(span: CallSpan, line: int, col: int) -> bool:
+  after = line > span.line or (line == span.line and col >= span.col)
+  before = line < span.end_line or (line == span.end_line and col < span.end_col)
+  after and before
+
+fn querySpanInside(inner: CallSpan, outer: CallSpan) -> bool:
+  after = inner.line > outer.line or (inner.line == outer.line and inner.col >= outer.col)
+  before = (
+    inner.end_line < outer.end_line
+    or (inner.end_line == outer.end_line and inner.end_col <= outer.end_col)
+  )
+  after and before
+
+fn queryTypedAt(checked: RfChecked, tokens: RfTokens, target: RfTarget) -> QueryTypedAt | null:
+  at = rfTokenAt(tokens, target.line, target.col)
+  let best: QueryTypedAt | null = null
+  let best_score = 0
+  let containing: CallSpan | null = null
+  for id, ty in checked.typed.types:
+    n = checked.program.nodes.get(id) ?: continue
+    if n.line <= 0: continue
+    let score = 0
+    if at >= 0:
+      if tokens.atPos(n.line, n.col) == at: now score = 2
+      if [
+        "method"
+        "optional-method-call"
+        "typed-method"
+        "field"
+        "optional-field"
+      ].contains(n.kind):
+        if tokens.afterDot(n.line, n.col, n.text) == at: now score = 3
+      if ["call", "typed-call", "struct-lit"].contains(n.kind):
+        if tokens.named(n.line, n.col, rfBare(n.text)) == at: now score = 3
+    if (
+      score > best_score
+      or (
+        score > 0
+        and score == best_score
+        and id < (if best is QueryTypedAt: best.id else: int.max)
+      )
+    ):
+      now best = QueryTypedAt(id: id, ty: ty, kind: n.kind)
+      now best_score = score
+    if best_score > 0: continue
+    span = spellingCallSpan(checked.program.spelling, id) ?: continue
+    if not querySpanContains(span, target.line, target.col): continue
+    let replace = containing is null
+    if containing is CallSpan:
+      inside = querySpanInside(span, containing)
+      equal = inside and querySpanInside(containing, span)
+      now replace = inside and (not equal or id < (if best is QueryTypedAt: best.id else: int.max))
+    if replace:
+      now containing = span
+      now best = QueryTypedAt(id: id, ty: ty, kind: n.kind)
+  if best_score > 0: return best
+  // Binding declarations (including parameters and tuple-bound names) are
+  // not expressions. Reuse refactor's token ownership, which also distinguishes
+  // shadowed bindings, rather than looking up a local by spelling.
+  if at >= 0:
+    locals = rfLocals(checked.program, checked.typed, tokens)
+    if key := locals.owner.get(at):
+      for _, info in checked.typed.locals:
+        if rfLocalKey(info.node, info.name) != key: continue
+        return QueryTypedAt(id: info.node, ty: info.declared, kind: "local")
+  best
+
+// The selected expression's own wait or spawn context, never an enclosing
+// call that happens to wait for a different argument. `task` starts work;
+// `tasks` joins it. Parent edges come from the compiler's shared helper.
+fn queryWaitContext(program: Program, id: int) -> str:
+  parents = parentsOf(program.nodes)
+  let current = id
+  let remaining = program.nodes.length()
+  while remaining > 0:
+    now remaining = remaining.sub(1, saturate)
+    parent = parents.get(current) ?: return ""
+    n = program.nodes.get(parent) ?: return ""
+    if ["wait", "await", "wait-bind", "tasks", "task"].contains(n.kind): return n.kind
+    if not ["bubble", "capabilities", "now", "then-bubble"].contains(n.kind): return ""
+    now current = parent
+  ""
+
+fn queryTypeWaits(checked: RfChecked, selected: QueryTypedAt) -> List<str>:
+  n = checked.program.nodes.get(selected.id) ?: return []
+  if ["wait", "await", "tasks"].contains(n.kind): return ["task"]
+  context = queryWaitContext(checked.program, selected.id)
+  if n.kind == "task" or context == "task": return []
+  explicit = context != ""
+  if (
+    not [
+      "call"
+      "method"
+      "optional-method-call"
+      "typed-method"
+      "invoke"
+      "typed-call"
+    ].contains(n.kind)
+  ):
+    return (if explicit: ["task"] else: [])
+  let callee = ""
+  if call := checked.typed.calls.get(selected.id): now callee = call.name
+  if callee == "":
+    if method := checked.typed.methods.get(selected.id): now callee = rfMethodItem(method)
+  let waiting = explicit
+  if not waiting and callee != "":
+    now waiting = waitingFunctions(checked.program).get(callee) ?: false
+  if not waiting: return []
+  if callee != "" and not callee.startsWith("lsc-builtin"): return [rfShown(callee)]
+  if n.text != "" and not n.text.startsWith("$"): return [n.text]
+  ["task"]
+
+// Optional declaration metadata is always present, as null when the selected
+// expression is not a named item (for example a literal or local binding).
+struct QueryTypeReply:
+  ok: bool
+  expr_kind: str
+  type: str
+  waits: List<str>
+  symbol: str | null = null
+  signature: str | null = null
+  doc: str | null = null
+
+fn queryType(ctx: QueryContext, target: RfTarget) -> str | QueryError:
+  selected = queryTypedAt(ctx.checked, ctx.tokens, target)
+  if selected is null:
+    return QueryError(
+      code: "not_found"
+      message: "no checked expression or local binding at the selected position"
+    )
+  let reply = QueryTypeReply(
+    ok: true
+    expr_kind: selected.kind
+    type: ctx.checked.typed.env.text(selected.ty)
+    waits: queryTypeWaits(ctx.checked, selected)
+  )
+  resolved = rfResolve(ctx.index, ctx.tokens, rfRootLines(ctx.loaded.units), target)
+  if resolved is str:
+    if declaration := queryDeclaration(ctx.index, resolved):
+      now reply = QueryTypeReply(
+        ...reply
+        symbol: rfShownSymbol(resolved)
+        signature: querySignature(ctx, declaration)
+        doc: joinTexts(declaration.doc.map(c => c.text), "\n")
+      )
+  json.encode<QueryTypeReply>(reply)

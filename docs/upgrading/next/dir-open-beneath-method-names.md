@@ -15,7 +15,7 @@ pr: 8476
 2. What they see.
 
    ```
-   main.lsc:8:4: error: `.openBeneath` leaves out `name`, whose default this call cannot get; write `name:`
+   main.lsc:8:4: error: `.openBeneath` leaves out `name`, whose default this call cannot get: a built-in method is named `openBeneath` too; write `name:`
    ```
 
 3. What to write. A program's own `openBeneath` or `openDirBeneath`

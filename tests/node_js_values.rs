@@ -8,6 +8,8 @@
 //! run `LSC_TEST_COMPILER` when it is set, and otherwise the lsc that tests/support/lsc.rs builds
 //! once per run. The host runs plain and under `tests/golden_node.rs`'s poisoned prelude.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
@@ -17,16 +19,9 @@ mod shared_lsc;
 #[path = "support/tsc.rs"]
 mod tsc;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
+use std::process::Command;
 
 /// The compiler under test: `LSC_TEST_COMPILER` when it is set, else lsc.
 fn lsc() -> Command {
@@ -299,7 +294,7 @@ fn run_host(dir: &Path, mode: &str) -> (String, String) {
 #[test]
 fn foreign_values_cross_unchanged() {
     if !node_available() {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
         return;
     }
     let dir = build("node_js_values");
@@ -540,7 +535,7 @@ fn refusals_say_what_to_write() {
         (
             "struct-function.js.lsc",
             "struct S:\n  f: (int) -> int\n".into(),
-            "2:12: error: expected a new line, found `->`".into(),
+            "2:6: error: a function type is only allowed as a function's last parameter".into(),
             "a function takes code only as a block",
         ),
     ];
@@ -575,4 +570,318 @@ fn null_tests_check() {
     let run = lsc().current_dir(&dir).args(["check", "--lib", "ok.js.lsc"]).output().unwrap();
     let said = format!("{}{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
     assert!(run.status.success(), "{said}");
+}
+
+/// JS functions held in an interface's fields and called in a generic
+/// function's instances (`ForeignCall|<ty>` read under the instance's
+/// substitution): each argument crosses as its own type, a `str` as a JS
+/// string and an `int32` as a number, in each instance.
+#[test]
+fn a_foreign_call_in_a_generic_function_crosses_each_argument_as_its_type() {
+    if !node_available() {
+        eprintln!("skipping: `node` does not run here");
+        return;
+    }
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("node_js_values_generic_foreign_call");
+    let _ = std::fs::remove_dir_all(&dir);
+    let src = dir.join("src");
+    write(
+        &src.join("library.lsc"),
+        "pub interface Cb:\n  on: (str) -> null\n  count: (int32) -> null\n\n\
+         fn call<T>(c: Cb, v: T) -> T:\n  f = c.on\n  f(\"x\")\n  g = c.count\n  g(7)\n  v\n\n\
+         pub fn fire(c: Cb) -> str:\n  call(c, 1)\n  call(c, \"a\")\n",
+    );
+    let out = dir.join("library.mjs");
+    let run = lsc().args(["build", "--target", "node"]).arg(&src).arg("-o").arg(&out).output().unwrap();
+    assert!(
+        run.status.success(),
+        "the build failed: {}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    write(&dir.join("package.json"), "{ \"type\": \"module\" }\n");
+    let host = dir.join("host.mjs");
+    write(
+        &host,
+        "import * as lib from \"./library.mjs\";\n\
+         const seen = [];\n\
+         const on = (v) => { seen.push(typeof v + \" \" + String(v)); };\n\
+         const back = lib.fire({ on, count: on });\n\
+         console.log(seen.join(\", \") + \"; \" + back);\n",
+    );
+    let ran = Command::new("node").arg(&host).output().unwrap();
+    let stdout = String::from_utf8_lossy(&ran.stdout);
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    assert_eq!(stdout, "string x, number 7, string x, number 7; a\n", "stderr:\n{stderr}");
+}
+
+/// A JS object passed where an export takes an instance of a generic
+/// interface (`Cb<str>`, `Cb<int32>`) is adopted as the non-generic
+/// `Props` is: the JS function in its field is called with each argument
+/// crossing as the instance's type, a `str` as a JS string and an `int32`
+/// as a number, and a JS method's result is checked as the instance's
+/// type. The `.d.mts` types each instance's object with its own types,
+/// and the comment above a generic interface's brand says its instances
+/// take an object, or why none does (`Acc`, a `mut` parameter).
+#[test]
+fn a_js_object_crosses_as_a_generic_interface_instance() {
+    if !node_available() {
+        eprintln!("skipping: `node` does not run here");
+        return;
+    }
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("node_js_values_generic_adopt");
+    let _ = std::fs::remove_dir_all(&dir);
+    let src = dir.join("src");
+    write(
+        &src.join("library.lsc"),
+        "pub interface Cb<T>:\n  on: (T) -> null\n\n\
+         fn call<T>(c: Cb<T>, v: T):\n  f = c.on\n  f(v)\n\n\
+         pub fn fireText(c: Cb<str>):\n  call(c, \"x\")\n\n\
+         pub fn fireCount(c: Cb<int32>):\n  call(c, 7)\n\n\
+         pub interface Src<T>:\n  fn get(self) -> T\n\n\
+         pub fn readText(s: Src<str>) -> str:\n  s.get()\n\n\
+         pub fn readCount(s: Src<int32>) -> int32:\n  s.get()\n\n\
+         pub interface Acc<T>:\n  fn fill(self, mut xs: List<T>)\n\n\
+         pub fn keepAcc(a: Acc<str>) -> Acc<str>:\n  a\n",
+    );
+    let out = dir.join("library.mjs");
+    let run = lsc().args(["build", "--target", "node"]).arg(&src).arg("-o").arg(&out).output().unwrap();
+    assert!(
+        run.status.success(),
+        "the build failed: {}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let dts = std::fs::read_to_string(dir.join("library.d.mts")).unwrap();
+    for line in [
+        "export declare function fireText(c: Cb | { readonly on: (a0: string) => void }): void;",
+        "export declare function fireCount(c: Cb | { readonly on: (a0: number) => void }): void;",
+        "export declare function readText(s: Src | { get(): string }): string;",
+        "export declare function readCount(s: Src | { get(): number }): number;",
+        "export declare function keepAcc(a: Acc): Acc;",
+    ] {
+        assert!(dts.contains(line), "the .d.mts lacks `{line}`:\n{dts}");
+    }
+    // The comment above each generic interface's brand: its instances
+    // each take an object, typed for the instance, unless a method's shape
+    // keeps every instance's object out.
+    let lines: Vec<&str> = dts.lines().collect();
+    let comment = |name: &str| -> &str {
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with(&format!("export declare interface {name} ")))
+            .unwrap_or_else(|| panic!("no brand for {name}:\n{dts}"));
+        lines[at - 1]
+    };
+    let takes = "A parameter of an instance of this type also takes an object with its fields and methods, \
+                 typed for that instance, where the parameter's own type lists one.";
+    for name in ["Cb", "Src"] {
+        let said = comment(name);
+        assert!(said.contains(takes), "{name}'s comment: {said}");
+        assert!(!said.contains("takes no object"), "{name}'s comment: {said}");
+    }
+    let said = comment("Acc");
+    assert!(
+        said.contains("A parameter of this type takes no object: `Acc.fill` takes the `mut` parameter `xs`."),
+        "Acc's comment: {said}"
+    );
+    write(&dir.join("package.json"), "{ \"type\": \"module\" }\n");
+    let host = dir.join("host.mjs");
+    write(
+        &host,
+        "import * as lib from \"./library.mjs\";\n\
+         const seen = [];\n\
+         const t = (f) => { try { const r = f(); if (r !== undefined) seen.push(String(r)); } \
+         catch (e) { seen.push(e.constructor.name + \" \" + e.message); } };\n\
+         const on = (v) => { seen.push(typeof v + \" \" + String(v)); };\n\
+         t(() => lib.fireText({ on }));\n\
+         t(() => lib.fireCount({ on }));\n\
+         t(() => lib.fireText({ on: 1 }));\n\
+         t(() => lib.readText({ get: () => \"a\" }));\n\
+         t(() => lib.readCount({ get: () => 3 }));\n\
+         t(() => lib.readCount({ get: () => \"3\" }));\n\
+         console.log(seen.join(\"; \"));\n",
+    );
+    let ran = Command::new("node").arg(&host).output().unwrap();
+    let stdout = String::from_utf8_lossy(&ran.stdout);
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    assert_eq!(
+        stdout,
+        "string x; number 7; TypeError fireText: c.on: expected a function; a; 3; \
+         TypeError Src.get: result: expected an integer number\n",
+        "stderr:\n{stderr}"
+    );
+}
+
+/// An instance of a generic interface crosses as a JS object where it is
+/// one member of a union (`Cb<str> | null`, the optional callback of a
+/// props-style export) and where a JS method, a JS function field or a
+/// JS method that lists `task` returns it: each adopts the object for the
+/// instance, so its function is called with the instance's type, and the
+/// `.d.mts` types the object for the instance in each place. (The `task`
+/// method's result is adopted in place, so its binding is a `let`.) An
+/// adopted object is stamped as its instance, `Cb[String]`, as a value the
+/// program makes is, so `r is IoError` tells it from the error; and a
+/// handle the library made as `Src<str>` crosses back, while one made as
+/// `Src<int32>` is refused where a `Src<str>` is wanted. Where the
+/// parameter is `Src<str> | js.Value`, the `Src<str>` handle takes the
+/// `Src` branch, and a `Src<int32>` handle or a plain object the
+/// `js.Value` one.
+#[test]
+fn a_generic_interface_instance_crosses_in_a_union_and_as_a_js_result() {
+    if !node_available() {
+        eprintln!("skipping: `node` does not run here");
+        return;
+    }
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("node_js_values_generic_union_result");
+    let _ = std::fs::remove_dir_all(&dir);
+    let src = dir.join("src");
+    write(
+        &src.join("library.lsc"),
+        "pub interface Cb<T>:\n  on: (T) -> null\n\n\
+         pub fn maybeFire(c: Cb<str> | null) -> bool:\n  if x := c:\n    f = x.on\n    f(\"u\")\n    return true\n  false\n\n\
+         pub interface Make:\n  fn make(self) -> Cb<str>\n  fn maybe(self) -> Cb<int32> | null\n\n\
+         pub fn fireMade(m: Make):\n  c = m.make()\n  f = c.on\n  f(\"m\")\n  if d := m.maybe():\n    g = d.on\n    g(9)\n\n\
+         pub interface Maker:\n  mk: () -> Cb<int32>\n\n\
+         pub fn fireField(m: Maker):\n  h = m.mk\n  c = h()\n  f = c.on\n  f(5)\n\n\
+         pub interface Later:\n  fn make[task](self) -> Cb<str> | IoError\n\n\
+         pub fn fireLater[task](l: Later) -> bool:\n  r <= l.make()\n  if r is IoError: return false\n  f = r.on\n  f(\"l\")\n  true\n\n\
+         pub interface Src<T>:\n  fn get(self) -> T\n\n\
+         struct Cell<T> impl Src<T>:\n  value: T\n\n  fn get(self) -> T:\n    self.value\n\n\
+         pub fn textSrc() -> Src<str>:\n  c: Cell<str> = Cell(value: \"h\")\n  c as Src<str>\n\n\
+         pub fn countSrc() -> Src<int32>:\n  c: Cell<int32> = Cell(value: 4)\n  c as Src<int32>\n\n\
+         pub fn readText(s: Src<str> | null) -> str:\n  if x := s: return x.get()\n  \"none\"\n\n\
+         pub fn which(s: Src<str> | js.Value) -> str:\n  if s is Src<str>: return \"src \" + s.get()\n  \"js\"\n",
+    );
+    let out = dir.join("library.mjs");
+    let run = lsc().args(["build", "--target", "node"]).arg(&src).arg("-o").arg(&out).output().unwrap();
+    assert!(
+        run.status.success(),
+        "the build failed: {}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let dts = std::fs::read_to_string(dir.join("library.d.mts")).unwrap();
+    let text = "Cb | { readonly on: (a0: string) => void }";
+    let count = "Cb | { readonly on: (a0: number) => void }";
+    for line in [
+        format!("export declare function maybeFire(c: {text} | null): boolean;"),
+        format!(
+            "export declare function fireMade(m: Make | {{ make(): {text}; maybe(): {count} | null }}): void;"
+        ),
+        format!("export declare function fireField(m: Maker | {{ readonly mk: () => {count} }}): void;"),
+        format!(
+            "export declare function fireLater(l: Later | {{ make(): {text} | Promise<{text}> }}): Promise<boolean>;"
+        ),
+    ] {
+        assert!(dts.contains(&line), "the .d.mts lacks `{line}`:\n{dts}");
+    }
+    write(&dir.join("package.json"), "{ \"type\": \"module\" }\n");
+    let host = dir.join("host.mjs");
+    write(
+        &host,
+        "import * as lib from \"./library.mjs\";\n\
+         const seen = [];\n\
+         const t = async (f) => { try { const r = await f(); if (r !== undefined) seen.push(String(r)); } \
+         catch (e) { seen.push(e.constructor.name + \" \" + e.message); } };\n\
+         const on = (v) => { seen.push(typeof v + \" \" + String(v)); };\n\
+         await t(() => lib.maybeFire({ on }));\n\
+         await t(() => lib.maybeFire(null));\n\
+         await t(() => lib.maybeFire({ on: 1 }));\n\
+         await t(() => lib.fireMade({ make: () => ({ on }), maybe: () => ({ on }) }));\n\
+         await t(() => lib.fireMade({ make: () => ({ on }), maybe: () => null }));\n\
+         await t(() => lib.fireMade({ make: () => ({ on: 1 }), maybe: () => null }));\n\
+         await t(() => lib.fireField({ mk: () => ({ on }) }));\n\
+         await t(() => lib.fireLater({ make: async () => ({ on }) }));\n\
+         await t(() => lib.readText(lib.textSrc()));\n\
+         await t(() => lib.readText({ get: () => \"o\" }));\n\
+         await t(() => lib.readText(lib.countSrc()));\n\
+         await t(() => lib.which(lib.textSrc()));\n\
+         await t(() => lib.which(lib.countSrc()));\n\
+         await t(() => lib.which({ get: () => \"o\" }));\n\
+         console.log(seen.join(\"; \"));\n",
+    );
+    let ran = Command::new("node").arg(&host).output().unwrap();
+    let stdout = String::from_utf8_lossy(&ran.stdout);
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    assert_eq!(
+        stdout,
+        "string u; true; false; TypeError maybeFire: c.on: expected a function; \
+         string m; number 9; string m; TypeError Make.make: result.on: expected a function; \
+         number 5; string l; true; h; o; \
+         TypeError readText: s: expected a Src handle, not a Src[int32] handle; \
+         src h; js; js\n",
+        "stderr:\n{stderr}"
+    );
+}
+
+/// A generic interface's instance whose method takes what no export can
+/// take refuses a JS object with the reason for that instance, its type
+/// argument in place: `$handleIn` throws it at run time.
+#[test]
+fn an_adopt_refusal_names_a_generic_instance_type() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("node_js_values_adopt_generic");
+    let _ = std::fs::remove_dir_all(&dir);
+    let src = dir.join("src");
+    write(
+        &src.join("library.lsc"),
+        "pub interface I<T>:\n  fn put(self, xss: T) -> int\n\n\
+         pub fn keep(x: I<List<List<str>>>) -> I<List<List<str>>>:\n  x\n",
+    );
+    let out = dir.join("library.mjs");
+    let run = lsc().args(["build", "--target", "node"]).arg(&src).arg("-o").arg(&out).output().unwrap();
+    assert!(run.status.success(), "the build failed: {}", String::from_utf8_lossy(&run.stderr));
+    let js = std::fs::read_to_string(&out).unwrap();
+    assert!(js.contains("takes `xss: List<List<str>>`"), "library.mjs:\n{js}");
+}
+
+/// L1: `p.finish(1, 2)` calls the JS function the field `finish` of the
+/// interface `Props` holds, which shares its name with two methods of the
+/// program: `Status.finish`, whose third parameter has a default, and
+/// `Plain.finish`, which takes two arguments. The linker fills a call by
+/// the method's name for the methods that leave an argument out, so the
+/// call is filled for `Status.finish`; the field's function is no method,
+/// so the call takes its two arguments as written, as it did before.
+#[test]
+fn a_js_function_field_takes_its_arguments_as_written_beside_a_method_that_fills_a_default() {
+    if !node_available() {
+        eprintln!("skipping: `node` does not run here");
+        return;
+    }
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("node_js_values_field_beside_default");
+    let _ = std::fs::remove_dir_all(&dir);
+    let src = dir.join("src");
+    write(
+        &src.join("library.lsc"),
+        "pub interface Props:\n  finish: (int32, int32) -> str\n\n\
+         struct Status:\n  code: int32\n\n  \
+         fn finish(self, a: int32, b: int32, cause: str = \"reply_rejected\") -> str:\n    \
+         f'status ${a} ${b} ${cause}'\n\n\
+         struct Plain:\n  n: int32\n\n  \
+         fn finish(self, a: int32, b: int32) -> str:\n    f'plain ${a} ${b}'\n\n\
+         pub fn fire(p: Props) -> str:\n  p.finish(1, 2)\n\n\
+         pub fn plain() -> str:\n  Plain(n: 0).finish(3, 4)\n\n\
+         pub fn status() -> str:\n  Status(code: 0).finish(5, 6, cause: \"set\")\n",
+    );
+    let out = dir.join("library.mjs");
+    let run = lsc().args(["build", "--target", "node"]).arg(&src).arg("-o").arg(&out).output().unwrap();
+    assert!(
+        run.status.success(),
+        "the build failed: {}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    write(&dir.join("package.json"), "{ \"type\": \"module\" }\n");
+    let host = dir.join("host.mjs");
+    write(
+        &host,
+        "import * as lib from \"./library.mjs\";\n\
+         const back = lib.fire({ finish: (...xs) => \"js \" + xs.join(\" \") });\n\
+         console.log(back + \"; \" + lib.plain() + \"; \" + lib.status());\n",
+    );
+    let ran = Command::new("node").arg(&host).output().unwrap();
+    let stdout = String::from_utf8_lossy(&ran.stdout);
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    // Each argument the JS function got: a filled `cause` would show.
+    assert_eq!(stdout, "js 1 2; plain 3 4; status 5 6 set\n", "stderr:\n{stderr}");
 }

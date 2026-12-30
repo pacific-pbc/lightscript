@@ -99,34 +99,34 @@ const READS: &str = r#"fn show[env, log]() -> null | IoError:
   null
 
 fn nested[env, log]() -> null | IoError:
-  r <= show[env.with(["LSC_EW_A=inner", "LSC_EW_B=b"]), log]()
+  r = show[env.with(["LSC_EW_A=inner", "LSC_EW_B=b"]), log]()
   r!
   null
 
 fn computed[env, log](value: str) -> null | IoError:
-  r <= show[env.with([f'LSC_EW_A=${value}', f'HOME=/ew/${value}']), log]()
+  r = show[env.with([f'LSC_EW_A=${value}', f'HOME=/ew/${value}']), log]()
   r!
   null
 
 fn main[env, log, task]() -> null | IoError:
   log("-- real")
-  a <= show[env, log]()
+  a = show[env, log]()
   a!
   log("-- with")
-  b <= show[env.with(["LSC_EW_A=changed", "HOME=/ew/home", "XDG_CONFIG_HOME=/ew/config", "TMPDIR=/ew/tmp/"]), log]()
+  b = show[env.with(["LSC_EW_A=changed", "HOME=/ew/home", "XDG_CONFIG_HOME=/ew/config", "TMPDIR=/ew/tmp/"]), log]()
   b!
   log("-- nested")
-  c <= nested[env.with(["LSC_EW_A=outer", "HOME=/ew/outer"]), log]()
+  c = nested[env.with(["LSC_EW_A=outer", "HOME=/ew/outer"]), log]()
   c!
   log("-- computed")
-  d <= computed[env, log]("made")
+  d = computed[env, log]("made")
   d!
   log("-- task")
   h = task show[env.with(["LSC_EW_A=task"]), log]()
   e <= h
   e!
   log("-- after")
-  f <= show[env, log]()
+  f = show[env, log]()
   f!
   null
 "#;
@@ -535,7 +535,7 @@ fn main[env, mem, log]():
 
 fn caller(entries: &str) -> String {
     format!(
-        "fn show[env, log]():\n  log(env.list().length())\n\nfn main[env, log]():\n  await show[env.with({entries}), log]()\n"
+        "fn show[env, log]():\n  log(env.list().length())\n\nfn main[env, log]():\n  show[env.with({entries}), log]()\n"
     )
 }
 
@@ -563,7 +563,7 @@ fn the_checker_refuses_an_entry_that_is_no_name_and_value() {
 fn the_checker_refuses_entries_that_are_not_written_out() {
     let help = Some("write the entries in the call, as `env.with([\"HOME=/tmp/x\", f'TMPDIR=${dir}'])`");
     let message = "`env.with` takes its entries written out as a list";
-    let listed = "fn show[env, log]():\n  log(env.list().length())\n\nfn main[env, log]():\n  entries = [\"A=1\"]\n  await show[env.with(entries), log]()\n";
+    let listed = "fn show[env, log]():\n  log(env.list().length())\n\nfn main[env, log]():\n  entries = [\"A=1\"]\n  show[env.with(entries), log]()\n";
     refused("variable", listed, message, help);
     refused("spread", &caller(r#"["A=1", ...["B=2"]]"#), message, help);
     refused(
@@ -585,13 +585,13 @@ fn env_with_needs_the_whole_env_in_a_call_list() {
     );
     refused(
         "not-held",
-        "fn show[env, log]():\n  log(env.list().length())\n\nfn pass_on[log]():\n  await show[env.with([\"A=1\"]), log]()\n\nfn main[log]():\n  await pass_on[log]()\n",
+        "fn show[env, log]():\n  log(env.list().length())\n\nfn pass_on[log]():\n  show[env.with([\"A=1\"]), log]()\n\nfn main[log]():\n  pass_on[log]()\n",
         "`pass_on` does not hold `env`",
         None,
     );
     // A `with` of a `with` is a whole `env` too: it compiles.
     let dir = fresh("nested-check");
-    let source = "fn show[env, log]():\n  log(env.list().length())\n\nfn inner[env, log]():\n  await show[env.with([\"A=2\"]), log]()\n\nfn main[env, log]():\n  await inner[env.with([\"A=1\"]), log]()\n";
+    let source = "fn show[env, log]():\n  log(env.list().length())\n\nfn inner[env, log]():\n  show[env.with([\"A=2\"]), log]()\n\nfn main[env, log]():\n  inner[env.with([\"A=1\"]), log]()\n";
     std::fs::write(dir.join("main.lsc"), source).unwrap();
     let out = lsc(&dir, &["check", "main.lsc"]);
     assert!(out.status.success(), "{}", text(&out.stderr));

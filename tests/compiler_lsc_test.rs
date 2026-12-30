@@ -22,6 +22,10 @@ mod shared_lsc;
 
 #[path = "support/cgroup_probe.rs"]
 mod cgroup_probe;
+#[path = "support/ci.rs"]
+mod ci;
+#[path = "support/cpus.rs"]
+mod cpus;
 #[path = "support/owned.rs"]
 mod owned;
 
@@ -137,13 +141,19 @@ fn environment(command: &mut Command, home: &Path) {
         .env_remove("LSC_UNIT_CACHE")
         .env_remove("LSC_RUN_CACHE")
         .env_remove("LSC_RUN_CACHE_LOG")
+        .env_remove("LSC_RUN_CACHE_READ")
         .env_remove("LSC_RUN_CACHE_MAX_BYTES")
+        .env_remove("LSC_BUILD_CACHE")
+        .env_remove("LSC_BUILD_CACHE_LOG")
+        .env_remove("LSC_BUILD_CACHE_READ")
+        .env_remove("LSC_BUILD_CACHE_MAX_BYTES")
         .env_remove("LSC_RUN_SCRIPT")
         .env_remove("LSC_REACHED_ONLY")
         .env_remove("LSC_TEST_FACTS")
         .env_remove("LSC_TEST_FACTS_READ")
         .env_remove("LSC_TEST_CONTAIN")
         .env_remove("LSC_TEST_FILES")
+        .env_remove("LSC_TEST_TMPDIR")
         .env_remove("LSC_JOBS")
         .env_remove("LSC_RESERVED_JOBS")
         .env_remove("PICK_JOBS");
@@ -219,8 +229,8 @@ fn the_clang_variables_are_ignored_with_one_warning() {
 /// A test gets lsc2's environment as lsc gave it: a `PWD` that names
 /// another folder kept, `args.script()` naming the test, and what a shell
 /// sets or reads as it starts (`IFS`, `PPID`, `SHELLOPTS`, `BASHOPTS`) as
-/// lsc had it, so `SHELLOPTS=noexec` skips no test. What stays different
-/// is one behaviour change that stays: `OPTIND` does not reach the
+/// lsc had it, so `SHELLOPTS=noexec` skips no test. What stays different:
+/// `OPTIND` does not reach the
 /// test, and no shell evaluates it, so a command in it does not run; a
 /// name that is no shell name, `LSC.TEST`, does not reach it through dash
 /// as `/bin/sh`; and the shell passes the rest in an order of its own, so
@@ -263,6 +273,52 @@ fn a_test_gets_the_environment_as_lsc_gives_it() {
     }
     for line in lines {
         assert!(printed.contains(&format!("\n{line}\n")), "{line}:\n{printed}");
+    }
+}
+
+/// Each test run gets a fresh TMPDIR of its own, under lsc's, that goes
+/// when the run ends (tester.lsc, `testRunOnce`): a failing test that
+/// leaves the folder `fs.makeTempDir` made leaves nothing in lsc's
+/// TMPDIR. Under `LSC_TEST_TMPDIR=inherit`, the kill switch, the test
+/// makes its folder in lsc's TMPDIR, where it stays.
+#[test]
+fn a_test_run_gets_its_own_tmpdir_that_goes_after() {
+    let dir = scratch("own-tmpdir");
+    let tree = dir.join("tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    let program = "fn main[env, fs]() -> int in 0..255:\n  made <= fs.makeTempDir(\"leak-\")\n  if made is IoError: return 2\n  print(\"made \" + made)\n  print(\"tmpdir \" + env.tempDir())\n  1\n";
+    std::fs::write(tree.join("test_leak.lsc"), program).unwrap();
+    let home = dir.join("cache");
+    let leaks = |outer: &Path| -> Vec<String> {
+        std::fs::read_dir(outer)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("leak-"))
+            .collect()
+    };
+    let made_in = |output: &Output| -> PathBuf {
+        let printed = text(&output.stdout);
+        let line = printed
+            .lines()
+            .find_map(|line| line.strip_prefix("made "))
+            .unwrap_or_else(|| panic!("no `made` line:\n{}", shown(output)));
+        PathBuf::from(line)
+    };
+    for (mode, kept) in [("own", false), ("inherit", true)] {
+        let outer = dir.join(format!("outer-{mode}"));
+        std::fs::create_dir_all(&outer).unwrap();
+        let outer_text = outer.to_string_lossy().into_owned();
+        let mut extra = vec![("TMPDIR", outer_text.as_str())];
+        if mode == "inherit" {
+            extra.push(("LSC_TEST_TMPDIR", "inherit"));
+        }
+        let output = test_in(own_lsc(), &tree, &["--jobs", "1"], &home, &extra);
+        assert_eq!(output.status.code(), Some(1), "{mode}: the test fails: {}", shown(&output));
+        let made = made_in(&output);
+        assert!(made.starts_with(&outer), "{mode}: made under lsc's TMPDIR: {}", made.display());
+        assert_eq!(made.parent() == Some(outer.as_path()), kept, "{mode}: {}", made.display());
+        assert_eq!(made.exists(), kept, "{mode}: {}", made.display());
+        assert_eq!(leaks(&outer).len(), usize::from(kept), "{mode}: {:?}", leaks(&outer));
     }
 }
 
@@ -722,18 +778,10 @@ fn beside(name: &str) -> String {
 }
 
 /// How many CPUs this process may run on: the count of its
-/// `Cpus_allowed_list` (`0-3,8-11`), which a process started in a scope
-/// of its own keeps.
+/// `Cpus_allowed_list` (`0-3,8-11`, tests/support/cpus.rs), which a
+/// process started in a scope of its own keeps.
 fn affinity() -> usize {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
-    let list = status.lines().find_map(|line| line.strip_prefix("Cpus_allowed_list:")).unwrap();
-    list.trim()
-        .split(',')
-        .map(|part| match part.split_once('-') {
-            Some((first, last)) => last.parse::<usize>().unwrap() + 1 - first.parse::<usize>().unwrap(),
-            None => 1,
-        })
-        .sum()
+    cpus::count().expect("/proc/self/status has a Cpus_allowed_list")
 }
 
 /// A command that runs what its arguments name in a transient systemd
@@ -1053,15 +1101,12 @@ fn a_stop_signal_during_a_test_build_stops_it_and_starts_no_check() {
 }
 
 /// Whether `node` runs here, as compiler_lsc_run.rs's `node_available`:
-/// on CI (`CI` or our CI's `LSC_CI_HOME` set) a missing `node` fails
-/// rather than skips.
+/// on CI (`CI` or our CI's `LSC_CI_HOME` set and non-empty) a missing `node`
+/// fails rather than skips.
 fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    let on_ci = std::env::var_os("CI").is_some() || std::env::var_os("LSC_CI_HOME").is_some();
-    assert!(found || !on_ci, "`node` is not on PATH, and `CI` or `LSC_CI_HOME` is set");
+    let found = ci::node_available();
     if !found {
-        eprintln!("skipping: `node` is not on PATH");
+        eprintln!("skipping: `node` does not run here");
     }
     found
 }
@@ -1626,10 +1671,11 @@ fn untimed(text: &str) -> String {
         .join("\n")
 }
 
-/// `LSC_REACHED_CHECK` (reach.lsc, `reachedCheckMode`): "full" and "auto" take the cached full check, and where it
+/// `LSC_REACHED_CHECK` (reach.lsc, `reachedCheckMode`): "auto" takes the cached full check, and where it
 /// refuses, the reached check runs as under "reached". So a type error in
 /// a library body no test reaches leaves `lsc test`'s status and output
-/// the same in every mode, but for its times. A cut build with `--timings`
+/// the same under both, but for its times. "full", the plain form's check,
+/// reports what the full check reports, as a whole build does, so under it the test fails at that error. A cut build with `--timings`
 /// names the check auto chose: the cached full check where the walk
 /// reaches at least `reachedAutoShare` of the library bodies, then the
 /// reached check where the full check refuses; the reached check alone
@@ -1657,8 +1703,12 @@ fn every_reached_check_mode_reports_what_the_reached_check_reports() {
             ("test_planted.lsc", "import util\n\nfn main():\n  print(util.used())\n"),
         ],
     );
+    let full = test_in(own_lsc(), &tree, &[], &dir.join("cache-full"), &[("LSC_REACHED_CHECK", "full")]);
+    let full_said = format!("{}{}", text(&full.stdout), text(&full.stderr));
+    assert!(!full.status.success(), "LSC_REACHED_CHECK=full passed: {full_said}");
+    assert!(full_said.contains("util/util.lsc:"), "LSC_REACHED_CHECK=full names the error: {full_said}");
     let mut seen: Vec<(String, Option<i32>, String)> = Vec::new();
-    for mode in ["reached", "full", "auto"] {
+    for mode in ["reached", "auto"] {
         let home = dir.join(format!("cache-{mode}"));
         let out = test_in(own_lsc(), &tree, &[], &home, &[("LSC_REACHED_CHECK", mode)]);
         assert!(out.status.success(), "LSC_REACHED_CHECK={mode}: {}", shown(&out));
@@ -2090,7 +2140,9 @@ fn a_test_still_checks_every_body_of_its_own_sources() {
     assert!(said.contains("curve.lsc:7"), "the package root: {said}");
     // Two files named on the command line: the second, a file of the
     // imported module `util`, is checked whole; without naming it, its
-    // unreached broken function is skipped and the build passes.
+    // unreached broken function is skipped and the build passes. Both under
+    // the reached check, `--reached-only`'s check in the test form; the
+    // plain form's full check checks every body anyway.
     let named = dir.join("named");
     write_tree(
         &named,
@@ -2106,7 +2158,7 @@ fn a_test_still_checks_every_body_of_its_own_sources() {
         &named,
         &["build", "--reached-only", "--dev", "main.lsc", "-o", &o],
         &home,
-        &[],
+        &[("LSC_REACHED_CHECK", "reached")],
     );
     assert!(alone.status.success(), "the reached build of main.lsc alone: {}", shown(&alone));
     let both = command_in(
@@ -2114,7 +2166,7 @@ fn a_test_still_checks_every_body_of_its_own_sources() {
         &named,
         &["build", "--reached-only", "--dev", "main.lsc", "util/extra.lsc", "-o", &o],
         &home,
-        &[],
+        &[("LSC_REACHED_CHECK", "reached")],
     );
     assert!(!both.status.success(), "the second named file's broken function passed: {}", shown(&both));
     assert!(text(&both.stderr).contains("extra.lsc:3"), "the second named file: {}", shown(&both));
@@ -2167,7 +2219,11 @@ fn a_reached_check_equals_the_full_one_under_verify() {
     let home = dir.join("cache");
     let verify = [("LSC_REACHED_ONLY", "verify"), ("LSC_RUN_CACHE_LOG", "1")];
     // The build below checks anew, not as a hit of the test's build.
-    let verify_uncached = [("LSC_REACHED_ONLY", "verify"), ("LSC_BUILD_CACHE", "off")];
+    // `LSC_REACHED_CHECK=auto`, the test form's check, as `lsc test` hands
+    // its build child: an explicit `--reached-only` build alone is the plain
+    // form, whose full check compares none (reach.lsc, `reachedVerifyOf`).
+    let verify_uncached =
+        [("LSC_REACHED_ONLY", "verify"), ("LSC_BUILD_CACHE", "off"), ("LSC_REACHED_CHECK", "auto")];
     // A warm run cache first, then `lsc test` under verify with the same
     // cache home: it builds each test again (a hit would start no build
     // child, so nothing would be compared), and each build's verify line
@@ -2509,8 +2565,9 @@ fn files_at_once_each_get_a_tmpdir_of_their_own() {
 
 /// A file's run under the opt-in sees a TMPDIR of its own, inside lsc
 /// test's; without the line in the folder's manifest, or with
-/// `LSC_TEST_FILES=serial` or `--jobs 1`, the build runs once with lsc
-/// test's own TMPDIR, as before.
+/// `LSC_TEST_FILES=serial` or `--jobs 1`, the build runs once, with the
+/// one TMPDIR of that run, inside lsc test's (`testRunOnce`), which both
+/// files see.
 #[test]
 fn files_at_once_only_where_the_folder_asks_and_the_switch_allows() {
     let dir = scratch("files-at-once-switch");
@@ -2523,7 +2580,12 @@ fn files_at_once_only_where_the_folder_asks_and_the_switch_allows() {
     std::fs::write(tree.join("blocks/b.test.lsc"), says.replace("\"t\"", "\"u\"")).unwrap();
     let home = dir.join("cache");
     let tmp = shared.to_str().unwrap();
-    let own = format!("tmp={tmp}\n");
+    let run_prefix = format!("tmp={tmp}/lt-");
+    let one_run = |got: Vec<String>, out: &Output| {
+        assert_eq!(got.len(), 2, "{}", shown(out));
+        assert!(got[0].starts_with(&run_prefix), "{got:?}");
+        assert_eq!(got[0], got[1], "one run, one TMPDIR: {got:?}");
+    };
     let tmps = |out: &Output| -> Vec<String> {
         text(&out.stdout)
             .lines()
@@ -2531,11 +2593,11 @@ fn files_at_once_only_where_the_folder_asks_and_the_switch_allows() {
             .map(|l| format!("{}\n", l.trim_start()))
             .collect()
     };
-    // No line: one run, lsc test's TMPDIR.
+    // No line: one run, that run's TMPDIR.
     std::fs::write(tree.join("blocks/deps.lsc"), "[]\n").unwrap();
     let plain = test_in(own_lsc(), &tree, &["--verbose", "--jobs", "4", "blocks"], &home, &[("TMPDIR", tmp)]);
     assert!(plain.status.success(), "{}", shown(&plain));
-    assert_eq!(tmps(&plain), vec![own.clone(), own.clone()], "{}", shown(&plain));
+    one_run(tmps(&plain), &plain);
     // The line: each file its own.
     std::fs::write(tree.join("blocks/deps.lsc"), "// lsc test: parallel\n[]\n").unwrap();
     let at_once =
@@ -2546,7 +2608,7 @@ fn files_at_once_only_where_the_folder_asks_and_the_switch_allows() {
     let prefix = format!("tmp={tmp}/lsc-test-file-");
     assert!(got.iter().all(|l| l.starts_with(&prefix)), "{got:?}");
     assert_ne!(got[0], got[1], "{got:?}");
-    // The kill switches: one run, lsc test's TMPDIR.
+    // The kill switches: one run, that run's TMPDIR.
     let off = test_in(
         own_lsc(),
         &tree,
@@ -2555,10 +2617,10 @@ fn files_at_once_only_where_the_folder_asks_and_the_switch_allows() {
         &[("TMPDIR", tmp), ("LSC_TEST_FILES", "serial")],
     );
     assert!(off.status.success(), "{}", shown(&off));
-    assert_eq!(tmps(&off), vec![own.clone(), own.clone()], "{}", shown(&off));
+    one_run(tmps(&off), &off);
     let one = test_in(own_lsc(), &tree, &["--verbose", "--jobs", "1", "blocks"], &home, &[("TMPDIR", tmp)]);
     assert!(one.status.success(), "{}", shown(&one));
-    assert_eq!(tmps(&one), vec![own.clone(), own], "{}", shown(&one));
+    one_run(tmps(&one), &one);
 }
 
 /// Files at once print in file order, whatever order they end in: here
@@ -2760,4 +2822,423 @@ fn files_at_once_never_wait_for_a_slot_holding_a_file() {
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "{}", shown(&out));
     assert!(text(&out.stdout).contains("4 passed, 0 failed"), "{}", shown(&out));
+}
+
+/// Snapshot a directory tree recursively (relative paths, sizes and mtimes)
+/// so a read-layer test can verify `lsc test` never writes or touches it.
+fn test_layer_tree_state(root: &Path) -> Vec<(String, u64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    fn walk(base: &Path, at: &Path, out: &mut Vec<(String, u64, i64, i64)>) {
+        let mut entries: Vec<_> = std::fs::read_dir(at).unwrap().map(|e| e.unwrap()).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            let rel = path.strip_prefix(base).unwrap().to_string_lossy().into_owned();
+            out.push((rel, meta.len(), meta.mtime(), meta.mtime_nsec()));
+            if meta.is_dir() {
+                walk(base, &path, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out
+}
+
+fn test_chmod_dirs(root: &Path, dir_mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fn walk(at: &Path, dir_mode: u32, bottom_up: bool) {
+        if !bottom_up {
+            std::fs::set_permissions(at, std::fs::Permissions::from_mode(dir_mode)).unwrap();
+        }
+        for entry in std::fs::read_dir(at).unwrap() {
+            let path = entry.unwrap().path();
+            if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+                walk(&path, dir_mode, bottom_up);
+            }
+        }
+        if bottom_up {
+            std::fs::set_permissions(at, std::fs::Permissions::from_mode(dir_mode)).unwrap();
+        }
+    }
+    let bottom_up = (dir_mode & 0o200) == 0;
+    walk(root, dir_mode, bottom_up);
+}
+
+/// `lsc test` validates `LSC_RUN_CACHE_READ` once per invocation, refuses an
+/// own-user or relative folder with one warning line, leaves a read-only
+/// (`0555`) layer untouched, respects `LSC_RUN_CACHE=off`, and keeps identical
+/// pass/fail verdicts (including a failing test).
+#[test]
+fn test_run_cache_read_layer_admission_and_verdicts() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = scratch("test-run-layer");
+    let tree = dir.join("tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(tree.join("test_pass.lsc"), "fn main[log]():\n  log(\"pass-ok\")\n").unwrap();
+    std::fs::write(tree.join("test_fail.lsc"), "fn main[proc]():\n  proc.exit(1)\n").unwrap();
+
+    let filled_home = dir.join("filled-cache");
+    let warm = test_in(own_lsc(), &tree, &[], &filled_home, &[]);
+    assert_eq!(warm.status.code(), Some(1), "{}", shown(&warm));
+    assert!(text(&warm.stdout).contains("1 passed, 1 failed"), "{}", shown(&warm));
+    assert!(text(&warm.stdout).contains("PASS test_pass.lsc"), "{}", shown(&warm));
+    assert!(text(&warm.stdout).contains("FAIL test_fail.lsc"), "{}", shown(&warm));
+
+    let layer = filled_home.join("lsc/run");
+    assert!(layer.is_dir(), "expected populated run cache at {}", layer.display());
+    test_chmod_dirs(&layer, 0o555);
+    let before = test_layer_tree_state(&layer);
+    let layer_str = layer.to_str().unwrap().to_string();
+
+    for given in [layer_str.as_str(), "relative/run"] {
+        let fresh_home = dir.join("fresh-cache");
+        let _ = std::fs::remove_dir_all(&fresh_home);
+        let out = test_in(
+            own_lsc(),
+            &tree,
+            &[],
+            &fresh_home,
+            &[("LSC_RUN_CACHE_READ", given), ("LSC_RUN_CACHE_LOG", "1")],
+        );
+        assert_eq!(out.status.code(), Some(1), "{given}: {}", shown(&out));
+        assert!(text(&out.stdout).contains("1 passed, 1 failed"), "{given}: {}", shown(&out));
+        assert!(text(&out.stdout).contains("PASS test_pass.lsc"), "{given}: {}", shown(&out));
+        assert!(text(&out.stdout).contains("FAIL test_fail.lsc"), "{given}: {}", shown(&out));
+        let err = text(&out.stderr);
+        let warnings: Vec<&str> = err.lines().filter(|line| line.contains("LSC_RUN_CACHE_READ=")).collect();
+        assert_eq!(warnings.len(), 1, "{given}: one warning line: {err}");
+        assert!(warnings[0].contains("is not used"), "{given}: {}", warnings[0]);
+        if given == layer_str {
+            assert!(warnings[0].contains("this user owns"), "{}", warnings[0]);
+        }
+        assert_eq!(test_layer_tree_state(&layer), before, "{given}: layer was modified");
+    }
+
+    // `LSC_RUN_CACHE=off` ignores `LSC_RUN_CACHE_READ` with zero warning.
+    let off_home = dir.join("off-cache");
+    let off = test_in(
+        own_lsc(),
+        &tree,
+        &[],
+        &off_home,
+        &[("LSC_RUN_CACHE", "off"), ("LSC_RUN_CACHE_READ", layer_str.as_str()), ("LSC_RUN_CACHE_LOG", "1")],
+    );
+    assert_eq!(off.status.code(), Some(1), "{}", shown(&off));
+    assert!(text(&off.stdout).contains("1 passed, 1 failed"), "{}", shown(&off));
+    assert!(!text(&off.stderr).contains("LSC_RUN_CACHE_READ"), "{}", shown(&off));
+    assert_eq!(test_layer_tree_state(&layer), before, "LSC_RUN_CACHE=off modified layer");
+
+    // Another user's non-writable directory (`/usr`, unless owned by this uid)
+    // opens cleanly with zero warning and keeps identical pass/fail verdicts.
+    let my_uid = std::fs::metadata(&dir).unwrap().uid();
+    if let Ok(usr) = std::fs::symlink_metadata("/usr")
+        && usr.is_dir()
+        && usr.uid() != my_uid
+        && (usr.mode() & 0o022) == 0
+    {
+        let usr_home = dir.join("usr-cache");
+        let usr_out = test_in(
+            own_lsc(),
+            &tree,
+            &[],
+            &usr_home,
+            &[("LSC_RUN_CACHE_READ", "/usr"), ("LSC_RUN_CACHE_LOG", "1")],
+        );
+        assert_eq!(usr_out.status.code(), Some(1), "{}", shown(&usr_out));
+        assert!(text(&usr_out.stdout).contains("1 passed, 1 failed"), "{}", shown(&usr_out));
+        assert!(!text(&usr_out.stderr).contains("LSC_RUN_CACHE_READ"), "{}", shown(&usr_out));
+        assert!(!text(&usr_out.stderr).contains("read layer entry refused"), "{}", shown(&usr_out));
+
+        // Unusable private cache (`XDG_CACHE_HOME` is a regular file) with an
+        // open read layer logs `private cache not used`, falls back cleanly to
+        // an unkept build, and keeps identical pass/fail verdicts.
+        let blocked_home = dir.join("blocked-cache-file");
+        std::fs::write(&blocked_home, "not a dir\n").unwrap();
+        let no_priv = test_in(own_lsc(), &tree, &[], &blocked_home, &[("LSC_RUN_CACHE_READ", "/usr")]);
+        assert_eq!(no_priv.status.code(), Some(1), "{}", shown(&no_priv));
+        assert!(text(&no_priv.stdout).contains("1 passed, 1 failed"), "{}", shown(&no_priv));
+        assert!(!text(&no_priv.stderr).contains("LSC_RUN_CACHE_READ"), "{}", shown(&no_priv));
+        assert!(text(&no_priv.stderr).contains("lsc test: private cache not used"), "{}", shown(&no_priv));
+    }
+
+    test_chmod_dirs(&layer, 0o700);
+}
+
+fn is_hex64(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// On a warm 1-line edit to a test importing an unchanged local library,
+/// `lsc test` misses `lsc/run/` and its native build child (`testBuildIn`,
+/// passing `--build-cache`) reuses `lsc/build/`'s incremental caches without
+/// storing whole executables in `lsc/build/`, keeps passing builds quiet on
+/// stderr by default, relays `lsc build: ` diagnostics under
+/// `LSC_BUILD_CACHE_LOG=1`, and preserves `lsc reached-only verify: ` notes
+/// under `LSC_REACHED_ONLY=verify`.
+#[test]
+fn warm_edit_lsc_test_hits_build_cache_and_keeps_stderr_quiet() {
+    let dir = scratch("warm-edit-test-build-cache");
+    let tree = dir.join("tree");
+    let home = dir.join("cache");
+    write_tree(
+        &tree,
+        &[
+            (
+                "helper/helper.lsc",
+                "fn bump(n: int) -> int:\n  n.add(10, saturate)\n\npub fn compute(n: int) -> int:\n  bump(n).mul(2, saturate)\n",
+            ),
+            (
+                "suite.test.lsc",
+                "import helper\n\ndescribe \"helper\":\n  it \"computes v1\":\n    if helper.compute(1) != 22: print(\"bad\")\n",
+            ),
+        ],
+    );
+
+    // 1. Cold run without LSC_BUILD_CACHE_LOG: quiet stderr, populates lsc/build/,
+    //    and stores no whole executables (`lsc2-build-cache 1`).
+    let cold = test_in(own_lsc(), &tree, &[], &home, &[]);
+    assert!(cold.status.success(), "cold test: {}", shown(&cold));
+    assert!(text(&cold.stdout).contains("PASS . ("), "{}", shown(&cold));
+    assert_eq!(text(&cold.stderr), "", "cold passing test must keep stderr quiet: {}", shown(&cold));
+
+    let build_dir = home.join("lsc").join("build");
+    assert!(build_dir.is_dir(), "expected lsc/build/ dir at {}", build_dir.display());
+    let build_names: Vec<String> = std::fs::read_dir(&build_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        build_names.iter().any(|name| is_hex64(name)),
+        "expected incremental lsc/build/ entries: {build_names:?}"
+    );
+    let exe_metas: Vec<String> = build_names
+        .iter()
+        .filter(|name| name.ends_with(".meta"))
+        .filter(|name| {
+            std::fs::read_to_string(build_dir.join(name))
+                .ok()
+                .and_then(|s| s.lines().next().map(|l| l == "lsc2-build-cache 1"))
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+    assert!(
+        exe_metas.is_empty(),
+        "lsc test build child must not store whole executables (`lsc2-build-cache 1`) in lsc/build/: {exe_metas:?}"
+    );
+
+    // 2. Warm 1-line edit without LSC_BUILD_CACHE_LOG: still quiet on stderr.
+    std::fs::write(
+        tree.join("suite.test.lsc"),
+        "import helper\n\ndescribe \"helper\":\n  it \"computes v2\":\n    if helper.compute(2) != 24: print(\"bad\")\n",
+    )
+    .unwrap();
+    let warm_quiet = test_in(own_lsc(), &tree, &[], &home, &[]);
+    assert!(warm_quiet.status.success(), "warm quiet test: {}", shown(&warm_quiet));
+    assert!(text(&warm_quiet.stdout).contains("PASS . ("), "{}", shown(&warm_quiet));
+    assert_eq!(
+        text(&warm_quiet.stderr),
+        "",
+        "warm passing test must keep stderr quiet without LSC_BUILD_CACHE_LOG: {}",
+        shown(&warm_quiet)
+    );
+
+    // 3. Warm 1-line edit WITH LSC_BUILD_CACHE_LOG=1: relays incremental cache hits.
+    std::fs::write(
+        tree.join("suite.test.lsc"),
+        "import helper\n\ndescribe \"helper\":\n  it \"computes v3\":\n    if helper.compute(3) != 26: print(\"bad\")\n",
+    )
+    .unwrap();
+    let warm_log = test_in(own_lsc(), &tree, &[], &home, &[("LSC_BUILD_CACHE_LOG", "1")]);
+    assert!(warm_log.status.success(), "warm logged test: {}", shown(&warm_log));
+    let log_err = text(&warm_log.stderr);
+    assert!(
+        log_err.contains("lsc build: executables not used: run build child\n"),
+        "expected run_child log: {log_err}"
+    );
+    assert!(log_err.contains("lsc build: link cache hit helper"), "expected link cache hit: {log_err}");
+    assert!(log_err.contains("lsc build: units cache hit"), "expected units cache hit: {log_err}");
+    assert!(
+        log_err.contains("lsc build: lowering cache hit helper"),
+        "expected lowering cache hit: {log_err}"
+    );
+    assert!(log_err.contains("lsc build: encode cache: kept "), "expected encode cache hit: {log_err}");
+
+    // 4. Warm edit WITH LSC_REACHED_ONLY=verify and LSC_BUILD_CACHE_LOG=1: relays
+    //    both reached-only verify notes and build cache diagnostics cleanly.
+    std::fs::write(
+        tree.join("suite.test.lsc"),
+        "import helper\n\ndescribe \"helper\":\n  it \"computes v4\":\n    if helper.compute(4) != 28: print(\"bad\")\n",
+    )
+    .unwrap();
+    let verified = test_in(
+        own_lsc(),
+        &tree,
+        &[],
+        &home,
+        &[("LSC_REACHED_ONLY", "verify"), ("LSC_BUILD_CACHE_LOG", "1")],
+    );
+    assert!(verified.status.success(), "verified test: {}", shown(&verified));
+    let ver_err = text(&verified.stderr);
+    assert!(
+        ver_err.contains("lsc reached-only verify: ") && ver_err.contains(" 0 differences"),
+        "expected reached-only verify line: {ver_err}"
+    );
+    assert!(
+        ver_err.contains("lsc build: units cache hit"),
+        "expected build cache hit under verify: {ver_err}"
+    );
+}
+
+/// `lsc test` build-cache kill switches: `LSC_RUN_CACHE=off` creates neither
+/// `lsc/run/` nor `lsc/build/`; `LSC_BUILD_CACHE=off` keeps `lsc/run/` exact
+/// hits working while never creating or consulting `lsc/build/`.
+#[test]
+fn lsc_test_build_cache_respects_kill_switches() {
+    let dir = scratch("test-build-cache-kill-switches");
+    let tree = dir.join("tree");
+    write_tree(
+        &tree,
+        &[("suite.test.lsc", "describe \"ks\":\n  it \"v1\":\n    if 1 + 1 != 2: print(\"bad\")\n")],
+    );
+
+    // 1. LSC_RUN_CACHE=off: neither lsc/run/ nor lsc/build/ is created.
+    let home_run_off = dir.join("cache-run-off");
+    let r_off = test_in(
+        own_lsc(),
+        &tree,
+        &[],
+        &home_run_off,
+        &[("LSC_RUN_CACHE", "off"), ("LSC_BUILD_CACHE_LOG", "1")],
+    );
+    assert!(r_off.status.success(), "LSC_RUN_CACHE=off: {}", shown(&r_off));
+    assert!(!home_run_off.join("lsc").join("run").exists(), "LSC_RUN_CACHE=off must not create lsc/run/");
+    assert!(!home_run_off.join("lsc").join("build").exists(), "LSC_RUN_CACHE=off must not create lsc/build/");
+    assert!(text(&r_off.stderr).contains("lsc build: cache off\n"), "{}", shown(&r_off));
+
+    // 2. LSC_BUILD_CACHE=off: lsc/run/ works (cold miss then exact hit), lsc/build/ never created.
+    let home_build_off = dir.join("cache-build-off");
+    let b1 = test_in(
+        own_lsc(),
+        &tree,
+        &[],
+        &home_build_off,
+        &[("LSC_BUILD_CACHE", "off"), ("LSC_BUILD_CACHE_LOG", "1")],
+    );
+    assert!(b1.status.success(), "LSC_BUILD_CACHE=off cold: {}", shown(&b1));
+    assert!(text(&b1.stdout).contains("built in"), "{}", shown(&b1));
+    assert!(text(&b1.stderr).contains("lsc build: cache off\n"), "{}", shown(&b1));
+    assert!(home_build_off.join("lsc").join("run").is_dir(), "LSC_BUILD_CACHE=off keeps lsc/run/");
+    assert!(
+        !home_build_off.join("lsc").join("build").exists(),
+        "LSC_BUILD_CACHE=off must not create lsc/build/"
+    );
+
+    let b2 = test_in(
+        own_lsc(),
+        &tree,
+        &[],
+        &home_build_off,
+        &[("LSC_BUILD_CACHE", "off"), ("LSC_BUILD_CACHE_LOG", "1")],
+    );
+    assert!(b2.status.success(), "LSC_BUILD_CACHE=off hit: {}", shown(&b2));
+    assert!(!text(&b2.stdout).contains("built in"), "expected lsc/run/ hit: {}", shown(&b2));
+    assert!(
+        !home_build_off.join("lsc").join("build").exists(),
+        "LSC_BUILD_CACHE=off hit must not create lsc/build/"
+    );
+
+    // Edit test with LSC_BUILD_CACHE=off: misses lsc/run/, builds storeless, still no lsc/build/.
+    std::fs::write(
+        tree.join("suite.test.lsc"),
+        "describe \"ks\":\n  it \"v2\":\n    if 2 + 2 != 4: print(\"bad\")\n",
+    )
+    .unwrap();
+    let b3 = test_in(
+        own_lsc(),
+        &tree,
+        &[],
+        &home_build_off,
+        &[("LSC_BUILD_CACHE", "off"), ("LSC_BUILD_CACHE_LOG", "1")],
+    );
+    assert!(b3.status.success(), "LSC_BUILD_CACHE=off edit: {}", shown(&b3));
+    assert!(text(&b3.stderr).contains("lsc build: cache off\n"), "{}", shown(&b3));
+    assert!(
+        !home_build_off.join("lsc").join("build").exists(),
+        "LSC_BUILD_CACHE=off edit must not create lsc/build/"
+    );
+}
+
+/// When `lsc/build/` cannot be written on an `lsc test` warm edit, the test
+/// still builds and passes AND relays the single build-cache store warning
+/// line to stderr even without `LSC_BUILD_CACHE_LOG=1`.
+#[test]
+fn warm_edit_lsc_test_warns_when_build_cache_is_unwritable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = scratch("warm-edit-test-unwritable-build-cache");
+    let tree = dir.join("tree");
+    let home = dir.join("cache");
+    write_tree(
+        &tree,
+        &[
+            ("helper/helper.lsc", "pub fn val(n: int) -> int:\n  n.add(1, saturate)\n"),
+            (
+                "suite.test.lsc",
+                "import helper\n\ndescribe \"helper\":\n  it \"v1\":\n    if helper.val(1) != 2: print(\"bad\")\n",
+            ),
+        ],
+    );
+
+    // 1. Cold test populates lsc/build/.
+    let cold = test_in(own_lsc(), &tree, &[], &home, &[]);
+    assert!(cold.status.success(), "cold test: {}", shown(&cold));
+    let build_dir = home.join("lsc").join("build");
+    assert!(build_dir.is_dir(), "cold test must populate lsc/build/");
+
+    // 2. Make lsc/build/ and every subdirectory read-only so warm-edit stores fail.
+    let mut locked = vec![build_dir.clone()];
+    for entry in std::fs::read_dir(&build_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            locked.push(path);
+        }
+    }
+    for path in &locked {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o500)).unwrap();
+    }
+
+    // 3. Warm 1-line edit WITHOUT LSC_BUILD_CACHE_LOG=1 and WITHOUT LSC_RUN_CACHE_LOG=1.
+    std::fs::write(
+        tree.join("suite.test.lsc"),
+        "import helper\n\ndescribe \"helper\":\n  it \"v2\":\n    if helper.val(41) != 42: print(\"bad\")\n",
+    )
+    .unwrap();
+    let warm = test_in(own_lsc(), &tree, &[], &home, &[]);
+
+    // Restore permissions before asserting so cleanup never leaves unwritable dirs.
+    for path in &locked {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+
+    assert!(warm.status.success(), "warm edit test must still succeed: {}", shown(&warm));
+    assert!(text(&warm.stdout).contains("PASS . ("), "{}", shown(&warm));
+    let err = text(&warm.stderr);
+    let warn_lines: Vec<&str> = err
+        .lines()
+        .filter(|line| line.starts_with("lsc build: warning: build cache entry not stored at "))
+        .collect();
+    assert_eq!(
+        warn_lines.len(),
+        1,
+        "expected exactly one build cache store warning line without LSC_BUILD_CACHE_LOG: {err}"
+    );
+    assert!(
+        warn_lines[0].contains(&build_dir.to_string_lossy().to_string()),
+        "warning must name build cache dir {}: {err}",
+        build_dir.display()
+    );
 }

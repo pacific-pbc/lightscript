@@ -172,6 +172,7 @@ const $promiseThenFn = $Promise.prototype.then;
 const $tick = new $Promise((resolve) => {
   resolve(undefined);
 });
+// shake: with $tick
 $ObjectDefineProperty($tick, "constructor", {
   __proto__: null,
   value: undefined,
@@ -781,7 +782,7 @@ function $timerCallback() {
   $sliceIdle();
 }
 
-// `log.out(x)`, `log.err(x)` and `log.debug(x)`, and their bytes, go to the
+// Log lines and `log.debug(x)`, and byte writes, go to the
 // host's console, captured here: one `console.log` or `console.error` call
 // per line, without the `\n`, through `%s`, so a `%` in the text is never a
 // format directive. Node's console absorbs each write's error, a later
@@ -859,12 +860,6 @@ function $logOutBytes(w) {
   const rec = $bytesRecord(w);
   if (rec.len === 0) return null;
   return $logWrite($consoleOutFn, "log", $logBytes(rec));
-}
-
-// `log.outSecret(s)` and `stdio.output.writeSecret(s)`: a library's standard output runs no scan,
-// so its permit writes as `log.out` and `log.outBytes` do.
-function $logOutSecret(text) {
-  return $logOut(text);
 }
 
 function $logOutBytesSecret(w) {

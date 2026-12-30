@@ -7,7 +7,7 @@ pr: 29720
 # lsc/page's mount keeps values typed into date, number and time fields
 
 When lsc/page mounts over a server's first paint, a value the user typed
-before mount into a date, month, week, time, date-and-time or number
+before mount into a date, month, time, date-and-time or number
 field now moves into the app's field with the same id, as text in
 a text field always has. The app gets it as one record: an
 input record where the field listens for input, and a change record

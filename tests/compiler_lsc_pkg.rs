@@ -70,9 +70,9 @@ fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// `f` of each of `items`, on up to 8 threads, and no more than the jobs the host reserved (`shared_lsc::reserved_jobs`), each holding one of
-/// the run's slots while it runs (`shared_lsc::run_slot`), in the order
-/// of `items`.
+/// `f` of each of `items`, on up to 8 threads, and no more than the jobs the host reserved
+/// (`shared_lsc::reserved_jobs`), each holding one of the run's slots while it runs (`shared_lsc::run_slot`),
+/// in the order of `items`.
 fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let threads =
         std::thread::available_parallelism().map_or(4, |n| n.get()).min(8).min(shared_lsc::reserved_jobs());

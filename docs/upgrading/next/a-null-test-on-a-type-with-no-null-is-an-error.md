@@ -13,7 +13,7 @@ pr: 24648
    no message. The common case is a result that used to be `null` on
    success and is now a value or an error, as `conn.send` became
    `web.Sent | IoError` (N46): an old `if sent == null:` still compiled.
-   A pipe case's `| != null:` arm is checked the same way.
+   A pipe case's `| == null:` and `| != null:` arms are checked the same way.
 2. What they see:
 
    ```

@@ -15,13 +15,13 @@ import lsc/sqlite/api
 import lsc/sqlite/value.{SqlInt}
 import lsc/sqlite_disk as disk
 
-fn revisions[fs, random](path: String) -> List<int> | api.SqlError:
+fn revisions[fs, random](path: str) waits -> List<int> | api.SqlError:
   mut o = disk.options()
   now o.read_only = true
   opened <= disk.openDatabase(path, o)
   mut db = opened!
-  r = (now db.query("SELECT revision FROM entries WHERE revision > ?", [SqlInt(v: 7)]))!
-  now db.close()
+  r <= (now db.query("SELECT revision FROM entries WHERE revision > ?", [SqlInt(v: 7)]))!
+  await now db.close()
   mut out: List<int> = []
   for row in r.rows:
     now out.push(row.int(0) ?: 0)
@@ -57,9 +57,19 @@ codes, and what is not built yet.
    `clock`.
 4. `tests/` is the suite, a package of its own (`tests/main.lsc`). Each
    suite is a module under `tests/` whose `run()` returns `check.Counts`;
-   `tests/deps/` holds the fault-injecting file system and the disk suite.
+   `tests/deps/` holds `check`, the tally and FAIL lines that the suite,
+   the disk suite and the xproc wait gate share; the fault-injecting file
+   system; the disk suite; and `xpeer`, the sqlite3 peer and group
+   watchdog that xproc_test and the xproc wait gate share.
    `tests/testdata/` holds files real SQLite 3.54.0 wrote and the vectors
    it gave, each beside the SQL that made it.
+   `xgate/tests/` is the xproc wait gate, a test program of its own so
+   that a quarantine row for `lib/sqlite/tests` does not hold its
+   failure. An inventory test beside it, which reads the private
+   repository's quarantine list and so stays out of the public copy,
+   fails unless `lsc test --list lib` lists the gate, itself and
+   `lib/sqlite/tests` as tests of their own and no quarantine row names
+   the gate or itself.
 5. `harness/` holds the tools that are not part of the engine: the
    sqllogictest harness (`slt`), SQLite's Tcl case extractor (`tclx`) and
    timing and oracle helpers (`churn`, `scan`, `writedb`). lsc carries no

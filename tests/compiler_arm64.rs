@@ -20,7 +20,7 @@
 //!    `.s` and must not change: `encode.hex` from the object's code, and
 //!    `fixups.hex` from the code once ld.lld has linked it where the program
 //!    links it. A clang that cannot assemble for arm64 skips that, except in
-//!    CI (`CI` set), where it fails; without ld.lld, `fixups.hex` is not
+//!    CI (`CI` or `LSC_CI_HOME` set and non-empty), where it fails; without ld.lld, `fixups.hex` is not
 //!    made again.
 //! 3. Another package cannot put `sp` in a field where 31 means `xzr`,
 //!    `xzr` in one where it means `sp`, or make a `Reg` numbered 31:
@@ -36,6 +36,8 @@
 //!    on the page the machine gives, and refuses a page that is not a
 //!    power of two.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
@@ -556,8 +558,8 @@ fn the_expected_bytes_are_what_llvm_gives() {
     let probe_object = directory.join("probe.o");
     let assembles = assemble(&probe, &probe_object).is_ok_and(|output| output.status.success());
     assert!(
-        assembles || std::env::var_os("CI").is_none(),
-        "clang on PATH cannot assemble for arm64 (--target=aarch64-linux-gnu), and `CI` is set"
+        assembles || !ci::on_ci(),
+        "clang on PATH cannot assemble for arm64 (--target=aarch64-linux-gnu), and `CI` or `LSC_CI_HOME` is set"
     );
     if !assembles {
         eprintln!("skipping the LLVM check: clang on PATH cannot assemble for arm64");
@@ -738,10 +740,10 @@ fn probe[log](page: int in 4096..65536):
   log(f'${page}: data at ${layout.data_offset}, p_align ${align}')
 
 fn main[log]():
-  await probe(4096)
-  await probe(16384)
-  await probe(65536)
-  await probe(5000)
+  probe(4096)
+  probe(16384)
+  probe(65536)
+  probe(5000)
 "#;
 
 /// `Machine` is `pub`, so another package can give any page in its range:

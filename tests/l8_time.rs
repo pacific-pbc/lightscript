@@ -3,11 +3,15 @@
 //! under tests/golden_node.rs's poisoned prelude: the package's own test
 //! program, a differential test against JavaScript's `Date`, and
 //! `import lsc/time` from a script with no manifest.
+
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
 fn invoke(directory: &Path, arguments: &[&str]) -> Output {
     Command::new(lsc_test_compiler::path()).current_dir(directory).args(arguments).output().unwrap()
@@ -22,14 +26,6 @@ fn succeeded(output: Output) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -78,7 +74,7 @@ fn poisoned(script: &Path) -> PathBuf {
 fn same_on_native_and_node(directory: &Path) -> String {
     let native = succeeded(invoke(directory, &["run", "--dev", "."]));
     if !node_available() {
-        eprintln!("skipping the node runs: `node` is not on PATH");
+        eprintln!("skipping the node runs: `node` does not run here");
         return native;
     }
     let script = directory.join("program.mjs");
@@ -235,7 +231,7 @@ fn format_and_parse_match_javascript_date() {
     let lightscript = same_on_native_and_node(&directory);
     assert_eq!(lightscript.lines().count(), instants.len() + texts.len());
     if !node_available() {
-        eprintln!("skipping the comparison with JavaScript's Date: `node` is not on PATH");
+        eprintln!("skipping the comparison with JavaScript's Date: `node` does not run here");
         return;
     }
     let script = directory.join("date.mjs");
@@ -288,7 +284,7 @@ fn a_script_imports_lsc_time_on_native_and_node() {
     std::fs::write(directory.join("main.lsc"), SCRIPT).unwrap();
     assert_eq!(succeeded(invoke(&directory, &["run", "main.lsc"])), SCRIPT_OUTPUT);
     if !node_available() {
-        eprintln!("skipping the node run: `node` is not on PATH");
+        eprintln!("skipping the node run: `node` does not run here");
         return;
     }
     assert_eq!(succeeded(invoke(&directory, &["run", "--target", "node", "main.lsc"])), SCRIPT_OUTPUT);

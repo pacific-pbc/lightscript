@@ -37,9 +37,9 @@ Tentatively decided by the maintainers, Sep 26 2026; it can be overruled
       `stdio.readSecret`'s protection included.
 2. `sig <= signals.next()` waits for the next one and yields its name:
    `"hup"`, `"int"` or `"term"`, or `"quit"` once asked, as
-   `String | null`.
+   `str | null`.
    1. `sig <= signals.next(timeout_ms: t)` (S1-12, Nov 3 2026) yields
-      `String | null | IoError`: also `IoError("timed out")`, of kind
+      `str | null | IoError`: also `IoError("timed out")`, of kind
       `"timedOut"`, when no signal comes within `t` milliseconds. A signal
       that comes later is kept for the next call (item 4). The deadline
       is checked on the runtime's 10 ms tick. The label is required:

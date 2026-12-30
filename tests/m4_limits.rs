@@ -218,8 +218,9 @@ fn main[log]():
 }
 
 #[test]
-fn struct_list_fields_cannot_be_indexed_directly() {
-    rejects(
+fn struct_list_fields_allow_proven_indexing_and_calls_need_a_local() {
+    prints(
+        "index-field",
         r#"
 struct Basket:
   items: List<int>
@@ -228,6 +229,20 @@ fn main[log]():
   i = 0
   if i < b.items.length():
     print(b.items[i])
+"#,
+        "10\n",
+    );
+    rejects(
+        r#"
+struct Basket:
+  items: List<int>
+fn itemsOf(b: Basket) -> List<int>:
+  b.items
+fn main[log]():
+  b = Basket(items: [10])
+  i = 0
+  if i < itemsOf(b).length():
+    print(itemsOf(b)[i])
 "#,
         "cannot prove that the list index is in bounds",
     );

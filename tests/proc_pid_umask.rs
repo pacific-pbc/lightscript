@@ -17,22 +17,17 @@
 //! `lsc check --dev`, as `proc.disableCoreDumps`' do. Last,
 //! `proc.start(session: true)`'s own `lsc test`, tests/proc_session.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 fn lsc(args: &[&str]) -> Output {
     Command::new(lsc_test_compiler::path()).args(args).output().unwrap()
@@ -710,7 +705,8 @@ fn session_of_needs_proc_takes_a_pid_and_does_not_wait() {
 fn session_of_is_among_proc_s_operations_in_the_help() {
     let listed = "help: `proc` has `proc.start`, `proc.output`, `proc.exec`, `proc.selfPid`, \
                   `proc.parentPid`, `proc.selfIds`, `proc.umask`, `proc.alive`, `proc.sessionOf`, \
-                  `proc.disableCoreDumps`, `proc.sendSignal`, `proc.grantsOf`, `proc.sandboxWarnings`";
+                  `proc.containSlots`, `proc.disableCoreDumps`, `proc.sendSignal`, `proc.grantsOf`, \
+                  `proc.sandboxWarnings`";
     let cases: [(&str, &[&str]); 2] = [
         (
             "fn main[proc, log]():\n  print(proc.sessionOff(1))\n",

@@ -32,12 +32,17 @@
 
 #[path = "support/cdp.rs"]
 mod cdp;
+#[path = "support/ci.rs"]
+mod ci;
 
 #[path = "support/chrome.rs"]
 mod chrome;
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
+
+#[path = "support/key_value.rs"]
+mod key_value;
 
 use cdp::Cdp;
 use std::path::{Path, PathBuf};
@@ -182,27 +187,12 @@ fn drive(cdp: &mut Cdp, url: &str) -> Result<Lines, String> {
 fn run(chrome: &Path, directory: &Path) -> Result<Lines, String> {
     let deadline = Instant::now() + LIMIT;
     let url = format!("file://{}", directory.join("page.html").display());
-    let mut last = String::new();
-    for sandbox in [true, false] {
-        let mut cdp = Cdp::start(chrome, directory, sandbox, deadline);
-        let lines = drive(&mut cdp, &url);
-        let stderr = cdp.stop();
-        match lines {
-            Ok(lines) => return Ok(lines),
-            Err(e) if sandbox && stderr.contains("No usable sandbox") => {
-                last = format!("{e}\nstderr:\n{stderr}")
-            }
-            Err(e) => return Err(format!("{e}\nstderr:\n{stderr}")),
-        }
-    }
-    Err(last)
+    Cdp::run(chrome, directory, deadline, |cdp| drive(cdp, &url))
 }
 
 /// The value of the field `key=` of a line.
 fn value<'a>(line: &'a str, key: &str) -> &'a str {
-    let prefix = format!("{key}=");
-    line.split(' ')
-        .find_map(|f| f.strip_prefix(prefix.as_str()))
+    key_value::key_value(line.split(' '), key)
         .unwrap_or_else(|| panic!("no {key} in the page's line: {line}"))
 }
 

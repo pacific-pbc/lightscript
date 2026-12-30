@@ -171,8 +171,8 @@ fn bits(address: Addr) -> int:
 // read(2), write(2), close(2), fstat(2) and openat2(2) each make their
 // own system call, as pread64 does, rather than through `call1` to
 // `call4`: every return whose call came before the system call
-// mispredicts (`systemPread`'s note), and fs.readText makes all five for
-// each file it reads.
+// mispredicts (`systemPread`'s note), and fs.readText makes openat2, fstat,
+// read and close for each file it reads.
 @export("lsc_sys_read")
 @target("linux-x86_64")
 fn systemRead(fd: int32, data: Addr, length: uint64) -> int:
@@ -227,8 +227,9 @@ fn systemOpenat(dir: int32, path: Addr, flags: int32, mode: int32) -> int:
 // openat2(2) (437 on both): `path` from the directory open as `dir`, with
 // `how` a `struct open_how` of `size` bytes (flags, mode, resolve: three
 // 64-bit words). Linux 5.6 on; before, -38 (ENOSYS). runtime/io.lsc's
-// `openNoLinks` calls it, and runtime/files.lsc's `d.openBeneath` and
-// `d.openDirBeneath` (`beneathWork`).
+// `openNoLinks`, `infoDirect`, `openTextDirect` and `openTextLong` call it,
+// and runtime/files.lsc's `d.openBeneath` and `d.openDirBeneath`
+// (`beneathWork`).
 @export("lsc_sys_openat2")
 @target("linux-x86_64")
 fn systemOpenat2(dir: int32, path: Addr, how: Addr, size: uint64) -> int:
@@ -366,6 +367,24 @@ fn systemSession(pid: int) -> int:
 @target("linux-x86_64", "linux-arm64")
 fn systemParentProcess() -> int:
   call0(number(110, 173))
+
+// fork(2), as clone(2) with SIGCHLD (17) and nothing shared: the child's
+// pid in this process, 0 in the child, or a negated errno. Only
+// `proc.fork` makes it (runtime/processes.lsc, `forkCall`), on the
+// scheduler's supervisor once every other thread is parked
+// (runtime/tasks.lsc, `forkServe`): the child has one thread, the caller.
+@export("lsc_sys_fork")
+@target("linux-x86_64", "linux-arm64")
+fn systemFork() -> int:
+  call5(number(56, 220), 17, 0, 0, 0, 0)
+
+// Whether this process makes its threads itself (`threadTry`): 1 when no C
+// library's pthread_create is linked, whose locks `proc.fork` could not
+// hold across the fork, else 0.
+@export("lsc.fork_alone")
+@target("linux-x86_64", "linux-arm64")
+fn forkAlone() -> int32:
+  if rt.function(libraryThreadCreate).isNull(): int32(1) else: int32(0)
 
 // exit_group(2): every thread of the process ends, with `status`.
 @export("lsc_sys_exit")
@@ -659,6 +678,16 @@ fn systemFchmodat2(dir: int32, path: Addr, mode: int32, flags: int32) -> int:
 @target("linux-x86_64", "linux-arm64")
 fn systemUtimensat(dir: int32, path: Addr, times: Addr, flags: int32) -> int:
   call4(number(280, 88), int(dir), bits(path), bits(times), int(flags))
+
+// futimens(3) as the kernel has it: utimensat(2) with a NULL path, which
+// sets the times of descriptor `fd` itself, never of a name (flags must be
+// 0 then). `times` as utimensat's: access, then modified; a nanosecond
+// count of UTIME_OMIT leaves that time. A time other than now asks for
+// the file's ownership, not a descriptor that writes (utimensat(2)).
+@export("lsc_sys_futimens")
+@target("linux-x86_64", "linux-arm64")
+fn systemFutimens(fd: int32, times: Addr) -> int:
+  call4(number(280, 88), int(fd), 0, bits(times), 0)
 
 // mknodat(2), for a FIFO (S_IFIFO in `mode`), whose device is 0.
 @export("lsc_sys_mknodat")
@@ -1855,9 +1884,50 @@ fn libraryThreadStart(record: Addr) -> Addr:
 // the C library is linked, its pthread_create starts the thread, at
 // `libraryThreadStart`, and the mapping holds a guard page, the signal
 // stack and a page for the record.
+//
+// A start that Linux refuses with EAGAIN while this process's `proc.exec`
+// is in execve(2) (runtime/heap.lsc, `lsc.exec_calls`: kernel/fork.c's
+// `copy_fs` refuses CLONE_FS while fs/exec.c's `check_unsafe_exec` has
+// marked the exec), or after one ran since this start began, tries again
+// once the exec has failed; an exec that succeeds replaces the process
+// first. So a thread that starts as another execs (the cleanup thread at
+// a task's first scrubbed write, a worker, an I/O thread) never ends the
+// program in place of the exec (runtime/tasks.lsc, `threadStartFailed`);
+// tests/proc_exec_fork.rs replays that instant, and the exec that fails
+// there too. The wait ends: the exec's count goes even again as soon as
+// its execve(2) returns, and a retry that meets EAGAIN again with no
+// exec since is 11. Any other failure is returned as it is: the C
+// library's error, the clone's (named now where before every clone
+// failure was 11), or 11 for a failed mapping.
 @export("lsc.thread_create")
 @target("linux-x86_64", "linux-arm64")
 fn threadCreate(thread: Addr, attributes: Addr, entry: Addr, argument: Addr) -> int32:
+  while true:
+    before = execCalls().load(int, acquire)
+    failure = threadTry(thread, attributes, entry, argument)
+    if failure != 11: return failure
+    let after = execCalls().load(int, acquire)
+    if after == before and after % 2 == 0: return int32(11)
+    // A sleep on the count's low 32-bit word (both targets are little
+    // endian) while it holds the odd count: a failed exec wakes it
+    // (runtime/processes.lsc, `execCallsWake`), and a count already
+    // changed returns at once (EAGAIN). A successful exec ends the thread.
+    while after % 2 != 0:
+      systemFutexWait(execCalls(), after.to(int32, wrap), rt.null())
+      now after = execCalls().load(int, acquire)
+  // Not reached: each pass returns or tries again.
+  int32(11)
+
+// runtime/heap.lsc's count of `proc.exec`'s execve(2) calls, odd while
+// one runs (`threadCreate`).
+@extern("lsc.exec_calls")
+@target("linux-x86_64", "linux-arm64")
+fn execCalls() -> Addr
+
+// One try of `threadCreate`: 0, or the error: the C library's, the clone's
+// (its negated result), or 11 when the mapping or its guard page fails.
+@target("linux-x86_64", "linux-arm64")
+fn threadTry(thread: Addr, attributes: Addr, entry: Addr, argument: Addr) -> int32:
   library = not rt.function(libraryThreadCreate).isNull()
   page = pageBytes().to(int, wrap)
   signal = signalStackBytes()
@@ -1885,9 +1955,13 @@ fn threadCreate(thread: Addr, attributes: Addr, entry: Addr, argument: Addr) -> 
       systemUnmap(base, bytes)
       return started
     top = base.offset(stack)
-    if cloneThread(top, record, placeThread(top), rt.function(threadStart), record) > 0:
+    cloned = cloneThread(top, record, placeThread(top), rt.function(threadStart), record)
+    if cloned > 0:
       thread.store(uint64, record.word())
       return int32(0)
+    systemUnmap(base, bytes)
+    if cloned < 0: return int32(0).sub(cloned.to(int32, wrap), wrap)
+    return int32(11)
   systemUnmap(base, bytes)
   int32(11)
 

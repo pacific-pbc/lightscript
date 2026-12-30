@@ -20,9 +20,11 @@
 //! fuel (instructions, and a host call's bytes), and must print the start of node's output by then.
 //!
 //! The node column skips cleanly, printing a message, when `node` is not on
-//! PATH, except on CI: with `CI` set, a missing `node` fails, as in
+//! PATH, except on CI: with `CI` or `LSC_CI_HOME` set and non-empty, a missing `node` fails, as in
 //! tests/golden_node.rs. The VM column needs nothing from the host.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/shared_build.rs"]
 mod shared_build;
 
@@ -137,18 +139,10 @@ fn listed() -> Vec<String> {
 }
 
 /// `true` when `node` answers on PATH. Off CI its absence skips these tests
-/// cleanly; with `CI` set it fails.
+/// cleanly; on CI (`CI` or `LSC_CI_HOME` set and non-empty) it fails; any
+/// other failure to start `node` (such as a permission error) fails even off CI.
 fn node_available() -> bool {
-    match Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status() {
-        Ok(_) => true,
-        // Only a `node` that isn't there skips; any other failure to start
-        // it, such as a permission error, fails the test.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            assert!(std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-            false
-        }
-        Err(error) => panic!("`node --version` did not start: {error}"),
-    }
+    ci::node_available_strict_spawn()
 }
 
 /// A module that doesn't load is the host's failure, marked on standard
@@ -1128,7 +1122,7 @@ fn listed_programs_on_node_and_vm_shard_2() {
 fn listed_programs_print_expected_output(shard: usize) {
     let node = node_available();
     if !node {
-        eprintln!("golden_wasm: `node` is not on PATH, so the wasm32 programs run under the VM alone");
+        eprintln!("golden_wasm: `node` does not run here, so the wasm32 programs run under the VM alone");
     }
     // Built before the workers start, so a failed build fails once.
     vm();

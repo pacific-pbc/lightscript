@@ -23,16 +23,16 @@
 //! 5. The checker: `image:` anywhere else (`main`, or a function of a
 //!    near name) is an unexpected label whose help lists only the public
 //!    labels; node refuses it by name.
+//! 6. A process that a `confine:` start confined (no_new_privs with a
+//!    seccomp filter), even with `proc` and with `best_effort`, is refused
+//!    an image start, kind `sandbox`, and nothing runs; no_new_privs alone
+//!    (`setpriv --no-new-privs`) is not.
 //! 7. Branches: a narrowed `proc` (`proc.only`) is refused, kind
 //!    `sandbox`; a bare-name start passes no path (`args.executable()`
 //!    null); `keep_out_starter` in an image-started program keeps out its
 //!    start path's folder, and with no path refuses rather than keep out
 //!    "/"; and the starter holds no memfd after any start, a failed exec
 //!    included (every `start_with` checks).
-//! 6. A process that a `confine:` start confined (no_new_privs with a
-//!    seccomp filter), even with `proc` and with `best_effort`, is refused
-//!    an image start, kind `sandbox`, and nothing runs; no_new_privs alone
-//!    (`setpriv --no-new-privs`) is not.
 
 #![cfg(target_os = "linux")]
 
@@ -104,9 +104,11 @@ fn main[args, fs, env, log]() -> null | IoError:
 "#;
 
 /// The starter: reads the source's bytes, then (by mode) rewrites or
-/// removes the source, swaps in a script, or confines the child without
-/// `proc`, and starts the bytes under the start path, on its own
-/// terminal; then prints the status, or the start's error.
+/// removes the source, swaps in a script or bytes that are no program,
+/// confines the child without `proc`, or narrows its own `proc` to the
+/// start path, and starts the bytes under the start path with any extra
+/// arguments, on its own terminal; then prints the status, or the start's
+/// error, and last how many memfd descriptors it holds.
 const STARTER: &str = r##"
 fn lscRunImageStart[proc, fs, stdio](source: str, start_path: str, mode: str, extra: List<str>) -> int | IoError:
   read <= fs.readBytes(source)
@@ -231,7 +233,7 @@ fn rewriting_or_removing_the_source_changes_nothing() {
         let source = dir.join(format!("child-{mode}"));
         std::fs::copy(&built, &source).unwrap();
         // The copy keeps `built`'s mode, 0555 where `-o` is a read-only
-        // link of the build cache's entry (LSC_OUTPUT_LINK); "rewrite"
+        // link of the build cache's entry (LSC_OUTPUT_LINK=on); "rewrite"
         // writes the source in place, so it needs the owner's write bit.
         std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).unwrap();
         let named = dir.join(format!("started-{mode}"));
@@ -513,4 +515,119 @@ fn the_label_is_refused_outside_its_starter_and_on_node() {
     let stderr = text(&node.stderr);
     assert!(!node.status.success(), "node took image:");
     assert!(stderr.contains("`image:` is native Linux only"), "{stderr}");
+}
+
+/// The timer's starter: one start of `big`, by `mode`: "path", its path
+/// (as `lsc run` starts a kept program); "stat", a stat of it first, then
+/// its path; "image", its bytes read whole between two stats whose status
+/// change times must agree, then started from them (`image:`, a sealed
+/// memfd), as `lsc run` starts a confined build.
+const TIMED_STARTER: &str = r##"
+fn lscRunImageStart[proc, fs](big: str, mode: str) -> int | IoError:
+  if mode == "image":
+    before <= fs.info(big)
+    read <= fs.readBytes(big)
+    bytes = read!
+    after <= fs.info(big)
+    if after!.changedNs != before!.changedNs: return 9
+    imaged <= proc.start(big, args: [], image: bytes)
+    return imaged!.wait().await
+  if mode == "stat":
+    info <= fs.info(big)
+    if info is IoError: return 8
+  started <= proc.start(big, args: [])
+  started!.wait().await
+
+fn main[proc, fs, args]() -> int in 0..255:
+  given = args.list()
+  status <= lscRunImageStart(given.get(0) ?: "", given.get(1) ?: "")
+  if status is IoError: return 7
+  if status >= 0 and status <= 255: return status
+  6
+"##;
+
+/// What each way of starting a big program from a checked file costs: a
+/// program of `size` bytes (a small lsc program with zeros after it, which
+/// the loader never reads, as most of a big program's pages are never
+/// touched by a short run), started 15 rounds after one to warm, each way
+/// in turn so drift on the host reaches every way alike. lsc's ways, each
+/// one run of the timer's starter (`TIMED_STARTER`): by path, a stat then
+/// by path, and from its bytes (`image:`). And as a baseline from this
+/// process: by path, and through a descriptor held open on it
+/// (`/proc/self/fd/<n>`, what a start from a checked descriptor costs the
+/// kernel). Printed as the median and the least per start. A measurement,
+/// not an assertion: run it with `--ignored --nocapture`.
+#[test]
+#[ignore = "a measurement: run with --ignored --nocapture"]
+fn a_big_programs_start_costs_by_the_way_it_starts() {
+    let size: u64 = 200 * 1024 * 1024;
+    let dir = fresh("start-cost");
+    let small = build(&dir, "small", "fn main():\n  pass\n");
+    let big = dir.join("big");
+    {
+        use std::io::Write;
+        let program = std::fs::read(&small).unwrap();
+        let mut file = std::fs::File::create(&big).unwrap();
+        file.write_all(&program).unwrap();
+        // Written, not a hole, so its pages are real ones.
+        let zeros = vec![0u8; 1 << 20];
+        let mut left = size - program.len() as u64;
+        while left > 0 {
+            let n = left.min(zeros.len() as u64) as usize;
+            file.write_all(&zeros[..n]).unwrap();
+            left -= n as u64;
+        }
+    }
+    std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(big.metadata().unwrap().len(), size);
+    let starter = build(&dir, "timer", TIMED_STARTER);
+    let held = std::fs::File::open(&big).unwrap();
+    let held_path = {
+        use std::os::fd::AsRawFd;
+        format!("/proc/self/fd/{}", held.as_raw_fd())
+    };
+    let ways: Vec<(&str, Command)> = vec![
+        ("lsc: path", {
+            let mut c = Command::new(&starter);
+            c.args([big.to_str().unwrap(), "path"]);
+            c
+        }),
+        ("lsc: stat, then path", {
+            let mut c = Command::new(&starter);
+            c.args([big.to_str().unwrap(), "stat"]);
+            c
+        }),
+        ("lsc: read, then image:", {
+            let mut c = Command::new(&starter);
+            c.args([big.to_str().unwrap(), "image"]);
+            c
+        }),
+        ("this process: path", Command::new(&big)),
+        ("this process: held descriptor", Command::new(&held_path)),
+    ];
+    let rounds = 15;
+    let mut times: Vec<Vec<std::time::Duration>> = vec![Vec::new(); ways.len()];
+    let mut ways = ways;
+    for round in 0..=rounds {
+        for (at, (label, command)) in ways.iter_mut().enumerate() {
+            let started = std::time::Instant::now();
+            let ran = command.stdin(Stdio::null()).output().unwrap();
+            let took = started.elapsed();
+            assert!(ran.status.success(), "{label}: {:?} {}", ran.status, text(&ran.stderr));
+            if round > 0 {
+                times[at].push(took);
+            }
+        }
+    }
+    drop(held);
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+    for ((label, _), t) in ways.iter().zip(times.iter_mut()) {
+        t.sort();
+        println!(
+            "big program start cost ({} MiB): {label}: median {:.2} ms, least {:.2} ms ({rounds} rounds)",
+            size >> 20,
+            ms(t[t.len() / 2]),
+            ms(t[0])
+        );
+    }
 }

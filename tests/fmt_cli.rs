@@ -189,6 +189,59 @@ fn check_shows_the_first_differing_line_and_the_fix() {
     }
 }
 
+/// `--check` names every place the file differs from what `lsc fmt` writes,
+/// each on a line indented under the first (Dec 2 2026: one push per
+/// misformatted place), the first place's own text as
+/// it was; past 20 places it says how many more there are, and the command
+/// the report names formats them all. A join of two lines into one (here a
+/// list written over two lines) shifts every later line, and names one place.
+#[test]
+fn check_names_every_place_the_file_differs() {
+    let messy = "fn main[log]():\n  x=1\n  y = 2\n  z = [1,\n    2]\n  w = 3\n  print(x+y)\n";
+    let source = Source::new("places", messy);
+    let check = source.run(&["--check"]);
+    assert_eq!(check.status.code(), Some(1));
+    assert!(check.stdout.is_empty());
+    let fix = format!("; to format it in place: lsc fmt --write {}", shell_word(&source.0.to_string_lossy()));
+    let report = String::from_utf8(check.stderr).unwrap();
+    let expected = [
+        format!("{}: not formatted", source.0.display()),
+        format!("  line 2 is `  x=1` where lsc fmt writes `  x = 1`{fix}"),
+        "  line 4 is `  z = [1,` where lsc fmt writes `  z = [1, 2]` (lines 4-5 become 1 line)".to_string(),
+        "  line 7 is `  print(x+y)` where lsc fmt writes `  print(x + y)`".to_string(),
+    ];
+    assert_eq!(report, format!("{}\n", expected.join("\n")));
+    assert_eq!(source.read(), messy);
+    // The command the report names formats the file, all its places.
+    assert!(source.run(&["--write"]).status.success());
+    assert!(source.run(&["--check"]).status.success());
+    let tidy = "fn main[log]():\n  x = 1\n  y = 2\n  z = [1, 2]\n  w = 3\n  print(x + y)\n";
+    assert_eq!(source.read(), tidy);
+
+    // 25 places: the first, 19 more, and a line that counts the other 5.
+    let lines = |tidy: bool| -> String {
+        let mut text = String::from("fn main[log]():\n");
+        for i in 0..25 {
+            text += &format!("  x{i}{}\n  y{i} = 1\n", if tidy { " = 1" } else { "=1" });
+        }
+        text
+    };
+    let many = Source::new("many-places", &lines(false));
+    let check = many.run(&["--check"]);
+    assert_eq!(check.status.code(), Some(1));
+    let report = String::from_utf8(check.stderr).unwrap();
+    let said: Vec<&str> = report.lines().collect();
+    assert_eq!(said.len(), 22, "{report}");
+    let word = shell_word(&many.0.to_string_lossy());
+    let first = "  line 2 is `  x0=1` where lsc fmt writes `  x0 = 1`";
+    assert_eq!(said[1], format!("{first}; to format it in place: lsc fmt --write {word}"));
+    assert_eq!(said[20], "  line 40 is `  x19=1` where lsc fmt writes `  x19 = 1`");
+    assert_eq!(said[21], format!("  and 5 more places; lsc fmt --write {word} fixes them all"));
+    assert!(many.run(&["--write"]).status.success());
+    assert_eq!(many.read(), lines(true));
+    assert!(many.run(&["--check"]).status.success());
+}
+
 /// `--check` and `--write` format many files at once, in up to 16 tasks
 /// (compiler/lsc/fmt_tool.lsc, `parallelMap`); each line still comes in
 /// the files' order, each file gets its own result, a file that doesn't

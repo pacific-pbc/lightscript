@@ -34,6 +34,10 @@ fn systemFstat(fd: int32, status: Addr) -> int
 @extern("lsc_sys_flock")
 fn systemFlock(fd: int32, operation: int32) -> int
 
+// getpid(2): a lock's owner (`activeAdd`, `releaseOwned`).
+@extern("lsc_sys_getpid")
+fn systemProcess() -> int
+
 // A `FileLock`'s `readText` and `writeText` (lsc/store's holder name),
 // and `fs.lockHeld`'s read of /proc/locks on Linux.
 @extern("lsc_sys_pread")
@@ -53,6 +57,16 @@ fn systemFcntl(fd: int32, command: int32, argument: int) -> int
 // The lock table's close, runtime/io.lsc's.
 @extern("lsc.io.close_file")
 fn ioCloseFile(fd: int32) -> int
+
+// Spin lock for the in-process active `FileLock` list on Linux (`activeGuard`),
+// runtime/heap.lsc's.
+@extern("lsc_lock")
+@target("linux-x86_64", "linux-arm64")
+fn spinLock(word: Addr)
+
+@extern("lsc_unlock")
+@target("linux-x86_64", "linux-arm64")
+fn spinUnlock(word: Addr)
 
 // Preserve process-owned POSIX locks held through FileHandle.
 fn closeFile(fd: int32):
@@ -492,7 +506,7 @@ fn sameBytes(a: Addr, b: Addr, n: int) -> bool:
 // runtime/io.lsc's error text `index` (`@lsc.io.texts`): its length at
 // byte 32 and its bytes from byte 40.
 fn ioText(index: int) -> Addr:
-  rt.external(uint64, 1014, "lsc.io.texts").offset(index.mul(104, wrap))
+  rt.external(uint64, 1027, "lsc.io.texts").offset(index.mul(104, wrap))
 
 // A lock call that failed with negated errno `r`, which no kind names
 // (`errorCode` gives 0), of kind other: "I/O failed: <call> <path>: <what>",
@@ -606,22 +620,112 @@ fn parentOf(path: Addr, name_at: Addr) -> int:
   fd
 
 // The payload: the descriptor, an atomic int32 at 0, -1 once released;
-// and at 8 the state, the count of `readText` and `writeText` calls
-// running on it, with `closedBit` once closed (as runtime/files.lsc's
-// handles keep theirs). Every alias points at this same payload. A close
-// marks it closed; the descriptor is released then, or by the last call
-// that ends after it, so no call reads or writes a descriptor number a
-// later open reused. Publish -1 before the release so stale aliases
-// cannot close it twice.
+// at 4 the writer flag (int32); and at 8 the state, the count of `readText`
+// and `writeText` calls running on it, with `closedBit` once closed (as
+// runtime/files.lsc's handles keep theirs). On Linux, bytes 16..48 hold
+// `st_dev` (16), `st_ino` (24), `prev` (32) and `next` (40) for an intrusive
+// doubly-linked list of this process's live `FileLock`s (`activeHead`), so
+// same-process `fs.lockHeld` answers without reading `/proc/locks` and never
+// suffers its multi-page skip race, and at 48 the pid that took the lock
+// (`releaseOwned`). Every alias points at this same payload.
+// A close marks it closed; the descriptor is released then, or by the last
+// call that ends after it, so no call reads or writes a descriptor number a
+// later open reused. Publish -1 before the release so stale aliases cannot
+// close it twice.
 fn closedBit() -> uint64:
   9223372036854775808
+
+@target("linux-x86_64", "linux-arm64")
+fn lockPayloadSize() -> uint64:
+  56
+
+@target("macos-arm64")
+fn lockPayloadSize() -> uint64:
+  16
+
+@target("linux-x86_64", "linux-arm64")
+fn activeGuard() -> Addr:
+  rt.global(int32, 1, "lsc.file_locks.active_guard")
+
+@target("linux-x86_64", "linux-arm64")
+fn activeHead() -> Addr:
+  rt.global(Addr, 1, "lsc.file_locks.active_head")
+
+// Records a newly locked `FileLock` payload in the intrusive active list
+// (after `flock` has succeeded and before the handle is returned).
+@target("linux-x86_64", "linux-arm64")
+fn activeAdd(data: Addr, status: Addr):
+  data.offset(16).store(int, status.load(int))
+  data.offset(24).store(int, status.offset(8).load(int))
+  data.offset(48).store(int, systemProcess())
+  spinLock(activeGuard())
+  head = activeHead().load(Addr)
+  data.offset(32).store(Addr, rt.null())
+  data.offset(40).store(Addr, head)
+  if not head.isNull(): head.offset(32).store(Addr, data)
+  activeHead().store(Addr, data)
+  spinUnlock(activeGuard())
+
+@target("macos-arm64")
+fn activeAdd(data: Addr, status: Addr):
+  pass
+
+// Unlinks a releasing `FileLock` payload before `flock(LOCK_UN)` so a
+// concurrent `fs.lockHeld` never sees a stale entry after unlock, and so
+// `lockDrop` never frees a node still reachable from `activeHead`.
+@target("linux-x86_64", "linux-arm64")
+fn activeRemove(data: Addr):
+  spinLock(activeGuard())
+  prev = data.offset(32).load(Addr)
+  next = data.offset(40).load(Addr)
+  if not prev.isNull():
+    prev.offset(40).store(Addr, next)
+  elif activeHead().load(Addr).word() == data.word():
+    activeHead().store(Addr, next)
+  if not next.isNull(): next.offset(32).store(Addr, prev)
+  data.offset(32).store(Addr, rt.null())
+  data.offset(40).store(Addr, rt.null())
+  spinUnlock(activeGuard())
+
+@target("macos-arm64")
+fn activeRemove(data: Addr):
+  pass
+
+// Whether this process currently holds an active `FileLock` on `(dev, inode)`
+// (both from `fstat`, which matches even on btrfs subvolumes).
+@target("linux-x86_64", "linux-arm64")
+fn activeHas(dev: int, inode: int) -> bool:
+  spinLock(activeGuard())
+  let cur = activeHead().load(Addr)
+  let found = false
+  while not cur.isNull():
+    if cur.offset(16).load(int) == dev and cur.offset(24).load(int) == inode:
+      now found = true
+      break
+    now cur = cur.offset(40).load(Addr)
+  spinUnlock(activeGuard())
+  found
+
+// The release of a claimed descriptor. A `proc.fork()` child holds a copy
+// of each lock its parent took, on the same open file, which one flock
+// lock covers: an unlock there would release the parent's lock too, so
+// the child only closes its descriptor and the lock stays the parent's
+// (docs/file-lock.md).
+@target("linux-x86_64", "linux-arm64")
+fn releaseOwned(data: Addr, fd: int32):
+  if data.offset(48).load(int) == systemProcess(): releaseFile(fd) else: closeFile(fd)
+
+@target("macos-arm64")
+fn releaseOwned(data: Addr, fd: int32):
+  releaseFile(fd)
 
 fn releaseNow(data: Addr):
   while true:
     fd = data.loadAcquire(int32)
     if fd < 0: return
     if data.compareSwap(int32, fd, -1):
-      releaseFile(fd)
+      activeRemove(data)
+      releaseOwned(data, fd)
       return
 
 fn closeWork(data: Addr):
@@ -895,13 +999,15 @@ fn openWork(packet: Addr):
       return
     if errorCode(locked) == 0: return failCall(slot, 2, canonical, locked)
     return fail(slot, errorCode(locked))
-  handle = rt.alloc(16, rt.function(lockDrop))
+  handle = rt.alloc(lockPayloadSize(), rt.drop(lockDrop))
   if handle.isNull():
     releaseFile(fd.to(int32, wrap))
     return fail(slot, 0)
-  rt.data(handle).store(int32, fd.to(int32, wrap))
-  rt.data(handle).offset(4).store(int32, 0)
-  rt.data(handle).offset(8).store(uint64, uint64(0))
+  data = rt.data(handle)
+  data.store(int32, fd.to(int32, wrap))
+  data.offset(4).store(int32, 0)
+  data.offset(8).store(uint64, uint64(0))
+  activeAdd(data, status)
   slot.store(int, 0)
   slot.offset(8).store(Addr, handle)
 
@@ -1011,23 +1117,27 @@ fn heldBy(fd: int32, status: Addr) -> int:
   if r < 0: return r
   if query.offset(20).load(int16) == 2: 0 else: 1
 
-// Linux: a flock(2) lock is listed in /proc/locks as "N: FLOCK  ADVISORY
-// WRITE <pid> <major>:<minor>:<inode> 0 EOF", the device's numbers in
-// hex, at least two digits, and the inode in decimal; a waiter's line
-// starts "N: -> FLOCK" and holds nothing. fcntl's F_GETLK and
-// F_OFD_GETLK never see a flock lock on Linux. 1 where a line names the
-// file's device and inode, 0 where none does, or a negated error number.
-// /proc/locks names a file by its file system's device, which on a btrfs
-// subvolume is not the device fstat reports, so the
-// device comes from the descriptor's mount: fdinfo's `mnt_id`, then that
-// mount's `major:minor` in /proc/self/mountinfo (`mountDevice`), which is
-// the file system's own. Where either can't be read, fstat's stands. Its
-// one limit (docs/file-lock.md): /proc/locks leaves out a lock whose taker
-// isn't visible in this pid namespace, which reads 0.
+// Linux: checks this process's live `FileLock` list first (`activeHas`),
+// then reads /proc/locks, where a flock(2) lock is listed as "N: FLOCK
+// ADVISORY WRITE <pid> <major>:<minor>:<inode> 0 EOF", the device's
+// numbers in hex, at least two digits, and the inode in decimal; a waiter's
+// line starts "N: -> FLOCK" and holds nothing. fcntl's F_GETLK and
+// F_OFD_GETLK never see a flock lock on Linux. 1 where a live in-process
+// lock or a /proc/locks line names the file's device and inode, 0 where
+// none does, or a negated error number. /proc/locks names a file by its
+// file system's device, which on a btrfs subvolume is not the device fstat
+// reports, so the device comes from the descriptor's mount: fdinfo's
+// `mnt_id`, then that mount's `major:minor` in /proc/self/mountinfo
+// (`mountDevice`), which is the file system's own. Where either can't be
+// read, fstat's stands. Remaining kernel limits (docs/file-lock.md):
+// /proc/locks leaves out cross-process locks whose taker isn't visible in
+// this pid namespace, and each /proc/locks pass is non-atomic across
+// ~4 KiB seq_file pages (mitigated below by bounded fresh re-reads).
 @target("linux-x86_64", "linux-arm64")
 fn heldBy(fd: int32, status: Addr) -> int:
   dev = status.load(int)
   inode = status.offset(8).load(int)
+  if activeHas(dev, inode): return 1
   let major = dev.shiftRight(8).bitAnd(4095).bitOr(dev.shiftRight(32).bitAnd(-4096))
   let minor = dev.bitAnd(255).bitOr(dev.shiftRight(12).bitAnd(-256))
   mounted = rt.frame(int, 2)
@@ -1045,35 +1155,84 @@ fn heldBy(fd: int32, status: Addr) -> int:
   key.offset(at).store(uint8, 32)
   key_length = at.add(1, wrap)
   read = rt.frame(int, 1)
-  locks = readLocks(read)
-  if locks.isNull(): return read.load(int)
-  data = rt.data(locks)
-  length = read.load(int)
+  chunks = rt.frame(int, 1)
+  // Linux serves /proc/locks as a seq_file (~4 KiB per pread, each under its
+  // own hold of the lock list), so a lock dropped between pages can shift a
+  // held lock's line past the resume cursor and skip it. For a lock right at
+  // a page boundary under stationary churn, the single-pass skip probability
+  // is below 1/2 under a symmetry model, so 8 passes can leave up to
+  // (1/2)^8 ≈ 3.9e-3 misses per call at a worst-case boundary (2 of 10,000
+  // observed under 800-lock churn). When a pass misses and spanned more than
+  // one chunk — or filled at least 3584 bytes in one chunk, where a shifted
+  // tail line could make the second pread hit EOF — re-open and re-read
+  // /proc/locks afresh up to 32 passes total ((1/2)^32 ~ 2.3e-10 per call, a
+  // model estimate assuming independent passes under stationary churn, not a
+  // measured bound). If two consecutive passes produce byte-identical
+  // /proc/locks contents, stop after pass 2 so a steady multi-page host pays
+  // 2 reads instead of 32 on a free lock.
+  // Harm the 32-pass bound prevents: unbounded re-reads on a genuinely free
+  // lock under busy churning hosts; when hit, `heldBy` returns 0. A
+  // single-page /proc/locks (< 3584 bytes in 1 chunk) or a hit on pass 1 does
+  // zero extra opens or reads.
+  let tries = 0
   let found = 0
-  let line = 0
-  while line < length and found == 0:
-    let end = line
-    while end < length and data.offset(end).load(uint8) != 10:
-      now end = end.add(1, wrap)
-    if holdsFlock(data, line, end) and lineHas(data, line, end, key, key_length): now found = 1
-    now line = end.add(1, wrap)
-  rt.release(locks)
+  let prev = rt.null()
+  let prev_length = 0
+  while tries < 32 and found == 0:
+    locks = readLocks(read, chunks)
+    if locks.isNull():
+      if not prev.isNull(): rt.release(prev)
+      return read.load(int)
+    data = rt.data(locks)
+    length = read.load(int)
+    let line = 0
+    while line < length and found == 0:
+      let end = line
+      while end < length and data.offset(end).load(uint8) != 10:
+        now end = end.add(1, wrap)
+      if holdsFlock(data, line, end) and lineHas(data, line, end, key, key_length): now found = 1
+      now line = end.add(1, wrap)
+    if found != 0:
+      rt.release(locks)
+      break
+    if chunks.load(int) <= 1 and length < 3584:
+      rt.release(locks)
+      break
+    if not prev.isNull() and length == prev_length and sameBytes(rt.data(prev), data, length):
+      rt.release(locks)
+      break
+    if not prev.isNull(): rt.release(prev)
+    now prev = locks
+    now prev_length = length
+    now tries = tries.add(1, wrap)
+  if not prev.isNull(): rt.release(prev)
   found
 
-// /proc/locks, read whole, its length at `read`; or null where it could
-// not be, with a negated error number at `read`: open's or pread's own
-// (ENOENT where no /proc is mounted), ENOMEM where memory ran out, or
-// EFBIG (27) past 256 MiB, a cap no system's lock list reaches (a line is
-// at most about 130 bytes), so a list that never ends can't take all memory.
-// Its size is the system's count of locks, a line each.
+// /proc/locks, read whole, its length at `read` and its count of non-EOF
+// pread chunks at `chunks`; or null where it could not be, with a negated
+// error number at `read`: open's or pread's own (ENOENT where no /proc is
+// mounted), ENOMEM where memory ran out, or EFBIG (27) past 256 MiB, a cap
+// no system's lock list reaches (a line is at most about 130 bytes), so a
+// list that never ends can't take all memory. Its size is the system's
+// count of locks, a line each.
 @target("linux-x86_64", "linux-arm64")
-fn readLocks(read: Addr) -> Addr:
-  readProcFile(rt.table(uint8, [47, 112, 114, 111, 99, 47, 108, 111, 99, 107, 115, 0]), read)
+fn readLocks(read: Addr, chunks: Addr) -> Addr:
+  readProcFileChunks(
+    rt.table(uint8, [47, 112, 114, 111, 99, 47, 108, 111, 99, 107, 115, 0])
+    read
+    chunks
+  )
 
 // The NUL-terminated /proc file `name`, read whole, as `readLocks` reads
 // /proc/locks.
 @target("linux-x86_64", "linux-arm64")
 fn readProcFile(name: Addr, read: Addr) -> Addr:
+  readProcFileChunks(name, read, rt.null())
+
+// `readProcFile`, also writing the count of non-EOF pread chunks at
+// `chunks` when `chunks` is non-null.
+@target("linux-x86_64", "linux-arm64")
+fn readProcFileChunks(name: Addr, read: Addr, chunks: Addr) -> Addr:
   flags = closeOnExecFlag().to(int32, wrap)
   let fd = systemOpenat(workingDirectory().to(int32, wrap), name, flags, 0)
   while fd == -4:
@@ -1085,6 +1244,7 @@ fn readProcFile(name: Addr, read: Addr) -> Addr:
   let size = 65536
   let buffer = rt.tryAlloc(uint64(size), rt.null())
   let total = 0
+  let reads = 0
   while not buffer.isNull():
     if total == size:
       if size >= 268435456:
@@ -1109,9 +1269,12 @@ fn readProcFile(name: Addr, read: Addr) -> Addr:
       now buffer = rt.null()
       break
     if r == 0: break
+    now reads = reads.add(1, wrap)
     now total = total.add(r, wrap)
   systemClose(fd.to(int32, wrap))
-  if not buffer.isNull(): read.store(int, total)
+  if not buffer.isNull():
+    read.store(int, total)
+    if not chunks.isNull(): chunks.store(int, reads)
   buffer
 
 // The device of the mount `fd` is on, as /proc/locks names it: its major

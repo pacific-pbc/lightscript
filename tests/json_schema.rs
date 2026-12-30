@@ -181,6 +181,74 @@ fn tagged_unions_and_secrets_get_schemas_that_hold_to_decode() {
     assert_eq!(counts, Counts { schemas: 6, taken: 15, refused: 24, differ: 1, encoded: 4 });
 }
 
+/// `json.schema<T>()` with no option is `lsc schema`'s text for `T`, byte
+/// for byte: each program prints the same
+/// with every call of its golden module's functions written as the call
+/// of `json.schema<T>()` of its type, `$defs`, `///` descriptions, defaults,
+/// tagged unions, a secret's `writeOnly` and a `read: lenient` root's
+/// lenient entry among them.
+/// A program under tests/json_schema: its name, its files, and each call
+/// of its golden module's functions with the type the call names.
+type SchemaProgram<'a> = (&'a str, &'a [&'a str], &'a [(&'a str, &'a str)]);
+
+#[test]
+fn json_schema_without_options_is_lsc_schemas_text() {
+    let programs: &[SchemaProgram] = &[
+        (
+            "mixed",
+            &["main.lsc", "models/models.lsc"],
+            &[
+                ("purchaseSchema()", "Purchase"),
+                ("nodeSchema()", "Node"),
+                ("purchasesSchema()", "Purchases"),
+                ("addressOrNullSchema()", "Address | null"),
+                ("intIn0To10Schema()", "int in 0..10"),
+                ("stringIn4To8Schema()", "str in 4..8"),
+                ("itemSchema()", "Item"),
+                ("modelsItemSchema()", "models.Item"),
+                ("emptySchema()", "Empty"),
+                ("pageItemSchema()", "Page<Item>"),
+            ],
+        ),
+        (
+            "tagged",
+            &["main.lsc"],
+            &[
+                ("myOrderSchema()", "MyOrder"),
+                ("exprSchema()", "Expr"),
+                ("paymentOrNullSchema()", "Payment | null"),
+                ("loginSchema()", "Login"),
+                ("signUpSchema()", "SignUp"),
+                ("secretStringSchema()", "Secret<str>"),
+            ],
+        ),
+    ];
+    for (name, files, calls) in programs {
+        let mut copies: Vec<(String, String)> = files
+            .iter()
+            .map(|f| (f.to_string(), std::fs::read_to_string(program_dir(name).join(f)).unwrap()))
+            .collect();
+        copies.push((
+            "schemas.lsc".to_string(),
+            std::fs::read_to_string(program_dir(name).join("schemas.lsc")).unwrap(),
+        ));
+        let borrowed: Vec<(&str, &str)> = copies.iter().map(|(f, b)| (f.as_str(), b.as_str())).collect();
+        let before = lsc(&workspace(&format!("{name}-module"), &borrowed), &["run", "."]);
+        assert!(before.status.success(), "{name}: {}", text(&before.stderr));
+        let mut main = copies[0].1.clone();
+        for (call, ty) in *calls {
+            assert!(main.contains(call), "{name}: {call}");
+            main = main.replace(call, &format!("json.schema<{ty}>().text()"));
+        }
+        copies[0].1 = main;
+        let borrowed: Vec<(&str, &str)> = copies.iter().map(|(f, b)| (f.as_str(), b.as_str())).collect();
+        let after = lsc(&workspace(&format!("{name}-call"), &borrowed), &["run", "."]);
+        assert!(after.status.success(), "{name}: {}", text(&after.stderr));
+        assert!(text(&before.stdout).contains("schema\t"), "{name}");
+        assert_eq!(text(&after.stdout), text(&before.stdout), "{name}");
+    }
+}
+
 /// `-o` writes over a module `lsc schema` wrote, and over no other file.
 #[test]
 fn schema_writes_over_its_own_module_only() {
@@ -326,6 +394,68 @@ fn the_web_notes_example_serves_the_module_lsc_schema_writes() {
     assert!(module.contains(r#"\"description\":\"The arguments of notes.create.\""#), "{module}");
 }
 
+/// Open ranges and a list's length range: `str in 1..` is a `minLength`
+/// with no `maxLength`, `List<T> in 1..3` an array with `minItems` and
+/// `maxItems` after its `items`, `List<T> in 1..` `minItems` alone,
+/// `int in 0..` the type's own `maximum`, and `str in 1.. | null` a
+/// nullable ranged string; function and `$defs` names say `In1Up`, and
+/// `Items1Up` for a list's count.
+#[test]
+fn schema_writes_open_ranges_and_list_lengths() {
+    let source = "import lsc/json\n\nstruct Form:\n  name: str in 1..\n  note: str in 1.. | null = null\n  digits: List<int in 0..9> in 1..\n  few: List<str> in 1..3\n  maybe: List<int> in 1.. | null = null\n  count: int in 0..\n  keys: Map<str in 1.., int>\n\nfn main[log]() -> null | json.DecodeError:\n  log(json.decode<Form>(\"{}\")!.name)\n  null\n";
+    let dir = workspace("open-ranges", &[("main.lsc", source)]);
+    let out = lsc(&dir, &["schema", "main.lsc"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let module = text(&out.stdout);
+    for want in [
+        r#"\"name\":{\"type\":\"string\",\"minLength\":1}"#,
+        r#"\"note\":{\"type\":[\"string\",\"null\"],\"minLength\":1,\"default\":null}"#,
+        r#"\"digits\":{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":9},\"minItems\":1}"#,
+        r#"\"few\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":3}"#,
+        r#"\"maybe\":{\"type\":[\"array\",\"null\"],\"items\":{\"type\":\"integer\",\"minimum\":-9223372036854775808,\"maximum\":9223372036854775807},\"minItems\":1,\"default\":null}"#,
+        r#"\"count\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":9223372036854775807}"#,
+        r#"\"propertyNames\":{\"minLength\":1}"#,
+    ] {
+        assert!(module.contains(want), "{want}\n{module}");
+    }
+    assert!(!module.contains("maxLength"), "{module}");
+    let out = lsc(&dir, &["schema", "main.lsc", "--type", "List<str> in 1..", "--type", "str in 2.."]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let module = text(&out.stdout);
+    assert!(
+        module.contains("pub fn listStringItems1UpSchema() -> str:\n  \"{\\\"type\\\":\\\"array\\\",\\\"items\\\":{\\\"type\\\":\\\"string\\\"},\\\"minItems\\\":1}\"")
+            && module.contains("pub fn stringIn2UpSchema() -> str:\n  \"{\\\"type\\\":\\\"string\\\",\\\"minLength\\\":1}\""),
+        "{module}"
+    );
+}
+
+/// A list's length range is in its wire text: `List<str> in 1..3` and
+/// `List<str in 1..3>` differ, and a changed length range changes the
+/// model's text and hash, so a wire.lock fails on it.
+#[test]
+fn fingerprint_holds_a_lists_length_range() {
+    let source = "import lsc/json\n\nstruct Ranged:\n  few: List<str> in 1..3\n  each: List<str in 1..3>\n  some: List<int> in 1..\n\nfn main[log]():\n  r = json.decode<Ranged>(\"{}\")\n  if r is Ranged: log(r.few.length())\n";
+    let dir = workspace("fingerprint-list-range", &[("main.lsc", source)]);
+    let first = lsc(&dir, &["schema", "--fingerprint", "main.lsc"]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let printed = text(&first.stdout);
+    for line in [
+        "  member \"few\": List<str> in 1..3\n",
+        "  member \"each\": List<str in 1..3>\n",
+        "  member \"some\": List<int> in 1..\n",
+    ] {
+        assert!(printed.contains(line), "no `{line}` in:\n{printed}");
+    }
+    std::fs::write(dir.join("main.lsc"), source.replace("List<str> in 1..3", "List<str> in 1..4")).unwrap();
+    let changed = lsc(&dir, &["schema", "--fingerprint", "main.lsc"]);
+    assert!(changed.status.success(), "{}", text(&changed.stderr));
+    let changed = text(&changed.stdout);
+    assert!(changed.contains("  member \"few\": List<str> in 1..4\n"), "{changed}");
+    let hash = |out: &str| out.lines().find(|l| l.starts_with("Ranged ")).map(str::to_string);
+    assert!(hash(&printed).is_some(), "{printed}");
+    assert_ne!(hash(&printed), hash(&changed), "a changed length range kept the hash");
+}
+
 /// `--type` names the types of a library that decodes none itself, as its
 /// root module writes them; the module holds those, in that order, each
 /// once.
@@ -430,6 +560,46 @@ fn a_case_of_another_module_is_a_string_of_its_names() {
     assert!(!module.contains(r#"\"case\""#), "{module}");
 }
 
+/// A case's `@wire("...")` name is what `lsc schema` lists in its type's
+/// `enum`, beside the own names of the cases that give none, for a type
+/// another module declares over several lines.
+#[test]
+fn a_case_wire_name_is_in_the_schema_enum() {
+    let dir = workspace(
+        "case-wire-module",
+        &[
+            ("main.lsc", include_str!("json_typed/case_wire_module/main.lsc")),
+            ("front/status.lsc", include_str!("json_typed/case_wire_module/front/status.lsc")),
+        ],
+    );
+    let out = lsc(&dir, &["schema", "main.lsc"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let module = text(&out.stdout);
+    assert!(module.contains(r#"\"enum\":[\"open\",\"pr-merged\",\"missing top item\"]"#), "{module}");
+    assert!(!module.contains("pr_merged"), "{module}");
+}
+
+/// The fingerprint, which wire.lock pins, holds a case's `@wire` name, so
+/// adding one to a case of a stored type changes the hash a wire.lock
+/// checks.
+#[test]
+fn fingerprint_holds_a_case_wire_name() {
+    let source = "import lsc/json\n\ntype Status = .open | .pr_merged @wire(\"pr-merged\")\n\nstruct Row:\n  status: Status\n\nfn main[log]():\n  r = json.decode<Row>(\"{}\")\n  if r is Row: log(r.status.text())\n";
+    let dir = workspace("fingerprint-case-wire", &[("main.lsc", source)]);
+    let first = lsc(&dir, &["schema", "--fingerprint", "main.lsc"]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let printed = text(&first.stdout);
+    assert!(printed.contains("pr-merged"), "{printed}");
+    std::fs::write(dir.join("main.lsc"), source.replace(" @wire(\"pr-merged\")", "")).unwrap();
+    let plain = lsc(&dir, &["schema", "--fingerprint", "main.lsc"]);
+    assert!(plain.status.success(), "{}", text(&plain.stderr));
+    let plain = text(&plain.stdout);
+    assert!(!plain.contains("pr-merged"), "{plain}");
+    let hash = |out: &str| out.lines().find(|l| l.starts_with("Row ")).map(str::to_string);
+    assert!(hash(&printed).is_some(), "{printed}");
+    assert_ne!(hash(&printed), hash(&plain), "a case's added `@wire` kept the hash");
+}
+
 /// A field with a default is not `required`, since decode fills it when
 /// it is absent (friction log, compiler 14; docs/l1-json.md, B6).
 #[test]
@@ -478,6 +648,25 @@ fn absent_reject_requires_every_member_but_an_omit_field() {
     let run = lsc(&dir, &["run", "main.lsc"]);
     assert!(run.status.success(), "{}", text(&run.stderr));
     assert_eq!(text(&run.stdout), "1\n0\n");
+}
+
+/// An `@extra` field is no property: a `Map<str, T>` one gives the other
+/// members' schema as `additionalProperties`, `T`'s; a `json.Raw` one
+/// leaves them open, as JSON Schema does by default.
+#[test]
+fn an_extra_field_is_additional_properties() {
+    let main = "import lsc/json\n\nstruct Counts:\n  total: int\n  @extra\n  by_name: Map<str, bool>\n\nstruct Tagged:\n  part: str\n  @extra\n  rest: json.Raw\n\nfn main[log]():\n  c = json.decode<Counts>(\"{\\\"total\\\": 1, \\\"a\\\": true}\")\n  if c is Counts: log(c.total.text())\n  t = json.decode<Tagged>(\"{\\\"part\\\": \\\"p\\\", \\\"b\\\": 2}\")\n  if t is Tagged: log(t.rest.text())\n";
+    let dir = workspace("extra", &[("main.lsc", main)]);
+    let out = lsc(&dir, &["schema", "main.lsc"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let module = text(&out.stdout);
+    assert!(module.contains(r#"\"additionalProperties\":{\"type\":\"boolean\""#), "{module}");
+    assert!(!module.contains(r#"\"by_name\""#), "{module}");
+    assert!(!module.contains(r#"\"rest\""#), "{module}");
+    assert_eq!(module.matches("additionalProperties").count(), 1, "{module}");
+    let run = lsc(&dir, &["run", "main.lsc"]);
+    assert!(run.status.success(), "{}", text(&run.stderr));
+    assert_eq!(text(&run.stdout), "1\n{\"b\":2}\n");
 }
 
 /// A field's default is its `default`, as JSON, where it is a number, a
@@ -1203,6 +1392,31 @@ fn a_shape_array_struct_has_a_prefix_items_schema() {
     }
 }
 
+/// `@wire(omit:)` on a `shape: array` struct's trailing fields: `minItems`
+/// counts no `omit:` position, under `absent: reject` too, and `maxItems`
+/// is every field; the fingerprint records each `omit:` beside its
+/// position, so adding or removing one fails the wire.lock check.
+#[test]
+fn a_shape_array_struct_with_trailing_omits_has_its_schema_and_fingerprint() {
+    let source = "import lsc/json\n\n@wire(shape: array)\nstruct Row:\n  key: str\n  @wire(omit: default)\n  count: int = 0\n  @wire(omit: null)\n  note: str | null\n\n@wire(shape: array, absent: reject, unknown: reject)\nstruct Strict:\n  key: str\n  @wire(omit: null)\n  note: str | null\n\nfn main[log]():\n  log(json.encode<Row>(Row(key: \"a\", count: 0, note: null)) catch \"\")\n  log(json.encode<Strict>(Strict(key: \"a\", note: null)) catch \"\")\n";
+    let dir = workspace("schema-array-omit", &[("main.lsc", source)]);
+    let out = lsc(&dir, &["schema", "main.lsc"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let printed = text(&out.stdout).replace("\\\"", "\"");
+    for part in ["],\"minItems\":1,\"maxItems\":3", "],\"minItems\":1,\"maxItems\":2,\"items\":false"] {
+        assert!(printed.contains(part), "no `{part}` in:\n{printed}");
+    }
+    let out = lsc(&dir, &["schema", "--fingerprint", "main.lsc"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let printed = text(&out.stdout);
+    for line in [
+        "  shape: array\n  member \"key\": str, position: 0\n  member \"count\": int = 0, omit: default, position: 1\n  member \"note\": str | null, omit: null, position: 2\n",
+        "  member \"key\": str, position: 0\n  member \"note\": str | null, omit: null, position: 1\n",
+    ] {
+        assert!(printed.contains(line), "no `{line}` in:\n{printed}");
+    }
+}
+
 /// `shape: array` and
 /// each member's position, `items: lenient` and `read: lenient` are in the
 /// fingerprint, each only where it is said, so a lock written before them
@@ -1217,6 +1431,24 @@ fn fingerprint_holds_the_slice_3_labels() {
     for line in [
         "  max_depth: none\n  shape: array\n  member \"at_ms\": int, position: 0\n  member \"kind\": str, position: 1\n",
         "  max_depth: none\n  read: lenient\n  member \"offset\": int\n  member \"marks\": List<Mark> = [], items: lenient\n",
+    ] {
+        assert!(printed.contains(line), "no `{line}` in:\n{printed}");
+    }
+}
+
+/// `@wire(layout:)` on a struct and on a member, and the `@extra` field,
+/// are in the fingerprint, each only where it is said, so a lock written
+/// before them reads the same: each decides the bytes encode writes.
+#[test]
+fn fingerprint_holds_layout_and_extra() {
+    let source = "import lsc/json\n\n@wire(layout: spaced)\nstruct Seed:\n  release: str\n\nstruct Doc:\n  @wire(layout: compact)\n  seed: Seed\n  @extra\n  rest: Map<str, int>\n\nfn main[log]():\n  d = json.decode<Doc>(\"{}\")\n  if d is Doc: log(\"ok\")\n";
+    let dir = workspace("fingerprint-layout-extra", &[("main.lsc", source)]);
+    let out = lsc(&dir, &["schema", "--fingerprint", "main.lsc"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let printed = text(&out.stdout);
+    for line in [
+        "  max_depth: none\n  layout: spaced\n  member \"release\": str\n",
+        "  member \"seed\": Seed, layout: compact\n  member \"rest\": Map<str, int>, extra\n",
     ] {
         assert!(printed.contains(line), "no `{line}` in:\n{printed}");
     }
@@ -1297,8 +1529,8 @@ fn only_the_programs_own_packages_lock_records_an_array_model() {
 
 /// A test in a subfolder of a package, `a/tests/`, whose lock sits beside
 /// `a/package.lsc`: the package's lock records its model, and is read
-/// whether the run names the root or only the subfolder (the lock is read where the package's rule puts it, not only
-/// among the folders the run walks).
+/// whether the run names the root or only the subfolder (the lock is read where the package's rule puts it,
+/// not only among the folders the run walks).
 #[test]
 fn a_test_below_its_package_reads_the_packages_lock() {
     let source = OWN_MARK_TEST;

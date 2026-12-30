@@ -17,7 +17,9 @@ fn callLabelsRefused(self: Typer, env: Env, id: int, callee: str) -> Diagnostic 
   message = f'unexpected argument label `${label.name}`'
   if local := self.lookup(callee):
     // A local of another type is no function: `call` says so.
-    if env.kind(local.ty) == "closure":
+    facts = if self.flow.live: self.flow.narrowed else: self.dead_narrowed
+    held = facts.get(local.id) ?: local.ty
+    if env.kind(held) == "closure":
       return helped(label.line, label.col, message, functionValueLabelHelp())
     return null
   if (
@@ -58,6 +60,11 @@ fn methodLabelsRefused(
   probed = now self.probeReceiver(mut env, receiver, -1)
   if probed is Diagnostic: return null
   ty = now env.without(probed, tyNull())
+  // DirHandle.rename, DirHandle.removeDir and DirHandle.chmod check their
+  // labels after resolving the receiver; the parser preserves them so a
+  // program's own rename, removeDir or chmod keeps its parameters.
+  if (method == "rename" or method == "removeDir" or method == "chmod") and ty == tyDirHandle():
+    return null
   t = env.info(self.contractFor(env, ty, method))
   let may_take = false
   if t.kind == "adt":
@@ -170,6 +177,72 @@ fn methodLabelsReached(self: Typer, id: int) -> null | Diagnostic:
     if table != "": table else: labelHelp(shown, method, label.name)
   )
 
+// L1: where the linker filled the call `id` with the defaults of the methods it found by the
+// method's name (`Program.filled_owners`), and `callee`, the function the checker found, is none of
+// them, the places of the filled arguments among the call's arguments after any receiver, in
+// order: the call takes its arguments as written, so it never runs with another method's default
+// (modules.lsc, `labelPlan`). Empty where the call keeps the arguments it has: `callee` is one of
+// the owners or no function of the checker's, or the places can't be read off the owner's
+// parameters. A call's defaults so depend on the method its receiver reaches, never on other
+// methods of the name. The checker checks the call without them (`arguments`), and the programs
+// the code generators build leave them out (typer_spreads.lsc, `foreignFills`).
+fn fillsDropped(program: Program, sigs: Map<str, Sig>, id: int, callee: str) -> List<int>:
+  owners = program.filled_owners.get(id) ?: return []
+  if owners.contains(callee) or not sigs.has(callee): return []
+  filledPlaces(program, sigs, id)
+
+// The places of the arguments the linker filled the call `id` with, among its arguments after the
+// receiver, in order (`fillsDropped`); empty where it filled none or they can't be read off the
+// owner's parameters. A call that reaches the JS function an interface's field holds, never a
+// method, takes its arguments as written without them (typer_methods.lsc, `ForeignField`).
+fn filledPlaces(program: Program, sigs: Map<str, Sig>, id: int) -> List<int>:
+  if not program.filled_owners.has(id): return []
+  names = filledNames(program, sigs, id) ?: return []
+  mut places: List<int> = []
+  for name in program.filled_left_out.get(id) ?: []:
+    let at = -1
+    let i = 0
+    for each in names:
+      if each == name: now at = i
+      now i = i.add(1, saturate)
+    if at < 0: return []
+    now places.push(at)
+  places
+
+// The parameters of the first method the linker filled the call `id` for, after any `self`, as
+// its candidate names them (labels.lsc, `parameterNames`): the filled call's arguments after the
+// receiver follow them one for one. Null where the checker has no such function.
+fn filledNames(program: Program, sigs: Map<str, Sig>, id: int) -> List<str> | null:
+  owners = program.filled_owners.get(id) ?: return null
+  owner = sigs.get(owners.get(0) ?: "") ?: return null
+  (names, _) = candidateParams(owner)
+  names
+
+// A method's parameters as a call by its name takes them (labels.lsc, `parameterNames`): their
+// names after any `self`, but `callerLocation()`'s, and whether each has a default.
+fn candidateParams(sig: Sig) -> (List<str>, List<bool>):
+  mut names: List<str> = []
+  mut defaulted: List<bool> = []
+  let at = 0
+  for name in sig.names:
+    d = sig.defaults.get(at) ?: false
+    now at = at.add(1, saturate)
+    if name == "caller$location": continue
+    if at == 1 and name == "self": continue
+    now names.push(name)
+    now defaulted.push(d)
+  (names, defaulted)
+
+// `args`, a call's arguments as the checker takes them (a method's receiver first where `offset`
+// is 1), without those at `places` among the arguments after the receiver (`fillsDropped`).
+fn withoutPlaces(args: List<int>, offset: int, places: List<int>) -> List<int>:
+  mut kept: List<int> = []
+  let at = 0
+  for a in args:
+    if at < offset or not places.contains(at.sub(offset, saturate)): now kept.push(a)
+    now at = at.add(1, saturate)
+  kept
+
 // Matches the labels written at the call `id` to the parameters of `callee`, a function's linked
 // name, before its arguments are checked. `args` are the arguments as the typer takes them, a
 // method's receiver first (`receiver_arg`). The linker put them in the parameters' order where
@@ -187,17 +260,23 @@ fn defaultsFilled(
   offset = if self.receiver_arg == id: 1 else: 0
   shown = if offset == 1: "." + ownName(callee) else: writtenName(callee)
   call = self.nodeAt(id)
-  if owners := self.program.filled_owners.get(id):
-    if owners.contains(callee): return null
+  owners = self.program.filled_owners.get(id)
+  // Filled for other methods of the name: the call reaches `callee` with the arguments as
+  // written (`fillsDropped`), and is refused here only where it leaves out one they fill.
+  let foreign = false
+  if filled := owners:
+    if filled.contains(callee): return null
+    now foreign = true
+  sig = self.sigs.get(callee) ?: return null
+  if foreign and fillsDropped(self.program, self.sigs, id, callee).length() == 0:
     left_out = (self.program.filled_left_out.get(id) ?: []).get(0) ?: ""
-    owner = writtenName(owners.get(0) ?: "")
+    owner = writtenName((owners ?: []).get(0) ?: "")
     return diagnostic(
       call.line
       call.col
       f'`${shown}` leaves out `${left_out}`, which only `${owner}` fills; write `${left_out}:`'
     )
-  sig = self.sigs.get(callee) ?: return null
-  if sig.rest or not sig.defaults.contains(true): return null
+  if sig.rest or not (foreign or sig.defaults.contains(true)): return null
   mut names: List<str> = []
   mut defaulted: List<bool> = []
   mut none: List<bool> = []
@@ -225,21 +304,60 @@ fn defaultsFilled(
     trailing
     and written.length().add(offset, saturate).add(1, saturate) == args.length()
   )
-  missing = labelOrderCall(written, names, none, if has_block: last else: null)
+  block = if has_block: last else: null
+  missing = labelOrderCall(written, names, none, block)
   if missing is LabelMismatch:
     if missing.kind != "missing": return null
-    if labelOrderCall(written, names, defaulted, if has_block: last else: null) is LabelMismatch:
-      return null
     left_out = names.get(missing.missing.get(0) ?: 0) ?: ""
+    if foreign and (self.program.filled_left_out.get(id) ?: []).contains(left_out):
+      owner = writtenName((owners ?: []).get(0) ?: "")
+      return diagnostic(
+        call.line
+        call.col
+        f'`${shown}` leaves out `${left_out}`, which only `${owner}` fills; write `${left_out}:`'
+      )
+    filled = labelOrderCall(written, names, defaulted, block)
+    if filled is LabelMismatch: return null
+    clash = self.defaultClash(callee, written, block, filled)
     return withHelp(
       diagnostic(
         call.line
         call.col
-        f'`${shown}` leaves out `${left_out}`, whose default this call cannot get; write `${left_out}:`'
+        f'`${shown}` leaves out `${left_out}`, whose default this call cannot get${clash}; write `${left_out}:`'
       )
-      "a method's default fills a call in a receiver block by the receiver's type, or a call where every method of its name that takes these arguments gives the same default and no built-in method has the name"
+      "a method call outside a receiver block gets a default where every method of its name that leaves out these arguments gives the same default, and no built-in method has the name: a method of the name that takes them as written, in the order those methods take them without the left-out ones, stops no default"
     )
   null
+
+// L1: why the linker could not fill a call of `callee` by its method's name, for its error: `: a
+// built-in method is named `f` too`, where one is (modules.lsc, `labelPlan`), else the program's
+// other methods of the name that take the arguments `written` (with the written block `block`)
+// another way than `order`, `callee`'s, as `: `A.f` takes these arguments too`; "" where it finds
+// none. A method that takes them as written, in `order` without the left-out ones, stops no fill,
+// so it is not named.
+fn defaultClash(
+  self: Typer
+  callee: str
+  written: List<CallLabel>
+  block: Node | null
+  order: List<int>
+) -> str:
+  method = ownName(callee)
+  if anyBuiltinMethod(method): return f': a built-in method is named `${method}` too'
+  mut kept: List<int> = []
+  for at in order:
+    if at >= 0: now kept.push(at)
+  mut others: List<str> = []
+  for name, sig in self.sigs:
+    if name == callee or ownName(name) != method or not name.contains(".") or sig.rest: continue
+    (names, defaulted) = candidateParams(sig)
+    each = labelOrderCall(written, names, defaulted, block)
+    if each is LabelMismatch: continue
+    if sameOrder(each, kept): continue
+    now others.push(f'`${writtenName(name)}`')
+  if others.length() == 0: return ""
+  verb = if others.length() == 1: "takes" else: "take"
+  f': ${joinTexts(others.sorted(), ", ")} ${verb} these arguments too'
 
 fn matchLabels(
   mut self: Typer
@@ -250,7 +368,7 @@ fn matchLabels(
 ) -> null | Diagnostic:
   filled_ok = self.defaultsFilled(env, id, callee, args)
   filled_ok!
-  if self.program.filled_owners.has(id):
+  if (self.program.filled_owners.get(id) ?: []).contains(callee):
     // The linker gave the call this callee's defaults, in its order.
     mut done = self.labels_matched
     now self.labels_matched = Map<int, bool>()
@@ -348,7 +466,7 @@ fn call(mut self: Typer, mut env: Env, id: int, expected: int) -> Typing | Diagn
   if callee == "print":
     if self.program.prod: return self.at(id, printRefusedInProd())
     self.checkWait(id, callee, false)!
-    // `lsc fix --prod` makes it `log.out`, so it uses the `log` its
+    // `lsc fix --prod` makes it `log(x)`, so it uses the `log` its
     // function holds.
     logged = capabilitySource(self.typerHeldList(), "log.stdout")
     mut held = self.held_used
@@ -437,8 +555,8 @@ fn call(mut self: Typer, mut env: Env, id: int, expected: int) -> Typing | Diagn
       called = foreignCall(mut self, mut env, id, callee, args, held)
       if called is Typing: now self.noteResolved(id, f'ForeignCall|${held}')
       return called
-    if env.kind(local.ty) == "closure":
-      return now self.closureCall(mut env, id, callee, args, local)
+    if env.kind(held) == "closure":
+      return now self.closureCall(mut env, id, callee, args, local, held)
     return self.at(id, f'`${callee}` is not a function')
   if callee == "Set": return now self.typerSetFromList(mut env, id, args, expected)
   if callee == "Map":
@@ -509,8 +627,19 @@ fn arguments(
   expected: int
   receiver_mut: bool
 ) -> Declared | Diagnostic:
-  self.hashPieces(callee, args)!
-  result = now self.signatureArguments(mut env, id, callee, args, expected, receiver_mut)
+  // L1: a call the linker filled for other methods of the name reaches `callee` with its
+  // arguments as written (`fillsDropped`).
+  let given = args
+  dropped = fillsDropped(self.program, self.sigs, id, callee)
+  if dropped.length() > 0:
+    offset = if self.receiver_arg == id: 1 else: 0
+    now given = withoutPlaces(args, offset, dropped)
+    mut matched = self.labels_matched
+    now self.labels_matched = Map<int, bool>()
+    now matched[id] = true
+    now self.labels_matched = matched
+  self.hashPieces(callee, given)!
+  result = now self.signatureArguments(mut env, id, callee, given, expected, receiver_mut)
   // A module's own `log` takes a bare `log(x)` (modules.lsc,
   // `Linker.expr`), so a call that does not fit it may be an info line
   // meant for the capability.
@@ -530,6 +659,10 @@ fn arguments(
         now message = message.replace(envHostPrefix() + linked, "env." + linked)
       return Diagnostic(...result, message: message)
     return result
+  if shown := caseHelperDisplay(callee):
+    if result is Diagnostic:
+      return Diagnostic(...result, message: result.message.replace(callee, shown))
+    return result
   // `fs.listInfo(dir)` and `fs.walk(dir)` became calls of the hidden listing module's functions
   // (modules.lsc, `fsListingFunction`): their errors name the call as written, as `proc.output`'s
   // do below. `proc.list()`, `proc.info(pid)`, `proc.children(pid)`, `proc.args(pid)`,
@@ -538,9 +671,9 @@ fn arguments(
   if callee.startsWith(procGrantsPrefix()):
     if result is Diagnostic:
       let message = result.message
-      // `proc.attach(x)` with one argument links to `attachChild(p:
-      // Process)` (modules.lsc): its errors name `proc.attach`, and a pid
-      // there is most likely meant for the other form.
+      // `proc.attach(x)` with one argument links to `attachChild(target:
+      // Process | Stream)` (modules.lsc): its errors name `proc.attach`,
+      // and a pid there is most likely meant for the other form.
       child = callee == procGrantsPrefix() + "attachChild"
       now message = message.replace(procGrantsPrefix() + "attachChild", "proc.attach")
       for linked in ["list", "info", "children", "args", "cwd", "files", "attach"]:
@@ -548,7 +681,7 @@ fn arguments(
       if child and not message.contains("\n  help: "):
         now message = (
           message
-          + "\n  help: `proc.attach(p)` takes this program's own child `p`; write `proc.attach(pid, identity: null)` for a process this program did not start"
+          + "\n  help: `proc.attach(p)` takes this program's own child `p`, and `proc.attach(s)` the process at the other end of a Unix socket `Stream` `s`; write `proc.attach(pid, identity: null)` for a process this program did not start"
         )
       return Diagnostic(...result, message: message)
     return result
@@ -675,9 +808,8 @@ fn unknownValue(self: Typer, id: int, name: str) -> Diagnostic:
       | count == 0: ""
       | count == 1: (names.get(0) ?: "") + " "
       | else: "(" + joinTexts(names, ", ") + ") "
-    // The headline names the cause, not an unknown name. A module's own function never takes a library
-    // namespace's name, as `hash` (modules.lsc, `linkItemNames`), so none
-    // hides one here.
+    // The headline names the cause, not an unknown name. A module's own function never takes a
+    // library namespace's name, as `hash` (modules.lsc, `linkItemNames`), so none hides one here.
     return withHelp(
       self.at(id, f'`${name}` is a function, and a function is not a value')
       f'pass a closure that calls it, as in `${params}=> ${name}(${joinTexts(names, ", ")})`'
@@ -815,7 +947,7 @@ fn freshName(self: Typer, stem: str) -> str:
     now i = i.add(1, saturate)
   f'${stem}${i}'
 
-// `log.out(b.text() ?: "?")`, where `b.text()` is never `null`, keeps
+// `log(b.text() ?: "?")`, where `b.text()` is never `null`, keeps
 // the error. The help line for it, or "".
 fn logKeptHelp(self: Typer, env: Env, op: str, arg: int, ty: int) -> str:
   if (self.kindAt(arg) != "coalesce" or self.nodeTextAt(arg) == "catch" or env.kind(ty) != "union"):
@@ -868,7 +1000,9 @@ fn unknownName(self: Typer, id: int, name: str) -> Diagnostic:
 fn unknownNameHelp(self: Typer, name: str, call: bool) -> str:
   mut names = self.namesInScope()
   if call:
-    for builtin in ["print", "debugText", "callerLocation", "within", "Map", "Set"]:
+    for builtin in builtinFreeFunctions():
+      now names.push(builtin)
+    for builtin in ["Map", "Set"]:
       now names.push(builtin)
   if meant := suggestClosest(name, names): return didYouMean(meant)
   ""
@@ -937,7 +1071,7 @@ fn bodyNames(self: Typer) -> List<str>:
       or k == "closure"
       or k == "walrus"
     ):
-      for bound in self.program.names.get(id) ?: []:
+      for bound in self.nodeNamesAt(id):
         now out.push(bound)
     for kid in n.kids:
       now queue.push(kid)
@@ -1028,7 +1162,7 @@ fn writtenBefore(a: Node, b: Node) -> bool:
 // no line at all (`methodAsFunctionHelp`).
 fn changingBuiltin(key: str, method: str) -> bool:
   if key == "List":
-    return ["push", "tryPush", "pop", "insert", "remove", "reserve"].contains(method)
+    return ["push", "tryPush", "pop", "insert", "remove", "reserve", "truncate"].contains(method)
   if key == "Map": return method == "remove" or method == "reserve"
   if key == "Set": return method == "add" or method == "remove"
   if key == "Bytes":
@@ -1036,6 +1170,7 @@ fn changingBuiltin(key: str, method: str) -> bool:
       "push"
       "pushVarint"
       "pushUtf8"
+      "pushCodePoint"
       "append"
       "set"
       "setBytes"

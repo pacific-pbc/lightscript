@@ -37,10 +37,10 @@
 //    option object is turned into `envPairs` by node and no `shell` option
 //    exists. libuv starts the child with every signal at its default action
 //    and an empty signal mask, as native's `posix_spawnattr` does. Only
-//    descriptors 0 to 2 reach it: on macOS libuv sets
-//    `POSIX_SPAWN_CLOEXEC_DEFAULT`; elsewhere this process first closes
-//    each inherited descriptor that is not close-on-exec
-//    (`$procCloseInherited`).
+//    descriptors 0 to 2 and the explicitly declared `pipes:` ends reach
+//    it: on macOS libuv sets `POSIX_SPAWN_CLOEXEC_DEFAULT`; elsewhere this
+//    process first closes each inherited descriptor that is not
+//    close-on-exec (`$procCloseInherited`).
 // 4. Pipes. Standard input, output and error are libuv pipes, read and
 //    written as J2 slice C3's socket `Stream`s (`$sockStream`): a read
 //    returns at most `max` bytes of what arrived, a write waits for its
@@ -540,6 +540,7 @@ function $ProcState(child, detached) {
   // S1-11: the child's process id, read once the spawn succeeds.
   this.pPid = 0;
   this.pStreams = null;
+  this.pPipes = [];
   this.pDone = 0;
   this.pStatus = 0;
   this.pWaitHead = null;
@@ -938,7 +939,16 @@ function $procQueueCancel(t, on) {
   on.done(null, null);
 }
 
-function* $procStartOp(c, path, args, env, detach, inherit, unset, cwd, terminal, owner, grants) {
+function* $procStartOp(c, path, args, env, detach, inherit, unset, cwd, terminal, owner, grants, pipes = []) {
+  const extra = [];
+  if (pipes.length % 2 !== 0) return $ioErrorText("pipes: descriptor 0 has a malformed declaration", "invalid");
+  for (let i = 0; i < pipes.length; i += 2) {
+    const fd = $Number(pipes[i]), direction = $Number(pipes[i + 1]);
+    if ((fd !== fd || fd % 1 !== 0) || fd < 3 || fd > 255) return $ioErrorText("pipes: descriptor " + pipes[i] + " is outside 3..255", "invalid");
+    if (direction !== 0 && direction !== 1) return $ioErrorText("pipes: descriptor " + fd + " has an invalid direction", "invalid");
+    for (let j = 0; j < extra.length; j++) if (extra[j].fd === fd) return $ioErrorText("pipes: descriptor " + fd + " is declared twice", "invalid");
+    extra[extra.length] = {fd, direction};
+  }
   // S1-11: an `inherit:` list, which native takes in `unset:`'s place (the
   // checker made `unset:` empty). A name in either that is no variable
   // name fails the call before any other check, as on native.
@@ -1122,6 +1132,10 @@ function* $procStartOp(c, path, args, env, detach, inherit, unset, cwd, terminal
     detached: detached,
     windowsHide: false,
   };
+  for (let i = 0; i < extra.length; i++) {
+    while (options.stdio.length <= extra[i].fd) options.stdio[options.stdio.length] = "ignore";
+    options.stdio[extra[i].fd] = "pipe";
+  }
   // Libuv changes the child's folder before it executes `file`, an
   // absolute path, as native's chdir file action does.
   if (cwd !== null) options.cwd = cwd;
@@ -1189,6 +1203,9 @@ function* $procStartOp(c, path, args, env, detach, inherit, unset, cwd, terminal
     if (p.pDone === 0) $procTrack(p);
   }
   p.pStreams = streams;
+  p.pPipes = extra;
+  const childStreams = $ownValue(child, "stdio");
+  for (let i = 0; i < extra.length; i++) extra[i].stream = $procPipe(childStreams[extra[i].fd], extra[i].direction === 1);
   return $handle($ProcessStamp, p);
 }
 
@@ -1207,6 +1224,20 @@ function $processOutputMake(status, stdout, stderr) {
 // `p.stdin`, `p.stdout` and `p.stderr`: the same `Stream` each time.
 function $procStream(h, index) {
   return $processOf(h).pStreams[index];
+}
+
+// A declared parent end, checked against the requested pipe direction.
+function $procPipeEnd(h, fd, reader) {
+  const p = $processOf(h);
+  const n = $Number(fd);
+  for (let i = 0; i < p.pPipes.length; i++) {
+    const pipe = p.pPipes[i];
+    if (pipe.fd === n) {
+      if ((pipe.direction === 1) === reader) return pipe.stream;
+      return $ioErrorText((reader ? "p.reader(" : "p.writer(") + fd + "): descriptor " + fd + (reader ? " is the child's .read end; use p.writer(" : " is the child's .write end; use p.reader(") + fd + ")", "invalid");
+    }
+  }
+  return $ioErrorText((reader ? "p.reader(" : "p.writer(") + fd + "): no pipe is declared on descriptor " + fd, "invalid");
 }
 
 // S1-11: `p.pid`, the child's process id, as native's `lsc_process_pid`;
@@ -1366,6 +1397,8 @@ function $procErrnoCode(n) {
 function $procClose(h) {
   const s = $processOf(h).pStreams;
   for (let i = 0; i < 3; i++) $streamClose(s[i]);
+  const extra = $processOf(h).pPipes;
+  for (let i = 0; i < extra.length; i++) $streamClose(extra[i].stream);
 }
 
 // ---------------------------------------------------------------------
@@ -1373,17 +1406,22 @@ function $procClose(h) {
 // yields; the result is the task's `input`.
 // ---------------------------------------------------------------------
 
-function $procOpStart(c, path, args, env, detach, inherit, unset, cwd, terminal, grants) {
+function $procOpStart(c, path, args, env, detach, inherit, unset, cwd, terminal, grants, pipes) {
   const owner = $current;
-  return $fsRun(() => $procStartOp(c, path, args, env, detach, inherit, unset, cwd, terminal, owner, grants), path);
+  return $fsRun(() => $procStartOp(c, path, args, env, detach, inherit, unset, cwd, terminal, owner, grants, pipes), path);
 }
 
-function* $procStartTask(c, path, args, env, detach, inherit, unset, cwd, terminal, grants) {
-  return yield $procOpStart(c, path, args, env, detach, inherit, unset, cwd, terminal, grants);
+function* $procStartTask(c, path, args, env, detach, inherit, unset, cwd, terminal, grants, pipes) {
+  return yield $procOpStart(c, path, args, env, detach, inherit, unset, cwd, terminal, grants, pipes);
 }
 
-// `proc.sandboxSupport()` (compiler/lsc/carried/proc_grants.lsc): node
-// holds none of the OS rules, so only its system, 3 in bits 16 to 23.
+// Node cannot read Mach task exception ports, including on Darwin.
+function $procContainSlots(c, safe) {
+  $procChain(c);
+  return safe ? 0 : $BigInt(0);
+}
+
+// Node holds none of the sandbox OS rules; only its system (3 in bits 16..23).
 function $procSandboxSupport(c, safe) {
   $procChain(c);
   return safe ? 196608 : $BigInt(196608);

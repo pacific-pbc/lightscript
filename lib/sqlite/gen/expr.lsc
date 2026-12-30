@@ -143,11 +143,12 @@ fn exprRegNow(mut g: G, e: int) -> int | GenError:
   r
 
 // Whether `e` calls a function anywhere (EP_HasFunc): a call, LIKE or GLOB,
-// or CURRENT_TIME and its kin.
+// -> or ->>, or CURRENT_TIME and its kin.
 fn callsFunction(ast: Ast, e: int) -> bool:
   if e < 0: return false
   k = ast.kind(e)
   if k == parse.nkFunction() or k == parse.nkLike() or k == parse.nkCtime(): return true
+  if parse.ptrName(ast, e) != null: return true
   for kid in ast.kidsFrom(e, 0):
     if callsFunction(ast, kid): return true
   false
@@ -352,6 +353,10 @@ fn emitColumn(mut g: G, src: Source, col: int, target: int) -> null | GenError:
   c = t.columns.get(col)
   real = c is schema.Column and c.affinity == value.affReal()
   if src.regs >= 0:
+    held = src.held_columns
+    normalized = if col < 0 or col == t.rowid_alias: -1 else: col
+    if held is List<int> and not held.contains(normalized):
+      return fail("internal error: compact GROUP BY column was not retained")
     from = if col < 0 or col == t.rowid_alias:
       src.regs
     else:
@@ -510,6 +515,7 @@ fn binary(mut g: G, e: int, target: int) -> null | GenError:
   left = ast.kid(e, 0)
   right = ast.kid(e, 1)
   if o == parse.opAnd() or o == parse.opOr(): return andOr(mut g, e, target)
+  if parse.ptrName(ast, e) != null: return callOnce(mut g, e, target)
   tr = truthTest(mut g, e)
   if tr is Truth:
     // OP_IsTrue: NULL is false for IS TRUE and IS NOT FALSE, true for the
@@ -749,56 +755,39 @@ fn caseExpr(mut g: G, e: int, target: int) -> null | GenError:
 // (INLINEFUNC_unlikely), iif and if as a CASE (INLINEFUNC_iif), or
 // OP_Function over the arguments.
 fn function(mut g: G, e: int, target: int) -> null | GenError:
-  // SQLite codes a constant call once, at once (sqlite3ExprCodeRunJustOnce
-  // from TK_FUNCTION), with nothing inside it put off.
-  if g.const_ok and not g.outer_on and g.ast.kid(e, 4) < 0:
+  callOnce(mut g, e, target)
+
+// SQLite codes a constant TK_FUNCTION call (including LIKE/GLOB and ->/->>,
+// which parse.y lowers to TK_FUNCTION) once, at once
+// (sqlite3ExprCodeRunJustOnce), with nothing inside it put off.
+fn callOnce(mut g: G, e: int, target: int) -> null | GenError:
+  k = g.ast.kind(e)
+  can_fold = g.const_ok and not g.outer_on and (k != parse.nkFunction() or g.ast.kid(e, 4) < 0)
+  if can_fold:
     constant = constantExpr(mut g, e)
     if constant:
       now g.const_ok = false
-      r = functionCall(mut g, e, target)
+      r = callNow(mut g, e, target)
       now g.const_ok = true
       return r
+  callNow(mut g, e, target)
+
+fn callNow(mut g: G, e: int, target: int) -> null | GenError:
+  ast = g.ast
+  pn = parse.ptrName(ast, e)
+  if pn is str:
+    f = func.find(pn, 2)
+    if f is func.FuncError: return GenError(code: f.code, message: f.message)
+    return emitFunctionCall(mut g, f, [ast.kid(e, 0), ast.kid(e, 1)], target)
+  if ast.kind(e) == parse.nkLike(): return likeCallNow(mut g, e, target)
   functionCall(mut g, e, target)
 
-fn functionCall(mut g: G, e: int, target: int) -> null | GenError:
-  ast = g.ast
-  name = ast.name(ast.kid(e, 0))
-  // A window call has its value in a register while its row is shown;
-  // anywhere else it is misused (resolve.c's NC_AllowWin).
-  if ast.kid(e, 4) >= 0:
-    for w in g.wins:
-      if w.node == e:
-        op(mut g, ops.opSCopy(), w.reg, target, 0)
-        return null
-    return fail(f'misuse of window function ${name}()')
-  if ast.kid(e, 2) >= 0 or ast.kid(e, 3) >= 0: return fail(f'not supported yet: ${ast.span(e)}')
-  misused = windowOnlyError(g, e)
-  if misused is GenError: return misused
-  f = findFunction(g, e)!
-  if func.isAggregate(f):
-    reg = aggReg(g, e)
-    if reg < 0:
-      return fail(
-        if g.ddl: f'unknown function: ${name}()' else: f'misuse of aggregate function ${name}()'
-      )
-    op(mut g, ops.opSCopy(), reg, target, 0)
-    return null
-  args = ast.kid(e, 1)
-  arg_nodes = if args >= 0: ast.kidsFrom(args, 0) else: []
-  lower = schema.foldName(name)
-  if lower == "coalesce" or lower == "ifnull":
-    done = newLabel(mut g)
-    let i = 0
-    for a in arg_nodes:
-      expr(mut g, a, target)!
-      now i = i.add(1, saturate)
-      if i < arg_nodes.length(): op(mut g, ops.opNotNull(), target, done, 0)
-    place(mut g, done)
-    return null
-  if func.isUnlikely(f):
-    first = arg_nodes.get(0) ?: return fail(f'wrong number of arguments to function ${name}()')
-    return expr(mut g, first, target)
-  if func.isIif(f): return iifCall(mut g, arg_nodes, target)
+fn emitFunctionCall(
+  mut g: G
+  f: func.FuncRef
+  arg_nodes: List<int>
+  target: int
+) -> null | GenError:
   base = newRegs(mut g, arg_nodes.length())
   let i = 0
   let coll = -1
@@ -823,12 +812,55 @@ fn functionCall(mut g: G, e: int, target: int) -> null | GenError:
   mayAbort(mut g)
   null
 
+fn functionCall(mut g: G, e: int, target: int) -> null | GenError:
+  ast = g.ast
+  name = ast.name(ast.kid(e, 0))
+  // A window call has its value in a register while its row is shown;
+  // anywhere else it is misused (resolve.c's NC_AllowWin).
+  if ast.kid(e, 4) >= 0:
+    for w in g.wins:
+      if w.node == e:
+        op(mut g, ops.opSCopy(), w.reg, target, 0)
+        return null
+    return misusedWindowError(g, e)
+  misused = windowOnlyError(g, e)
+  if misused is GenError: return misused
+  f = findFunction(g, e)!
+  if func.isAggregate(f):
+    reg = aggReg(g, e)
+    if reg < 0:
+      return fail(
+        if g.ddl: f'unknown function: ${name}()' else: f'misuse of aggregate function ${name}()'
+      )
+    if ast.kid(e, 2) >= 0 or ast.kid(e, 3) >= 0: return fail(f'not supported yet: ${ast.span(e)}')
+    op(mut g, ops.opSCopy(), reg, target, 0)
+    return null
+  if ast.kid(e, 3) >= 0: return fail(f'FILTER may not be used with non-aggregate ${name}()')
+  if ast.kid(e, 2) >= 0: return fail(f'ORDER BY may not be used with non-aggregate ${name}()')
+  args = ast.kid(e, 1)
+  arg_nodes = if args >= 0: ast.kidsFrom(args, 0) else: []
+  lower = schema.foldName(name)
+  if lower == "coalesce" or lower == "ifnull":
+    done = newLabel(mut g)
+    let i = 0
+    for a in arg_nodes:
+      expr(mut g, a, target)!
+      now i = i.add(1, saturate)
+      if i < arg_nodes.length(): op(mut g, ops.opNotNull(), target, done, 0)
+    place(mut g, done)
+    return null
+  if func.isUnlikely(f):
+    first = arg_nodes.get(0) ?: return fail(f'wrong number of arguments to function ${name}()')
+    return expr(mut g, first, target)
+  if func.isIif(f): return iifCall(mut g, arg_nodes, target)
+  emitFunctionCall(mut g, f, arg_nodes, target)
+
 // x [NOT] LIKE y [ESCAPE z] and x [NOT] GLOB y: parse.y makes them
 // like(y, x[, z]) and glob(y, x), and puts NOT LIKE's NOT over the call.
 fn like(mut g: G, e: int, target: int) -> null | GenError:
-  if g.ast.flags(e).bitAnd(parse.notFlag()) == 0: return likeCall(mut g, e, target)
+  if g.ast.flags(e).bitAnd(parse.notFlag()) == 0: return callOnce(mut g, e, target)
   r = newReg(mut g)
-  likeCall(mut g, e, r)!
+  callOnce(mut g, e, r)!
   op(mut g, ops.opNot(), r, target, 0)
   null
 
@@ -836,18 +868,6 @@ fn like(mut g: G, e: int, target: int) -> null | GenError:
 // refused: 3.54.0 has no built-in regexp(), and its MATCH (func.c 2350-2351,
 // sqlite3_overload_function) only fails, with "unable to use function
 // MATCH in the requested context".
-fn likeCall(mut g: G, e: int, target: int) -> null | GenError:
-  // parse.y makes it a TK_FUNCTION, so a constant one is coded once, at once,
-  // as function() codes it.
-  if g.const_ok and not g.outer_on:
-    constant = constantExpr(mut g, e)
-    if constant:
-      now g.const_ok = false
-      r = likeCallNow(mut g, e, target)
-      now g.const_ok = true
-      return r
-  likeCallNow(mut g, e, target)
-
 fn likeCallNow(mut g: G, e: int, target: int) -> null | GenError:
   ast = g.ast
   code = ast.flags(e).bitAnd(parse.notFlag().bitNot())
@@ -857,16 +877,7 @@ fn likeCallNow(mut g: G, e: int, target: int) -> null | GenError:
   if ast.kid(e, 2) >= 0: now args.push(ast.kid(e, 2))
   f = func.find(likeName(ast, e), args.length())
   if f is func.FuncError: return GenError(code: f.code, message: f.message)
-  base = newRegs(mut g, args.length())
-  let i = 0
-  for a in args:
-    exprArg(mut g, a, base.add(i, saturate))!
-    now i = i.add(1, saturate)
-  p4 = ops.P4Func(f: f, coll: value.collBinary())
-  p5 = if func.pure(f): g.self_ref else: 0
-  emit(mut g, ops.opFunction(), args.length(), base, target, p4, p5)
-  mayAbort(mut g)
-  null
+  emitFunctionCall(mut g, f, args, target)
 
 // The LIKE_KW token between a LIKE's operands as written, LIKE or GLOB in
 // any case. It names the function in SQLite's messages (parse.y's
@@ -1141,7 +1152,7 @@ fn ifFalse(mut g: G, e: int, label: int, jump_if_null: bool) -> null | GenError:
   // NOT LIKE: the call, then the NOT above it as ifTrue codes it.
   if k == parse.nkLike() and ast.flags(e).bitAnd(parse.notFlag()) != 0:
     r = newReg(mut g)
-    likeCall(mut g, e, r)!
+    callOnce(mut g, e, r)!
     op(mut g, ops.opIf(), r, label, if jump_if_null: 1 else: 0)
     return null
   if k == parse.nkNullTest():
@@ -1236,7 +1247,7 @@ fn ifTrue(mut g: G, e: int, label: int, jump_if_null: bool) -> null | GenError:
     return ifFalse(mut g, ast.kid(e, 0), label, jump_if_null)
   if k == parse.nkLike() and ast.flags(e).bitAnd(parse.notFlag()) != 0:
     r = newReg(mut g)
-    likeCall(mut g, e, r)!
+    callOnce(mut g, e, r)!
     op(mut g, ops.opIfNot(), r, label, if jump_if_null: 1 else: 0)
     return null
   if k == parse.nkNullTest():

@@ -65,16 +65,24 @@ fn lsc(compiler: &Path, dir: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
-/// The files carried.lsc lists under lib/<name>/, as paths under that
+/// The files carried_shards lists under lib/<name>/, as paths under that
 /// folder, sorted.
 fn carried_files(name: &str) -> BTreeSet<String> {
-    let listed = std::fs::read_to_string(root().join("compiler/lsc/carried.lsc")).unwrap();
+    let shards = root().join("compiler/lsc/carried_shards");
     let prefix = format!("path: \"lib/{name}/");
-    listed
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix(&prefix))
-        .map(|rest| rest.trim_end_matches('"').to_string())
-        .collect()
+    let mut out = BTreeSet::new();
+    for entry in std::fs::read_dir(&shards).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "lsc") {
+            let listed = std::fs::read_to_string(&path).unwrap();
+            for line in listed.lines() {
+                if let Some(rest) = line.trim().strip_prefix(&prefix) {
+                    out.insert(rest.trim_end_matches('"').to_string());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Every file under `dir`, as a path under it, sorted.

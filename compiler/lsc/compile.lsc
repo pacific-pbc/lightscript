@@ -38,7 +38,7 @@ fn compile[args, clock, env, fs.read, fs.write, log, task](
   macos_camera: bool
   overrides: OverrideList
   schedule: bool
-  budgets: Budgets
+  given_budgets: Budgets
   regalloc: bool
   hidden: List<HiddenText>
   files: List<str>
@@ -52,7 +52,8 @@ fn compile[args, clock, env, fs.read, fs.write, log, task](
   t: Timer
   mut warnings: List<str>
   mut cache: UnitCache
-) -> (
+  coverage_texts: List<str> = []
+) waits -> (
   Bytes
   | Diagnostic
   | codegen.CodegenError
@@ -61,6 +62,7 @@ fn compile[args, clock, env, fs.read, fs.write, log, task](
   | elf.ElfError
   | macho.MachoError
 ):
+  let budgets = given_budgets
   tokens = lex(source)!
   parsed = parse(tokens)!
   program = Program(
@@ -71,6 +73,7 @@ fn compile[args, clock, env, fs.read, fs.write, log, task](
     file_starts: starts
     trap_files: trapFilesIf(files, files, testTrapsAllowed("build", prod))
     prod_test_files: prodTestFilesIf(files, files, testTrapsAllowed("build", prod))
+    plant_proofs: budgets.bounds.plant
     launch_grants: grants
     bare: target == bareTarget()
   )
@@ -146,6 +149,7 @@ fn compile[args, clock, env, fs.read, fs.write, log, task](
       budgets.lower_jobs
       ""
       budgets.traps.plant
+      info_plist: budgets.info_plist
     )
   // No target has a camera backend (`cameraRefusal`), a build for
   // Linux has no keychain (`keychainRefusal`), a native build has no
@@ -194,11 +198,19 @@ fn compile[args, clock, env, fs.read, fs.write, log, task](
   // (inline.lsc, `fuseGenerators`).
   // Then each `while` loop that can tests its invariant `is` once
   // (unswitch.lsc, `unswitchLoops`).
-  fused <= unswitchLoops(fuseGenerators(typed))
+  fused <= fusedUnswitched(typed, coveragePrefix() != "")
   spread = expandSpreads(checking.program)
   // Before `nativeProgram` writes its accessors as closures.
   accessor_fell = accessorFallbacksUnder(cache.lower, spread, fused)
   gathered = nativeProgram(spread, fused)!
+  coverage <= coveragePrepared(
+    checking.program
+    SourcePlaces(files: files, starts: starts)
+    target
+    coverage_texts
+  )
+  if coverage is codegen.CodegenError: return coverage
+  now budgets = Budgets(...budgets, coverage: coverage)
   // The passes above, from the refusals on, are `prepare` (timings.lsc).
   instantiating <= lap(generic_started, "prepare")
   // Bare metal lowers none of `uuid.v4` and the other library functions
@@ -248,17 +260,17 @@ fn compile[args, clock, env, fs.read, fs.write, log, task](
   generic = instanced!
   binding <= lap(instantiating, "instantiate")
   bindings = bind(generic.program, generic.typed)!
-  // `LSC_BORROW_FIELDS_REPORT` (borrow_fields.lsc), as build.lsc prints it.
-  await printBorrowReport(generic.program, bindings)
   places = SourcePlaces(files: trace_files, starts: starts)
+  // `LSC_BORROW_FIELDS_REPORT` (borrow_fields.lsc), as build.lsc prints it.
+  await printBorrowReport(generic.program, bindings, places)
   planning <= lap(binding, "bind")
   planned <= cachedPlanUnits(mut cache, generic.program, bindings, target, units, schedule, budgets)
   lowering <= lap(planning, "units")
   mut lowered_warnings: List<Diagnostic> = []
+  mut inputs = LowerInputs(program: generic.program, bindings: bindings, start: null)
   code <= cachedLowerPlanned(
     mut cache
-    generic.program
-    bindings
+    mut inputs
     planned
     target
     budgets
@@ -270,6 +282,7 @@ fn compile[args, clock, env, fs.read, fs.write, log, task](
     freeOffPath()
     accessor_fell
     lowerFreeOn()
+    lowering.on and lowering.prints
   )
   for line in loweredWarningLines("", placed, null, lowered_warnings):
     now warnings.push(line)
@@ -293,9 +306,16 @@ fn compile[args, clock, env, fs.read, fs.write, log, task](
     now cache.encoded = encode.key
     // `LSC_ALLOC_REPORT` (alloc_report.lsc): runs hold no names.
     printAllocReport(framed.code, target, regalloc)
-    return await executableRuns(framed, target, regalloc, encoding, encode)
+    return await executableRuns(
+      framed
+      target
+      regalloc
+      encoding
+      encode
+      info_plist: budgets.info_plist
+    )
   if code is codegen.CodegenError:
-    hinted = reachedHint(code, budgets.reached)
+    hinted = reachedHint(code, budgets.reached, budgets.reached_services)
     if hinted.message != code.message: return hinted
     // N5 has no unit's functions either, and no scheduler, and it would
     // lower labeled arguments as written; nor may it build around
@@ -326,6 +346,7 @@ fn compile[args, clock, env, fs.read, fs.write, log, task](
       budgets.lower_jobs
       ""
       budgets.traps.plant
+      info_plist: budgets.info_plist
     )
   // `LSC_ALLOC_REPORT` (alloc_report.lsc), from the ops the encode reads.
   printAllocReport(code, target, regalloc)
@@ -337,6 +358,7 @@ fn compile[args, clock, env, fs.read, fs.write, log, task](
     budgets.lower_jobs
     bootStubText(units)
     budgets.traps.plant
+    info_plist: budgets.info_plist
   )
 
 // `message`, for a `--symbols` build that would have fallen back to N5's
@@ -357,7 +379,7 @@ fn n5SymbolsNote() -> str:
 // hosted target lsc encodes in parts, never bare metal, whose stub link
 // reads the joined ops.
 fn keepsRuns(target: str) -> bool:
-  target == "x86_64-linux" or target == "arm64-linux" or target == "arm64-macos"
+  nativeTargets().contains(target)
 
 // `entered`'s runs as a static executable for `target`, as `executable`
 // makes it from their ops joined in order, byte for byte: each run is
@@ -377,7 +399,8 @@ fn executableRuns[clock, fs.read, fs.write, log, task, env](
   t: Timer
   use: EncodeCacheUse
   reach: ReachDigests | null = null
-) -> (
+  info_plist: Bytes | null = null
+) waits -> (
   Bytes
   | codegen.CodegenError
   | x86_64.LabelError
@@ -385,14 +408,67 @@ fn executableRuns[clock, fs.read, fs.write, log, task, env](
   | elf.ElfError
   | macho.MachoError
 ):
-  pieces <= runPiecesInTasks(entered, in_order: target != "x86_64-linux")
-  // Each checked body's marker takes its entry's site, which the start
-  // reads from the ops (`codegen.markerSites`): here from the runs, as
-  // `entered.code.ops` is empty.
-  sites = codegen.markerSitesOfRuns(entered.code, entered.runs)
+  mut box = EnteredBox(entered: entered)
+  made <= executableRunsTaking(mut box, target, regalloc, t, use, reach, info_plist)
+  made
+
+// The entered code `executableRunsTaking` encodes, from which it takes the
+// runs once they are encoded, so that a caller that holds no other
+// reference to them has them freed beside the join and the link, not
+// held under them (`LSC_ENCODE_LEAN`).
+struct EnteredBox:
+  mut entered: EnteredCode | null
+
+// Tasks that hold `runs`, in slices of a few runs each, until `go` is
+// closed (its owners' references to the runs are gone by then), then return,
+// so each slice's last reference is released, and its runs freed, on its
+// task's thread, side by side: freed on one, the 20 million ops of a large
+// program's test took about as long as the join and the link together
+// (as `dropFrontAfter` does for a large front end).
+fn droppingRuns[task](runs: List<List<codegen.Op>>, go: Channel<bool>) waits -> List<Task<null>>:
+  mut freers: List<Task<null>> = []
+  per = runs.length() / 8 + 1
+  let at = 0
+  while at < runs.length():
+    now freers.push(task dropRunsAfter(runs.slice(at, at.add(per, saturate)) ?: [], go))
+    now at = at.add(per, saturate)
+  freers
+
+fn dropRunsAfter[task](held: List<List<codegen.Op>>, go: Channel<bool>) waits -> null:
+  _ <= go.receive()
+  null
+
+// `executableRuns` of the entered code in `box`, which it empties once the
+// runs are encoded where the build is lean (`LSC_ENCODE_LEAN`; x86_64 only:
+// arm64 keeps them to its end). `lowerDone`'s runs are the largest part of
+// what a large program's build still holds when it joins the parts and
+// links: about 1.15 GB for a large program's test (Dec 5 2026), which
+// nothing reads after the encode.
+fn executableRunsTaking[clock, fs.read, fs.write, log, task, env](
+  mut box: EnteredBox
+  target: str
+  regalloc: bool
+  t: Timer
+  use: EncodeCacheUse
+  reach: ReachDigests | null = null
+  info_plist: Bytes | null = null
+) waits -> (
+  Bytes
+  | codegen.CodegenError
+  | x86_64.LabelError
+  | arm64.LabelError
+  | elf.ElfError
+  | macho.MachoError
+):
   if target == "arm64-linux" or target == "arm64-macos":
+    held = box.entered ?: return codegen.missing("the entered code")
+    pieces <= runPiecesInTasks(held, in_order: true)
+    // Each checked body's marker takes its entry's site, which the start
+    // reads from the ops (`codegen.markerSites`): here from the runs, as
+    // `held.code.ops` is empty.
+    sites = codegen.markerSitesOfRuns(held.code, held.runs)
     macos = target == "arm64-macos"
-    start = codegen.arm64StartSited(entered.code, macos, sites)!
+    start = codegen.arm64StartSited(held.code, macos, sites)!
     mut arm_handles: List<Task<codegen.Arm64Part | codegen.CodegenError | arm64.LabelError>> = []
     for piece in pieces:
       now arm_handles.push(
@@ -402,73 +478,452 @@ fn executableRuns[clock, fs.read, fs.write, log, task, env](
     mut arm_done: List<codegen.Arm64Part> = []
     for one in arm_encoded:
       if one is codegen.Arm64Part: now arm_done.push(one) else: return one
+    // An object for the start, its data with the reach digests written in,
+    // and one for each part, linked by lsc's linker (lsc_link.lsc,
+    // `lscLinkArm64`, or on macOS `lscLinkArm64Macos` and the build's own
+    // signing), unless `LSC_OBJECT_LINK=off`. The objects are written in
+    // the `encode` phase, and linked in `link`.
+    if lscObjectLinkOn():
+      started = codegen.Arm64Start(...start, data: reachData(start.data, reach)!)
+      arm_objects <= lscoArmObjectsInTasks(started, mut arm_done)
+      object_linking <= lap(t, "encode")
+      if macos:
+        mac_linking <= lscLinkedArm64Macos(arm_objects!, info_plist)
+        mac_unsigned = lscArmMacUnsigned(mac_linking!, [], info_plist)!
+        mac_signed <= finishMachoInTasks(mac_unsigned, defaultLowerJobs())
+        await stop(object_linking, "link")
+        return mac_signed
+      arm_linking <= lscLinkedArm64(arm_objects!)
+      arm_written = lscWriteArm64(arm_linking!)
+      await stop(object_linking, "link")
+      return arm_written
     joined = codegen.arm64Joined(start, arm_done)!
     image = codegen.Arm64Image(...joined, data: reachData(joined.data, reach)!)
     linking <= lap(t, "encode")
     if macos:
-      mac = codegen.arm64MacosLinked(image)
+      unsigned = codegen.arm64MacosUnsignedWith(image, [], info_plist)!
+      mac <= finishMachoInTasks(unsigned, defaultLowerJobs())
       await stop(linking, "link")
       return mac
     linux = codegen.arm64Linked(image)
     await stop(linking, "link")
     return linux
-  // The encode cache's pack is read while the start is made, and waited
-  // for before the start's error can return.
-  reading = task readEncodePack(use)
-  started = codegen.x86StartSited(entered.code, sites)
-  pack <= reading
-  start = started!
-  keep = encodeKeepOf(
-    use
-    codegen.x86KeepPrefix(use.own, regalloc, start)
-    pack.units
-    clock.monoMs()
+  // Each stage holds its data only as long as the next one reads it
+  // (`LSC_ENCODE_LEAN`; drop_later.lsc, `encodeLeanOn`): the entered runs,
+  // the checked parts and what they stored are in a block of their own,
+  // which ends once the pack is written and the parts' code and labels are
+  // taken out, and the runs are on their way to a task that frees them; the
+  // joined image's code and labels go to the link by themselves, which
+  // patches them in place, so no stage's copy is held beside the next's.
+  // Held to the link's end as before, they sat under the link's own copy
+  // of the code, the executable and the pack's whole bytes: about 1.2 GB
+  // over the build's floor on a large program's test (Dec 5 2026).
+  lean = encodeLeanOn()
+  let kept_parts: List<codegen.X86KeptPart> = []
+  let packed = PackStored(
+    read: noEncodePack()
+    tally: encodeTallyOf(kept_parts)
+    first: encodeTallyOf(kept_parts)
   )
-  checking <= x86PartsChecked(start, pieces, regalloc, keep, pack)
-  checked = checking!
-  said = encodeCutoffVerdictOf(use, checked.first.cutoff_compared, checked.differed)
-  // Under the cutoff, the kept units the pack held for this build, the
-  // share's denominator (docs/timings-log.md).
-  if use.cutoff and checked.first.found > 0:
-    await measure(t.sink, "count", "early_cutoff_units_kept", checked.first.found)
-  if said.verified:
-    await measure(t.sink, "count", "early_cutoff_verified", 1)
-    await measure(t.sink, "count", "early_cutoff_units_compared", checked.first.cutoff_compared)
-  if said.mismatch: await encodeCutoffMismatch(use, checked.differed, encodeSeededPart(pack), t)
-  // In CI and on our own runners (`fixInCi`) a mismatch fails the build,
-  // as a mismatch means a wrong build, so the
-  // test that built it fails with the line in its log; elsewhere the build
-  // goes on with the fresh units it just encoded, and the cache's file turns
-  // the cutoff off.
-  if said.fail:
-    return codegen.CodegenError(
-      message: encodeCutoffLine(
-        checked.differed
-        encodeSeededPart(pack)
-        "; this build fails in CI or on our runners"
+  let mut done: List<codegen.X86Part> = []
+  let no_fde: List<int> = []
+  let start_made: codegen.X86Start | null = null
+  let freeing_runs: List<Task<null>> = []
+  go = Channel<bool>(capacity: 1)
+  if true:
+    entered = box.entered ?: return codegen.missing("the entered code")
+    // Start reading the encode cache's pack right away so its I/O and parse
+    // overlap with the fused per-run scan (cuts, marker sites, and no-FDE
+    // functions) and `x86StartSited`; awaited before `started!` can return.
+    reading = task readEncodePack(use)
+    scanned <= x86ScanRunsInTasks(entered)
+    pieces = runPiecesCut(entered, scanned.cuts)
+    sites = codegen.markerSitesFromRunScans(entered.code, scanned.scans)
+    now no_fde = codegen.noFdeFromRunScans(scanned.scans)
+    started = codegen.x86StartSited(entered.code, sites)
+    pack <= reading
+    start = started!
+    now start_made = start
+    keep = encodeKeepOf(
+      use
+      codegen.x86KeepPrefix(use.own, regalloc, start)
+      pack.units
+      clock.monoMs()
+    )
+    checking <= x86PartsChecked(start, pieces, regalloc, keep, pack)
+    checked = checking!
+    said = encodeCutoffVerdictOf(use, checked.first.cutoff_compared, checked.differed)
+    // Under the cutoff, the kept units the pack held for this build, the
+    // share's denominator (docs/timings-log.md).
+    if use.cutoff and checked.first.found > 0:
+      await measure(t.sink, "count", "early_cutoff_units_kept", checked.first.found)
+    if said.verified:
+      await measure(t.sink, "count", "early_cutoff_verified", 1)
+      await measure(t.sink, "count", "early_cutoff_units_compared", checked.first.cutoff_compared)
+    if said.mismatch: await encodeCutoffMismatch(use, checked.differed, encodeSeededPart(pack), t)
+    // In CI and on our own runners (`fixInCi`) a mismatch fails the build,
+    // as a mismatch means a wrong build, so the
+    // test that built it fails with the line in its log; elsewhere the build
+    // goes on with the fresh units it just encoded, and the cache's file
+    // turns the cutoff off.
+    if said.fail:
+      return codegen.CodegenError(
+        message: encodeCutoffLine(
+          checked.differed
+          encodeSeededPart(pack)
+          "; this build fails in CI or on our runners"
+        )
       )
+    if checked.differed > 0:
+      log.error(
+        f'lsc build: warning: lsc\'s encode cache kept ${checked.differed} unit(s)${encodeSeededPart(pack)} whose code differs from encoding them again; this build encoded every unit and keeps only those (LSC_ENCODE_CACHE=off builds without the cache, LSC_ENCODE_SEED=off without the seed; please tell lsc\'s owners)'
+      )
+      // The timings log's record says so too (timings_log.lsc), where
+      // `lsc stats` and its collector read it.
+      await measure(t.sink, "count", "encode_differed", checked.differed)
+    for one in checked.parts:
+      now done.push(one.part)
+    if lean:
+      // The pack is written before the join, from the units the parts
+      // stored, which go with the block.
+      await storeEncodePack(use, checked.read, checked.tally, checked.first)
+      // The runs are encoded: a task takes them, and frees them once the
+      // block's own references are gone.
+      now freeing_runs <= droppingRuns(entered.runs, go)
+      now box.entered = null
+    else:
+      now kept_parts = checked.parts
+      now packed = PackStored(read: checked.read, tally: checked.tally, first: checked.first)
+  // The block's own references to the runs are gone: the tasks let go of
+  // theirs now.
+  now go.close()
+  made <= x86JoinedLinked(start_made, mut done, no_fde, reach, lean, packed, t, use)
+  _ <= freeing_runs
+  made
+
+// The tail of `executableRunsTaking` for x86_64: `done`'s parts joined into
+// an image after `start`, and its link, with the pack stored beside it
+// where the build is not lean.
+fn x86JoinedLinked[clock, fs.read, fs.write, log, task, env](
+  start_made: codegen.X86Start | null
+  mut done: List<codegen.X86Part>
+  no_fde: List<int>
+  reach: ReachDigests | null
+  lean: bool
+  packed: PackStored
+  t: Timer
+  use: EncodeCacheUse
+) waits -> (
+  Bytes
+  | codegen.CodegenError
+  | x86_64.LabelError
+  | arm64.LabelError
+  | elf.ElfError
+  | macho.MachoError
+):
+  start = start_made ?: return codegen.missing("the encode's start")
+  // An object for the start and one for each part, linked by lsc's linker
+  // (lsc_link.lsc), unless `LSC_OBJECT_LINK=off`.
+  if lscObjectLinkOn():
+    linked_objects <= x86ObjectsLinked(start, mut done, no_fde, reach, lean, packed, t, use)
+    return linked_objects
+  // The image the parts join into: its code and labels go to the link on
+  // their own (`X86Image.code`, `labels` are empty in `rest`).
+  let mut image_code = Bytes()
+  let mut image_labels = x86_64.labels()
+  let image_rest: codegen.X86Image | null = null
+  if true:
+    // The parts are freed one by one as they are joined, where the build
+    // is lean.
+    join_made = if lean:
+      codegen.x86JoinedTaking(start, mut done, no_fde)
+    else:
+      codegen.x86Joined(start, done, no_fde)
+    joined = join_made!
+    now image_rest = codegen.X86Image(
+      ...joined
+      code: Bytes()
+      labels: x86_64.labels()
+      data: reachData(joined.data, reach)!
     )
-  if checked.differed > 0:
-    log.error(
-      f'lsc build: warning: lsc\'s encode cache kept ${checked.differed} unit(s)${encodeSeededPart(pack)} whose code differs from encoding them again; this build encoded every unit and keeps only those (LSC_ENCODE_CACHE=off builds without the cache, LSC_ENCODE_SEED=off without the seed; please tell lsc\'s owners)'
-    )
-    // The timings log's record says so too (timings_log.lsc), where
-    // `lsc stats` and its collector read it.
-    await measure(t.sink, "count", "encode_differed", checked.differed)
-  mut done: List<codegen.X86Part> = []
-  for one in checked.parts:
-    now done.push(one.part)
-  // Which functions get no FDE, from the runs' `asm` text: the
-  // joined parts carry none, and kept units skip codegen.
-  joined = codegen.x86Joined(start, done, codegen.x86NoFdeOfRuns(entered.runs))!
-  image = codegen.X86Image(...joined, data: reachData(joined.data, reach)!)
-  // The pack is stored while the executable is linked.
-  storing = task storeEncodePack(use, checked.read, checked.tally, checked.first)
+    now image_code = joined.code
+    now image_labels = joined.labels
+  rest = image_rest ?: return codegen.missing("the joined image")
+  // Without the lean encode, the pack is stored while the executable is
+  // linked.
+  let storing: Task<unit> | null = null
+  if not lean: now storing = task storeEncodePack(use, packed.read, packed.tally, packed.first)
   linking <= lap(t, "encode")
-  linked = codegen.x86Linked(image)
-  await storing
+  linked <= x86LinkWithUnwind(
+    mut image_code
+    mut image_labels
+    rest
+    defaultLowerJobs()
+    use.mode == "verify"
+  )
+  if store_task := storing: await store_task
   await stop(linking, "link")
   linked
+
+// `x86JoinedLinked` through lsc's linker: an object for `start`, its data
+// with the reach digests written in, and one for each part of `done`,
+// which it takes from `done` as it writes them (`lscoObjectsInTasks`), so
+// a lean build frees each part once its object is written; then their
+// link (`lscLinkX86`) and the file, with the pack stored beside them
+// where the build is not lean. The objects are written in the `encode`
+// phase, and linked in `link`. Under `LSC_OBJECT_V2=on` the parts go to
+// `lscoV2ObjectsAndEntryNames` and `lsc_link_v2` instead; `verify` runs both
+// and refuses a mismatch. Neither v2 mode frees parts as it goes.
+fn x86ObjectsLinked[clock, fs.read, fs.write, log, task, env](
+  start: codegen.X86Start
+  mut done: List<codegen.X86Part>
+  no_fde: List<int>
+  reach: ReachDigests | null
+  lean: bool
+  packed: PackStored
+  t: Timer
+  use: EncodeCacheUse
+) waits -> Bytes | codegen.CodegenError | elf.ElfError:
+  started = codegen.X86Start(...start, data: reachData(start.data, reach)!)
+  v2_mode = lscObjectV2Mode()
+  let storing: Task<unit> | null = null
+  if not lean: now storing = task storeEncodePack(use, packed.read, packed.tally, packed.first)
+  v2_log = lscObjectV2LogEnabled()
+  v2_profile = lscObjectV2ProfileEnabled()
+  if v2_mode == "on":
+    v2_emitted <= lscoV2ObjectsAndEntryNames(started, done, no_fde)
+    linking <= lap(t, "encode")
+    v2_t0 = clock.monoMs()
+    v2_linked <= x86ObjectsV2Written(
+      v2_emitted
+      no_fde
+      defaultLowerJobs()
+      use.mode == "verify"
+      v2_log
+      v2_profile
+    )
+    v2_ms = clock.monoMs().sub(v2_t0, saturate)
+    if v2_linked is Bytes and v2_emitted is LscV2Emitted and (v2_log or v2_profile):
+      // `log.error` is intentional: writes the opt-in receipt to stderr without polluting stdout.
+      log.error(
+        f'lsco v2: mode=on objects=${v2_emitted.objects.length()} bytes=${v2_linked.length()} parity=skipped link_ms=${v2_ms}'
+      )
+    if store_task := storing: await store_task
+    await stop(linking, "link")
+    return v2_linked
+  let v2_objs_task: Task<LscV2Emitted | codegen.CodegenError> | null = null
+  if v2_mode == "verify": now v2_objs_task = task lscoV2ObjectsAndEntryNames(started, done, no_fde)
+  objects <= lscoObjectsInTasks(started, mut done, no_fde)
+  linking <= lap(t, "encode")
+  linked <= x86ObjectsWritten(objects, defaultLowerJobs(), use.mode == "verify")
+  if v2_task := v2_objs_task:
+    v2_emitted <= v2_task
+    v2_t0 = clock.monoMs()
+    v2_linked <= x86ObjectsV2Written(
+      v2_emitted
+      no_fde
+      defaultLowerJobs()
+      use.mode == "verify"
+      v2_log
+      v2_profile
+    )
+    v2_ms = clock.monoMs().sub(v2_t0, saturate)
+    if linked is Bytes and v2_linked is Bytes:
+      if linked != v2_linked:
+        if store_task := storing: await store_task
+        await stop(linking, "link")
+        return codegen.CodegenError(
+          message: f'LSC_OBJECT_V2=verify: v2 executable (${v2_linked.length()}B) differs from v1 (${linked.length()}B); `LSC_OBJECT_V2=off` uses v1'
+        )
+      // `log.error` is intentional: writes the opt-in receipt to stderr without polluting stdout.
+      if v2_emitted is LscV2Emitted and (v2_log or v2_profile):
+        log.error(
+          f'lsco v2: mode=verify objects=${v2_emitted.objects.length()} bytes=${v2_linked.length()} parity=ok link_ms=${v2_ms}'
+        )
+    elif linked is not Bytes:
+      if store_task := storing: await store_task
+      await stop(linking, "link")
+      return linked
+    elif v2_linked is not Bytes:
+      if store_task := storing: await store_task
+      await stop(linking, "link")
+      return v2_linked
+  if store_task := storing: await store_task
+  await stop(linking, "link")
+  linked
+
+fn x86ObjectsV2Written[clock, log, task](
+  emitted: LscV2Emitted | codegen.CodegenError
+  no_fde: List<int>
+  jobs: int
+  verify: bool
+  log_v2: bool
+  profile_probes: bool = false
+) waits -> Bytes | codegen.CodegenError | elf.ElfError:
+  got = emitted!
+  t0 = clock.monoMs()
+  v2_res <= lscLinkedX86V2Compiler(got.objects, profile_probes)
+  v2_ok = v2_res!
+  t1 = clock.monoMs()
+  v2_full <= lscV2ForStartWithNamesInTasks(v2_ok, got.entry_names, no_fde)
+  if v2_full is LscoError:
+    return codegen.CodegenError(
+      message: f'lsc\'s v2 linker could not resolve start entries: ${v2_full.message}; `LSC_OBJECT_V2=off` uses v1'
+    )
+  t2 = clock.monoMs()
+  written <= lscWriteX86(v2_full, jobs, verify)
+  t3 = clock.monoMs()
+  if log_v2 or profile_probes:
+    s = v2_ok.stats
+    p = v2_ok.phases
+    // `log.error` is intentional: writes the opt-in receipt to stderr without polluting stdout.
+    log.error(
+      f'lsco v2 stats: objects=${s.objects} symbols=${s.symbols} globals=${s.globals_resolved} comdat_dedup=${s.comdat_dedup_count} comdat_saved=${s.comdat_bytes_saved} fdes_kept=${s.fdes_kept} fdes_dropped=${s.fdes_dropped} decode_ms=${p.decode_ms} decode_body_sum_ms=${p.decode_body_sum_ms} decode_hash_sum_ms=${p.decode_hash_sum_ms} decode_body_max_ms=${p.decode_body_max_ms} decode_hash_max_ms=${p.decode_hash_max_ms} decode_sym_sum_ms=${p.decode_sym_sum_ms} decode_tail_sum_ms=${p.decode_tail_sum_ms} decode_reloc_sum_ms=${p.decode_reloc_sum_ms} decode_sym_max_ms=${p.decode_sym_max_ms} decode_tail_max_ms=${p.decode_tail_max_ms} decode_reloc_max_ms=${p.decode_reloc_max_ms} max_obj_bytes=${p.max_obj_bytes} max_obj_syms=${p.max_obj_syms} max_obj_relocs=${p.max_obj_relocs} max_batch_bytes=${p.max_batch_bytes} manifest_ms=${p.manifest_ms} pass1_ms=${p.pass1_ms} pass1_init_ms=${p.pass1_init_ms} pass1_resolve_ms=${p.pass1_resolve_ms} pass1_undef_ms=${p.pass1_undef_ms} p1_sym_structs=${p.p1_sym_structs} p1_local_offsets=${p.p1_local_offsets} p1_local=${p.p1_local} p1_nonlocal=${p.p1_nonlocal} p1_undef=${p.p1_undef} p1_def=${p.p1_def} p1_existing=${p.p1_existing} p1_new=${p.p1_new} p1_bucket_cap=${p.p1_bucket_cap} p1_grows=${p.p1_grows} p1_probes_total=${p.p1_probes_total} p1_probes_max=${p.p1_probes_max} p1_eq_calls=${p.p1_eq_calls} p1_eq_eligible_bytes=${p.p1_eq_eligible_bytes} layout_ms=${p.layout_ms} layout_plan_ms=${p.layout_plan_ms} layout_data_emit_ms=${p.layout_data_emit_ms} layout_elf_ms=${p.layout_elf_ms} layout_gid_addrs_ms=${p.layout_gid_addrs_ms} patch_ms=${p.patch_ms} fde_ms=${p.fde_ms} teardown_return_ms=${p.teardown_return_ms} link_only_ms=${t1.sub(t0, saturate)} start_ms=${t2.sub(t1, saturate)} write_ms=${t3.sub(t2, saturate)}'
+    )
+  written
+
+// The executable linked from `objects`, or the error that made them or
+// their link fail, with unwind tables built in up to `jobs` tasks.
+// Returning the error union without `!` at the call site lets
+// `x86ObjectsLinked` await `storing` before propagating any error.
+fn x86ObjectsWritten[task](
+  objects: List<Bytes> | codegen.CodegenError
+  jobs: int
+  verify: bool
+) waits -> Bytes | codegen.CodegenError | elf.ElfError:
+  linking <= lscLinkedX86(objects!)
+  linked = linking!
+  written <= lscWriteX86(linked, jobs, verify)
+  written
+
+// Links `image_code` and `image_labels` in place, builds `.eh_frame` and
+// `.eh_frame_hdr` in parallel across up to `jobs` tasks reusing `rest.pre_fdes`,
+// and emits the final ELF image, under `LSC_OBJECT_LINK=off`. Returning the
+// error union without `!` at the
+// call site lets `x86JoinedLinked` await `storing` before propagating any error.
+fn x86LinkWithUnwind[task](
+  mut image_code: Bytes
+  mut image_labels: x86_64.Labels
+  rest: codegen.X86Image
+  jobs: int
+  verify: bool
+) waits -> Bytes | codegen.CodegenError | x86_64.LabelError | elf.ElfError:
+  prep = codegen.x86LinkCodeIn(mut image_code, mut image_labels, rest)!
+  tables <= x86UnwindInTasks(
+    image_code
+    prep.layout
+    prep.entries
+    rest.spans
+    rest.frame_marks
+    rest.no_fde
+    rest.pre_fdes
+    jobs
+    verify
+  )!
+  codegen.x86FinishLinked(image_code, rest, tables)
+
+// Builds x86_64 `.eh_frame` and `.eh_frame_hdr` in up to `jobs` parallel tasks
+// (`codegen.x86UnwindPlan` -> `codegen.x86UnwindChunk` -> `codegen.x86UnwindPart`
+// -> `codegen.x86UnwindJoin`; at one job or below 256 functions,
+// `codegen.x86UnwindAssemble` in this task),
+// reusing pre-encoded per-unit FDEs from `pre_fdes` and verifying every hit
+// against fresh `fnInstructions` when `verify` is true (`LSC_ENCODE_CACHE=verify`).
+// The code starts at byte `code_at` of `code` (lsc's linker's file, whose
+// headers come before it).
+fn x86UnwindInTasks[task](
+  code: Bytes
+  layout: elf.Layout
+  entries: List<int>
+  spans: List<codegen.UnwindSpan>
+  frame_marks: List<int>
+  no_fde: List<int>
+  pre_fdes: codegen.X86PreFdes
+  jobs: int
+  verify: bool
+  code_at: int = 0
+) waits -> codegen.UnwindTables | codegen.CodegenError:
+  fns = codegen.x86UnwindPlan(code, entries, spans, frame_marks, no_fde, code_at: code_at)
+  total = fns.length()
+  if jobs <= 1 or total < 256:
+    chunk = codegen.x86UnwindChunk(code, fns, 0, total, pre_fdes, verify: verify, code_at: code_at)!
+    return codegen.x86UnwindAssemble(layout, fns, [chunk])
+  n = if jobs < total: jobs else: total
+  per = total.add(n.sub(1, saturate), saturate) / n
+  mut handles: List<Task<codegen.UnwindChunk | codegen.CodegenError>> = []
+  mut los: List<int> = []
+  let lo = 0
+  while lo < total:
+    next = lo.add(per, saturate)
+    hi = if next < total: next else: total
+    now handles.push(
+      task codegen.x86UnwindChunk(code, fns, lo, hi, pre_fdes, verify: verify, code_at: code_at)
+    )
+    now los.push(lo)
+    now lo = hi
+  done <= handles
+  mut chunks: List<codegen.UnwindChunk> = []
+  now chunks.reserve(done.length())
+  for one in done:
+    if one is codegen.CodegenError: return one
+    now chunks.push(one)
+  // Each chunk's FDEs go at a place known from the chunks before it, so
+  // each chunk's part of the tables is made in a task too
+  // (`codegen.x86UnwindPart`), then joined.
+  let at = codegen.x86UnwindCieLength()
+  mut bases: List<int> = []
+  now bases.reserve(chunks.length())
+  for chunk in chunks:
+    now bases.push(at)
+    now at = at.add(codegen.x86UnwindChunkFrameLength(chunk), saturate)
+  frame_len = at.add(4, saturate)
+  mut part_handles: List<Task<codegen.UnwindPart>> = []
+  let k = 0
+  while k < chunks.length():
+    chunk = chunks.get(k) ?: break
+    now part_handles.push(
+      task codegen.x86UnwindPart(layout, fns, los.get(k) ?: 0, chunk, bases.get(k) ?: 0, frame_len)
+    )
+    now k = k.add(1, saturate)
+  parts <= part_handles
+  codegen.x86UnwindJoin(layout, parts, frame_len)
+
+// Hashes every 4 KiB page of `file` in up to `jobs` parallel tasks
+// (`macho.pageHashesRange`), falling back to serial hashing below 64 pages
+// (256 KiB) or when `jobs <= 1`.
+fn pageHashesInTasks[task](file: Bytes, jobs: int) waits -> Bytes:
+  total = macho.pageCount(file.length())
+  if jobs <= 1 or total < 64: return macho.pageHashesRange(file, 0, total)
+  n = if jobs < total: jobs else: total
+  per = total.add(n.sub(1, saturate), saturate) / n
+  mut handles: List<Task<Bytes>> = []
+  let p = 0
+  while p < total:
+    next = p.add(per, saturate)
+    end_p = if next < total: next else: total
+    now handles.push(task macho.pageHashesRange(file, p, end_p))
+    now p = end_p
+  parts <= handles
+  mut out = Bytes.withCapacity(total.mul(32, saturate))
+  for chunk in parts:
+    now out.append(chunk)
+  out
+
+// Finishes signing an unsigned Mach-O executable in parallel across `jobs`
+// tasks under `macho.defaultIdentifier()` ("lsc").
+fn finishMachoInTasks[task](
+  unsigned: macho.UnsignedMacho
+  jobs: int
+) waits -> Bytes | macho.MachoError:
+  hashes <= pageHashesInTasks(unsigned.file, jobs)
+  macho.finishSigned(unsigned, hashes)
+
+// What `executableRuns` stores in the encode cache once it has joined the
+// parts, where it does not store it before (`LSC_ENCODE_LEAN=off`): the
+// pack it read and the tallies.
+struct PackStored:
+  read: EncodePack
+  tally: EncodeTally
+  first: EncodeTally
 
 // The keep of a build that uses `use`, keys by `prefix`, holds `kept` (its
 // pack's units) and moves the one-in-32 sample by `seed`: one kept unit in
@@ -533,7 +988,7 @@ fn encodeCutoffMismatch[clock, fs.read, fs.write, log](
   differed: int
   seeded: str
   t: Timer
-):
+) waits:
   await measure(t.sink, "count", "early_cutoff_mismatch", differed)
   said <= encodeCutoffTripped(use, differed)
   log.error(encodeCutoffLine(differed, seeded, said))
@@ -543,7 +998,7 @@ fn encodeCutoffMismatch[clock, fs.read, fs.write, log](
 // already there is another build's of this cache, which tripped first (a
 // job beside this one, or an earlier process): early cutoff is off all the
 // same, so that is said, not an error.
-fn encodeCutoffTripped[clock, fs.read, fs.write](use: EncodeCacheUse, differed: int) -> str:
+fn encodeCutoffTripped[clock, fs.read, fs.write](use: EncodeCacheUse, differed: int) waits -> str:
   note = f'${differed} kept unit(s) differed from encoding them again under ${use.own}, at ${clock.nowMs()} ms\n'
   wrote <= fs.writeText(use.trip, note, createNew: true, mode: 0o600)
   if wrote is ExistsError:
@@ -581,7 +1036,7 @@ fn x86PartsChecked[task](
   regalloc: bool
   keep: codegen.X86Keep
   pack: EncodePack
-) -> X86Checked | codegen.CodegenError | x86_64.LabelError:
+) waits -> X86Checked | codegen.CodegenError | x86_64.LabelError:
   first <= x86PartsKept(start, pieces, regalloc, keep)
   parts = first!
   tally = encodeTallyOf(parts)
@@ -606,7 +1061,7 @@ fn x86PartsKept[task](
   pieces: List<RunPiece>
   regalloc: bool
   keep: codegen.X86Keep
-) -> List<codegen.X86KeptPart> | codegen.CodegenError | x86_64.LabelError:
+) waits -> List<codegen.X86KeptPart> | codegen.CodegenError | x86_64.LabelError:
   // Started largest first (`largestFirst`), and put back in order.
   order = largestFirst(pieces)
   mut ordered: List<RunPiece> = []
@@ -652,7 +1107,7 @@ struct RunPiece:
 // there. Under the runtime-first layout each run holds one rank
 // (units.lsc, `runtimeFirstRuns`), so a cut stays within a rank. The bytes
 // are the same for any cuts (`codegen.x86Part`), and a kept unit's key is
-// its own ops' (keep_x86.lsc, `unitKey`), so a piece cut elsewhere keeps
+// its own ops' (keep_x86.lsc, `unitKeyInto`), so a piece cut elsewhere keeps
 // its units.
 fn runPieces(entered: EnteredCode, in_order: bool = false) -> List<RunPiece>:
   jobs = runPieceJobs(entered, in_order)
@@ -663,13 +1118,36 @@ fn runPieces(entered: EnteredCode, in_order: bool = false) -> List<RunPiece>:
     now r = r.add(1, saturate)
   runPiecesCut(entered, cuts)
 
+// Per-run fused x86_64 scans (`codegen.x86ScanRun`) and their cut lists.
+struct X86RunsScanned:
+  scans: List<codegen.X86RunScan>
+  cuts: List<List<int>>
+
+// Runs `codegen.x86ScanRun` on each run in parallel, computing part cuts,
+// `StackCheck` marker-site pairs, and frameless no-FDE functions in one pass
+// per run instead of five separate walks of all ops.
+fn x86ScanRunsInTasks[task](entered: EnteredCode) waits -> X86RunsScanned:
+  jobs = runPieceJobs(entered, false)
+  need_sites = entered.code.sites.length() > 0
+  mut handles: List<Task<codegen.X86RunScan>> = []
+  now handles.reserve(entered.runs.length())
+  let r = 0
+  for run in entered.runs:
+    now handles.push(task codegen.x86ScanRun(run, jobs.get(r) ?: 1, need_sites))
+    now r = r.add(1, saturate)
+  scans <= handles
+  mut cuts: List<List<int>> = []
+  now cuts.reserve(scans.length())
+  for scan in scans:
+    now cuts.push(scan.cuts)
+  X86RunsScanned(scans: scans, cuts: cuts)
+
 // `runPieces`, each run's cuts (`codegen.x86Parts`) worked out in a task
-// of its own, as the same pieces. A run's cuts walk all its ops twice
-// (`wideAsms`, `smallLoopUnits`), and walked one run after another they
-// were about 0.5 s of the encode in which nothing else ran (a warm
-// one-function edit of a program of 225 modules, 16 CPUs, Dec 1 2026),
-// with the workers idle.
-fn runPiecesInTasks[task](entered: EnteredCode, in_order: bool = false) -> List<RunPiece>:
+// of its own, as the same pieces. A run's cuts walk all its ops
+// (`codegen.x86ScanRun`), and walked one run after another they were about
+// 0.5 s of the encode in which nothing else ran (a warm one-function edit of
+// a program of 225 modules, 16 CPUs, Dec 1 2026), with the workers idle.
+fn runPiecesInTasks[task](entered: EnteredCode, in_order: bool = false) waits -> List<RunPiece>:
   jobs = runPieceJobs(entered, in_order)
   mut handles: List<Task<List<int>>> = []
   let r = 0
@@ -761,7 +1239,7 @@ fn runPieceOps(piece: RunPiece | null) -> int:
 // executable gets their symbol table (`elf.withSymbols`,
 // `macho.withSymbols`).
 // `plant` is the build's `--plant-trap` kind (no_traps.lsc), or "".
-fn executable[clock, log, task](
+fn executable[clock, log, task, env](
   code: codegen.Code
   target: str
   regalloc: bool
@@ -770,7 +1248,8 @@ fn executable[clock, log, task](
   stub: str
   plant: str
   reach: ReachDigests | null = null
-) -> (
+  info_plist: Bytes | null = null
+) waits -> (
   Bytes
   | codegen.CodegenError
   | x86_64.LabelError
@@ -796,6 +1275,49 @@ fn executable[clock, log, task](
     bare_bytes = bareImageBytes(code, bare_image, stub)
     await stop(bare_linking, "link")
     return bare_bytes
+  // On arm64 Linux and arm64 macOS, an object for the start and one for
+  // each part, linked by lsc's linker (lsc_link.lsc), unless
+  // `LSC_OBJECT_LINK=off`; on macOS the build signs the Mach-O the linker
+  // lays out, with the symbol table read from the entries it placed.
+  if (target == "arm64-linux" or target == "arm64-macos") and lscObjectLinkOn():
+    on_macos = target == "arm64-macos"
+    made_arm_start = codegen.arm64Start(code, on_macos)!
+    arm_start = codegen.Arm64Start(...made_arm_start, data: reachData(made_arm_start.data, reach)!)
+    arm_parts_made <= arm64EncodedParts(arm_start, code, encodeParts(code, jobs), regalloc)
+    mut arm_parts = arm_parts_made!
+    arm_objects <= lscoArmObjectsInTasks(arm_start, mut arm_parts)
+    arm_object_linking <= lap(t, "encode")
+    if on_macos:
+      mac_object_jobs = if jobs <= 0: defaultLowerJobs() else: jobs
+      mac_object_linking <= lscLinkedArm64Macos(arm_objects!, info_plist)
+      mac_object_linked = mac_object_linking!
+      let mac_object_symbols: List<macho.Symbol> = []
+      if code.names.length() > 0:
+        now mac_object_symbols = machoSymbols(
+          codegen.arm64SymbolsAt(
+            code
+            mac_object_linked.entries
+            mac_object_linked.layout.text_size
+          )!
+        )
+      mac_object_unsigned = lscArmMacUnsigned(mac_object_linked, mac_object_symbols, info_plist)!
+      mac_object_signed <= finishMachoInTasks(mac_object_unsigned, mac_object_jobs)
+      await stop(arm_object_linking, "link")
+      return mac_object_signed
+    arm_linking <= lscLinkedArm64(arm_objects!)
+    arm_linked = arm_linking!
+    arm_written = lscWriteArm64(arm_linked)
+    if code.names.length() > 0:
+      arm_object_bytes = arm_written!
+      arm_object_symbols = codegen.arm64SymbolsAt(
+        code
+        arm_linked.entries
+        arm_linked.layout.text_size
+      )!
+      await stop(arm_object_linking, "link")
+      return elf.withSymbols(arm_object_bytes, arm_object_symbols)
+    await stop(arm_object_linking, "link")
+    return arm_written
   if target == "arm64-linux" or target == "arm64-macos":
     macos = target == "arm64-macos"
     parted <= arm64InParts(code, macos, encodeParts(code, jobs), regalloc)!
@@ -805,13 +1327,16 @@ fn executable[clock, log, task](
       // `--no-traps` or `--symbols` names the functions: the Mach-O gets
       // their symbol table (no_traps.lsc), each function's start, as
       // Mach-O holds no sizes (`macho.Symbol`), in the one layout, which a
-      // keychain program's imports need (`arm64MacosLinkedWith`).
+      // keychain program's imports need (`arm64MacosUnsignedWith`).
+      mac_jobs = if jobs <= 0: defaultLowerJobs() else: jobs
       if code.names.length() > 0:
         mac_symbols = codegen.arm64Symbols(code, image)!
-        named = codegen.arm64MacosLinkedWith(image, machoSymbols(mac_symbols))
+        unsigned = codegen.arm64MacosUnsignedWith(image, machoSymbols(mac_symbols), info_plist)!
+        named <= finishMachoInTasks(unsigned, mac_jobs)
         await stop(linking, "link")
         return named
-      mac = codegen.arm64MacosLinked(image)
+      unsigned = codegen.arm64MacosUnsignedWith(image, [], info_plist)!
+      mac <= finishMachoInTasks(unsigned, mac_jobs)
       await stop(linking, "link")
       return mac
     linux = codegen.arm64Linked(image)
@@ -824,6 +1349,30 @@ fn executable[clock, log, task](
       return elf.withSymbols(arm_bytes, arm_symbols)
     await stop(linking, "link")
     return linux
+  // An object for the start and one for each part, linked by lsc's linker
+  // (lsc_link.lsc), unless `LSC_OBJECT_LINK=off`.
+  if lscObjectLinkOn():
+    made_start = codegen.x86Start(code)!
+    start = codegen.X86Start(...made_start, data: reachData(made_start.data, reach)!)
+    parts_made <= x86EncodedParts(start, code, encodeParts(code, jobs), regalloc)
+    mut parts = parts_made!
+    objects <= lscoObjectsInTasks(start, mut parts, codegen.x86NoFde(code.ops))
+    object_linking <= lap(t, "encode")
+    objects_linking <= lscLinkedX86(objects!)
+    objects_linked = objects_linking!
+    written <= lscWriteX86(objects_linked, defaultLowerJobs(), false)
+    if code.names.length() > 0:
+      object_bytes = written!
+      object_symbols = codegen.x86SymbolsAt(
+        code
+        objects_linked.entries
+        objects_linked.layout.text_size
+        objects_linked.spans
+      )!
+      await stop(object_linking, "link")
+      return elf.withSymbols(object_bytes, object_symbols)
+    await stop(object_linking, "link")
+    return written
   parted <= x86InParts(code, encodeParts(code, jobs), regalloc)!
   image = codegen.X86Image(...parted, data: reachData(parted.data, reach)!)
   linking <= lap(t, "encode")
@@ -877,9 +1426,21 @@ fn x86InParts[task](
   code: codegen.Code
   parts: int
   regalloc: bool
-) -> codegen.X86Image | codegen.CodegenError | x86_64.LabelError:
+) waits -> codegen.X86Image | codegen.CodegenError | x86_64.LabelError:
   if parts <= 1: return codegen.x86Image(code, regalloc)
   start = codegen.x86Start(code)!
+  done <= x86EncodedParts(start, code, parts, regalloc)
+  codegen.x86Joined(start, done!, codegen.x86NoFde(code.ops))
+
+// `code`'s ops after `start`, encoded in about `parts` parts
+// (`codegen.x86Parts`), each in a task of its own, in order, or the first
+// failing part's error.
+fn x86EncodedParts[task](
+  start: codegen.X86Start
+  code: codegen.Code
+  parts: int
+  regalloc: bool
+) waits -> List<codegen.X86Part> | codegen.CodegenError | x86_64.LabelError:
   cuts = codegen.x86Parts(code, parts)
   mut handles: List<Task<codegen.X86Part | codegen.CodegenError | x86_64.LabelError>> = []
   let i = 1
@@ -892,7 +1453,7 @@ fn x86InParts[task](
   mut done: List<codegen.X86Part> = []
   for one in encoded:
     if one is codegen.X86Part: now done.push(one) else: return one
-  codegen.x86Joined(start, done, codegen.x86NoFde(code.ops))
+  done
 
 // `code`'s arm64 image, for macOS if `macos`, else for Linux, its ops
 // encoded in about `parts` parts, each in a task of its own, and joined in
@@ -904,9 +1465,21 @@ fn arm64InParts[task](
   macos: bool
   parts: int
   regalloc: bool
-) -> codegen.Arm64Image | codegen.CodegenError | arm64.LabelError:
+) waits -> codegen.Arm64Image | codegen.CodegenError | arm64.LabelError:
   if parts <= 1: return codegen.arm64Image(code, macos, regalloc)
   start = codegen.arm64Start(code, macos)!
+  done <= arm64EncodedParts(start, code, parts, regalloc)
+  codegen.arm64Joined(start, done!)
+
+// `code`'s ops after `start`, encoded in about `parts` parts, cut where
+// x86_64's are (`codegen.x86Parts`), each in a task of its own, in order,
+// or the first failing part's error.
+fn arm64EncodedParts[task](
+  start: codegen.Arm64Start
+  code: codegen.Code
+  parts: int
+  regalloc: bool
+) waits -> List<codegen.Arm64Part> | codegen.CodegenError | arm64.LabelError:
   cuts = codegen.x86Parts(code, parts)
   mut handles: List<Task<codegen.Arm64Part | codegen.CodegenError | arm64.LabelError>> = []
   let i = 1
@@ -919,4 +1492,4 @@ fn arm64InParts[task](
   mut done: List<codegen.Arm64Part> = []
   for one in encoded:
     if one is codegen.Arm64Part: now done.push(one) else: return one
-  codegen.arm64Joined(start, done)
+  done

@@ -24,7 +24,9 @@ pr: 36282
    one); `git mv` any file the branch added under `compiler/lsc2/` to
    `compiler/lsc/`; then `git grep -n 'compiler/lsc2'` and change what the
    branch itself added.
-4. What stays. The internal names that are not the directory keep `lsc2`
-   for now: the `lsc2` packages, `LSC2_*` variables, the `//:lsc2` Bazel
-   targets and the `LSC_COMPILER=lsc2` value. The `tests/compiler_lsc2_*`
-   files have since moved to `tests/compiler_lsc_*`.
+4. What stays. The internal names that are not the directory kept `lsc2`
+   in this change (`lsc2` packages, `LSC2_*` variables, the `//:lsc2`
+   Bazel targets). The `tests/compiler_lsc2_*` files have since moved to
+   `tests/compiler_lsc_*`, and `LSC_COMPILER=lsc2` has since been dropped
+   in favor of `LSC_FRONT_DOOR=off`
+   (docs/upgrading/next/lsc-compiler-drops-lsc2.md).

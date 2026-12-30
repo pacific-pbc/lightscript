@@ -1,0 +1,1253 @@
+// The event reader under `parse`, `toJsonText` and `events`: our OpenAPI
+// importer's YAML reader, moved here by the package's scope decision.
+// One pass over the bytes, feeding a
+// `Sink` that either writes JSON straight into a json.JsonWriter (what
+// `toJsonText` gives) or keeps the events (what `events` gives and `parse`
+// builds a `Value` from).
+//
+// It reads one YAML 1.2 document: block and flow collections, plain,
+// single- and double-quoted scalars (on one line or several), literal `|`
+// and folded `>` block scalars with chomping and indentation indicators,
+// comments, a leading BOM, and `---` and `...` markers around the one
+// document. It refuses, with the line and column: anchors and aliases,
+// tags not in `options.tags`, directives, explicit `?` keys, a plain `<<`
+// key (through `keyText`), a second document, a tab in indentation, a
+// collection as a key, duplicate keys
+// at any depth (flow included), nesting past `options.max_depth` and a
+// text past `options.max_bytes`.
+
+import json
+
+struct Sink:
+  json_mode: bool
+  resolve: Resolve
+  tags: Map<str, str>
+  mut w: json.JsonWriter
+  mut events: List<Event>
+  // One per open collection in JSON mode: whether a tag wrapped it in a
+  // one-key object that its end also closes.
+  mut wrapped: List<bool>
+
+  fn mapStart(mut self, tag: str | null, line: int, col: int):
+    if not self.json_mode:
+      now self.events.push(MapStart(tag: tag, line: line, col: col))
+      return
+    if tag is str:
+      now self.w.objectStart()
+      now self.w.key(self.tags.get(tag) ?: tag)
+    now self.w.objectStart()
+    now self.wrapped.push(tag is str)
+
+  fn seqStart(mut self, tag: str | null, line: int, col: int):
+    if not self.json_mode:
+      now self.events.push(SeqStart(tag: tag, line: line, col: col))
+      return
+    if tag is str:
+      now self.w.objectStart()
+      now self.w.key(self.tags.get(tag) ?: tag)
+    now self.w.listStart()
+    now self.wrapped.push(tag is str)
+
+  fn end(mut self, line: int, col: int):
+    if not self.json_mode:
+      now self.events.push(CollectionEnd(line: line, col: col))
+      return
+    now self.w.end()
+    was = now self.wrapped.pop()
+    if was == true: now self.w.end()
+
+  // A mapping key: `canon` is the key as JSON writes it, `raw` its text.
+  fn key(mut self, canon: str, raw: str, style: ScalarStyle, line: int, col: int):
+    if self.json_mode:
+      now self.w.key(canon)
+    else:
+      now self.events.push(Scalar(text: raw, style: style, tag: null, line: line, col: col))
+
+  fn scalar(
+    mut self
+    text: str
+    style: ScalarStyle
+    tag: str | null
+    line: int
+    col: int
+  ) -> null | YamlError:
+    if not self.json_mode:
+      now self.events.push(Scalar(text: text, style: style, tag: tag, line: line, col: col))
+      return null
+    if tag is str:
+      // A tagged scalar is not resolved by either schema: its text is a
+      // string under the tag's key.
+      now self.w.objectStart()
+      now self.w.key(self.tags.get(tag) ?: tag)
+      now self.w.string(text)
+      now self.w.end()
+      return null
+    if style == .plain:
+      tok = jsonToken(text, self.resolve, line, col)!
+      if tok == "": now self.w.string(text) else: now self.w.raw(tok)
+    else:
+      now self.w.string(text)
+    null
+
+struct YamlParser:
+  text: str
+  src: Bytes
+  len: int
+  resolve: Resolve
+  tags: Map<str, str>
+  max_depth: int
+  mut pos: int = 0
+  mut line: int = 1
+  mut line_start: int = 0
+  // A tag read and not yet given to the node it names.
+  mut tag: str | null = null
+
+  fn peek(self) -> int:
+    byteOr(self.src, self.pos)
+
+  fn peekAt(self, offset: int) -> int:
+    byteOr(self.src, self.pos.add(offset, saturate))
+
+  fn atEof(self) -> bool:
+    self.pos >= self.len
+
+  fn atEol(self) -> bool:
+    b = self.peek()
+    b < 0 or b == 10 or b == 13
+
+  fn col(self) -> int:
+    self.pos.sub(self.line_start, saturate)
+
+  // The 1-based column of the current byte.
+  fn col1(self) -> int:
+    self.col().add(1, saturate)
+
+  fn err(self, code: str, message: str) -> YamlError:
+    YamlError(message: message, line: self.line, col: self.col1(), code: code)
+
+  fn advanceByte(mut self):
+    if self.pos < self.len: now self.pos = self.pos.add(1, saturate)
+
+  fn advanceLineBreak(mut self):
+    b = self.peek()
+    if b == 13:
+      now self.pos = self.pos.add(1, saturate)
+      if self.peek() == 10: now self.pos = self.pos.add(1, saturate)
+      now self.line = self.line.add(1, saturate)
+      now self.line_start = self.pos
+    elif b == 10:
+      now self.pos = self.pos.add(1, saturate)
+      now self.line = self.line.add(1, saturate)
+      now self.line_start = self.pos
+
+  fn skipInlineWs(mut self):
+    now self.pos = spaceEnd(self.src, self.pos)
+
+  fn skipToEol(mut self):
+    now self.pos = lineEnd(self.src, self.pos)
+
+// The hot loops below read `src[i]` straight, where a proof is in hand,
+// rather than a `peek` per byte: a third of the reader's instructions went
+// to `peek` before (callgrind over assort's 1,718 front matters).
+
+// The byte at `idx`, or -1 outside the text.
+fn byteOr(src: Bytes, idx: int) -> int:
+  if idx >= 0 and idx < src.length(): int(src[idx]) else: -1
+
+// Past the spaces and tabs from `start`.
+fn spaceEnd(src: Bytes, start: int) -> int:
+  let i = start
+  while i >= 0 and i < src.length():
+    b = src[i]
+    if b != uint8(32) and b != uint8(9): break
+    now i = i + 1
+  i
+
+// The line break (or the end of the text) at or after `start`.
+fn lineEnd(src: Bytes, start: int) -> int:
+  let i = start
+  while i >= 0 and i < src.length():
+    b = src[i]
+    if b == uint8(10) or b == uint8(13): break
+    now i = i + 1
+  i
+
+fn errAt(code: str, message: str, line: int, col: int) -> YamlError:
+  YamlError(message: message, line: line, col: col, code: code)
+
+fn depthError(p: YamlParser) -> YamlError:
+  p.err("max_depth_exceeded", f'YAML nesting depth exceeds the limit of ${p.max_depth}')
+
+fn takeTag(mut p: YamlParser) -> str | null:
+  t = p.tag
+  now p.tag = null
+  t
+
+fn isWsOrEol(b: int) -> bool:
+  b < 0 or b == 32 or b == 9 or b == 10 or b == 13
+
+fn isFlowIndicator(b: int) -> bool:
+  b == 44 or b == 91 or b == 93 or b == 123 or b == 125
+
+fn isDocMarkerAt(p: YamlParser, ch: int) -> bool:
+  if p.col() != 0: return false
+  p.peek() == ch and p.peekAt(1) == ch and p.peekAt(2) == ch and isWsOrEol(p.peekAt(3))
+
+fn isDocStart(p: YamlParser) -> bool:
+  isDocMarkerAt(p, 45)
+
+fn isDocEnd(p: YamlParser) -> bool:
+  isDocMarkerAt(p, 46)
+
+fn isBlockSeqEntry(p: YamlParser) -> bool:
+  p.peek() == 45 and isWsOrEol(p.peekAt(1)) and not isDocStart(p)
+
+// YAML 1.2.2 [126]-[129]: `?` starts an explicit mapping key only when not
+// followed by a plain-safe character (non-ws/non-eol in block context; also
+// excluding flow indicators in flow context).
+fn isBlockExplicitKey(p: YamlParser) -> bool:
+  p.peek() == 63 and isWsOrEol(p.peekAt(1))
+
+fn isFlowExplicitKey(p: YamlParser) -> bool:
+  if p.peek() != 63: return false
+  nxt = p.peekAt(1)
+  isWsOrEol(nxt) or isFlowIndicator(nxt)
+
+fn isUnsupportedStart(b: int) -> bool:
+  b == 38 or b == 42 or b == 33 or b == 64 or b == 96 or b == 37
+
+fn unsupportedStartError(p: YamlParser, b: int) -> YamlError:
+  if b == 38: return p.err("unsupported_anchor", "YAML anchors (&) are not supported")
+  if b == 42: return p.err("unsupported_alias", "YAML aliases (*) are not supported")
+  if b == 33: return p.err("unsupported_tag", "YAML tags (!) are not supported")
+  if b == 63: return p.err("unsupported_explicit_key", "YAML explicit keys (?) are not supported")
+  if b == 37: return p.err("unsupported_directive", "YAML directives (%) are not supported")
+  p.err("reserved_indicator", "reserved YAML indicator character")
+
+// At a `!` where a node starts: the tag, which must be one of
+// `options.tags`, kept on the parser for the node that follows. With no
+// tags allowed this is the plain refusal.
+fn readTag(mut p: YamlParser, flow: bool) -> null | YamlError:
+  if p.tags.length() == 0: return unsupportedStartError(p, 33)
+  if p.tag is str: return p.err("unsupported_tag", "a node can carry only one tag")
+  line = p.line
+  col = p.col1()
+  start = p.pos
+  while true:
+    b = p.peek()
+    if isWsOrEol(b) or (flow and isFlowIndicator(b)): break
+    now p.advanceByte()
+  tag = sliceText(p, start, p.pos)!
+  if not p.tags.has(tag):
+    return errAt("unsupported_tag", f'YAML tag `${tag}` is not in options.tags', line, col)
+  now p.tag = tag
+  null
+
+// The text from byte `start` to `end`, sliced from the `str` the reader was
+// given, so it needs no second UTF-8 check: every cut falls on an ASCII byte
+// or an end, so never inside a character.
+fn sliceText(p: YamlParser, start: int, end: int) -> str | YamlError:
+  if end <= start: return ""
+  p.text.slice(start, end) ?: p.err("invalid_utf8", "invalid UTF-8 sequence in YAML input")
+
+fn skipBlankLinesAndComments(mut p: YamlParser) -> null | YamlError:
+  while true:
+    if p.atEof(): return null
+    let saw_tab = false
+    let tab_pos = 0
+    while true:
+      b = p.peek()
+      if b == 32:
+        now p.pos = p.pos.add(1, saturate)
+      elif b == 9:
+        if not saw_tab:
+          now saw_tab = true
+          now tab_pos = p.pos
+        now p.pos = p.pos.add(1, saturate)
+      else:
+        break
+    if p.atEof(): return null
+    if p.atEol():
+      now p.advanceLineBreak()
+      continue
+    if p.peek() == 35:
+      now p.skipToEol()
+      if not p.atEof(): now p.advanceLineBreak()
+      continue
+    if saw_tab:
+      now p.pos = tab_pos
+      return p.err("tab_indentation", "tab character is not allowed for YAML indentation")
+    return null
+  null
+
+fn requireRestOfLineEmpty(mut p: YamlParser) -> null | YamlError:
+  let had_ws = false
+  while true:
+    b = p.peek()
+    if b == 32 or b == 9:
+      now had_ws = true
+      now p.pos = p.pos.add(1, saturate)
+    else:
+      break
+  if p.atEol():
+    if not p.atEof(): now p.advanceLineBreak()
+    return null
+  if p.peek() == 35:
+    if not had_ws: return p.err("missing_comment_space", "comment must be preceded by whitespace")
+    now p.skipToEol()
+    if not p.atEof(): now p.advanceLineBreak()
+    return null
+  p.err("trailing_content", "unexpected trailing content on line")
+
+fn skipFlowWs(mut p: YamlParser):
+  while true:
+    b = p.peek()
+    if b == 32 or b == 9:
+      now p.pos = p.pos.add(1, saturate)
+    elif b == 10 or b == 13:
+      now p.advanceLineBreak()
+    elif b == 35:
+      now p.skipToEol()
+    else:
+      break
+
+fn pushCodePointUtf8(mut buf: Bytes, cp: int, p: YamlParser) -> null | YamlError:
+  pushed = now buf.pushCodePoint(cp)
+  if pushed is OutOfRange:
+    return p.err("invalid_unicode_escape", "invalid Unicode scalar value in escape sequence")
+  null
+
+fn hexDigitValue(b: int) -> int:
+  if b >= 48 and b <= 57: return b.sub(48, saturate)
+  if b >= 65 and b <= 70: return b.sub(55, saturate)
+  if b >= 97 and b <= 102: return b.sub(87, saturate)
+  -1
+
+fn readHexEscape(mut p: YamlParser, digits: int in 1..8) -> int | YamlError:
+  let value = 0
+  let i = 0
+  while i < digits:
+    d = hexDigitValue(p.peek())
+    if d < 0: return p.err("invalid_escape", "invalid hex digit in Unicode escape")
+    now value = value.mul(16, saturate).add(d, saturate)
+    now p.advanceByte()
+    now i = i.add(1, saturate)
+  value
+
+fn trimTrailingWsBytes(mut buf: Bytes, floor_len: int):
+  while buf.length() > floor_len:
+    last = buf.get(buf.length().sub(1, saturate))
+    if last is uint8 and (last == uint8(32) or last == uint8(9)):
+      _ = (now buf.truncate(buf.length().sub(1, saturate)))
+    else:
+      break
+
+fn foldQuotedLineBreak(mut p: YamlParser, mut buf: Bytes, floor_len: int):
+  trimTrailingWsBytes(mut buf, floor_len)
+  let breaks = 0
+  while true:
+    now p.advanceLineBreak()
+    now breaks = breaks.add(1, saturate)
+    now p.skipInlineWs()
+    if p.atEof() or not p.atEol(): break
+  if breaks == 1:
+    now buf.push(uint8(32))
+  else:
+    let k = 1
+    while k < breaks:
+      now buf.push(uint8(10))
+      now k = k.add(1, saturate)
+
+fn parseSingleQuoted(mut p: YamlParser) -> str | YamlError:
+  now p.advanceByte()
+  mut buf = Bytes()
+  while true:
+    b = p.peek()
+    if b < 0: return p.err("unterminated_string", "unterminated single-quoted string")
+    if b == 39:
+      if p.peekAt(1) == 39:
+        now buf.push(uint8(39))
+        now p.advanceByte()
+        now p.advanceByte()
+        continue
+      now p.advanceByte()
+      return buf.text() catch p.err("invalid_utf8", "invalid UTF-8 in single-quoted string")
+    if b == 10 or b == 13:
+      foldQuotedLineBreak(mut p, mut buf, 0)
+      continue
+    now buf.push(b.to(uint8, wrap))
+    now p.advanceByte()
+  p.err("unterminated_string", "unterminated single-quoted string")
+
+fn parseDoubleQuoted(mut p: YamlParser) -> str | YamlError:
+  now p.advanceByte()
+  mut buf = Bytes()
+  let protected_len = 0
+  while true:
+    b = p.peek()
+    if b < 0: return p.err("unterminated_string", "unterminated double-quoted string")
+    if b == 34:
+      now p.advanceByte()
+      return buf.text() catch p.err("invalid_utf8", "invalid UTF-8 in double-quoted string")
+    if b == 92:
+      now p.advanceByte()
+      esc = p.peek()
+      if esc < 0: return p.err("unterminated_string", "unterminated escape in double-quoted string")
+      if esc == 10 or esc == 13:
+        // YAML 1.2 [109] s-double-escaped: discard the escaped line break,
+        // emit one LF for each following empty line, then skip leading ws.
+        now p.advanceLineBreak()
+        now p.skipInlineWs()
+        while not p.atEof() and p.atEol():
+          now p.advanceLineBreak()
+          now buf.push(uint8(10))
+          now p.skipInlineWs()
+        now protected_len = buf.length()
+        continue
+      now p.advanceByte()
+      if esc == 48:
+        now buf.push(uint8(0))
+      elif esc == 97:
+        now buf.push(uint8(7))
+      elif esc == 98:
+        now buf.push(uint8(8))
+      elif esc == 116 or esc == 9:
+        now buf.push(uint8(9))
+      elif esc == 110:
+        now buf.push(uint8(10))
+      elif esc == 118:
+        now buf.push(uint8(11))
+      elif esc == 102:
+        now buf.push(uint8(12))
+      elif esc == 114:
+        now buf.push(uint8(13))
+      elif esc == 101:
+        now buf.push(uint8(27))
+      elif esc == 32:
+        now buf.push(uint8(32))
+      elif esc == 34:
+        now buf.push(uint8(34))
+      elif esc == 47:
+        now buf.push(uint8(47))
+      elif esc == 92:
+        now buf.push(uint8(92))
+      elif esc == 78:
+        pushCodePointUtf8(mut buf, 0x85, p)!
+      elif esc == 95:
+        pushCodePointUtf8(mut buf, 0xa0, p)!
+      elif esc == 76:
+        pushCodePointUtf8(mut buf, 0x2028, p)!
+      elif esc == 80:
+        pushCodePointUtf8(mut buf, 0x2029, p)!
+      elif esc == 120:
+        cp = readHexEscape(mut p, 2)!
+        pushCodePointUtf8(mut buf, cp, p)!
+      elif esc == 117:
+        cp = readHexEscape(mut p, 4)!
+        if cp >= 0xd800 and cp <= 0xdbff:
+          (
+            if p.peek() == 92 and p.peekAt(1) == 117:
+              now p.advanceByte()
+              now p.advanceByte()
+              low = readHexEscape(mut p, 4)!
+              if low < 0xdc00 or low > 0xdfff:
+                return p.err("invalid_unicode_escape", "invalid low surrogate in \\u escape")
+              hi_part = cp.sub(0xd800, saturate).mul(0x400, saturate)
+              lo_part = low.sub(0xdc00, saturate)
+              full_cp = hi_part.add(lo_part, saturate).add(0x10000, saturate)
+              pushCodePointUtf8(mut buf, full_cp, p)!
+            else:
+              return p.err("invalid_unicode_escape", "unpaired high surrogate in \\u escape")
+          )
+        else:
+          pushCodePointUtf8(mut buf, cp, p)!
+      elif esc == 85:
+        cp = readHexEscape(mut p, 8)!
+        pushCodePointUtf8(mut buf, cp, p)!
+      else:
+        return p.err("invalid_escape", "unknown escape sequence in double-quoted string")
+      now protected_len = buf.length()
+      continue
+    if b == 10 or b == 13:
+      foldQuotedLineBreak(mut p, mut buf, protected_len)
+      now protected_len = buf.length()
+      continue
+    now buf.push(b.to(uint8, wrap))
+    now p.advanceByte()
+  p.err("unterminated_string", "unterminated double-quoted string")
+
+fn isEolByte(b: int) -> bool:
+  b < 0 or b == 10 or b == 13
+
+// Non-consuming lookahead: whether current position starts a single-line
+// implicit block mapping key (`key:` or `'key':` or `"key":`).
+fn isBlockMappingStart(p: YamlParser) -> bool:
+  first = p.peek()
+  let i = p.pos
+  if first == 39:
+    now i = i.add(1, saturate)
+    while not isEolByte(byteOr(p.src, i)):
+      b = byteOr(p.src, i)
+      if b == 39:
+        if byteOr(p.src, i.add(1, saturate)) == 39:
+          now i = i.add(2, saturate)
+          continue
+        now i = i.add(1, saturate)
+        while byteOr(p.src, i) == 32 or byteOr(p.src, i) == 9:
+          now i = i.add(1, saturate)
+        return byteOr(p.src, i) == 58 and isWsOrEol(byteOr(p.src, i.add(1, saturate)))
+      now i = i.add(1, saturate)
+    return false
+  if first == 34:
+    now i = i.add(1, saturate)
+    while not isEolByte(byteOr(p.src, i)):
+      b = byteOr(p.src, i)
+      if b == 92:
+        now i = i.add(1, saturate)
+        if not isEolByte(byteOr(p.src, i)): now i = i.add(1, saturate)
+        continue
+      if b == 34:
+        now i = i.add(1, saturate)
+        while byteOr(p.src, i) == 32 or byteOr(p.src, i) == 9:
+          now i = i.add(1, saturate)
+        return byteOr(p.src, i) == 58 and isWsOrEol(byteOr(p.src, i.add(1, saturate)))
+      now i = i.add(1, saturate)
+    return false
+  // Each lookahead below is asked only when its first byte could start it.
+  if (
+    first >= 0
+    and not isFlowIndicator(first)
+    and not isUnsupportedStart(first)
+    and first != 35
+    and not (first == 63 and isBlockExplicitKey(p))
+    and first != 124
+    and first != 62
+    and not (first == 45 and (isBlockSeqEntry(p) or isDocStart(p)))
+    and not (first == 46 and isDocEnd(p))
+  ):
+    if first == 58 and isWsOrEol(p.peekAt(1)): return false
+    src = p.src
+    while i >= 0 and i < src.length():
+      b = int(src[i])
+      if b == 10 or b == 13: return false
+      if b == 32 or b == 9:
+        if byteOr(src, i.add(1, saturate)) == 35: return false
+      elif b == 58:
+        if isWsOrEol(byteOr(src, i.add(1, saturate))): return true
+      now i = i + 1
+  false
+
+fn plainScalar(mut p: YamlParser, mut s: Sink, raw: str, line: int, col: int) -> null | YamlError:
+  now s.scalar(raw, .plain, takeTag(mut p), line, col)
+
+// A key as JSON writes it, which duplicate keys are judged by: a quoted
+// key as written; a plain key under `.core` resolved to its JSON token
+// (`1`, `01` and `0x1` are all `1`), under `.serde_yaml` as written.
+fn keyText(p: YamlParser, raw: str, quoted: bool, line: int, col: int) -> str | YamlError:
+  canonKey(raw, quoted, p.resolve, line, col)
+
+struct BlockScalarLine:
+  text: str
+  is_empty: bool
+  has_nl: bool
+
+fn parseBlockScalar(mut p: YamlParser, parent_indent: int) -> str | YamlError:
+  folded = p.peek() == 62
+  now p.advanceByte()
+  let chomp = ""
+  let explicit_indent = 0
+  let step = 0
+  while step < 2:
+    b = p.peek()
+    if b == 45 and chomp == "":
+      now chomp = "strip"
+      now p.advanceByte()
+    elif b == 43 and chomp == "":
+      now chomp = "keep"
+      now p.advanceByte()
+    elif b >= 49 and b <= 57 and explicit_indent == 0:
+      now explicit_indent = b.sub(48, saturate)
+      now p.advanceByte()
+    else:
+      break
+    now step = step.add(1, saturate)
+  if chomp == "": now chomp = "clip"
+  requireRestOfLineEmpty(mut p)!
+  // YAML 1.2.2 [207]/[170]/[174]: document-root nodes have enclosing indent
+  // n = -1, so an explicit indentation indicator m (1..9) sets content indent
+  // to n + m (e.g. top-level |1 -> 0 spaces, |2 -> 1 space).
+  let content_indent = if explicit_indent > 0:
+    parent_indent.add(explicit_indent, saturate).max(0)
+  else:
+    -1
+  let max_empty_spaces = 0
+  mut raw_lines: List<BlockScalarLine> = []
+  while not p.atEof():
+    line_start_pos = p.pos
+    line_start_line = p.line
+    line_start_ls = p.line_start
+    if isDocStart(p) or isDocEnd(p): break
+    let sp = 0
+    while p.peek() == 32:
+      now sp = sp.add(1, saturate)
+      now p.advanceByte()
+    if p.atEol():
+      has_nl = not p.atEof()
+      if has_nl: now p.advanceLineBreak()
+      if content_indent < 0:
+        if sp > max_empty_spaces: now max_empty_spaces = sp
+        now raw_lines.push(BlockScalarLine(text: "", is_empty: true, has_nl: has_nl))
+      elif sp > content_indent:
+        extra = " ".repeat(sp.sub(content_indent, saturate))
+        now raw_lines.push(BlockScalarLine(text: extra, is_empty: false, has_nl: has_nl))
+      else:
+        now raw_lines.push(BlockScalarLine(text: "", is_empty: true, has_nl: has_nl))
+      continue
+    if sp <= parent_indent:
+      now p.pos = line_start_pos
+      now p.line = line_start_line
+      now p.line_start = line_start_ls
+      break
+    if content_indent < 0:
+      // YAML 1.2.2 Section 8.1.1.1: without an explicit indentation indicator,
+      // any leading empty line with more spaces than the first content line is
+      // an error.
+      if sp < max_empty_spaces:
+        return p.err(
+          "invalid_block_indent"
+          "leading empty line in block scalar has more spaces than first content line"
+        )
+      now content_indent = sp
+    if sp < content_indent:
+      return p.err("invalid_block_indent", "block scalar line is indented less than block indent")
+    text_start = line_start_pos.add(content_indent, saturate)
+    now p.skipToEol()
+    text_end = p.pos
+    has_nl = not p.atEof()
+    if has_nl: now p.advanceLineBreak()
+    line_text = sliceText(p, text_start, text_end)!
+    now raw_lines.push(BlockScalarLine(text: line_text, is_empty: false, has_nl: has_nl))
+  // Split trailing empty lines from body lines.
+  let body_end = raw_lines.length()
+  while body_end > 0:
+    last = raw_lines.get(body_end.sub(1, saturate))
+    if last is BlockScalarLine and last.is_empty:
+      now body_end = body_end.sub(1, saturate)
+    else:
+      break
+  if body_end == 0:
+    if chomp == "keep":
+      mut keep_buf = Bytes()
+      for item in raw_lines:
+        if item.has_nl: now keep_buf.push(uint8(10))
+      return keep_buf.text() catch ""
+    return ""
+  mut out = Bytes()
+  if not folded:
+    let i = 0
+    while i < body_end:
+      if i > 0: now out.push(uint8(10))
+      item = raw_lines.get(i) ?: BlockScalarLine(text: "", is_empty: true, has_nl: true)
+      now out.pushUtf8(item.text)
+      now i = i.add(1, saturate)
+  else:
+    let had_prev = false
+    let prev_more = false
+    let pending_empties = 0
+    let i = 0
+    while i < body_end:
+      item = raw_lines.get(i) ?: BlockScalarLine(text: "", is_empty: true, has_nl: true)
+      if item.is_empty or item.text == "":
+        now pending_empties = pending_empties.add(1, saturate)
+      else:
+        curr_more = item.text.startsWith(" ") or item.text.startsWith("\t")
+        if not had_prev:
+          let k = 0
+          while k < pending_empties:
+            now out.push(uint8(10))
+            now k = k.add(1, saturate)
+        elif prev_more or curr_more:
+          let k = 0
+          total_nl = pending_empties.add(1, saturate)
+          while k < total_nl:
+            now out.push(uint8(10))
+            now k = k.add(1, saturate)
+        elif pending_empties == 0:
+          now out.push(uint8(32))
+        else:
+          let k = 0
+          while k < pending_empties:
+            now out.push(uint8(10))
+            now k = k.add(1, saturate)
+        now out.pushUtf8(item.text)
+        now had_prev = true
+        now prev_more = curr_more
+        now pending_empties = 0
+      now i = i.add(1, saturate)
+  last_body = (
+    raw_lines.get(body_end.sub(1, saturate))
+    ?: BlockScalarLine(text: "", is_empty: false, has_nl: false)
+  )
+  if chomp == "clip":
+    if last_body.has_nl: now out.push(uint8(10))
+  elif chomp == "keep":
+    if last_body.has_nl: now out.push(uint8(10))
+    let j = body_end
+    while j < raw_lines.length():
+      item = raw_lines.get(j) ?: BlockScalarLine(text: "", is_empty: true, has_nl: false)
+      if item.has_nl: now out.push(uint8(10))
+      now j = j.add(1, saturate)
+  out.text() catch p.err("invalid_utf8", "invalid UTF-8 in block scalar")
+
+fn blockScalar(mut p: YamlParser, mut s: Sink, parent_indent: int) -> null | YamlError:
+  line = p.line
+  col = p.col1()
+  style: ScalarStyle = if p.peek() == 62: .folded else: .literal
+  text = parseBlockScalar(mut p, parent_indent)!
+  now s.scalar(text, style, takeTag(mut p), line, col)
+
+// A quoted scalar where a node starts.
+fn quotedScalar(mut p: YamlParser, mut s: Sink) -> null | YamlError:
+  line = p.line
+  col = p.col1()
+  if p.peek() == 39:
+    text = parseSingleQuoted(mut p)!
+    return now s.scalar(text, .single, takeTag(mut p), line, col)
+  text = parseDoubleQuoted(mut p)!
+  now s.scalar(text, .double, takeTag(mut p), line, col)
+
+// Where a plain scalar's text on this line ends, from `start`: at the line
+// break, a ` #` comment, a `: ` (or, in flow, `:` before an indicator), or
+// in flow a flow indicator.
+fn plainSegmentEnd(src: Bytes, start: int, flow: bool) -> int:
+  let i = start
+  while i >= 0 and i < src.length():
+    b = int(src[i])
+    if b == 10 or b == 13: break
+    if b == 32 or b == 9:
+      if byteOr(src, i.add(1, saturate)) == 35: break
+    elif b == 58:
+      nxt = byteOr(src, i.add(1, saturate))
+      if isWsOrEol(nxt) or (flow and isFlowIndicator(nxt)): break
+    elif flow and isFlowIndicator(b):
+      break
+    now i = i + 1
+  i
+
+fn readPlainSegmentOnLine(mut p: YamlParser, flow: bool) -> str | YamlError:
+  start = p.pos
+  end = plainSegmentEnd(p.src, start, flow)
+  now p.pos = end
+  // Only spaces and tabs come off: YAML's white space (1.2, [33] s-white).
+  // A no-break space or other Unicode white space at the end stays in the
+  // scalar, where 0.2's `trimmedPart` and P1's `trimEnd` dropped it
+  // (the 0.3.0 review's follow-up 1).
+  let stop = end
+  while stop > start:
+    last = byteOr(p.src, stop.sub(1, saturate))
+    if last != 32 and last != 9: break
+    now stop = stop.sub(1, saturate)
+  sliceText(p, start, stop)
+
+fn parsePlainScalarBlock(mut p: YamlParser, parent_indent: int) -> str | YamlError:
+  first = readPlainSegmentOnLine(mut p, false)!
+  if p.peek() == 58 and isWsOrEol(p.peekAt(1)):
+    return p.err("unexpected_colon", "nested mapping is not allowed in plain block scalar")
+  mut out = Bytes()
+  now out.pushUtf8(first)
+  while true:
+    // If a comment ends this line, a plain scalar cannot continue after a comment.
+    while p.peek() == 32 or p.peek() == 9:
+      now p.advanceByte()
+    if p.peek() == 35:
+      now p.skipToEol()
+      if not p.atEof(): now p.advanceLineBreak()
+      break
+    if p.atEof(): break
+    if not p.atEol(): return p.err("trailing_content", "unexpected content in plain scalar")
+    saved_pos = p.pos
+    saved_line = p.line
+    saved_ls = p.line_start
+    now p.advanceLineBreak()
+    let blank_lines = 0
+    let can_continue = false
+    while not p.atEof():
+      let sp = 0
+      let saw_tab = false
+      let tab_pos = 0
+      while p.peek() == 32 or p.peek() == 9:
+        if p.peek() == 9 and not saw_tab:
+          now saw_tab = true
+          now tab_pos = p.pos
+        now sp = sp.add(1, saturate)
+        now p.advanceByte()
+      if p.atEol():
+        now blank_lines = blank_lines.add(1, saturate)
+        if not p.atEof(): now p.advanceLineBreak()
+        continue
+      if p.peek() == 35 or isDocStart(p) or isDocEnd(p) or sp <= parent_indent: break
+      if saw_tab:
+        // at the tab, as skipBlankLinesAndComments names it
+        now p.pos = tab_pos
+        return p.err("tab_indentation", "tab character is not allowed for YAML indentation")
+      now can_continue = true
+      break
+    if not can_continue:
+      now p.pos = saved_pos
+      now p.line = saved_line
+      now p.line_start = saved_ls
+      if not p.atEof(): now p.advanceLineBreak()
+      break
+    if isBlockMappingStart(p):
+      return p.err("unexpected_colon", "mapping entry inside multi-line plain scalar")
+    seg = readPlainSegmentOnLine(mut p, false)!
+    if p.peek() == 58 and isWsOrEol(p.peekAt(1)):
+      return p.err("unexpected_colon", "nested mapping is not allowed in plain block scalar")
+    if blank_lines == 0:
+      now out.push(uint8(32))
+    else:
+      let k = 0
+      while k < blank_lines:
+        now out.push(uint8(10))
+        now k = k.add(1, saturate)
+    now out.pushUtf8(seg)
+  out.text() catch p.err("invalid_utf8", "invalid UTF-8 in plain scalar")
+
+fn parsePlainScalarFlow(mut p: YamlParser) -> str | YamlError:
+  mut out = Bytes()
+  let first_line = true
+  while true:
+    seg = readPlainSegmentOnLine(mut p, true)!
+    if not first_line and seg != "": now out.pushUtf8(seg)
+    if first_line:
+      now out.pushUtf8(seg)
+      now first_line = false
+    now p.skipInlineWs()
+    b = p.peek()
+    if b < 0 or b == 35 or isFlowIndicator(b) or b == 58: break
+    if b == 10 or b == 13:
+      saved_pos = p.pos
+      saved_line = p.line
+      saved_ls = p.line_start
+      let breaks = 0
+      while p.peek() == 10 or p.peek() == 13:
+        now p.advanceLineBreak()
+        now breaks = breaks.add(1, saturate)
+        now p.skipInlineWs()
+      nxt = p.peek()
+      if nxt < 0 or nxt == 35 or isFlowIndicator(nxt) or nxt == 58:
+        now p.pos = saved_pos
+        now p.line = saved_line
+        now p.line_start = saved_ls
+        break
+      if breaks == 1:
+        now out.push(uint8(32))
+      else:
+        let k = 1
+        while k < breaks:
+          now out.push(uint8(10))
+          now k = k.add(1, saturate)
+      continue
+    break
+  out.text() catch p.err("invalid_utf8", "invalid UTF-8 in flow scalar")
+
+// Whether the flow node that starts here is empty: a tag alone before a
+// `,`, `]` or `}`.
+fn flowNodeEnds(b: int) -> bool:
+  b == 44 or b == 93 or b == 125
+
+fn parseFlowSeqEntry(mut p: YamlParser, mut s: Sink, depth: int) -> null | YamlError:
+  if depth > p.max_depth: return depthError(p)
+  skipFlowWs(mut p)
+  if p.peek() == 33:
+    readTag(mut p, true)!
+    skipFlowWs(mut p)
+    if flowNodeEnds(p.peek()): return now s.scalar("", .plain, takeTag(mut p), p.line, p.col1())
+  b = p.peek()
+  if b < 0: return p.err("unexpected_eof", "unexpected end of input in flow sequence")
+  if b == 91 or b == 123: return parseFlowNode(mut p, mut s, depth)
+  if isUnsupportedStart(b) or isFlowExplicitKey(p): return unsupportedStartError(p, b)
+  if b == 124 or b == 62:
+    return p.err("invalid_flow_value", "block scalar indicator cannot appear in flow collection")
+  if b == 44 or b == 93 or b == 125:
+    return p.err("unexpected_flow_token", "unexpected flow punctuation")
+  line = p.line
+  col = p.col1()
+  let style: ScalarStyle = .plain
+  raw = if b == 39:
+    now style = .single
+    parseSingleQuoted(mut p)!
+  elif b == 34:
+    now style = .double
+    parseDoubleQuoted(mut p)!
+  else:
+    parsePlainScalarFlow(mut p)!
+  quoted = b == 39 or b == 34
+  skipFlowWs(mut p)
+  // YAML 1.2.2 [138]/[150]: a flow sequence entry may be a single-pair
+  // mapping (`ns-flow-pair`, e.g. `["k": "v"]` or `[k: v]`).
+  if (p.peek() == 58 and (quoted or isWsOrEol(p.peekAt(1)) or isFlowIndicator(p.peekAt(1)))):
+    if p.tag is str: return errAt("unsupported_tag", "a key cannot carry a tag", line, col)
+    now p.advanceByte()
+    key = keyText(p, raw, quoted, line, col)!
+    now s.mapStart(null, line, col)
+    now s.key(key, raw, style, line, col)
+    skipFlowWs(mut p)
+    val_b = p.peek()
+    if val_b == 44 or val_b == 93:
+      // The empty value sits one level down, as a written one would.
+      if depth.add(1, saturate) > p.max_depth:
+        return depthError(p)
+      now s.scalar("", .plain, null, p.line, p.col1())!
+    else:
+      parseFlowNode(mut p, mut s, depth.add(1, saturate))!
+    now s.end(p.line, p.col1())
+    return null
+  now s.scalar(raw, style, takeTag(mut p), line, col)
+
+fn parseFlowSequence(mut p: YamlParser, mut s: Sink, depth: int) -> null | YamlError:
+  if depth > p.max_depth: return depthError(p)
+  now s.seqStart(takeTag(mut p), p.line, p.col1())
+  now p.advanceByte()
+  while true:
+    skipFlowWs(mut p)
+    b = p.peek()
+    if b < 0: return p.err("unterminated_flow_sequence", "unterminated flow sequence '['")
+    if b == 93:
+      now s.end(p.line, p.col1())
+      now p.advanceByte()
+      return null
+    parseFlowSeqEntry(mut p, mut s, depth.add(1, saturate))!
+    skipFlowWs(mut p)
+    after = p.peek()
+    if after < 0: return p.err("unterminated_flow_sequence", "unterminated flow sequence '['")
+    if after == 44:
+      now p.advanceByte()
+      continue
+    if after == 93:
+      now s.end(p.line, p.col1())
+      now p.advanceByte()
+      return null
+    return p.err("expected_comma_or_bracket", "expected ',' or ']' in flow sequence")
+  null
+
+fn parseFlowMapping(mut p: YamlParser, mut s: Sink, depth: int) -> null | YamlError:
+  if depth > p.max_depth: return depthError(p)
+  now s.mapStart(takeTag(mut p), p.line, p.col1())
+  now p.advanceByte()
+  mut seen = Set<str>()
+  while true:
+    skipFlowWs(mut p)
+    b = p.peek()
+    if b < 0: return p.err("unterminated_flow_mapping", "unterminated flow mapping '{'")
+    if b == 125:
+      now s.end(p.line, p.col1())
+      now p.advanceByte()
+      return null
+    if isUnsupportedStart(b) or isFlowExplicitKey(p): return unsupportedStartError(p, b)
+    if b == 91 or b == 123:
+      return p.err("non_scalar_key", "flow mapping key must be a scalar for JSON")
+    if b == 124 or b == 62:
+      return p.err("invalid_flow_key", "block scalar indicator cannot appear in flow mapping")
+    line = p.line
+    col = p.col1()
+    let style: ScalarStyle = .plain
+    key_raw = if b == 39:
+      now style = .single
+      parseSingleQuoted(mut p)!
+    elif b == 34:
+      now style = .double
+      parseDoubleQuoted(mut p)!
+    else:
+      parsePlainScalarFlow(mut p)!
+    key = keyText(p, key_raw, b == 39 or b == 34, line, col)!
+    added = now seen.add(key)
+    if not added: return errAt("duplicate_key", "duplicate mapping key: " + key, line, col)
+    now s.key(key, key_raw, style, line, col)
+    skipFlowWs(mut p)
+    sep = p.peek()
+    if sep == 58:
+      now p.advanceByte()
+      skipFlowWs(mut p)
+      val_b = p.peek()
+      if val_b == 44 or val_b == 125:
+        // The empty value sits one level down, as a written one would.
+        if depth.add(1, saturate) > p.max_depth:
+          return depthError(p)
+        now s.scalar("", .plain, null, p.line, p.col1())!
+      else:
+        parseFlowNode(mut p, mut s, depth.add(1, saturate))!
+    elif sep == 44 or sep == 125:
+      if depth.add(1, saturate) > p.max_depth: return depthError(p)
+      now s.scalar("", .plain, null, p.line, p.col1())!
+    else:
+      return p.err("expected_colon", "expected ':' after flow mapping key")
+    skipFlowWs(mut p)
+    after = p.peek()
+    if after < 0: return p.err("unterminated_flow_mapping", "unterminated flow mapping '{'")
+    if after == 44:
+      now p.advanceByte()
+      continue
+    if after == 125:
+      now s.end(p.line, p.col1())
+      now p.advanceByte()
+      return null
+    return p.err("expected_comma_or_brace", "expected ',' or '}' in flow mapping")
+  null
+
+fn parseFlowNode(mut p: YamlParser, mut s: Sink, depth: int) -> null | YamlError:
+  if depth > p.max_depth: return depthError(p)
+  skipFlowWs(mut p)
+  if p.peek() == 33:
+    readTag(mut p, true)!
+    skipFlowWs(mut p)
+    if flowNodeEnds(p.peek()): return now s.scalar("", .plain, takeTag(mut p), p.line, p.col1())
+  b = p.peek()
+  if b < 0: return p.err("unexpected_eof", "unexpected end of input in flow collection")
+  if b == 91: return parseFlowSequence(mut p, mut s, depth)
+  if b == 123: return parseFlowMapping(mut p, mut s, depth)
+  if b == 39 or b == 34: return quotedScalar(mut p, mut s)
+  if isUnsupportedStart(b) or isFlowExplicitKey(p): return unsupportedStartError(p, b)
+  if b == 124 or b == 62:
+    return p.err("invalid_flow_value", "block scalar indicator cannot appear in flow collection")
+  if b == 44 or b == 93 or b == 125:
+    return p.err("unexpected_flow_token", "unexpected flow punctuation")
+  line = p.line
+  col = p.col1()
+  raw = parsePlainScalarFlow(mut p)!
+  if p.peek() == 58: return p.err("unexpected_colon", "unexpected ':' in flow value")
+  plainScalar(mut p, mut s, raw, line, col)
+
+// A block mapping key and its `:`; gives the key's text and whether it was
+// quoted.
+fn parseBlockKey(mut p: YamlParser) -> (str, ScalarStyle) | YamlError:
+  b = p.peek()
+  if b == 39 or b == 34:
+    text = if b == 39: parseSingleQuoted(mut p)! else: parseDoubleQuoted(mut p)!
+    now p.skipInlineWs()
+    if p.peek() != 58 or not isWsOrEol(p.peekAt(1)):
+      return p.err("expected_colon", "expected ':' after quoted mapping key")
+    now p.advanceByte()
+    style: ScalarStyle = if b == 39: .single else: .double
+    return (text, style)
+  raw = readPlainSegmentOnLine(mut p, false)!
+  if p.peek() != 58 or not isWsOrEol(p.peekAt(1)):
+    return p.err("expected_colon", "expected ':' after mapping key")
+  now p.advanceByte()
+  (raw, .plain)
+
+fn parseBlockMapping(
+  mut p: YamlParser
+  mut s: Sink
+  map_indent: int
+  depth: int
+) -> null | YamlError:
+  if depth > p.max_depth: return depthError(p)
+  now s.mapStart(takeTag(mut p), p.line, p.col1())
+  mut seen = Set<str>()
+  let first = true
+  while true:
+    if not first:
+      skipBlankLinesAndComments(mut p)!
+      if p.atEof() or isDocStart(p) or isDocEnd(p): break
+      ind = p.col()
+      if ind < map_indent: break
+      if ind > map_indent:
+        return p.err("bad_indentation", "unexpected extra indentation in block mapping")
+      if isBlockSeqEntry(p):
+        return p.err("unexpected_sequence", "unexpected sequence entry in block mapping")
+      b = p.peek()
+      if isUnsupportedStart(b) or isBlockExplicitKey(p): return unsupportedStartError(p, b)
+      if not isBlockMappingStart(p):
+        return p.err("expected_mapping_key", "expected mapping key at block indentation")
+    now first = false
+    line = p.line
+    col = p.col1()
+    kq = parseBlockKey(mut p)!
+    (raw, style) = kq
+    key = keyText(p, raw, style != ScalarStyle.plain, line, col)!
+    added = now seen.add(key)
+    if not added: return errAt("duplicate_key", "duplicate mapping key: " + key, line, col)
+    now s.key(key, raw, style, line, col)
+    parseValueAfterIndicator(mut p, mut s, map_indent, true, false, false, depth.add(1, saturate))!
+  now s.end(p.line, p.col1())
+  null
+
+fn parseBlockSequence(
+  mut p: YamlParser
+  mut s: Sink
+  seq_indent: int
+  depth: int
+) -> null | YamlError:
+  if depth > p.max_depth: return depthError(p)
+  now s.seqStart(takeTag(mut p), p.line, p.col1())
+  let first = true
+  while true:
+    if not first:
+      skipBlankLinesAndComments(mut p)!
+      if p.atEof() or isDocStart(p) or isDocEnd(p): break
+      ind = p.col()
+      if ind < seq_indent: break
+      if ind > seq_indent:
+        return p.err("bad_indentation", "unexpected extra indentation in block sequence")
+      if not isBlockSeqEntry(p): break
+    now first = false
+    now p.advanceByte()
+    parseValueAfterIndicator(mut p, mut s, seq_indent, false, true, true, depth.add(1, saturate))!
+  now s.end(p.line, p.col1())
+  null
+
+fn parseNodeAtCurrentLine(
+  mut p: YamlParser
+  mut s: Sink
+  parent_indent: int
+  depth: int
+) -> null | YamlError:
+  if depth > p.max_depth: return depthError(p)
+  ind = p.col()
+  b = p.peek()
+  if isUnsupportedStart(b) or isBlockExplicitKey(p): return unsupportedStartError(p, b)
+  if isBlockSeqEntry(p): return parseBlockSequence(mut p, mut s, ind, depth)
+  if isBlockMappingStart(p): return parseBlockMapping(mut p, mut s, ind, depth)
+  if b == 91 or b == 123:
+    parseFlowNode(mut p, mut s, depth)!
+    return requireRestOfLineEmpty(mut p)
+  if b == 124 or b == 62: return blockScalar(mut p, mut s, parent_indent)
+  if b == 39 or b == 34:
+    quotedScalar(mut p, mut s)!
+    return requireRestOfLineEmpty(mut p)
+  line = p.line
+  col = p.col1()
+  raw = parsePlainScalarBlock(mut p, parent_indent)!
+  plainScalar(mut p, mut s, raw, line, col)
+
+fn parseValueAfterIndicator(
+  mut p: YamlParser
+  mut s: Sink
+  parent_indent: int
+  allow_same_indent_seq: bool
+  allow_compact_map: bool
+  allow_compact_seq: bool
+  depth: int
+) -> null | YamlError:
+  let had_ws = false
+  while p.peek() == 32 or p.peek() == 9:
+    now had_ws = true
+    now p.advanceByte()
+  // past the white space, so the refusal names the value, as the flow
+  // readers do
+  if depth > p.max_depth:
+    return depthError(p)
+  // A tag before the value, on the same line: it names the node that
+  // follows, inline or on the lines below.
+  if p.peek() == 33 and had_ws:
+    readTag(mut p, false)!
+    now had_ws = false
+    while p.peek() == 32 or p.peek() == 9:
+      now had_ws = true
+      now p.advanceByte()
+  // Empty on current line (or only a comment): look on following lines.
+  if p.atEol() or p.peek() == 35:
+    if p.peek() == 35:
+      if not had_ws: return p.err("missing_comment_space", "comment must be preceded by whitespace")
+      now p.skipToEol()
+    empty_line = p.line
+    empty_col = p.col1()
+    if not p.atEof(): now p.advanceLineBreak()
+    skipBlankLinesAndComments(mut p)!
+    if p.atEof() or isDocStart(p) or isDocEnd(p):
+      return now s.scalar("", .plain, takeTag(mut p), empty_line, empty_col)
+    ind = p.col()
+    if ind < parent_indent: return now s.scalar("", .plain, takeTag(mut p), empty_line, empty_col)
+    if ind == parent_indent:
+      if allow_same_indent_seq and isBlockSeqEntry(p):
+        return parseBlockSequence(mut p, mut s, ind, depth)
+      return now s.scalar("", .plain, takeTag(mut p), empty_line, empty_col)
+    return parseNodeAtCurrentLine(mut p, mut s, parent_indent, depth)
+  // Value starts inline on the same line.
+  b = p.peek()
+  if isUnsupportedStart(b) or isBlockExplicitKey(p): return unsupportedStartError(p, b)
+  if allow_compact_seq and isBlockSeqEntry(p):
+    return parseBlockSequence(mut p, mut s, p.col(), depth)
+  if allow_compact_map and isBlockMappingStart(p):
+    if p.tag is str:
+      return p.err("unsupported_tag", "a tag before a mapping key on the same line is ambiguous")
+    return parseBlockMapping(mut p, mut s, p.col(), depth)
+  if b == 124 or b == 62: return blockScalar(mut p, mut s, parent_indent)
+  if b == 91 or b == 123:
+    parseFlowNode(mut p, mut s, depth)!
+    return requireRestOfLineEmpty(mut p)
+  if b == 39 or b == 34:
+    quotedScalar(mut p, mut s)!
+    return requireRestOfLineEmpty(mut p)
+  if isBlockSeqEntry(p):
+    return p.err("unexpected_sequence", "block sequence cannot start inline after ':'")
+  line = p.line
+  col = p.col1()
+  raw = parsePlainScalarBlock(mut p, parent_indent)!
+  plainScalar(mut p, mut s, raw, line, col)
+
+// Read the one document of `text` into a new sink: JSON when `json_mode`,
+// events otherwise. An empty document gives a sink with no events in event
+// mode and an `empty_document` refusal in JSON mode, as our OpenAPI
+// importer's reader gave.
+fn readDocument(text: str, options: ParseOptions, json_mode: bool) -> Sink | YamlError:
+  src = text.bytes()
+  if src.length() > options.max_bytes:
+    return errAt(
+      "too_large"
+      f'YAML text is ${src.length()} bytes, over the limit of ${options.max_bytes}'
+      1
+      1
+    )
+  let start_pos = 0
+  if (
+    src.length() >= 3
+    and (src.get(0) ?: uint8(0)) == uint8(0xef)
+    and (src.get(1) ?: uint8(0)) == uint8(0xbb)
+    and (src.get(2) ?: uint8(0)) == uint8(0xbf)
+  ):
+    now start_pos = 3
+  mut p = YamlParser(
+    text: text
+    src: src
+    len: src.length()
+    resolve: options.resolve
+    tags: options.tags
+    max_depth: options.max_depth
+    pos: start_pos
+    line: 1
+    line_start: start_pos
+  )
+  mut s = Sink(
+    json_mode: json_mode
+    resolve: options.resolve
+    tags: options.tags
+    w: json.jsonWriter()
+    events: []
+    wrapped: []
+  )
+  skipBlankLinesAndComments(mut p)!
+  if p.atEof():
+    if json_mode: return p.err("empty_document", "YAML document is empty")
+    return s
+  if p.peek() == 37: return p.err("unsupported_directive", "YAML directives (%) are not supported")
+  if isDocStart(p):
+    now p.advanceByte()
+    now p.advanceByte()
+    now p.advanceByte()
+    parseValueAfterIndicator(mut p, mut s, -1, true, true, true, 0)!
+  else:
+    parseNodeAtCurrentLine(mut p, mut s, -1, 0)!
+  skipBlankLinesAndComments(mut p)!
+  if isDocEnd(p):
+    now p.advanceByte()
+    now p.advanceByte()
+    now p.advanceByte()
+    requireRestOfLineEmpty(mut p)!
+    skipBlankLinesAndComments(mut p)!
+  if not p.atEof():
+    if isDocStart(p):
+      return p.err("multiple_documents", "multi-document YAML streams are not supported")
+    return p.err("trailing_content", "unexpected trailing content after YAML document")
+  s

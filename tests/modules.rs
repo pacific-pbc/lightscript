@@ -1,8 +1,11 @@
 //! P0: modules and `import`.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -538,6 +541,598 @@ fn a_nested_directory_named_like_a_dependency_is_refused() {
     );
 }
 
+/// The flat command-line and root deps.lsc dependency namespace is shared
+/// by every loaded package. A sibling directory unused by this package is
+/// harmless only when another loaded package actually imports that name.
+fn flat_transitive_workspace(name: &str) -> PathBuf {
+    workspace(
+        name,
+        &[
+            (
+                "fixture_app/main.lsc",
+                "import p2land as shared\n\nfn main() -> int in 0..255:\n  if shared.answer() == 7:\n    0\n  else:\n    1\n",
+            ),
+            ("fixture_app/deps.lsc", "[]\n"),
+            ("fixture_app/testrunner/local.lsc", "pub fn local() -> int: 99\n"),
+            (
+                "external/p2land/lib.lsc",
+                "import testrunner as shared\n\npub fn answer() -> int: shared.answer()\n",
+            ),
+            ("external/testrunner/lib.lsc", "pub fn answer() -> int: 7\n"),
+            ("external/testrunner/foo/lib.lsc", "pub fn answer() -> int: 7\n"),
+        ],
+    )
+}
+
+const FLAT_TRANSITIVE_DEPS: &[&str] =
+    &["--dep", "p2land=external/p2land", "--dep", "testrunner=external/testrunner"];
+const TESTRUNNER_CLASH: &str = "the directory `testrunner/` and the dependency `testrunner` share a name: rename the directory or the dependency";
+
+fn flat_transitive_lsc(dir: &Path, args: &[&str]) -> Output {
+    lsc(dir, &[args, FLAT_TRANSITIVE_DEPS].concat())
+}
+
+fn assert_testrunner_clash(output: &Output) {
+    assert!(!output.status.success(), "expected a dependency clash: {}", stdout(output));
+    assert!(stderr(output).contains(TESTRUNNER_CLASH), "{}", stderr(output));
+}
+
+#[test]
+fn a_flat_transitive_dep_does_not_claim_an_unused_sibling_directory() {
+    let dir = flat_transitive_workspace("flat-transitive-cli");
+    // The same spelling `shared` is a per-file alias, not evidence that
+    // the root imports the colliding dependency `testrunner`.
+    for args in [
+        vec!["check", "fixture_app/main.lsc"],
+        vec!["build", "fixture_app/main.lsc", "-o", "out"],
+        vec!["migrate", "--check", "--from", "lsc-2ba86be0", "fixture_app/main.lsc"],
+        vec!["sources", "fixture_app/main.lsc"],
+        vec!["run", "fixture_app/main.lsc"],
+    ] {
+        let output = flat_transitive_lsc(&dir, &args);
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        if args[0] == "sources" {
+            let listed = stdout(&output);
+            assert!(listed.contains("external/testrunner/lib.lsc"), "{listed}");
+            assert!(!listed.contains("fixture_app/testrunner/local.lsc"), "{listed}");
+        }
+    }
+    std::fs::write(
+        dir.join("fixture_app/test_flat.lsc"),
+        "import p2land\n\nfn main() -> int in 0..255:\n  if p2land.answer() == 7:\n    0\n  else:\n    1\n",
+    )
+    .unwrap();
+    let output = flat_transitive_lsc(&dir, &["test", "fixture_app/test_flat.lsc"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+}
+
+#[test]
+fn an_import_free_single_file_still_refuses_an_unused_external_clash() {
+    let dir = flat_transitive_workspace("flat-transitive-import-free-file");
+    std::fs::write(dir.join("fixture_app/test_unused.lsc"), "fn main(): pass\n").unwrap();
+    for args in [
+        vec!["check", "fixture_app/test_unused.lsc"],
+        vec!["build", "fixture_app/test_unused.lsc", "-o", "out"],
+        vec!["migrate", "--check", "--from", "lsc-2ba86be0", "fixture_app/test_unused.lsc"],
+        vec!["run", "fixture_app/test_unused.lsc"],
+        vec!["test", "fixture_app/test_unused.lsc"],
+    ] {
+        // p2land's source mentions testrunner but no import loads p2land.
+        let output = flat_transitive_lsc(&dir, &args);
+        let shown = format!(
+            "{args:?}: status {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            stdout(&output),
+            stderr(&output)
+        );
+        assert!(!output.status.success(), "{shown}");
+        assert!(
+            stdout(&output).contains(TESTRUNNER_CLASH) || stderr(&output).contains(TESTRUNNER_CLASH),
+            "{shown}"
+        );
+    }
+}
+
+#[test]
+fn an_explicit_dependency_source_is_folded_before_sibling_clashes_are_checked() {
+    let dir = flat_transitive_workspace("flat-transitive-folded-root");
+    for args in [
+        vec!["check", "fixture_app/main.lsc", "external/p2land/lib.lsc"],
+        vec!["build", "fixture_app/main.lsc", "external/p2land/lib.lsc", "-o", "out"],
+    ] {
+        let output = flat_transitive_lsc(&dir, &args);
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+    }
+}
+
+#[test]
+fn several_root_sources_still_refuse_a_direct_colliding_import() {
+    for (name, import) in [("plain", "testrunner"), ("nested", "testrunner/foo")] {
+        let dir = flat_transitive_workspace(&format!("flat-transitive-several-roots-{name}"));
+        std::fs::write(
+            dir.join("fixture_app/extra.lsc"),
+            format!("import {import} as local\n\nfn extra() -> int: local.answer()\n"),
+        )
+        .unwrap();
+        // Neither source folds into a dependency. These imports are
+        // deferred until namedOnce validates the settled root package.
+        for args in [
+            vec!["check", "fixture_app/main.lsc", "fixture_app/extra.lsc"],
+            vec!["check", "fixture_app"],
+            vec!["build", "fixture_app/main.lsc", "fixture_app/extra.lsc", "-o", "out"],
+            vec!["run", "fixture_app/main.lsc", "fixture_app/extra.lsc"],
+        ] {
+            assert_testrunner_clash(&flat_transitive_lsc(&dir, &args));
+        }
+    }
+}
+
+#[test]
+fn another_packages_nonroot_module_counts_as_a_transitive_user() {
+    let dir = flat_transitive_workspace("flat-transitive-user-module");
+    std::fs::create_dir_all(dir.join("external/p2land/helper")).unwrap();
+    std::fs::write(
+        dir.join("external/p2land/helper/lib.lsc"),
+        "import testrunner\n\npub fn answer() -> int: testrunner.answer()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("external/p2land/lib.lsc"),
+        "import helper\n\npub fn answer() -> int: helper.answer()\n",
+    )
+    .unwrap();
+    let output = flat_transitive_lsc(&dir, &["check", "fixture_app/main.lsc"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+}
+
+#[test]
+fn a_transitive_user_does_not_excuse_a_dep_physically_inside_the_same_name_directory() {
+    let dir = flat_transitive_workspace("flat-transitive-dep-inside");
+    let output = lsc(
+        &dir,
+        &[
+            "check",
+            "fixture_app/main.lsc",
+            "--dep",
+            "p2land=external/p2land",
+            "--dep",
+            "testrunner=fixture_app/testrunner",
+        ],
+    );
+    assert!(!output.status.success(), "expected a dependency inside the package error");
+    assert!(
+        stderr(&output).contains("the dependency `testrunner` is inside the package's own directory under the same name: move it under `deps/`"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn root_deps_lsc_has_the_same_flat_transitive_namespace() {
+    let dir = flat_transitive_workspace("flat-transitive-deps-lsc");
+    std::fs::write(
+        dir.join("fixture_app/deps.lsc"),
+        "[\n  Dep(name: \"p2land\", path: \"../external/p2land\")\n  Dep(name: \"testrunner\", path: \"../external/testrunner\")\n]\n",
+    )
+    .unwrap();
+    for args in [
+        vec!["check", "fixture_app/main.lsc"],
+        vec!["build", "fixture_app/main.lsc", "-o", "out"],
+        vec!["migrate", "--check", "--from", "lsc-2ba86be0", "fixture_app/main.lsc"],
+    ] {
+        let output = lsc(&dir, &args);
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+    }
+    std::fs::write(
+        dir.join("fixture_app/main.lsc"),
+        "import p2land\nimport testrunner\n\nfn main() -> int in 0..255:\n  if p2land.answer() == 7:\n    0\n  else:\n    1\n",
+    )
+    .unwrap();
+    assert_testrunner_clash(&lsc(&dir, &["check", "fixture_app/main.lsc"]));
+}
+
+#[test]
+fn a_manifest_scoped_transitive_dep_does_not_claim_the_roots_local_module() {
+    let dir = flat_transitive_workspace("manifest-transitive-scope");
+    std::fs::remove_file(dir.join("fixture_app/deps.lsc")).unwrap();
+    std::fs::write(
+        dir.join("fixture_app/package.lsc"),
+        "Package(\n  name: \"pacific/tools\"\n  version: \"0.1.0\"\n  deps: [Dep(name: \"p2land\", path: \"../external/p2land\")]\n)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("external/p2land/package.lsc"),
+        "Package(\n  name: \"pacific/p2land\"\n  version: \"0.1.0\"\n  deps: [Dep(name: \"testrunner\", path: \"../testrunner\")]\n)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("external/testrunner/package.lsc"),
+        "Package(name: \"pacific/testrunner\", version: \"0.1.0\")\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("fixture_app/testrunner/local.lsc"), "pub fn answer() -> int: 99\n").unwrap();
+    std::fs::write(
+        dir.join("fixture_app/main.lsc"),
+        "import p2land\nimport testrunner as local\n\nfn main() -> int in 0..255:\n  if p2land.answer() == 7 and local.answer() == 99:\n    0\n  else:\n    1\n",
+    )
+    .unwrap();
+    let output = lsc(&dir, &["pkg", "lock", "fixture_app"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = lsc(&dir, &["check", "fixture_app"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+}
+
+#[test]
+fn direct_imports_keep_the_clash_even_when_another_package_imports_the_dep() {
+    for (name, import) in [("plain", "testrunner"), ("nested", "testrunner/foo")] {
+        let dir = flat_transitive_workspace(&format!("flat-transitive-direct-{name}"));
+        std::fs::write(
+            dir.join("fixture_app/main.lsc"),
+            format!("import p2land\nimport {import} as local\n\nfn main() -> int in 0..255:\n  if p2land.answer() == 7:\n    0\n  else:\n    1\n"),
+        )
+        .unwrap();
+        assert_testrunner_clash(&flat_transitive_lsc(&dir, &["check", "fixture_app/main.lsc"]));
+    }
+    // Every loaded module in the root package counts, not just main.lsc.
+    let dir = flat_transitive_workspace("flat-transitive-direct-module");
+    std::fs::create_dir_all(dir.join("fixture_app/helper")).unwrap();
+    std::fs::write(
+        dir.join("fixture_app/helper/lib.lsc"),
+        "import testrunner as local\n\npub fn answer() -> int: local.answer()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("fixture_app/main.lsc"),
+        "import helper\nimport p2land\n\nfn main() -> int in 0..255:\n  if helper.answer() == p2land.answer():\n    0\n  else:\n    1\n",
+    )
+    .unwrap();
+    assert_testrunner_clash(&flat_transitive_lsc(&dir, &["check", "fixture_app/main.lsc"]));
+}
+
+#[test]
+fn only_another_loaded_packages_import_can_excuse_the_sibling_clash() {
+    for (name, main) in
+        [("unused", "fn main(): pass\n"), ("unimported-package", "import p2land\n\nfn main(): pass\n")]
+    {
+        let dir = flat_transitive_workspace(&format!("flat-transitive-{name}"));
+        std::fs::write(dir.join("fixture_app/main.lsc"), main).unwrap();
+        if name == "unimported-package" {
+            // p2land is loaded but does not import testrunner. A CLI dep
+            // whose source declares that import but is never loaded is
+            // not a transitive user.
+            std::fs::write(dir.join("external/p2land/lib.lsc"), "pub fn answer() -> int: 7\n").unwrap();
+        }
+        std::fs::create_dir_all(dir.join("external/unloaded")).unwrap();
+        std::fs::write(
+            dir.join("external/unloaded/lib.lsc"),
+            "import testrunner\n\npub fn answer() -> int: testrunner.answer()\n",
+        )
+        .unwrap();
+        assert_testrunner_clash(&flat_transitive_lsc(
+            &dir,
+            &["check", "fixture_app/main.lsc", "--dep", "unloaded=external/unloaded"],
+        ));
+    }
+}
+
+#[test]
+fn a_loaded_dependency_can_also_have_an_unused_colliding_sibling() {
+    let dir = flat_transitive_workspace("flat-transitive-nonroot-sibling");
+    std::fs::create_dir_all(dir.join("external/p2land/testrunner")).unwrap();
+    std::fs::write(dir.join("external/p2land/testrunner/local.lsc"), "pub fn answer() -> int: 99\n").unwrap();
+    std::fs::create_dir_all(dir.join("external/worker")).unwrap();
+    std::fs::write(
+        dir.join("external/worker/lib.lsc"),
+        "import testrunner\n\npub fn answer() -> int: testrunner.answer()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("external/p2land/lib.lsc"),
+        "import worker\n\npub fn answer() -> int: worker.answer()\n",
+    )
+    .unwrap();
+    let args = ["check", "fixture_app/main.lsc", "--dep", "worker=external/worker"];
+    let output = flat_transitive_lsc(&dir, &args);
+    assert!(output.status.success(), "{}", stderr(&output));
+    // Importing from a non-root module of that dependency makes it a
+    // direct user too, so the exception no longer applies to p2land.
+    std::fs::create_dir_all(dir.join("external/p2land/helper")).unwrap();
+    std::fs::write(
+        dir.join("external/p2land/helper/lib.lsc"),
+        "import testrunner\n\npub fn answer() -> int: testrunner.answer()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("external/p2land/lib.lsc"),
+        "import helper\nimport worker\n\npub fn answer() -> int: helper.answer()\n",
+    )
+    .unwrap();
+    assert_testrunner_clash(&flat_transitive_lsc(&dir, &args));
+}
+
+#[test]
+fn an_empty_or_non_lsc_folder_does_not_clash_with_a_flat_dependency() {
+    let dir = workspace(
+        "flat-empty-non-lsc-folder",
+        &[
+            (
+                "fixture_app/main.lsc",
+                "import legacycost\n\nfn main() -> int in 0..255:\n  if legacycost.answer() == 7:\n    0\n  else:\n    1\n",
+            ),
+            ("fixture_app/deps.lsc", "[]\n"),
+            ("external/legacycost/lib.lsc", "pub fn answer() -> int: 7\n"),
+            ("external/legacycost/models/README.md", "# model cards\n"),
+            ("external/legacycost/models/catalogs/routes.json", "{}\n"),
+            ("external/models/lib.lsc", "pub fn answer() -> int: 11\n"),
+        ],
+    );
+    // Empty folder in the root package beside a flat dep of the same name,
+    // plus symlink loops within non-`.lsc` folders to confirm termination.
+    std::fs::create_dir_all(dir.join("fixture_app/models")).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(".", dir.join("fixture_app/models/loop")).unwrap();
+        std::os::unix::fs::symlink("..", dir.join("external/legacycost/models/catalogs/loop")).unwrap();
+    }
+    let deps = ["--dep", "legacycost=external/legacycost", "--dep", "models=external/models"];
+    for base in [
+        vec!["check", "fixture_app/main.lsc"],
+        vec!["build", "fixture_app/main.lsc", "-o", "out"],
+        vec!["run", "fixture_app/main.lsc"],
+        vec!["sources", "fixture_app/main.lsc"],
+    ] {
+        let output = lsc(&dir, &[&base[..], &deps[..]].concat());
+        assert!(output.status.success(), "{base:?}: {}", stderr(&output));
+    }
+    // Directly importing `models` while `fixture_app/models/` has no `.lsc`
+    // files resolves cleanly to the dependency `external/models`.
+    std::fs::write(
+        dir.join("fixture_app/use_models.lsc"),
+        "import models\n\nfn main() -> int in 0..255:\n  if models.answer() == 11:\n    0\n  else:\n    1\n",
+    )
+    .unwrap();
+    let output = lsc(&dir, &[&["run", "fixture_app/use_models.lsc"][..], &deps[..]].concat());
+    assert!(output.status.success(), "direct import with empty sibling: {}", stderr(&output));
+    // A dependency physically inside the package under the same name is still
+    // refused even when empty.
+    let inside = lsc(&dir, &["check", "fixture_app/main.lsc", "--dep", "models=fixture_app/models"]);
+    assert!(!inside.status.success(), "expected dep-inside refusal");
+    assert!(
+        stderr(&inside).contains(
+            "the dependency `models` is inside the package's own directory under the same name: move it under `deps/`"
+        ),
+        "{}",
+        stderr(&inside)
+    );
+    // Once a nested `.lsc` source appears inside the non-`.lsc` folder, the
+    // real flat dependency clash is refused.
+    std::fs::write(dir.join("external/legacycost/models/catalogs/real.lsc"), "pub fn card() -> int: 1\n")
+        .unwrap();
+    let clashed = lsc(&dir, &[&["check", "fixture_app/main.lsc"][..], &deps[..]].concat());
+    assert!(!clashed.status.success(), "expected real clash once .lsc file is added");
+    assert!(
+        stderr(&clashed).contains(
+            "the directory `models/` and the dependency `models` share a name: rename the directory or the dependency"
+        ),
+        "{}",
+        stderr(&clashed)
+    );
+}
+
+#[test]
+fn non_source_and_unreadable_folder_edge_cases_for_dependency_clashes() {
+    // 1. `--dep`: hidden subdirs holding `.lsc` files and folders holding only
+    // `package.lsc` / `deps.lsc` do not clash, whereas an unreadable subfolder
+    // fails closed with the clash error.
+    let dir = workspace(
+        "dep-folder-clash-edges",
+        &[
+            (
+                "fixture_app/main.lsc",
+                "import models\n\nfn main() -> int in 0..255:\n  if models.answer() == 11:\n    0\n  else:\n    1\n",
+            ),
+            ("fixture_app/deps.lsc", "[]\n"),
+            ("fixture_app/models/.hidden/ignored.lsc", "pub fn ignored() -> int: 1\n"),
+            ("fixture_app/models/package.lsc", "Package(name: \"ignored/pkg\", version: \"0.1.0\")\n"),
+            ("fixture_app/models/deps.lsc", "[]\n"),
+            ("external/models/lib.lsc", "pub fn answer() -> int: 11\n"),
+        ],
+    );
+    let deps = ["--dep", "models=external/models"];
+    let ok = lsc(&dir, &[&["check", "fixture_app/main.lsc"][..], &deps[..]].concat());
+    assert!(ok.status.success(), "hidden .lsc and package.lsc/deps.lsc should not clash: {}", stderr(&ok));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = dir.join("fixture_app/models/locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&locked).is_err();
+        if unreadable {
+            let refused = lsc(&dir, &[&["check", "fixture_app/main.lsc"][..], &deps[..]].concat());
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(!refused.status.success(), "expected clash on unreadable subfolder");
+            assert!(
+                stderr(&refused).contains(
+                    "the directory `models/` and the dependency `models` share a name: rename the directory or the dependency"
+                ),
+                "{}",
+                stderr(&refused)
+            );
+        } else {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    // 2. `package.lsc` (`dependencyFolders`): an empty same-named folder does
+    // not clash, while adding a `.lsc` source inside it is refused.
+    let pkg_dir = workspace(
+        "manifest-empty-folder-clash",
+        &[
+            (
+                "fixture_app/package.lsc",
+                "Package(\n  name: \"pacific/app\"\n  version: \"0.1.0\"\n  deps: [Dep(name: \"models\", path: \"../external/models\")]\n)\n",
+            ),
+            (
+                "fixture_app/main.lsc",
+                "import models\n\nfn main() -> int in 0..255:\n  if models.answer() == 11:\n    0\n  else:\n    1\n",
+            ),
+            ("external/models/package.lsc", "Package(name: \"pacific/models\", version: \"0.1.0\")\n"),
+            ("external/models/lib.lsc", "pub fn answer() -> int: 11\n"),
+        ],
+    );
+    std::fs::create_dir_all(pkg_dir.join("fixture_app/models")).unwrap();
+    let locked_pkg = lsc(&pkg_dir, &["pkg", "lock", "fixture_app"]);
+    assert!(locked_pkg.status.success(), "pkg lock with empty sibling: {}", stderr(&locked_pkg));
+    let checked_ok = lsc(&pkg_dir, &["check", "fixture_app"]);
+    assert!(checked_ok.status.success(), "check with empty sibling: {}", stderr(&checked_ok));
+
+    std::fs::write(pkg_dir.join("fixture_app/models/local.lsc"), "pub fn local() -> int: 1\n").unwrap();
+    let checked_clash = lsc(&pkg_dir, &["check", "fixture_app"]);
+    assert!(!checked_clash.status.success(), "expected manifest clash after .lsc added");
+    assert!(
+        stderr(&checked_clash).contains(
+            "the directory `models/` and the dependency `models` share a name: rename the directory or the dependency"
+        ),
+        "{}",
+        stderr(&checked_clash)
+    );
+}
+
+#[test]
+fn directory_clash_walk_bound_fails_closed_for_dep_and_manifest() {
+    // 1. `--dep`: a non-`.lsc` sibling folder at the 1,024-entry walk bound
+    // does not clash; adding entry 1,025 fails closed with the walk-bound
+    // error naming the limit, so warm `lsc run` / `lsc check` loads never
+    // traverse unbounded data trees.
+    let dir = workspace(
+        "dep-folder-walk-bound",
+        &[
+            (
+                "fixture_app/main.lsc",
+                "import models\n\nfn main() -> int in 0..255:\n  if models.answer() == 11:\n    0\n  else:\n    1\n",
+            ),
+            ("fixture_app/deps.lsc", "[]\n"),
+            ("external/models/lib.lsc", "pub fn answer() -> int: 11\n"),
+        ],
+    );
+    let sibling = dir.join("fixture_app/models");
+    std::fs::create_dir_all(&sibling).unwrap();
+    for i in 0..1024 {
+        std::fs::write(sibling.join(format!("item-{i:04}.txt")), "").unwrap();
+    }
+    let deps = ["--dep", "models=external/models"];
+    let at_bound = lsc(&dir, &[&["check", "fixture_app/main.lsc"][..], &deps[..]].concat());
+    assert!(
+        at_bound.status.success(),
+        "1,024 non-.lsc entries should be within walk bound: {}",
+        stderr(&at_bound)
+    );
+
+    std::fs::write(sibling.join("item-1024.txt"), "").unwrap();
+    let over_bound = lsc(&dir, &[&["check", "fixture_app/main.lsc"][..], &deps[..]].concat());
+    assert!(!over_bound.status.success(), "1,025 non-.lsc entries should fail closed");
+    assert!(
+        stderr(&over_bound).contains(
+            "lsc stops looking for module sources in `models/` after 1024 entries: rename the directory or the dependency"
+        ),
+        "{}",
+        stderr(&over_bound)
+    );
+
+    // The bound sums entries across the folder and all non-hidden
+    // subdirectories: 5 subdirectories x 210 files = 1,055 entries total,
+    // even though no single folder exceeds 1,024 entries.
+    let nested_dir = workspace(
+        "dep-folder-walk-bound-nested",
+        &[
+            (
+                "fixture_app/main.lsc",
+                "import models\n\nfn main() -> int in 0..255:\n  if models.answer() == 11:\n    0\n  else:\n    1\n",
+            ),
+            ("fixture_app/deps.lsc", "[]\n"),
+            ("external/models/lib.lsc", "pub fn answer() -> int: 11\n"),
+        ],
+    );
+    for sub in 0..5 {
+        let sub_dir = nested_dir.join(format!("fixture_app/models/sub-{sub}"));
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        for i in 0..210 {
+            std::fs::write(sub_dir.join(format!("item-{i:03}.txt")), "").unwrap();
+        }
+    }
+    let nested_over = lsc(&nested_dir, &[&["check", "fixture_app/main.lsc"][..], &deps[..]].concat());
+    assert!(!nested_over.status.success(), "nested total > 1,024 entries should fail closed");
+    assert!(
+        stderr(&nested_over).contains(
+            "lsc stops looking for module sources in `models/` after 1024 entries: rename the directory or the dependency"
+        ),
+        "{}",
+        stderr(&nested_over)
+    );
+
+    // 2. `package.lsc` (`dependencyFolders` via shared `packageDependencyClashes`):
+    // same walk bound holds, and a dependency sitting physically at `<pkg>/<name>`
+    // is refused even when empty.
+    let pkg_dir = workspace(
+        "manifest-folder-walk-bound",
+        &[
+            (
+                "fixture_app/package.lsc",
+                "Package(\n  name: \"pacific/app\"\n  version: \"0.1.0\"\n  deps: [Dep(name: \"models\", path: \"../external/models\")]\n)\n",
+            ),
+            (
+                "fixture_app/main.lsc",
+                "import models\n\nfn main() -> int in 0..255:\n  if models.answer() == 11:\n    0\n  else:\n    1\n",
+            ),
+            ("external/models/package.lsc", "Package(name: \"pacific/models\", version: \"0.1.0\")\n"),
+            ("external/models/lib.lsc", "pub fn answer() -> int: 11\n"),
+        ],
+    );
+    let pkg_sibling = pkg_dir.join("fixture_app/models");
+    std::fs::create_dir_all(&pkg_sibling).unwrap();
+    for i in 0..1024 {
+        std::fs::write(pkg_sibling.join(format!("item-{i:04}.txt")), "").unwrap();
+    }
+    let locked_pkg = lsc(&pkg_dir, &["pkg", "lock", "fixture_app"]);
+    assert!(locked_pkg.status.success(), "pkg lock at bound: {}", stderr(&locked_pkg));
+    let pkg_at_bound = lsc(&pkg_dir, &["check", "fixture_app"]);
+    assert!(pkg_at_bound.status.success(), "manifest check at bound: {}", stderr(&pkg_at_bound));
+
+    std::fs::write(pkg_sibling.join("item-1024.txt"), "").unwrap();
+    let pkg_over_bound = lsc(&pkg_dir, &["check", "fixture_app"]);
+    assert!(!pkg_over_bound.status.success(), "manifest check over bound should fail closed");
+    assert!(
+        stderr(&pkg_over_bound).contains(
+            "lsc stops looking for module sources in `models/` after 1024 entries: rename the directory or the dependency"
+        ),
+        "{}",
+        stderr(&pkg_over_bound)
+    );
+
+    let inside_dir = workspace(
+        "manifest-dep-inside-empty",
+        &[
+            (
+                "fixture_app/package.lsc",
+                "Package(\n  name: \"pacific/app\"\n  version: \"0.1.0\"\n  deps: [Dep(name: \"models\", path: \"models\")]\n)\n",
+            ),
+            ("fixture_app/main.lsc", "import models\n\nfn main() -> int in 0..255:\n  0\n"),
+            ("fixture_app/models/package.lsc", "Package(name: \"pacific/models\", version: \"0.1.0\")\n"),
+        ],
+    );
+    let inside = lsc(&inside_dir, &["check", "fixture_app"]);
+    assert!(!inside.status.success(), "expected manifest dep-inside refusal");
+    assert!(
+        stderr(&inside).contains(
+            "the dependency `models` is inside the package's own directory under the same name: move it under `deps/`"
+        ),
+        "{}",
+        stderr(&inside)
+    );
+}
+
 /// M20's tuples, tuple binds and `for k, v` across modules.
 #[test]
 fn tuples_across_modules() {
@@ -685,13 +1280,6 @@ fn tally[task]() -> int:
   n <= t.get()
   n
 ";
-
-fn node_available() -> bool {
-    let found = Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success());
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
-}
 
 #[test]
 fn a_local_hides_a_module_item_in_the_root_and_in_an_imported_module() {
@@ -916,7 +1504,7 @@ fn a_root_function_named_after_a_capability_leaves_libraries_their_capability() 
     // operations, even where the field is spelled like a capability's part, and as the receiver of
     // an optional call (`?.`) on a part or on `arch`, which the typer also types as a value first.
     // An optional field spelled like a capability's value field, `env?.platform`, is walked too.
-    let root_structs = "import a\n\nstruct net:\n  n: int in 0..10 = 1\n\nstruct arch:\n  n: int in 0..10 = 1\n\nstruct dom:\n  links: int in 0..10 = 1\n  title: int in 0..10 = 1\n  status: int in 0..10 = 1\n  notify: int in 0..10 = 1\n  html: int in 0..10 = 1\n\nstruct storage:\n  local: int in 0..10 = 1\n  session: int in 0..10 = 1\n\nstruct env:\n  platform: str = \"x\"\n\nfn main[log](): print(a.one())\n";
+    let root_structs = "import a\n\nstruct net:\n  n: int in 0..10 = 1\n\nstruct arch:\n  n: int in 0..10 = 1\n\nstruct dom:\n  links: int in 0..10 = 1\n  title: int in 0..10 = 1\n  status: int in 0..10 = 1\n  notify: int in 0..10 = 1\n  html: int in 0..10 = 1\n  rtc: int in 0..10 = 1\n\nstruct storage:\n  local: int in 0..10 = 1\n  session: int in 0..10 = 1\n\nstruct env:\n  platform: str = \"x\"\n\nfn main[log](): print(a.one())\n";
     for (name, lib, message) in [
         (
             "root-capability-optional-dom-part".to_string(),
@@ -970,7 +1558,7 @@ fn a_root_function_named_after_a_capability_leaves_libraries_their_capability() 
         ),
     ]
     .into_iter()
-    .chain(["links", "title", "status", "notify", "html"].into_iter().map(|part| {
+    .chain(["links", "title", "status", "notify", "html", "rtc"].into_iter().map(|part| {
         (
             format!("root-capability-text-dom-{part}"),
             format!("pub fn one() -> str: dom.{part}.text(width: 2)\n"),
@@ -1041,6 +1629,246 @@ fn a_root_function_named_after_a_capability_leaves_libraries_their_capability() 
     let output = lsc(&dir, &["run", "--dev", "main.lsc"]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(stdout(&output), "3\nabsent\n");
+}
+
+/// Optional-capability presence checks (`clock != null`, `fs.read is null`,
+/// `task != null`) and `?.` calls stay unlinked in imported modules when the
+/// root module defines an item of the same name (for example, a root `clock`
+/// beside `import lsc/web`). Non-checkable roots (`arch`), unknown fields
+/// (`fs.bogus`), non-null comparisons (`clock == 1`) and module-own or local
+/// shadowing retain their normal linking rules.
+#[test]
+fn optional_capability_checks_stay_unlinked_beside_root_items() {
+    // Importing built-in `lsc/web` from a root module that defines `clock` as
+    // a function, a struct or a case type builds and runs.
+    for (name, main, want) in [
+        (
+            "lsc-web-root-fn-clock",
+            "import lsc/web\n\nfn clock() -> int in 0..10: 7\n\nfn main[log]():\n  reply = web.textReply(200, \"ok\")\n  print(reply.status)\n  print(clock())\n",
+            "200\n7\n",
+        ),
+        (
+            "lsc-web-root-struct-clock",
+            "import lsc/web\n\nstruct clock:\n  n: int in 0..10 = 4\n\nfn main[log]():\n  reply = web.textReply(200, \"ok\")\n  print(reply.status)\n  print(clock(n: 4).n)\n",
+            "200\n4\n",
+        ),
+        (
+            "lsc-web-root-case-clock",
+            "import lsc/web\n\ntype clock = .tick | .tock\n\nfn main[log]():\n  reply = web.textReply(200, \"ok\")\n  print(reply.status)\n  print(clock.tick.text())\n",
+            "200\ntick\n",
+        ),
+    ] {
+        let dir = workspace(name, &[("main.lsc", main)]);
+        let check = lsc(&dir, &["check", "--dev", "main.lsc"]);
+        assert!(check.status.success(), "{name}: {}", stderr(&check));
+        let run = lsc(&dir, &["run", "--dev", "main.lsc"]);
+        assert!(run.status.success(), "{name}: {}", stderr(&run));
+        assert_eq!(stdout(&run), want, "{name}");
+    }
+
+    // All six check forms plus `?.` on `clock`, all six check forms on
+    // capability kinds (`fs.read`, `fs.write`), and all six check forms on
+    // `task`, beside root `fn`, `struct` and case-type definitions.
+    let checks_lib = "\
+pub fn clockAll[clock?]() -> str:
+  a = if clock != null: \"1\" else: \"0\"
+  b = if clock == null: \"1\" else: \"0\"
+  c = if null != clock: \"1\" else: \"0\"
+  d = if null == clock: \"1\" else: \"0\"
+  e = if clock is null: \"1\" else: \"0\"
+  f = if clock is not null: \"1\" else: \"0\"
+  g = if (clock?.monoMs()) is not null: \"1\" else: \"0\"
+  a + b + c + d + e + f + g
+
+pub fn fsKinds[fs.read?, fs.write?]() -> str:
+  a = if fs.read != null: \"1\" else: \"0\"
+  b = if fs.read == null: \"1\" else: \"0\"
+  c = if null != fs.read: \"1\" else: \"0\"
+  d = if null == fs.read: \"1\" else: \"0\"
+  e = if fs.write is null: \"1\" else: \"0\"
+  f = if fs.write is not null: \"1\" else: \"0\"
+  a + b + c + d + e + f
+
+pub fn taskAll[task?]() -> str:
+  a = if task != null: \"1\" else: \"0\"
+  b = if task == null: \"1\" else: \"0\"
+  c = if null != task: \"1\" else: \"0\"
+  d = if null == task: \"1\" else: \"0\"
+  e = if task is null: \"1\" else: \"0\"
+  f = if task is not null: \"1\" else: \"0\"
+  a + b + c + d + e + f
+";
+    for (name, defs, call_root) in [
+        (
+            "optcap-checks-root-fn",
+            "fn clock() -> int in 0..10: 3\n\nfn fs() -> int in 0..10: 5\n",
+            "print(clock() + fs())",
+        ),
+        (
+            "optcap-checks-root-struct",
+            "struct clock:\n  n: int in 0..10 = 3\n\nstruct fs:\n  read: int in 0..10 = 5\n  write: int in 0..10 = 6\n",
+            "print(clock(n: 3).n + fs(read: 5, write: 6).read)",
+        ),
+        (
+            "optcap-checks-root-case",
+            "type clock = .tick | .tock\n\ntype fs = .read | .write\n",
+            "print(if clock.tick == .tick and fs.read == .read: 8 else: 0)",
+        ),
+    ] {
+        let main = format!(
+            "import a\n\n{defs}\nfn absentChecks() -> str:\n  r <= a.fsKinds()\n  a.clockAll() + \"\\n\" + r + \"\\n\" + a.taskAll()\n\nfn main[log, clock, fs.read, task]():\n  {call_root}\n  s <= absentChecks()\n  print(s)\n  print(a.clockAll[clock]())\n  r2 <= a.fsKinds[fs.read]()\n  print(r2)\n  print(a.taskAll[task]())\n"
+        );
+        let dir = workspace(name, &[("main.lsc", &main), ("a/a.lsc", checks_lib)]);
+        let output = lsc(&dir, &["run", "--dev", "main.lsc"]);
+        assert!(output.status.success(), "{name}: {}", stderr(&output));
+        assert_eq!(stdout(&output), "8\n0101100\n010110\n010110\n1010011\n101010\n101001\n", "{name}");
+    }
+
+    // Negative / guard cases: non-checkable roots (`arch`), unknown fields
+    // (`fs.bogus`), non-null comparisons (`clock == 1`, `clock is int`), and
+    // bare value reads (`x = clock`) must still report root leaks.
+    let root_defs = "\
+import a
+
+struct arch:
+  n: int in 0..10 = 1
+
+struct fs:
+  bogus: int in 0..10 = 1
+
+struct clock:
+  n: int in 0..10 = 1
+
+fn main[log](): print(a.one())
+";
+    for (name, lib, message) in [
+        (
+            "optcap-guard-arch-ne",
+            "pub fn one() -> bool: arch != null\n",
+            "a/a.lsc:1:23: error: `arch` is not defined in module `a`: it belongs to the root module",
+        ),
+        (
+            "optcap-guard-arch-eq",
+            "pub fn one() -> bool: arch == null\n",
+            "a/a.lsc:1:23: error: `arch` is not defined in module `a`: it belongs to the root module",
+        ),
+        (
+            "optcap-guard-null-ne-arch",
+            "pub fn one() -> bool: null != arch\n",
+            "a/a.lsc:1:31: error: `arch` is not defined in module `a`: it belongs to the root module",
+        ),
+        (
+            "optcap-guard-arch-is-null",
+            "pub fn one() -> bool: arch is null\n",
+            "a/a.lsc:1:23: error: `arch` is not defined in module `a`: it belongs to the root module",
+        ),
+        (
+            "optcap-guard-arch-is-not-null",
+            "pub fn one() -> bool: arch is not null\n",
+            "a/a.lsc:1:23: error: `arch` is not defined in module `a`: it belongs to the root module",
+        ),
+        (
+            "optcap-guard-fs-bogus-ne",
+            "pub fn one() -> bool: fs.bogus != null\n",
+            "a/a.lsc:1:23: error: `fs` is not defined in module `a`: it belongs to the root module",
+        ),
+        (
+            "optcap-guard-fs-bogus-is-null",
+            "pub fn one() -> bool: fs.bogus is null\n",
+            "a/a.lsc:1:23: error: `fs` is not defined in module `a`: it belongs to the root module",
+        ),
+        (
+            "optcap-guard-clock-eq-int",
+            "pub fn one() -> bool: clock == 1\n",
+            "a/a.lsc:1:23: error: `clock` is not defined in module `a`: it belongs to the root module",
+        ),
+        (
+            "optcap-guard-clock-is-int",
+            "pub fn one() -> bool: clock is int\n",
+            "a/a.lsc:1:23: error: `clock` is not defined in module `a`: it belongs to the root module",
+        ),
+        (
+            "optcap-guard-clock-bare",
+            "pub fn one() -> int in 0..10:\n  x = clock\n  x.n\n",
+            "a/a.lsc:2:7: error: `clock` is not defined in module `a`: it belongs to the root module",
+        ),
+    ] {
+        fails(name, &[("main.lsc", root_defs), ("a/a.lsc", lib)], &["check", "--dev", "main.lsc"], message);
+    }
+
+    // Shadowing inside the non-root module: locals (`clock`, `fs`) win over
+    // capability checks, a module's own `struct clock` / `type fs` retains its
+    // value resolution, and a module's own `fn clock()` leaves `clock != null`
+    // as the optional capability check.
+    let dir = workspace(
+        "optcap-shadowing-in-module",
+        &[
+            (
+                "main.lsc",
+                "import a\nimport b\n\nfn clock() -> int in 0..10: 1\n\nfn fs() -> int in 0..10: 2\n\nfn absentOwnFn() -> int: a.ownFnAndCap()\n\nfn main[log, clock]():\n  print(clock() + fs())\n  print(a.localChecks[clock]())\n  print(absentOwnFn())\n  print(a.ownFnAndCap[clock]())\n  print(b.ownItems())\n",
+            ),
+            (
+                "a/a.lsc",
+                "\
+struct Holder:
+  read: int | null
+
+fn clock() -> int in 0..10: 4
+
+pub fn localChecks[clock?]() -> str:
+  cap = if clock != null: \"1\" else: \"0\"
+  loc = if true:
+    clock: int | null = null
+    fs = Holder(read: 9)
+    a = if clock == null: \"1\" else: \"0\"
+    b = if clock is null: \"1\" else: \"0\"
+    c = if fs.read != null: \"1\" else: \"0\"
+    a + b + c
+  else:
+    \"\"
+  cap + loc
+
+pub fn ownFnAndCap[clock?]() -> int:
+  if clock != null: clock() + 10 else: clock()
+",
+            ),
+            (
+                "b/b.lsc",
+                "\
+struct clock:
+  n: int in 0..10 = 6
+
+type fs = .read | .write
+
+pub fn ownItems() -> str:
+  c: clock | null = clock(n: 6)
+  x = if c != null: c.n else: 0
+  f: fs | null = fs.read
+  y = if f != null: f.text() else: \"\"
+  f'${x}:${y}'
+",
+            ),
+        ],
+    );
+    let output = lsc(&dir, &["run", "--dev", "main.lsc"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "3\n1111\n4\n14\n6:read\n");
+
+    // In a module that defines `struct clock`, `clock != null` still links to
+    // the module's own struct rather than turning into an optional-capability
+    // check.
+    fails(
+        "optcap-shadowing-own-struct-check",
+        &[
+            ("main.lsc", "import b\n\nfn main[log](): print(b.check())\n"),
+            (
+                "b/b.lsc",
+                "struct clock:\n  n: int in 0..10\n\npub fn check[clock?]() -> bool: clock != null\n",
+            ),
+        ],
+        &["check", "--dev", "main.lsc"],
+        "b/b.lsc:4:33: error: `b.clock` needs field `n`",
+    );
 }
 
 /// An import keeps one meaning in its whole file, in the root module as in
@@ -1951,4 +2779,382 @@ fn with_the_switch_off_a_package_item_is_pub() {
     std::fs::write(dir.join("app/main.lsc"), "import lib\n\nfn main(): pass\n").unwrap();
     let output = lsc(&dir, &["check", "--dev", "app", "--dep", "lib=lib"]);
     assert!(output.status.success(), "{}", stderr(&output));
+}
+
+#[test]
+fn transitive_deps_lsc_multi_hop_diamond_cycle_and_commands() {
+    // 1. Multi-hop transitive deps.lsc: consumer -> mid -> leaf -> core,
+    //    with NO leaf/core rows in consumer/deps.lsc. Verify check, build,
+    //    run, test, and sources all stay green.
+    let dir = workspace(
+        "transitive-deps-multi-hop",
+        &[
+            ("core/core.lsc", "pub fn base() -> int in 0..100: 10\n"),
+            ("leaf/deps.lsc", "[\n  Dep(name: \"core\", path: \"../core\")\n]\n"),
+            ("leaf/leaf.lsc", "import core\n\npub fn val() -> int in 0..200: core.base() + 5\n"),
+            ("mid/deps.lsc", "[\n  Dep(name: \"leaf\", path: \"../leaf\")\n]\n"),
+            ("mid/mid.lsc", "import leaf\n\npub fn compute() -> int: leaf.val() * 2\n"),
+            ("consumer/deps.lsc", "[\n  Dep(name: \"mid\", path: \"../mid\")\n]\n"),
+            ("consumer/main.lsc", "import mid\n\nfn main[log]():\n  log(mid.compute())\n"),
+            (
+                "consumer/main.test.lsc",
+                "import mid\nimport lsc/testing\n\ndescribe \"transitive\":\n  it \"computes through mid -> leaf -> core\":\n    testing.expectEqual(mid.compute(), 30)!\n",
+            ),
+        ],
+    );
+    let check = lsc(&dir, &["check", "consumer/main.lsc"]);
+    assert!(check.status.success(), "check: {}", stderr(&check));
+    let ran = lsc(&dir, &["run", "consumer/main.lsc"]);
+    assert!(ran.status.success(), "run: {}", stderr(&ran));
+    assert_eq!(stdout(&ran), "30\n");
+    let built = lsc(&dir, &["build", "consumer/main.lsc", "-o", "consumer/out_bin"]);
+    assert!(built.status.success(), "build: {}", stderr(&built));
+    let exec = std::process::Command::new(dir.join("consumer/out_bin")).output().unwrap();
+    assert!(exec.status.success(), "exec: {}", stderr(&exec));
+    assert_eq!(stdout(&exec), "30\n");
+    // `-o` overwrite protection includes transitive deps.lsc files.
+    let mid_deps_before = std::fs::read_to_string(dir.join("mid/deps.lsc")).unwrap();
+    let overwrite = lsc(&dir, &["build", "consumer/main.lsc", "-o", "mid/deps.lsc"]);
+    assert!(!overwrite.status.success(), "expected -o overwrite refusal on transitive deps.lsc");
+    assert!(
+        stderr(&overwrite).contains("building mid/deps.lsc would overwrite it; pass `-o <out>`"),
+        "{}",
+        stderr(&overwrite)
+    );
+    assert_eq!(std::fs::read_to_string(dir.join("mid/deps.lsc")).unwrap(), mid_deps_before);
+    let tested = lsc(&dir, &["test", "consumer"]);
+    assert!(tested.status.success(), "test: {}{}", stdout(&tested), stderr(&tested));
+    let sources = lsc(&dir, &["sources", "consumer/main.lsc"]);
+    assert!(sources.status.success(), "sources: {}", stderr(&sources));
+    let listed = stdout(&sources);
+    assert!(listed.contains("consumer/main.lsc"), "{listed}");
+    assert!(listed.contains("mid/mid.lsc"), "{listed}");
+    assert!(listed.contains("leaf/leaf.lsc"), "{listed}");
+    assert!(listed.contains("core/core.lsc"), "{listed}");
+    // `--dep mid=mid` (without consumer/deps.lsc) also traverses mid/deps.lsc.
+    std::fs::remove_file(dir.join("consumer/deps.lsc")).unwrap();
+    let via_flag = lsc(&dir, &["run", "--dep", "mid=mid", "consumer/main.lsc"]);
+    assert!(via_flag.status.success(), "via --dep: {}", stderr(&via_flag));
+    assert_eq!(stdout(&via_flag), "30\n");
+
+    // 2. Diamond dedup (same canonical path) + explicit root duplicate.
+    let diamond = workspace(
+        "transitive-deps-diamond",
+        &[
+            ("shared/s.lsc", "pub fn tag() -> str: \"ok\"\n"),
+            ("a/deps.lsc", "[\n  Dep(name: \"shared\", path: \"../shared\")\n]\n"),
+            ("a/a.lsc", "import shared\n\npub fn a() -> str: \"a:\" + shared.tag()\n"),
+            ("b/deps.lsc", "[\n  Dep(name: \"shared\", path: \"../shared\")\n]\n"),
+            ("b/b.lsc", "import shared\n\npub fn b() -> str: \"b:\" + shared.tag()\n"),
+            (
+                "app/deps.lsc",
+                "[\n  Dep(name: \"a\", path: \"../a\")\n  Dep(name: \"b\", path: \"../b\")\n]\n",
+            ),
+            ("app/main.lsc", "import a\nimport b\n\nfn main[log]():\n  log(a.a() + \" \" + b.b())\n"),
+        ],
+    );
+    let ran_diamond = lsc(&diamond, &["run", "app/main.lsc"]);
+    assert!(ran_diamond.status.success(), "diamond: {}", stderr(&ran_diamond));
+    assert_eq!(stdout(&ran_diamond), "a:ok b:ok\n");
+    // Root also duplicating `shared` at the same canonical folder is allowed.
+    std::fs::write(
+        diamond.join("app/deps.lsc"),
+        "[\n  Dep(name: \"a\", path: \"../a\")\n  Dep(name: \"b\", path: \"../b\")\n  Dep(name: \"shared\", path: \"../shared\")\n]\n",
+    )
+    .unwrap();
+    let ran_dup = lsc(&diamond, &["run", "app/main.lsc"]);
+    assert!(ran_dup.status.success(), "diamond+root: {}", stderr(&ran_dup));
+    assert_eq!(stdout(&ran_dup), "a:ok b:ok\n");
+
+    // 3. Two sibling dependency folders may bind the same local name to
+    //    different directories in their own scoped `deps.lsc`, and diamond
+    //    dependencies under different local names share one compiled package
+    //    (so types from that package are identical across both importers).
+    std::fs::create_dir_all(diamond.join("other_shared")).unwrap();
+    std::fs::write(diamond.join("other_shared/s.lsc"), "pub fn tag() -> str: \"other\"\n").unwrap();
+    std::fs::write(
+        diamond.join("app/deps.lsc"),
+        "[\n  Dep(name: \"a\", path: \"../a\")\n  Dep(name: \"b\", path: \"../b\")\n]\n",
+    )
+    .unwrap();
+    std::fs::write(diamond.join("b/deps.lsc"), "[\n  Dep(name: \"shared\", path: \"../other_shared\")\n]\n")
+        .unwrap();
+    let scoped_siblings = lsc(&diamond, &["run", "app/main.lsc"]);
+    assert!(scoped_siblings.status.success(), "scoped siblings: {}", stderr(&scoped_siblings));
+    assert_eq!(stdout(&scoped_siblings), "a:ok b:other\n");
+
+    // 4. Root override wins: when root (`deps.lsc` or `--dep`) binds `shared`,
+    //    its binding overrides a dependency folder's `deps.lsc` binding for
+    //    `shared` without even walking the overridden target path.
+    std::fs::create_dir_all(diamond.join("root_shared")).unwrap();
+    std::fs::write(diamond.join("root_shared/s.lsc"), "pub fn tag() -> str: \"override\"\n").unwrap();
+    std::fs::write(
+        diamond.join("b/deps.lsc"),
+        "[\n  Dep(name: \"shared\", path: \"../does_not_exist\")\n]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        diamond.join("app/deps.lsc"),
+        "[\n  Dep(name: \"a\", path: \"../a\")\n  Dep(name: \"b\", path: \"../b\")\n  Dep(name: \"shared\", path: \"../root_shared\")\n]\n",
+    )
+    .unwrap();
+    let root_override = lsc(&diamond, &["run", "app/main.lsc"]);
+    assert!(root_override.status.success(), "root deps.lsc override: {}", stderr(&root_override));
+    assert_eq!(stdout(&root_override), "a:override b:override\n");
+    std::fs::write(
+        diamond.join("app/deps.lsc"),
+        "[\n  Dep(name: \"a\", path: \"../a\")\n  Dep(name: \"b\", path: \"../b\")\n]\n",
+    )
+    .unwrap();
+    let flag_override = lsc(&diamond, &["run", "--dep", "shared=root_shared", "app/main.lsc"]);
+    assert!(flag_override.status.success(), "--dep override: {}", stderr(&flag_override));
+    assert_eq!(stdout(&flag_override), "a:override b:override\n");
+
+    // 5. Diamond under different local names shares one compiled package (type
+    //    identity across `a` and `b`), and root does not inherit transitive names.
+    let alias_diamond = workspace(
+        "transitive-deps-alias-diamond",
+        &[
+            ("shared/s.lsc", "pub struct Token:\n  n: int\n"),
+            ("a/deps.lsc", "[\n  Dep(name: \"s1\", path: \"../shared\")\n]\n"),
+            ("a/a.lsc", "import s1\n\npub fn make() -> s1.Token: s1.Token(n: 9)\n"),
+            ("b/deps.lsc", "[\n  Dep(name: \"s2\", path: \"../shared\")\n]\n"),
+            ("b/b.lsc", "import s2\n\npub fn read(t: s2.Token) -> int: t.n\n"),
+            (
+                "app/deps.lsc",
+                "[\n  Dep(name: \"a\", path: \"../a\")\n  Dep(name: \"b\", path: \"../b\")\n]\n",
+            ),
+            ("app/main.lsc", "import a\nimport b\n\nfn main[log]():\n  log(b.read(a.make()))\n"),
+        ],
+    );
+    let ran_alias = lsc(&alias_diamond, &["run", "app/main.lsc"]);
+    assert!(ran_alias.status.success(), "alias diamond: {}", stderr(&ran_alias));
+    assert_eq!(stdout(&ran_alias), "9\n");
+    // Root cannot directly import `s1` (private to `a/deps.lsc`).
+    std::fs::write(
+        alias_diamond.join("app/main.lsc"),
+        "import a\nimport s1\n\nfn main[log]():\n  log(a.make().n)\n",
+    )
+    .unwrap();
+    let private_dep = lsc(&alias_diamond, &["check", "app/main.lsc"]);
+    assert!(!private_dep.status.success(), "root must not inherit a/deps.lsc names");
+    assert!(stderr(&private_dep).contains("`import s1` names no module"), "{}", stderr(&private_dep));
+
+    // 6. Cycles (a -> b -> a, self-cycle a -> a, and root -> a -> b -> root)
+    //    terminate cleanly.
+    let cycle = workspace(
+        "transitive-deps-cycle",
+        &[
+            ("a/deps.lsc", "[\n  Dep(name: \"b\", path: \"../b\")\n  Dep(name: \"a\", path: \".\")\n]\n"),
+            ("a/a.lsc", "import b\n\npub fn hi() -> str: b.word()\n"),
+            (
+                "b/deps.lsc",
+                "[\n  Dep(name: \"a\", path: \"../a\")\n  Dep(name: \"rootapp\", path: \"../app\")\n]\n",
+            ),
+            ("b/b.lsc", "pub fn word() -> str: \"cycled\"\n"),
+            ("app/deps.lsc", "[\n  Dep(name: \"a\", path: \"../a\")\n]\n"),
+            ("app/main.lsc", "import a\n\nfn main[log]():\n  log(a.hi())\n"),
+        ],
+    );
+    let ran_cycle = lsc(&cycle, &["run", "app/main.lsc"]);
+    assert!(ran_cycle.status.success(), "cycle: {}", stderr(&ran_cycle));
+    assert_eq!(stdout(&ran_cycle), "cycled\n");
+}
+
+#[test]
+fn transitive_deps_lsc_sibling_clash_mix_and_registry_rules() {
+    // 1. Scoped isolation: a dependency folder's own `deps.lsc` (including a
+    //    standalone test self-alias like `Dep(name: "core", path: ".")`, or a
+    //    dep pointing at a sibling's subdirectory) does NOT pollute root's or
+    //    an unrelated sibling's namespace.
+    let isolated = workspace(
+        "transitive-deps-scoped-isolation",
+        &[
+            ("leaf/leaf.lsc", "pub fn n() -> int in 0..100: 7\n"),
+            ("mid/deps.lsc", "[\n  Dep(name: \"leaf\", path: \"../leaf\")\n]\n"),
+            ("mid/mid.lsc", "import leaf\n\npub fn n() -> int in 0..100: leaf.n()\n"),
+            ("svc/core/core.lsc", "pub fn v() -> int in 0..100: 3\n"),
+            ("svc/svc.lsc", "import core\n\npub fn v() -> int in 0..100: core.v()\n"),
+            ("phaseclient/deps.lsc", "[\n  Dep(name: \"core\", path: \".\")\n]\n"),
+            ("phaseclient/core.lsc", "pub fn p() -> int in 0..100: 5\n"),
+            ("parts/deps.lsc", "[\n  Dep(name: \"core\", path: \"../svc/core\")\n]\n"),
+            ("parts/parts.lsc", "pub fn q() -> int in 0..100: 2\n"),
+            (
+                "app/deps.lsc",
+                "[\n  Dep(name: \"mid\", path: \"../mid\")\n  Dep(name: \"svc\", path: \"../svc\")\n  Dep(name: \"phaseclient\", path: \"../phaseclient\")\n  Dep(name: \"parts\", path: \"../parts\")\n]\n",
+            ),
+            ("app/leaf/leaf.lsc", "pub fn local() -> int in 0..100: 1\n"),
+            (
+                "app/main.lsc",
+                "import mid\nimport leaf\nimport svc\nimport phaseclient\nimport parts\n\nfn main[log]():\n  log(mid.n() + leaf.local() + svc.v() + phaseclient.p() + parts.q())\n",
+            ),
+        ],
+    );
+    let ok = lsc(&isolated, &["run", "app/main.lsc"]);
+    assert!(ok.status.success(), "scoped sibling/root dirs should pass: {}", stderr(&ok));
+    assert_eq!(stdout(&ok), "18\n");
+    // A dependency folder's OWN directory sharing a name with its OWN deps.lsc
+    // entry is still refused.
+    std::fs::create_dir_all(isolated.join("mid/leaf")).unwrap();
+    std::fs::write(isolated.join("mid/leaf/local.lsc"), "pub fn x() -> int: 0\n").unwrap();
+    let own_clash = lsc(&isolated, &["check", "app/main.lsc"]);
+    assert!(!own_clash.status.success(), "dep's own subdir clashing with its own deps.lsc must fail");
+    assert!(
+        stderr(&own_clash).contains("the directory `leaf/` and the dependency `leaf` share a name"),
+        "{}",
+        stderr(&own_clash)
+    );
+
+    // 2. A dependency folder with both package.lsc and deps.lsc is refused.
+    let mix = workspace(
+        "transitive-deps-mix",
+        &[
+            ("leaf/leaf.lsc", "pub fn n() -> int: 1\n"),
+            ("mid/deps.lsc", "[\n  Dep(name: \"leaf\", path: \"../leaf\")\n]\n"),
+            (
+                "mid/package.lsc",
+                "Package(\n  name: \"me/mid\"\n  version: \"0.1.0\"\n  capabilities: []\n  deps: []\n)\n",
+            ),
+            ("mid/mid.lsc", "pub fn n() -> int: 1\n"),
+            ("app/deps.lsc", "[\n  Dep(name: \"mid\", path: \"../mid\")\n]\n"),
+            ("app/main.lsc", "import mid\n\nfn main[log]():\n  log(mid.n())\n"),
+        ],
+    );
+    let mixed = lsc(&mix, &["check", "app/main.lsc"]);
+    assert!(!mixed.status.success(), "mixed package.lsc + deps.lsc in dep folder must fail");
+    assert!(stderr(&mixed).contains("`mid/deps.lsc` and package.lsc do not mix"), "{}", stderr(&mixed));
+
+    // 3. A registry row in a transitive dep's deps.lsc fails clearly when not
+    //    listed in root's deps.lsc, or when root's version/package disagrees.
+    let reg = workspace(
+        "transitive-deps-registry",
+        &[
+            ("mid/deps.lsc", "[\n  Dep(name: \"ext\", pkg: \"acme/ext\", version: \"1.2\")\n]\n"),
+            ("mid/mid.lsc", "pub fn n() -> int: 1\n"),
+            ("app/deps.lsc", "[\n  Dep(name: \"mid\", path: \"../mid\")\n]\n"),
+            ("app/main.lsc", "import mid\n\nfn main[log]():\n  log(mid.n())\n"),
+        ],
+    );
+    let missing = lsc(&reg, &["check", "app/main.lsc"]);
+    assert!(!missing.status.success(), "unlisted transitive registry row must fail");
+    let err = stderr(&missing);
+    assert!(
+        err.contains("mid/deps.lsc:")
+            && err.contains("must be listed and locked in the program's root `app/deps.lsc`")
+            && err.contains("Dep(name: \"ext\", pkg: \"acme/ext\", version: \"1.2\")"),
+        "unexpected registry error: {err}"
+    );
+    // Root lists an older version (1.0 < 1.2): refused clearly before lock lookup.
+    std::fs::write(
+        reg.join("app/deps.lsc"),
+        "[\n  Dep(name: \"mid\", path: \"../mid\")\n  Dep(name: \"ext\", pkg: \"acme/ext\", version: \"1.0\")\n]\n",
+    )
+    .unwrap();
+    let too_old = lsc(&reg, &["check", "app/main.lsc"]);
+    assert!(!too_old.status.success(), "insufficient root version must fail");
+    assert!(
+        stderr(&too_old).contains("needs version `1.2` here, which `1.0` in `app/deps.lsc` does not meet"),
+        "{}",
+        stderr(&too_old)
+    );
+    // Root and dependency on different version lines (2.0 vs 1.2, and 0.2 vs 0.1):
+    // refused naming both version lines without misleading "at least" advice.
+    std::fs::write(
+        reg.join("app/deps.lsc"),
+        "[\n  Dep(name: \"mid\", path: \"../mid\")\n  Dep(name: \"ext\", pkg: \"acme/ext\", version: \"2.0\")\n]\n",
+    )
+    .unwrap();
+    let cross_major = lsc(&reg, &["check", "app/main.lsc"]);
+    assert!(!cross_major.status.success(), "different major version lines must fail");
+    let cross_major_err = stderr(&cross_major);
+    assert!(
+        cross_major_err
+            .contains("is on version line `1.2` here and `2.0` in `app/deps.lsc` (different version lines)")
+            && !cross_major_err.contains("at least"),
+        "{cross_major_err}"
+    );
+    std::fs::write(
+        reg.join("mid/deps.lsc"),
+        "[\n  Dep(name: \"ext\", pkg: \"acme/ext\", version: \"0.1\")\n]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        reg.join("app/deps.lsc"),
+        "[\n  Dep(name: \"mid\", path: \"../mid\")\n  Dep(name: \"ext\", pkg: \"acme/ext\", version: \"0.2\")\n]\n",
+    )
+    .unwrap();
+    let cross_zero = lsc(&reg, &["check", "app/main.lsc"]);
+    assert!(!cross_zero.status.success(), "different 0.y version lines must fail");
+    let cross_zero_err = stderr(&cross_zero);
+    assert!(
+        cross_zero_err
+            .contains("is on version line `0.1` here and `0.2` in `app/deps.lsc` (different version lines)")
+            && !cross_zero_err.contains("at least"),
+        "{cross_zero_err}"
+    );
+    std::fs::write(
+        reg.join("mid/deps.lsc"),
+        "[\n  Dep(name: \"ext\", pkg: \"acme/ext\", version: \"1.2\")\n]\n",
+    )
+    .unwrap();
+    // Root lists a different package under the same name: refused clearly.
+    std::fs::write(
+        reg.join("app/deps.lsc"),
+        "[\n  Dep(name: \"mid\", path: \"../mid\")\n  Dep(name: \"ext\", pkg: \"other/ext\", version: \"1.2\")\n]\n",
+    )
+    .unwrap();
+    let wrong_pkg = lsc(&reg, &["check", "app/main.lsc"]);
+    assert!(!wrong_pkg.status.success(), "different package under same name must fail");
+    assert!(
+        stderr(&wrong_pkg)
+            .contains("the dependency `ext` is `acme/ext` here and `other/ext` in `app/deps.lsc`"),
+        "{}",
+        stderr(&wrong_pkg)
+    );
+    // Root lists a path dep under the same name: refused clearly.
+    std::fs::create_dir_all(reg.join("local_ext")).unwrap();
+    std::fs::write(
+        reg.join("app/deps.lsc"),
+        "[\n  Dep(name: \"mid\", path: \"../mid\")\n  Dep(name: \"ext\", path: \"../local_ext\")\n]\n",
+    )
+    .unwrap();
+    let path_vs_reg = lsc(&reg, &["check", "app/main.lsc"]);
+    assert!(!path_vs_reg.status.success(), "path vs registry conflict must fail");
+    assert!(
+        stderr(&path_vs_reg)
+            .contains("is a registry package (`acme/ext`) here and `local_ext` in `app/deps.lsc`"),
+        "{}",
+        stderr(&path_vs_reg)
+    );
+    // Reverse: dependency lists a path dep under the same name as a root registry row.
+    std::fs::write(reg.join("mid/deps.lsc"), "[\n  Dep(name: \"ext\", path: \"../local_ext\")\n]\n").unwrap();
+    std::fs::write(
+        reg.join("app/deps.lsc"),
+        "[\n  Dep(name: \"mid\", path: \"../mid\")\n  Dep(name: \"ext\", pkg: \"acme/ext\", version: \"1.2\")\n]\n",
+    )
+    .unwrap();
+    let dep_path_vs_root_reg = lsc(&reg, &["check", "app/main.lsc"]);
+    assert!(!dep_path_vs_root_reg.status.success(), "dep path vs root registry conflict must fail");
+    assert!(
+        stderr(&dep_path_vs_root_reg).contains("here and a registry package in `app/deps.lsc`: give it once"),
+        "{}",
+        stderr(&dep_path_vs_root_reg)
+    );
+    // 4. Missing target directory and syntax errors in a dependency's `deps.lsc`
+    //    are refused naming `mid/deps.lsc` with line and column.
+    std::fs::write(reg.join("app/deps.lsc"), "[\n  Dep(name: \"mid\", path: \"../mid\")\n]\n").unwrap();
+    std::fs::write(reg.join("mid/deps.lsc"), "[\n  Dep(name: \"missing\", path: \"../no_such_dir\")\n]\n")
+        .unwrap();
+    let missing_dir = lsc(&reg, &["check", "app/main.lsc"]);
+    assert!(!missing_dir.status.success(), "missing transitive target dir must fail");
+    let missing_err = stderr(&missing_dir);
+    assert!(
+        missing_err.contains("mid/deps.lsc:2:3: error:") && missing_err.contains("which is not a directory"),
+        "{missing_err}"
+    );
+    std::fs::write(reg.join("mid/deps.lsc"), "[\n  Dep(name: \"broken\"\n]\n").unwrap();
+    let bad_syntax = lsc(&reg, &["check", "app/main.lsc"]);
+    assert!(!bad_syntax.status.success(), "broken transitive deps.lsc syntax must fail");
+    let syntax_err = stderr(&bad_syntax);
+    assert!(syntax_err.starts_with("mid/deps.lsc:") && syntax_err.contains(": error:"), "{syntax_err}");
 }

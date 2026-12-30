@@ -10,6 +10,8 @@
 //! (jsgen-runtime-watch.js), and both must print the same lines.
 #![cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 #[cfg(any(
@@ -969,7 +971,7 @@ fn directory(name: &str) -> PathBuf {
 fn node() -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let found = std::env::split_paths(&path).map(|d| d.join("node")).find(|p| p.is_file());
-    assert!(found.is_some() || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
+    assert!(found.is_some() || !ci::on_ci(), "`node` is not on PATH, and `CI` or `LSC_CI_HOME` is set");
     found
 }
 
@@ -1915,7 +1917,7 @@ fn a_name_made_while_the_watchers_are_paused_comes() {
     for label in labels {
         // A run whose storm never passed the bound (no "overflow", so no
         // pause and nothing to test: 1 run in 200 at load 28 to 59) is
-        // made again, up to 3 times; one that passed it must give
+        // run again, up to 3 runs in all; one that passed it must give
         // `between`.
         let mut outcome = String::new();
         for attempt in 0..3 {

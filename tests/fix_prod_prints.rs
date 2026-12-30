@@ -1,4 +1,4 @@
-//! A failed prod build's own fix rewrites `print(x)` as `_ <= log.out(x)`
+//! A failed prod build's own fix rewrites `print(x)` as the log line `log(x)`
 //! for a number, a bool or a string, the edit `lsc fix --prod` makes
 //! (compiler/lsc/fix_on_build.lsc, `fixProdPrintsIn`; fix_prod.lsc,
 //! `FixRules.prod_prints`; the maintainers, Nov 27 2026, from a Qwen
@@ -74,8 +74,8 @@ fn workspace(name: &str, source: &str) -> PathBuf {
 }
 
 /// One program per type, each printing from `main` and from a function
-/// `main` calls (whose `print` becomes a `log.out` that waits, so the fix's
-/// second pass gives the call its wait and the functions `log`), and each
+/// `main` calls (whose `print` becomes a log line, which never waits, so the
+/// fix's second pass gives the functions `log` and no call a wait), and each
 /// exiting with a status of its own.
 const CASES: [(&str, &str); 5] = [
     (
@@ -118,7 +118,7 @@ fn a_prod_run_rewrites_print_and_writes_what_the_dev_run_wrote() {
         }
         let prod = lsc(&dir, &["run", "main.lsc"], WRITES);
         let fixed = std::fs::read_to_string(dir.join("main.lsc")).unwrap();
-        if fixed.contains("print(") || !fixed.contains("_ <= log.out(") {
+        if fixed.contains("print(") || !fixed.contains("log(") {
             failures.push(format!("{name}: rewrote\n{fixed}\nrun said {}", said(&prod)));
             continue;
         }
@@ -153,7 +153,7 @@ fn a_prod_build_rewrites_print_and_exits_3() {
 
 /// A prod build whose first failure is another error that stops the check
 /// before `print`'s refusal (here a write without `now`): its fix runs with
-/// `--prod-prints` all the same, so it writes the `now` and the `log.out`,
+/// `--prod-prints` all the same, so it writes the `now` and the `log(...)`,
 /// and the build passes, exiting 3. Before, the refusal showed only in the
 /// build after the fix and stayed its error (lsc-tune's batch on e1d10ebc,
 /// Nov 28 2026: 25 rows). A `--dev` build of it keeps its `print`.
@@ -166,7 +166,7 @@ fn a_prod_build_rewrites_print_behind_another_error() {
     let build = lsc(&dir, &["build", "main.lsc", "-o", "main"], &[]);
     assert_eq!(build.status.code(), Some(3), "{}", said(&build));
     let fixed = std::fs::read_to_string(dir.join("main.lsc")).unwrap();
-    assert!(fixed.contains("now xs[0] = 5") && fixed.contains("_ <= log.out(xs[0])"), "{fixed}");
+    assert!(fixed.contains("now xs[0] = 5") && fixed.contains("log(xs[0])"), "{fixed}");
     // The command it names makes the rewrite it lists (`fixShownOf`).
     assert!(
         text(&build.stderr)
@@ -181,7 +181,7 @@ fn a_prod_build_rewrites_print_behind_another_error() {
     let check = lsc(&dir, &["check", "main.lsc"], &[]);
     assert_eq!(check.status.code(), Some(3), "{}", said(&check));
     let fixed = std::fs::read_to_string(dir.join("main.lsc")).unwrap();
-    assert!(fixed.contains("_ <= log.out(xs[0])"), "{fixed}");
+    assert!(fixed.contains("log(xs[0])"), "{fixed}");
 
     // `lsc run` and `check --each` pass it the same way (run.lsc,
     // check_each.lsc).
@@ -194,7 +194,7 @@ fn a_prod_build_rewrites_print_behind_another_error() {
         said(&run)
     );
     let fixed = std::fs::read_to_string(dir.join("main.lsc")).unwrap();
-    assert!(fixed.contains("_ <= log.out(xs[0])"), "{fixed}");
+    assert!(fixed.contains("log(xs[0])"), "{fixed}");
 
     let dir = workspace("behind-each", source);
     std::fs::write(dir.join("other.lsc"), source).unwrap();
@@ -202,7 +202,7 @@ fn a_prod_build_rewrites_print_behind_another_error() {
     assert_eq!(each.status.code(), Some(3), "{}", said(&each));
     for file in ["main.lsc", "other.lsc"] {
         let fixed = std::fs::read_to_string(dir.join(file)).unwrap();
-        assert!(fixed.contains("_ <= log.out(xs[0])"), "{file}:\n{fixed}");
+        assert!(fixed.contains("log(xs[0])"), "{file}:\n{fixed}");
     }
 
     // A native `--target` is a prod build too (`fixIsProd`).
@@ -217,7 +217,7 @@ fn a_prod_build_rewrites_print_behind_another_error() {
     let target = lsc(&dir, &["build", "--target", native, "main.lsc", "-o", "main"], &[]);
     assert_eq!(target.status.code(), Some(3), "{}", said(&target));
     let fixed = std::fs::read_to_string(dir.join("main.lsc")).unwrap();
-    assert!(fixed.contains("_ <= log.out(xs[0])"), "{fixed}");
+    assert!(fixed.contains("log(xs[0])"), "{fixed}");
 
     let dir = workspace("behind-dev", source);
     let dev = lsc(&dir, &["build", "--dev", "main.lsc", "-o", "main"], &[]);
@@ -331,7 +331,7 @@ fn a_print_of_another_value_stays_the_prod_builds_error() {
     let fixed = std::fs::read_to_string(dir.join("main.lsc")).unwrap();
     assert_eq!(out.status.code(), Some(1), "{}", said(&out));
     assert!(text(&out.stderr).contains("`print` is for dev builds"), "{}", said(&out));
-    assert!(fixed.contains("print([1, 2])") && fixed.contains("_ <= log.out(3)"), "{fixed}");
+    assert!(fixed.contains("print([1, 2])") && fixed.contains("log(3)"), "{fixed}");
 
     let dir = workspace("no-fix", source);
     let out = lsc(&dir, &["build", "--no-fix", "main.lsc", "-o", "main"], &[]);
@@ -363,7 +363,7 @@ fn prod_prints_goes_only_with_errors_only() {
 
 /// Where the rewritten program does not check, the build's fix keeps the
 /// text from before the rewrite, and its other repairs: here `other` has
-/// an error no rule repairs, so it is set aside, and `main`'s `log.out`
+/// an error no rule repairs, so it is set aside, and `main`'s `log(...)`
 /// would need a `log` that a fix with a function set aside does not add.
 /// The reassignment in `main`, which `--errors-only` repairs, is written;
 /// every `print` stays; nothing names a `prod-print` edit (with the log
@@ -403,7 +403,7 @@ fn a_rewrite_that_does_not_check_is_taken_back_in_a_program_of_modules() {
 }
 
 /// A program of two modules: the build's fix rewrites the `print`s of both
-/// files, with the waits and the `log` the change needs, and the prod run
+/// files, with the `log` the change needs, and the prod run
 /// writes what the dev run wrote.
 #[test]
 fn a_program_of_modules_rewrites_print_in_each_file() {
@@ -422,11 +422,7 @@ fn a_program_of_modules_rewrites_print_in_each_file() {
     let prod = lsc(&dir, &["run", "."], WRITES);
     for file in ["main.lsc", "util/util.lsc"] {
         let fixed = std::fs::read_to_string(dir.join(file)).unwrap();
-        assert!(
-            !fixed.contains("print(") && fixed.contains("_ <= log.out("),
-            "{file}:\n{fixed}\n{}",
-            said(&prod)
-        );
+        assert!(!fixed.contains("print(") && fixed.contains("log("), "{file}:\n{fixed}\n{}", said(&prod));
     }
     assert_eq!(prod.stdout, dev.stdout, "{}", said(&prod));
     assert_eq!(prod.status.code(), dev.status.code(), "{}", said(&prod));
@@ -441,7 +437,7 @@ fn a_prod_check_rewrites_print_and_exits_3() {
     let out = lsc(&dir, &["check", "main.lsc"], &[]);
     assert_eq!(out.status.code(), Some(3), "{}", said(&out));
     let fixed = std::fs::read_to_string(dir.join("main.lsc")).unwrap();
-    assert!(!fixed.contains("print(") && fixed.contains("_ <= log.out("), "{fixed}");
+    assert!(!fixed.contains("print(") && fixed.contains("log("), "{fixed}");
 
     let dir = workspace("each", source);
     std::fs::write(dir.join("other.lsc"), source).unwrap();
@@ -449,7 +445,7 @@ fn a_prod_check_rewrites_print_and_exits_3() {
     assert_eq!(out.status.code(), Some(3), "{}", said(&out));
     for file in ["main.lsc", "other.lsc"] {
         let fixed = std::fs::read_to_string(dir.join(file)).unwrap();
-        assert!(!fixed.contains("print(") && fixed.contains("_ <= log.out("), "{file}:\n{fixed}");
+        assert!(!fixed.contains("print(") && fixed.contains("log("), "{file}:\n{fixed}");
     }
 }
 

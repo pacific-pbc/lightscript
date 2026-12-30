@@ -19,9 +19,7 @@ pr: 27228
    - It is on by default (an earlier change shipped it off, then
      on with `LSC_SERVER=on`).
    - The server exits after 10 minutes with no build, and after 5 builds
-     (`LSC_SERVER_RECYCLE_BUILDS`): each build leaves it about 1 GB more. A build during its exit
-     builds in a child; the next one starts a new server, which serves it
-     cold. 0 turns that bound off.
+     (`LSC_SERVER_RECYCLE_BUILDS`): each build leaves it more resident, about 1 GB for a large tool and about 2 to 3 GB for clip (1.9 GiB on a December snapshot, 2.8 GiB on clip of Dec 10). A build that arrives while the server resets after a build waits for it, up to `LSC_SERVER_RESET_WAIT_MS` (default 10000 ms; 0 builds in a child at once, as before), with at most one waiter claiming the server while concurrent arrivals build in parallel children; a build that arrives while it exits waits up to 5 s for it to go, then starts a new server, which serves it cold. 0 turns the recycle bound off.
    - A server starts only where the host's free memory (MemAvailable) is
      at least twice its expected peak (the largest a server of its name has
      reached, never under 7 GiB, so 14 GiB free), once the fewest of this
@@ -60,22 +58,24 @@ pr: 27228
    where standard error is a terminal or `LSC_SERVER_LOG` is set and not
    `0`. A program that captures standard error through a pipe or a file
    gets it only under `LSC_SERVER_LOG`. Only the client reads
-   `LSC_SERVER_LOG`, so it names the same server either way.
+   `LSC_SERVER_LOG` and `LSC_SERVER_RESET_WAIT_MS`, so neither changes
+   the server's name.
 
 ## Behaviour change
 
 A resident `lsc` process runs for up to 10 minutes after a build on
 Linux, holding the last build's memory, about 6 to 8.5 GB for a program
-of a large application's size and 5 to 7 GB for the CI tool, up to about 14 GiB at a
-build's peak before it recycles. The default budget (a quarter of RAM)
+of a large application's size and 5 to 7 GB for the CI tool, up to about
+14 GiB at a build's peak before it recycles. The default budget (a quarter of RAM)
 bounds what a user's servers hold together, but never a user's only
 server (`serverBudgetFits`), so one server for one program is bounded
 by the free-memory check and the recycle, not by the budget. That check
 needs twice the server's expected peak free when it starts: 14 GiB for
 a first server, and about 28 GiB once a server has recorded that
 program's 13.7 GiB peak. A second server, for another checkout, working
-folder or environment, must also fit the budget beside the first. To serve on a host with less free
-memory, set `LSC_SERVER=on`, which skips the free-memory check, and
+folder or environment, must also fit the budget beside the first. To serve
+on a host with less free memory, set `LSC_SERVER=on`, which skips the
+free-memory check, and
 `LSC_SERVER_MEMORY` (for example `24G`), which sets the budget for
 more than one server.
 

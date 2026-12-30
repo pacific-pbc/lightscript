@@ -30,7 +30,7 @@ describe "Counter" {
    It builds with the other `.lsc` files of its folder, so it sees their
    private items, as a Go `_test.go` file does.
 2. At the top level of a test file, and directly in a `describe` block, a
-   line that starts with `describe` or `it` and a String literal opens a
+   line that starts with `describe` or `it` and a string literal opens a
    test block. Anywhere else `describe` and `it` are ordinary names. A
    block takes `:` and an indented body, or `{ ... }`.
 3. A test's name is its blocks' texts joined with spaces:
@@ -78,7 +78,14 @@ describe "Counter" {
    the same text. `lsc build --tests <dir> -o <file>` writes that dev
    program without running it (on node, a program, as `--main` writes), so a build system can build a folder's tests as one
    action and run them (Bazel's `lsc_test`), and `lsc check --tests <dir>`
-   checks it.
+   checks it. For sharded CI runs on Linux that want `lsc test`'s runner
+   (`--shard`, `--shard-times`, `--filter`, `--timeout`, `--memory`,
+   `// lsc test: parallel`) without recompiling per shard or shipping
+   `.lsc` sources into each shard sandbox, `lsc test --build-only -o <file>`
+   builds that binary with embedded `.lsc_test` discovery metadata (for
+   either a test folder or a single test program) and
+   `lsc test --prebuilt <bin>` runs it directly (docs/reference.md,
+   "Testing", item 9).
 3. A passing test prints nothing. A failed one prints one block on
    standard error: its place and name, the place and message of its error
    (at the test's own `it` line when the error names no place), and the
@@ -209,7 +216,9 @@ plan:
    tests, native and node, and prints what `lsc test` prints
    (tests/compiler_lsc_test.rs, `test_files_build_and_run_as_lsc_runs_them`).
 5. In Bazel: `--test_filter` picks tests by name, `lsc_test` takes
-   `target = "node"`, and each test runs in a process of its own, as
+   `target = "node"` and sharding via `lsc test --build-only -o` /
+   `lsc test --prebuilt` (once `rules_lightscript` adds `shard_count` /
+   shard-runner support), and each test runs in a process of its own, as
    `lsc test` will. lsc's actions go back into the sandbox, with an lsc
    flag that accepts its input links (docs/upgrading/2026-11.md's
    `--sandbox-links` shape) or inputs that a LightScript copier stages.

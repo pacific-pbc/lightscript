@@ -1,0 +1,510 @@
+// observer_test: api.openObserved's ErrorObserver (os/observer.lsc) over
+// tests/deps/fault. The test's observer acts as a file layer's fence: the
+// first time it is told of an error it keeps the code, the phase and both
+// files' bytes, then makes every later operation on the disk do nothing
+// and fail (fault.Disk.crashAt). After the statements return, and after
+// a query, a ROLLBACK and a close tried on the same connection, both
+// files must hold the bytes they held when the observer was first told,
+// and the first code told must be the one the statement returned. That
+// is the observer's promise: it is told before the cleanup. A watching
+// observer, which freezes nothing, must leave every result as a
+// connection with no observer gives it.
+import sqlite/api
+import sqlite/btree
+import sqlite/os
+import sqlite/pager
+import check
+import fault
+
+pub fn run[log]() waits -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  d = fault.newDisk()
+  img <= startImage(d, 60, false)
+  if img is str:
+    log(f'FAIL observer: ${img}')
+    return check.tally(counts, false)
+  now counts <= faultLoop(counts, d, img, "autocommit", [], ["UPDATE t SET v = v || 'x'"])
+  now counts <= faultLoop(
+    counts
+    d
+    img
+    "a transaction",
+    ["BEGIN", "INSERT INTO t(v) VALUES('one more')"],
+    ["UPDATE t SET v = v || 'x'", "COMMIT"]
+  )
+  now counts <= faultLoop(
+    counts
+    d
+    img
+    "a transaction, OR FAIL",
+    ["BEGIN"],
+    ["UPDATE OR FAIL t SET v = v || 'x'", "COMMIT"]
+  )
+  big <= startImage(d, 200, true)
+  if big is str:
+    log(f'FAIL observer: ${big}')
+    return check.tally(counts, false)
+  now counts <= corruptCases(counts, d, big)
+  now counts <= openCases(counts, d, img)
+  now counts <= sameAsNone(counts, d, img)
+  counts
+
+struct Image:
+  db: os.MemFile
+  journal: os.MemFile
+
+// What the observer was told: how many times, and the first code and
+// phase, with both files' bytes as they were then.
+struct Report:
+  calls: int
+  code: int
+  phase: str
+  db: Bytes
+  journal: Bytes
+
+service Seen:
+  let calls: int = 0
+  let code: int = 0
+  let phase: str = ""
+  let db: Bytes = Bytes.withCapacity(0)
+  let journal: Bytes = Bytes.withCapacity(0)
+
+  // True for the first error told since the last clear.
+  fn tell(c: int, p: str) -> bool:
+    now calls = calls.add(1, saturate)
+    if calls > 1: return false
+    now code = c
+    now phase = p
+    true
+
+  fn keep(d: Bytes, j: Bytes):
+    now db = d
+    now journal = j
+
+  fn report() -> Report:
+    Report(calls: calls, code: code, phase: phase, db: db, journal: journal)
+
+  fn clear():
+    now calls = 0
+    now code = 0
+    now phase = ""
+    now db = Bytes.withCapacity(0)
+    now journal = Bytes.withCapacity(0)
+
+// The fence: at the first error, the files' bytes are kept and every
+// later operation does nothing. With `freeze` false it only watches.
+struct Fence impl os.ErrorObserver:
+  disk: fault.Disk
+  seen: Seen
+  freeze: bool
+
+  fn beforeError(mut self, code: int, phase: str) waits:
+    first <= self.seen.tell(code, phase)
+    if not first: return
+    if self.freeze:
+      n <= self.disk.count()
+      await self.disk.crashAt(n.add(1, saturate))
+    db_img <= self.disk.image(0)
+    jr_img <= self.disk.image(1)
+    await self.seen.keep(bytesOf(db_img), bytesOf(jr_img))
+
+fn options() -> pager.Options:
+  pager.Options(
+    memory: false
+    no_sync: false
+    full_sync: true
+    seed: 7
+    cache_pages: 8
+    omit_journal: false
+    read_only: false
+  )
+
+fn btreeOn(d: fault.Disk) waits -> btree.Btree | api.SqlError:
+  opened <= btree.openPaged(
+    pager.open(fault.database(d) as os.File, fault.journal(d) as os.File, options(), 512)
+  )
+  if opened is btree.Rc: return api.errorOf(opened.code, api.errorText(opened.code))
+  opened
+
+fn open(d: fault.Disk) waits -> api.Database | api.SqlError:
+  bt <= btreeOn(d)
+  if bt is api.SqlError: return bt
+  await api.openOn(bt)
+
+fn openFenced(d: fault.Disk, seen: Seen, freeze: bool) waits -> api.Database | api.SqlError:
+  bt <= btreeOn(d)
+  if bt is api.SqlError: return bt
+  await api.openObserved(bt, Fence(disk: d, seen: seen, freeze: freeze) as os.ErrorObserver)
+
+fn errText(e: api.SqlError) -> str:
+  f'${api.errorCode(e)}: ${api.errorMessage(e)}'
+
+fn bytesOf(f: os.MemFile) -> Bytes:
+  mut m = f
+  n = now m.size()
+  if n is os.Rc: return Bytes.withCapacity(0)
+  r = now m.read(0, n)
+  if r is os.Read: return r.data
+  Bytes.withCapacity(0)
+
+fn fileOf(b: Bytes) -> os.MemFile:
+  mut m = os.memFile()
+  w = now m.write(0, b)
+  m
+
+fn rowText(i: int) -> str:
+  "row " + i.text() + " of the table, with text enough to fill a page of 512 bytes in five rows"
+
+// `rows` rows of about 90 bytes, with an index on v if `indexed`.
+fn startImage(d: fault.Disk, rows: int, indexed: bool) waits -> Image | str:
+  await d.reset(os.memFile(), os.memFile())
+  opened <= open(d)
+  if opened is api.SqlError: return "open " + errText(opened)
+  mut db = opened
+  let sql = "CREATE TABLE t(a INTEGER PRIMARY KEY, v TEXT);"
+  if indexed: now sql = sql + " CREATE INDEX tv ON t(v);"
+  now sql = sql + " BEGIN;"
+  let i = 0
+  while i < rows:
+    now sql = sql + " INSERT INTO t(v) VALUES('" + rowText(i) + "');"
+    now i = i.add(1, saturate)
+  e <= now db.exec(sql + " COMMIT")
+  await now db.close()
+  if e is api.SqlError: return "make " + errText(e)
+  db_img <= d.image(0)
+  jr_img <= d.image(1)
+  Image(db: db_img, journal: jr_img)
+
+// Runs `sql` in turn, stopping at the first error: its code, or 0, and
+// its text.
+fn runAll(mut db: api.Database, sql: List<str>) waits -> (int, str):
+  for s in sql:
+    r <= now db.exec(s)
+    if r is api.SqlError: return (api.errorCode(r), errText(r))
+  return (0, "")
+
+struct Fenced:
+  // What was wrong, or "".
+  fail: str
+  // The operations `faulted` ran, the first phase told, or "".
+  ops: int
+  phase: str
+  // Whether either file changed between the first tell and the
+  // statement's return (in a watching observer's run: its cleanup came
+  // after the tell), and the journal's length at the first tell.
+  changed: bool = false
+  told_journal: int = 0
+
+// The fence's checks, once the statements have returned `code`: the
+// observer was told, first of that code; then a query, a ROLLBACK and the
+// close on the same connection; then, if `frozen`, both files as they were
+// when it was first told. A watching observer's run says instead whether
+// they changed after it.
+fn fenceHeld(
+  mut db: api.Database
+  d: fault.Disk
+  seen: Seen
+  code: int
+  frozen: bool
+) waits -> Fenced:
+  told <= seen.report()
+  if code == 0:
+    await now db.close()
+    if told.calls != 0:
+      return Fenced(fail: f' no error, but told ${told.code} at ${told.phase}', ops: 0, phase: "")
+    return Fenced(fail: "", ops: 0, phase: "")
+  let fail = ""
+  if told.calls == 0: now fail = f' ${code} returned, not told'
+  if told.calls > 0 and told.code != code:
+    now fail = f' ${code} returned, but told ${told.code} first, at ${told.phase}'
+  // What the files hold as the statement returns: a watching observer's
+  // run changed them after the tell if they differ from the tell's.
+  ret_db <= d.image(0)
+  ret_jr <= d.image(1)
+  changed = told.calls > 0 and (bytesOf(ret_db) != told.db or bytesOf(ret_jr) != told.journal)
+  q <= now db.query("SELECT count(*) FROM t", [])
+  rb <= now db.exec("ROLLBACK")
+  await now db.close()
+  db_img <= d.image(0)
+  jr_img <= d.image(1)
+  if frozen and told.calls > 0 and bytesOf(db_img) != told.db:
+    now fail = fail + f' database changed after ${told.phase}'
+  if frozen and told.calls > 0 and bytesOf(jr_img) != told.journal:
+    now fail = fail + f' journal changed after ${told.phase}'
+  Fenced(
+    fail: fail
+    ops: 0
+    phase: told.phase
+    changed: changed
+    told_journal: told.journal.length()
+  )
+
+// One run: `before`, then `faulted` with operation n after `before`
+// failing (0: none), once or from then on, under the fence, or with a
+// watching observer if not `frozen`.
+fn once(
+  d: fault.Disk
+  img: Image
+  before: List<str>
+  faulted: List<str>
+  n: int
+  persistent: bool
+  frozen: bool
+) waits -> Fenced:
+  await d.reset(img.db, img.journal)
+  seen = Seen()
+  opened <= openFenced(d, seen, frozen)
+  if opened is api.SqlError: return Fenced(fail: "open " + errText(opened), ops: 0, phase: "")
+  mut db = opened
+  (b, bt) = runAll(mut db, before).await
+  if b != 0: return Fenced(fail: "before: " + bt, ops: 0, phase: "")
+  start <= d.count()
+  if n > 0: await d.failAt(start.add(n, saturate), persistent)
+  (code, _) = runAll(mut db, faulted).await
+  end <= d.count()
+  await d.failAt(-1, false)
+  held <= fenceHeld(mut db, d, seen, code, frozen)
+  Fenced(
+    fail: held.fail
+    ops: end.sub(start, saturate)
+    phase: held.phase
+    changed: held.changed
+    told_journal: held.told_journal
+  )
+
+// An I/O error at every operation of `faulted`, once and from then on:
+// each run's fence holds. The phases told first are logged and counted.
+// Then, so that a tell moved after its cleanup fails here: the same
+// errors, once, with a watching observer, whose cleanup succeeds; for
+// each phase told first, some run's files must change after the tell.
+fn faultLoop[log](
+  start: check.Counts
+  d: fault.Disk
+  img: Image
+  kind: str
+  before: List<str>
+  faulted: List<str>
+) waits -> check.Counts:
+  clean <= once(d, img, before, faulted, 0, false, true)
+  total = clean.ops
+  let bad = 0
+  let runs = 0
+  let mut phases = Map<str, int>()
+  let n = 1
+  while n <= total and n < 2000:
+    for persistent in [false, true]:
+      one <= once(d, img, before, faulted, n, persistent, true)
+      now runs = runs.add(1, saturate)
+      if one.phase != "": now phases[one.phase] = (phases.get(one.phase) ?: 0).add(1, saturate)
+      if one.fail != "":
+        now bad = bad.add(1, saturate)
+        if bad <= 5:
+          log(
+            f'FAIL observer: ${kind}: I/O error at operation ${n} of ${total} (persistent ${persistent}):${one.fail}'
+          )
+    now n = n.add(1, saturate)
+  // phase -> runs told first there, and runs whose files changed after.
+  let watched = 0
+  let mut watched_runs = Map<str, int>()
+  let mut watched_changed = Map<str, int>()
+  let w = 1
+  while w <= total and w < 2000:
+    one <= once(d, img, before, faulted, w, false, false)
+    if one.phase != "":
+      now watched = watched.add(1, saturate)
+      now watched_runs[one.phase] = (watched_runs.get(one.phase) ?: 0).add(1, saturate)
+      if one.changed:
+        now watched_changed[one.phase] = (watched_changed.get(one.phase) ?: 0).add(1, saturate)
+    now w = w.add(1, saturate)
+  let seen_text = ""
+  for k in phases.keys():
+    now seen_text = seen_text + f' ${k} ${phases.get(k) ?: 0}'
+  let after_text = ""
+  let unchanged = ""
+  for k in watched_runs.keys():
+    c = watched_changed.get(k) ?: 0
+    now after_text = after_text + f' ${k} ${c} of ${watched_runs.get(k) ?: 0}'
+    // Inside the Btree, the pager or the log the cleanup after a tell can
+    // be an unlock alone, which changes no byte: observer_order_test
+    // checks those tells' order against every release.
+    inside = k == "btree" or k == "pager" or k == "wal"
+    if c == 0 and not inside: now unchanged = unchanged + " " + k
+  log(
+    f'observer: ${kind}: ${total} operations, ${runs} runs; first told:${seen_text}; cleanup after the tell:${after_text}'
+  )
+  let counts = check.tally(
+    start
+    check.same("observer", kind + ": without a fault", clean.fail, "")
+  )
+  now counts = check.tally(
+    counts
+    check.same(
+      "observer"
+      kind + ": the fence holds at an I/O error at every operation"
+      bad.text() + " bad of " + runs.text()
+      "0 bad of " + total.mul(2, saturate).text()
+    )
+  )
+  check.tally(
+    counts
+    check.same(
+      "observer"
+      kind + ": each phase told first has cleanup after the tell"
+      f'${watched > 0}, none without:${unchanged}'
+      "true, none without:"
+    )
+  )
+
+// `img` with the byte at `offset` of the database replaced by "X", which
+// is no page type: a read of that page succeeds, and the Btree finds it
+// corrupt.
+fn corrupted(img: Image, offset: int) -> Image:
+  mut m = fileOf(bytesOf(img.db))
+  w = now m.write(offset, "X".bytes())
+  Image(db: m, journal: fileOf(bytesOf(img.journal)))
+
+// A page found corrupt after successful reads (SQLITE_CORRUPT, 11), in an
+// indexed UPDATE of 200 rows in autocommit mode and in a transaction, and
+// in a read-only query: the observer is told before any cleanup, and the
+// fence holds through the rollback. In the autocommit UPDATE (4489's
+// witness, Dec 4), a watching observer's run shows the tell comes first:
+// the journal holds the UPDATE's writes when the observer is told, and
+// the rollback has changed the files by the time the statement returns.
+fn corruptCases[log](start: check.Counts, d: fault.Disk, img: Image) waits -> check.Counts:
+  let counts = start
+  // Page 30 of the 512-byte pages: past the UPDATE's first writes. Page
+  // 2, t's root (the first table made): a query's first read of t.
+  late = corrupted(img, 29 * 512)
+  root = corrupted(img, 512)
+  none: List<str> = []
+  cases = [
+    ("autocommit indexed UPDATE", late, none, ["UPDATE t SET v = v || 'x'"]),
+    ("indexed UPDATE in a transaction", late, ["BEGIN"], ["UPDATE t SET v = v || 'x'", "COMMIT"]),
+    ("read-only query", root, none, ["SELECT sum(length(v)) FROM t"])
+  ]
+  for c in cases:
+    (name, bad, before, faulted) = c
+    got <= once(d, bad, before, faulted, 0, false, true)
+    now counts = check.tally(
+      counts
+      check.same(
+        "observer"
+        "corrupt page: " + name
+        f'${got.fail} first ${got.phase}'
+        " first step"
+      )
+    )
+  w <= once(d, late, none, ["UPDATE t SET v = v || 'x'"], 0, false, false)
+  check.tally(
+    counts
+    check.same(
+      "observer"
+      "corrupt page, watched: told before the rollback"
+      f'${w.phase}; journal at the tell ${w.told_journal > 0}; changed after ${w.changed}'
+      "step; journal at the tell true; changed after true"
+    )
+  )
+
+// The open: a schema page found corrupt (byte 100, page 1's Btree page
+// type) fails openObserved, told at "open" before its close, and gives no
+// connection; a syntax error is told at "prepare" and changes no file.
+// (An error in btree.openPaged comes before any observer:
+// os/observer.lsc.)
+fn openCases[log](start: check.Counts, d: fault.Disk, img: Image) waits -> check.Counts:
+  let counts = start
+  bad = corrupted(img, 100)
+  await d.reset(bad.db, bad.journal)
+  seen = Seen()
+  bt <= btreeOn(d)
+  opened = if bt is api.SqlError:
+    bt
+  else:
+    await api.openObserved(bt, Fence(disk: d, seen: seen, freeze: true) as os.ErrorObserver)
+  told <= seen.report()
+  got = if opened is api.SqlError: f'${api.errorCode(opened).bitAnd(255)}' else: "a connection"
+  if opened is api.Database:
+    mut db = opened
+    await now db.close()
+  now counts = check.tally(
+    counts
+    check.same(
+      "observer"
+      "a corrupt schema page: the open fails"
+      f'${got}; told ${told.calls > 0} ${told.code.bitAnd(255)} at ${told.phase}'
+      "11; told true 11 at open"
+    )
+  )
+  await d.reset(img.db, img.journal)
+  s2 = Seen()
+  o2 <= openFenced(d, s2, true)
+  if o2 is api.SqlError:
+    return check.tally(counts, check.same("observer", "syntax: open", errText(o2), "a connection"))
+  mut db = o2
+  (code, _) = runAll(mut db, ["SELEC 1"]).await
+  held <= fenceHeld(mut db, d, s2, code, true)
+  check.tally(
+    counts
+    check.same(
+      "observer"
+      "a syntax error"
+      f'${code}${held.fail} at ${held.phase}'
+      "1 at prepare"
+    )
+  )
+
+// A watching observer changes nothing: at each I/O error of an UPDATE
+// and COMMIT in a transaction, the statement's error and the rows after
+// are as with no observer.
+fn sameAsNone[log](start: check.Counts, d: fault.Disk, img: Image) waits -> check.Counts:
+  before = ["BEGIN", "INSERT INTO t(v) VALUES('one more')"]
+  faulted = ["UPDATE t SET v = v || 'x'", "COMMIT"]
+  let differ = 0
+  let runs = 0
+  let n = 1
+  while n < 400:
+    plain <= watched(d, img, before, faulted, n, false)
+    seen <= watched(d, img, before, faulted, n, true)
+    now runs = runs.add(1, saturate)
+    if plain != seen:
+      now differ = differ.add(1, saturate)
+      if differ <= 3: log(f'FAIL observer: watched at ${n}: ${seen}; none: ${plain}')
+    if plain.startsWith("ok"): break
+    now n = n.add(1, saturate)
+  check.tally(
+    start
+    check.same(
+      "observer"
+      "a watching observer changes no result"
+      f'${differ} of ${runs} differ'
+      f'0 of ${runs} differ'
+    )
+  )
+
+// One run as sameAsNone's: the error and the rows after, with a watching
+// observer if `observed`.
+fn watched(
+  d: fault.Disk
+  img: Image
+  before: List<str>
+  faulted: List<str>
+  n: int
+  observed: bool
+) waits -> str:
+  await d.reset(img.db, img.journal)
+  opened = if observed: await openFenced(d, Seen(), false) else: await open(d)
+  if opened is api.SqlError: return "open " + errText(opened)
+  mut db = opened
+  (b, bt) = runAll(mut db, before).await
+  if b != 0: return "before: " + bt
+  start <= d.count()
+  await d.failAt(start.add(n, saturate), false)
+  (code, text) = runAll(mut db, faulted).await
+  await d.failAt(-1, false)
+  q <= now db.query("SELECT count(*), sum(length(v)) FROM t", [])
+  await now db.close()
+  rows = if q is api.SqlError:
+    errText(q)
+  else:
+    (q.rows.get(0)?.text(0) ?: "") + "," + (q.rows.get(0)?.text(1) ?: "")
+  if code == 0: return "ok " + rows
+  text + " " + rows

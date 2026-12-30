@@ -2,9 +2,12 @@
 //! closed and unsupported handles, and the checker's non-waiting result.
 #![cfg(unix)]
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::io::{BufRead, BufReader};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
@@ -54,12 +57,6 @@ fn command(exe: &Path, node: bool) -> Command {
         cmd.arg(exe);
     }
     cmd
-}
-
-fn node_available() -> bool {
-    let found = Command::new("node").arg("--version").output().is_ok();
-    assert!(found || std::env::var_os("CI").is_none(), "CI needs Node");
-    found
 }
 
 // These cases print only a few lines, well below a pipe's capacity, so

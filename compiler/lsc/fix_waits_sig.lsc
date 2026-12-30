@@ -1,0 +1,976 @@
+// `lsc fix --waits [--tests] [--check] [--exit-changed] <source>...`: opt-in codemod
+// that annotates waiting `fn`, method, service method, and interface method
+// signatures with contextual `waits` in preparation for explicit `waits`
+// contracts.
+//
+// It checks the program as `lsc check --dev --lib` does, for the target
+// `fwResolveTarget` picks (a package folder whose `package.lsc` lists only
+// non-native `targets` is checked for that target), derives the waiting
+// set from the combined checker/stop sets (or checker waits plus local effects
+// with `--calls`), together with the checker's call-site capability rule for bodyless
+// interface requirements (`fs`, `fs.*`, `signals`, `keychain`, `task`),
+// excludes `gpu fn`, and inserts `waits` immediately after the parameter
+// list's closing `)` on every waiting declaration in owned files that does
+// not already declare `waits`. Plain `lsc fix` never runs it.
+
+// The tool spec for `fcaRunTool` (fix_contracts.lsc).
+fn fwToolSpec() -> FcaToolSpec:
+  FcaToolSpec(
+    flag: "--waits"
+    rule_name: "explicit-waits"
+    annotation: "waits"
+    summary_desc: "adds contextual `waits` to waiting function, method, and interface method signatures"
+  )
+
+// Placement for `waits` right after the closing `)` of the `fn` declaration
+// whose `fn` keyword sits at `local_line:col`: `FcaPlaced(offset: -2, ...)` if
+// `waits` is already present on that header in source tokens, or a reason
+// string if it cannot be placed.
+fn fwPlaceAt(
+  tokens: RfTokens
+  bytes: Bytes
+  starts: List<int>
+  local_line: int
+  col: int
+) -> FcaPlaced | str:
+  at = tokens.atPos(local_line, col)
+  if at < 0 or fxKind(tokens, at) != "fn": return "header token does not match `fn`"
+  fn_tok = tokens.list.get(at) ?: return "header token out of range"
+  close_paren = fxFnParamsClose(tokens, at, true)
+  if close_paren < 0: return "could not locate parameter list `)`"
+  close_tok = tokens.list.get(close_paren) ?: return "parameter list `)` out of range"
+  // Approximate `Parser.continuingName("waits")`: same line as `)`, or on a
+  // continuation line indented past the `fn` keyword (so a next-line interface
+  // field `waits: int` at the same indent is never mistaken for the modifier).
+  if next := tokens.list.get(close_paren.add(1, saturate)):
+    if (
+      next.kind == "name"
+      and next.text == "waits"
+      and (next.line == close_tok.line or next.indent > fn_tok.indent)
+    ):
+      return FcaPlaced(offset: -2, insert: "")
+  FcaPlaced(offset: fxSpanOf(bytes, starts, close_tok).end, insert: " waits")
+
+// Whether body-bearing function `fid` requires `waits` under the checker's
+// shared effect predicate (`waitsFnEffectReasonMemo`) given the current `waiting`
+// map (checking interface methods in `waiting` rather than `sigs[full].waits`).
+fn fwFnNeedsWaits(
+  program: Program
+  typed: Typed
+  waiting: Map<str, bool>
+  fid: int
+  ret_holds_task: bool
+  splits_mem: bool
+  mut task_memo: Map<int, bool>
+) -> bool:
+  (
+    _,
+    _,
+    reason,
+  ) = waitsFnEffectReasonMemo(
+    program
+    typed.types
+    typed.case_types
+    typed.calls
+    typed.methods
+    typed.sigs
+    typed.env
+    waiting
+    fid
+    ret_holds_task
+    splits_mem
+    true
+    mut task_memo
+  )
+  reason != ""
+
+// Reconstruct observed dispatches from checked nodes, not from all types
+// that happen to conform. Retain generic table routes so implicitCalls can
+// specialize boxing inside a generic function at its concrete call sites.
+fn fwObservedDispatch(
+  mut sites: List<DispatchSite>
+  mut seen: Map<str, bool>
+  function: str
+  receiver: int
+  method: str
+  route: str
+):
+  if receiver < 0: return
+  key = f'${function}\n${receiver}\n${method}\n${route}'
+  if seen.has(key): return
+  now seen[key] = true
+  now sites.push(
+    DispatchSite(
+      function: function
+      dispatch: Dispatch(receiver: receiver, method: method, route: route)
+    )
+  )
+
+// Use the checker's shared nominal/observed boxing and bounds graph. A union
+// contributes its actual members; an interface can itself be reboxed into
+// another interface. Unboxed matching structs contribute no table edge.
+fn fwStructuralWaitEdges(program: Program, typed: Typed) -> Map<str, List<str>> | Diagnostic:
+  methods = methodsByType(typed.sigs)
+  mut owners = Map<int, str>()
+  for fid in checkedFunctions(program):
+    f = program.nodes.get(fid) ?: continue
+    for id in fxUnder(program, fid):
+      now owners[id] = f.text
+  mut calls: List<CallSite> = []
+  mut dispatches: List<DispatchSite> = []
+  mut seen = Map<str, bool>()
+  for id, node in program.nodes.enumerate():
+    function = owners.get(id) ?: "$values"
+    if call := typed.calls.get(id): now calls.push(CallSite(caller: function, call: call))
+    if node.kind == "interface-as":
+      target = typed.types.get(id) ?: -1
+      source = typed.types.get(node.kids.get(0) ?: -1) ?: -1
+      if typed.env.kind(target) == "interface":
+        for method in methods.get(typed.env.info(target).name) ?: []:
+          fwObservedDispatch(
+            mut dispatches
+            mut seen
+            function
+            source
+            method
+            tableRoute(typed.env.text(target))
+          )
+    for receiver in equalityReceivers(program, typed.types, typed.case_types, typed.env, node):
+      fwObservedDispatch(mut dispatches, mut seen, function, receiver, "equals", equalsRoute())
+    // requireMapKeys caches the keys of each type it actually checked. Do
+    // not scan every type in Env: only types observed in checked expressions.
+    ty = typed.types.get(id) ?: -1
+    for key in typed.env.key_types.get(ty) ?: []:
+      fwObservedDispatch(mut dispatches, mut seen, function, key, "hash", keyRoute())
+      fwObservedDispatch(mut dispatches, mut seen, function, key, "equals", keyRoute())
+    if node.kind != "method" and node.kind != "optional-method-call": continue
+    receiver = typed.types.get(node.kids.get(0) ?: -1) ?: -1
+    if typed.env.kind(receiver) == "param":
+      fwObservedDispatch(mut dispatches, mut seen, function, receiver, node.text, boundRoute())
+    if ["hash", "equals", "compare"].contains(node.text):
+      fwObservedDispatch(
+        mut dispatches
+        mut seen
+        function
+        receiver
+        node.text
+        derivedRoute(node.text)
+      )
+    for member in typed.env.members(receiver):
+      kind = typed.env.kind(member.ty)
+      if kind != "List" and kind != "Seq": continue
+      element = typed.env.part(member.ty, 0).ty
+      if ["sorted", "min", "max"].contains(node.text):
+        fwObservedDispatch(mut dispatches, mut seen, function, element, "compare", orderRoute())
+      if node.text == "unique":
+        fwObservedDispatch(mut dispatches, mut seen, function, element, "hash", keyRoute())
+        fwObservedDispatch(mut dispatches, mut seen, function, element, "equals", keyRoute())
+  view = Env(...typed.env, waits_mode: "off")
+  observed = observedInterfaceCalls(
+    program
+    typed.types
+    typed.sigs
+    methods
+    view
+    calls
+    dispatches
+  )!
+  mut edges = Map<str, List<str>>()
+  // Written calls only instantiate observations; the body walker applies
+  // their Seq/Task semantics. The additional table/implicit edges are the
+  // contracts that need propagation outside checkedFunctions below.
+  for site in observed.slice(calls.length(), observed.length()) ?: []:
+    mut callers = edges.get(site.call.name) ?: []
+    if not callers.contains(site.caller): now callers.push(site.caller)
+    now edges[site.call.name] = callers
+  edges
+
+// Derives signature contracts from the combined checker/stop sets. In
+// `call_sites` mode, use checker waits and local effects, excluding the stop
+// walk's bare-method-name aliases. Bodyless interfaces also follow capability
+// rules. Excludes `gpu fn` and closes
+// over callers, concrete `adt` iterator loops, interface implementations, and
+// non-task waits inside `Task`-returning factories to a fixed point matching
+// `declaredWaitsCheckFnWith`.
+fn fwWaitingFrom(
+  program: Program
+  typed: Typed
+  iw: IfaceWaits
+  call_sites: bool = false
+  structural_edges: Map<str, List<str>> = Map<str, List<str>>()
+) -> Map<str, bool>:
+  // The effect walker needs the same accessor closures as local waits checks;
+  // keep the original program for source-token placement below.
+  effect_program = accessorClosures(program, typed)
+  mut gpu_names = Map<str, bool>()
+  mut fid_by_name = Map<str, int>()
+  fids = checkedFunctions(program)
+  for fid in fids:
+    f = program.nodes.get(fid) ?: continue
+    if fnIsGpu(f.value): now gpu_names[f.text] = true
+    if f.kind == "fn": now fid_by_name[f.text] = fid
+  mut waiting = Map<str, bool>()
+  mut task_memo = Map<int, bool>()
+  splits_mem = splitsMemory(program)
+  for name in program.bodiless_waits:
+    if not gpu_names.has(name): now waiting[name] = true
+  for fid in fids:
+    f = program.nodes.get(fid) ?: continue
+    if f.kind == "fn" and not gpu_names.has(f.text):
+      if fnWaits(f.value): now waiting[f.text] = true
+  for name, waits in iw.checker:
+    if waits and not gpu_names.has(name): now waiting[name] = true
+  // Signature-only migration retains the conservative stop contract. For
+  // `--calls`, bare `.method` unwind edges must not turn unrelated pure
+  // interface callers into waiting callees. Local stop effects are still
+  // found by the shared body walker below.
+  if not call_sites:
+    for name, waits in iw.stops:
+      if waits and not gpu_names.has(name):
+        // A function whose result type holds a `Task` leaves unawaited `task`
+        // starts to its caller instead of waiting on return (reference.md:3549-3553),
+        // except when the program splits `mem` (`handsUpHere`).
+        // Skip it here ONLY if not `splits_mem` and not already in `iw.checker`;
+        // the fixed-point loop below re-adds it if it has ANY non-task wait.
+        let skip = false
+        if not splits_mem and not (iw.checker.get(name) ?: false):
+          if sig := typed.sigs.get(name):
+            has_task = resultHoldsTaskMemo(typed.env, sig.ret.ty, mut task_memo)
+            if has_task: now skip = true
+        if not skip: now waiting[name] = true
+  for iid in program.interfaces:
+    iface = program.nodes.get(iid) ?: continue
+    for kid in iface.kids:
+      m = program.nodes.get(kid) ?: continue
+      if m.kind != "fn": continue
+      let seq = false
+      let caps = program.more.get(kid) ?: []
+      if sig := typed.sigs.get(m.text):
+        now caps = sig.capabilities
+        now seq = typed.env.kind(sig.ret.ty) == "Seq"
+      if seq: continue
+      short = methodPart(m.text)
+      if (
+        fnWaits(m.value)
+        or (not call_sites and short != "" and (iw.answers.get(short) ?: false))
+        or pkgSurfaceCallWait(caps, seq) == "must"
+        or plainCapabilities(caps).contains("task")
+      ):
+        now waiting[m.text] = true
+  // Fixed point over callers, concrete `adt` iterator loops, interface
+  // methods implemented by waiting concrete methods, and `Task`-returning
+  // functions with any non-task wait matching `declaredWaitsCheckFnWith`.
+  // Resolve generic equality at concrete call sites as the declared checker
+  // does. Keep edges static, but consult the growing map in the fixed point
+  // so inferred custom-equals effects propagate through concrete callers.
+  mut calls: List<CallSite> = []
+  mut dispatches: List<DispatchSite> = []
+  for fid in fids:
+    f = effect_program.nodes.get(fid) ?: continue
+    if f.kind != "fn": continue
+    mut stack = [f.kids.get(f.kids.length().sub(1, saturate)) ?: -1]
+    while stack.length() > 0:
+      id = now stack.pop() ?: break
+      node = effect_program.nodes.get(id) ?: continue
+      if call := typed.calls.get(id): now calls.push(CallSite(caller: f.text, call: call))
+      for receiver in equalityReceivers(
+        effect_program
+        typed.types
+        typed.case_types
+        typed.env
+        node
+      ):
+        now dispatches.push(
+          DispatchSite(
+            function: f.text
+            dispatch: Dispatch(receiver: receiver, method: "equals", route: equalsRoute())
+          )
+        )
+      for kid in node.kids:
+        now stack.push(kid)
+  mut equality_env = typed.env
+  mut equality_calls = Map<str, List<str>>()
+  for site in implicitCalls(mut equality_env, typed.sigs, calls, dispatches):
+    mut callees = equality_calls.get(site.caller) ?: []
+    now callees.push(site.call.name)
+    now equality_calls[site.caller] = callees
+  nodes = program.nodes
+  count = nodes.length()
+  let changed = true
+  while changed:
+    now changed = false
+    // Observed reboxing can connect two bodyless interfaces. Such sources
+    // are not checkedFunctions, so close these edges independently.
+    for callee, callers in structural_edges:
+      if not (waiting.get(callee) ?: false): continue
+      for caller in callers:
+        if not gpu_names.has(caller) and not (waiting.get(caller) ?: false):
+          now waiting[caller] = true
+          now changed = true
+    for fid in fids:
+      if fid < 0 or fid >= count: continue
+      f = nodes[fid]
+      if f.kind != "fn" or gpu_names.has(f.text): continue
+      // Propagate only to interfaces this concrete type implements, including
+      // methods already seeded by the checker (not just newly found effects).
+      if waiting.get(f.text) ?: false:
+        short = methodPart(f.text)
+        dot = f.text.lastIndexOf(".") ?: -1
+        if short != "" and dot > 0:
+          owner = f.text.slice(0, dot) ?: ""
+          for iname in typed.env.implementations.get(owner) ?: []:
+            im = iname + "." + short
+            if typed.sigs.has(im) and not (waiting.get(im) ?: false):
+              now waiting[im] = true
+              now changed = true
+        continue
+      let fn_ret_task = false
+      if not splits_mem:
+        if sig := typed.sigs.get(f.text):
+          now fn_ret_task = resultHoldsTaskMemo(typed.env, sig.ret.ty, mut task_memo)
+      let equality_waits = false
+      for callee in equality_calls.get(f.text) ?: []:
+        if waiting.get(callee) ?: false: now equality_waits = true
+      let needs_waits = equality_waits
+      if not needs_waits:
+        now needs_waits = fwFnNeedsWaits(
+          effect_program
+          typed
+          waiting
+          fid
+          fn_ret_task
+          splits_mem
+          mut task_memo
+        )
+      if needs_waits:
+        now waiting[f.text] = true
+        now changed = true
+  waiting
+
+// Computes the waiting set for a checked program via legacy `ifaceWaitsOf`
+// (always forcing legacy whole-program inference so `lsc fix --waits` can
+// migrate unannotated repos even when `LSC_WAITS_DECLARED_ONLY=on`).
+fn fwWaitingSet[task](
+  program: Program
+  typed: Typed
+  call_sites: bool = false
+) waits -> Map<str, bool> | Diagnostic:
+  iw <= ifaceWaitsOf(typed, force_legacy: true)
+  structural_edges = if call_sites:
+    fwStructuralWaitEdges(program, typed)!
+  else:
+    Map<str, List<str>>()
+  fwWaitingFrom(program, typed, iw, call_sites: call_sites, structural_edges: structural_edges)
+
+// Scans owned declarations of a checked program against `waiting` for waiting
+// functions, methods, service methods, and interface methods missing `waits`,
+// returning placed sites and any unplaced declarations sorted by `(file, line, col)`.
+fn fwScanWith(
+  program: Program
+  waiting: Map<str, bool>
+  files: List<FlFile>
+  loaded: Loaded | null
+  owned: List<(int, int)>
+) -> FcaScanResult:
+  if waiting.length() == 0: return FcaScanResult(sites: [], unplaced: [])
+  mut candidates: List<FcaCandidate> = []
+  for fid in program.functions:
+    if not fcaOwnedNode(owned, fid): continue
+    f = program.nodes.get(fid) ?: continue
+    if f.kind != "fn" or fnIsGpu(f.value) or fnWaits(f.value): continue
+    if fcaSyntheticName(f.text): continue
+    if not (waiting.get(f.text) ?: false): continue
+    kind = if f.text.contains("."): "method" else: "fn"
+    now candidates.push(FcaCandidate(node: fid, name: f.text, kind: kind))
+  for sid in program.services:
+    if not fcaOwnedNode(owned, sid): continue
+    svc = program.nodes.get(sid) ?: continue
+    for kid in svc.kids:
+      if not fcaOwnedNode(owned, kid): continue
+      m = program.nodes.get(kid) ?: continue
+      if m.kind != "fn" or fnIsGpu(m.value) or fnWaits(m.value): continue
+      if fcaSyntheticName(m.text): continue
+      if not (waiting.get(m.text) ?: false): continue
+      now candidates.push(FcaCandidate(node: kid, name: m.text, kind: "service"))
+  for iid in program.interfaces:
+    if not fcaOwnedNode(owned, iid): continue
+    iface = program.nodes.get(iid) ?: continue
+    for kid in iface.kids:
+      if not fcaOwnedNode(owned, kid): continue
+      m = program.nodes.get(kid) ?: continue
+      if m.kind != "fn" or fnIsGpu(m.value) or fnWaits(m.value): continue
+      if fcaSyntheticName(m.text): continue
+      if not (waiting.get(m.text) ?: false): continue
+      now candidates.push(FcaCandidate(node: kid, name: m.text, kind: "interface"))
+  fcaPlaceAndSort(program, candidates, files, loaded): (t, b, s, l, c, _) =>
+    fwPlaceAt(t, b, s, l, c)
+
+// Scans owned declarations of a checked program using `fwWaitingSet`.
+fn fwScan[task](
+  program: Program
+  typed: Typed
+  files: List<FlFile>
+  loaded: Loaded | null
+  owned: List<(int, int)>
+) waits -> FcaScanResult:
+  // Signature-only inference has no fallible observed-bound resolution.
+  iw <= ifaceWaitsOf(typed, force_legacy: true)
+  waiting = fwWaitingFrom(program, typed, iw)
+  fwScanWith(program, waiting, files, loaded, owned)
+
+// Rewrites `text` using `fcaRewriteText` (fix_contracts.lsc).
+fn fwRewriteText(text: str, sites: List<FcaSite>) -> str | Diagnostic:
+  fcaRewriteText(text, sites)
+
+// Resolves the check target for `lsc fix --waits`: when no explicit target or
+// file suffix selected a non-native target, a package folder whose
+// `package.lsc` lists only non-native `targets` (such as `lib/page`, which
+// targets `dom`) is checked for its manifest's target (`packageTarget`), as
+// `lsc pkg` checks it. Multi-path calls adopt a manifest target only when
+// every path resolves to that same target.
+fn fwResolveTarget[fs.read](paths: List<str>, target: str) waits -> str:
+  if target != "native" or paths.length() == 0: return target
+  let chosen = ""
+  for path in paths:
+    is_dir <= linkedDirectory(path)
+    if not is_dir: return target
+    found <= packageTarget(path)
+    if found == "native": return target
+    if chosen == "": now chosen = found elif chosen != found: return target
+  if chosen == "": target else: chosen
+
+// Returns the callee name if this plain call needs a call-site wait. A Seq
+// factory is always synchronous, even when resuming its generator waits.
+fn fwWaitingCallee(
+  typed: Typed
+  waiting: Map<str, bool>
+  id: int
+  node: Node
+  caller: str = ""
+) -> str:
+  let callee = ""
+  k = node.kind
+  if k == "call":
+    if call := typed.calls.get(id): now callee = call.name
+  elif k == "method" or k == "optional-method-call":
+    now callee = waitsMethodCalleeName(typed.methods.get(id) ?: "")
+  if callee == "": return ""
+  if sig := typed.sigs.get(callee):
+    if typed.env.kind(sig.ret.ty) == "Seq": return ""
+  if callee.startsWith("lsc-builtin"):
+    sig = typed.sigs.get(callee) ?: return ""
+    return (if builtinCallWaits(callee, caller, sig.capabilities): callee else: "")
+  if declaredWaitsTrackedCallee(callee) and (waiting.get(callee) ?: false): return callee
+  ""
+
+// Finds the `=` token immediately preceding `call_local_line:call_col` on the
+// same line (or preceding line for multi-line RHS) and inserts `<` before it
+// so `x = f()` becomes `x <= f()`.
+fn fwPlaceCallBind(
+  tokens: RfTokens
+  bytes: Bytes
+  starts: List<int>
+  call_local_line: int
+  call_col: int
+) -> FcaPlaced | str:
+  at = tokens.atPos(call_local_line, call_col)
+  if at < 0: return "could not locate call token"
+  let i = at
+  while i > 0:
+    now i = i.sub(1, saturate)
+    tok = tokens.list.get(i) ?: break
+    if tok.line < call_local_line.sub(1, saturate): break
+    if tok.kind == "=": return FcaPlaced(offset: fxSpanOf(bytes, starts, tok).start, insert: "<")
+    if tok.kind == "<=" or tok.kind == "=>" or tok.kind == "->" or tok.kind == ":": break
+  "could not locate `=` before call"
+
+// Prefix `await` only at statement/tail/return heads. In an expression,
+// parenthesize the mutation before postfix `.await` (and before any `!`),
+// never changing `now(call)` into `now(await(call))`.
+fn fwPlaceCallNowAwait(
+  tokens: RfTokens
+  bytes: Bytes
+  starts: List<int>
+  call_line: int
+  call_col: int
+  method: bool
+  now_line: int
+  now_col: int
+  site: str
+  finish: bool
+) -> FcaPlaced | str:
+  at = tokens.atPos(now_line, now_col)
+  tok = tokens.list.get(at) ?: return "could not locate `now` token"
+  if tok.kind != "now": return "call wrapper token does not match `now`"
+  before = if at > 0: fxKind(tokens, at.sub(1, saturate)) else: ""
+  prefix = ["statement", "tail", "return"].contains(site) and before != "("
+  if prefix:
+    if finish: return FcaPlaced(offset: -2, insert: "")
+    return FcaPlaced(offset: fxSpanOf(bytes, starts, tok).start, insert: "await ")
+  if not finish: return FcaPlaced(offset: fxSpanOf(bytes, starts, tok).start, insert: "(")
+  end = fwPlaceCallPostfixAwait(tokens, bytes, starts, call_line, call_col, method)
+  if end is str: return end
+  FcaPlaced(offset: end.offset, insert: ").await")
+
+// Skips a balanced bracket pair starting at `start` (`open` ... `close`),
+// returning the index immediately after `close`, or -1 if unmatched.
+fn fwSkipBalanced(tokens: RfTokens, start: int, open: str, close: str) -> int:
+  if start >= tokens.list.length() or fxKind(tokens, start) != open: return start
+  closed = fxMatching(tokens, start, open, close)
+  if closed < 0: return -1
+  closed.add(1, saturate)
+
+// Whether AST node `node` has a trailing-block child.
+fn fwHasTrailingBlock(program: Program, node: Node) -> bool:
+  for kid in node.kids:
+    kn = program.nodes.get(kid) ?: continue
+    if kn.kind == "trailing-block": return true
+  false
+
+// Inserts postfix `.await` immediately after the closing `)` of a `call` or
+// `method` node (`f()` -> `f().await`, `w.flush()` -> `w.flush().await`),
+// skipping optional type arguments `<...>` and capability lists `[...]`.
+// Safe in statements, conditions, loop receivers, `return`, nested calls,
+// unary/binary operators, multiline calls, and before `!`.
+fn fwPlaceCallPostfixAwait(
+  tokens: RfTokens
+  bytes: Bytes
+  starts: List<int>
+  call_local_line: int
+  call_col: int
+  is_method: bool
+) -> FcaPlaced | str:
+  at = tokens.atPos(call_local_line, call_col)
+  if at < 0: return "could not locate call token"
+  let i = at
+  if is_method:
+    if fxKind(tokens, i) != ".": return "method call token does not match `.`"
+    now i = i.add(1, saturate)
+    if i >= tokens.list.length(): return "missing method name after `.`"
+    now i = i.add(1, saturate)
+  elif fxKind(tokens, i) == ".":
+    // Real parser points module-qualified `call` nodes (`mod.f()`) at `.`.
+    now i = i.add(1, saturate)
+    if i >= tokens.list.length(): return "missing callee name after `.`"
+    now i = i.add(1, saturate)
+  elif fxKind(tokens, i) == "name":
+    now i = i.add(1, saturate)
+    // Skip any module-qualified segments (`mod.f()`, `a.b.f()`).
+    while i.add(1, saturate) < tokens.list.length() and fxKind(tokens, i) == ".":
+      now i = i.add(2, saturate)
+  else:
+    return "call token does not match callee name"
+  // Skip optional type arguments `<...>` and capability list `[...]` in any order.
+  while i < tokens.list.length():
+    tk = fxKind(tokens, i)
+    if tk == "[":
+      next_i = fwSkipBalanced(tokens, i, "[", "]")
+      if next_i < 0: return "could not locate closing `]` of capability list"
+      now i = next_i
+    elif tk == "<":
+      let depth = 0
+      while i < tokens.list.length():
+        ak = fxKind(tokens, i)
+        if ak == "<":
+          now depth = depth.add(1, saturate)
+        elif ak == ">":
+          now depth = depth.sub(1, saturate)
+          now i = i.add(1, saturate)
+          if depth == 0: break
+          continue
+        elif ak == ">>":
+          now depth = depth.sub(2, saturate)
+          now i = i.add(1, saturate)
+          if depth <= 0: break
+          continue
+        now i = i.add(1, saturate)
+      if depth > 0: return "could not locate closing `>` of type arguments"
+    else:
+      break
+  if i >= tokens.list.length() or fxKind(tokens, i) != "(":
+    return "could not locate call argument `(`"
+  close_paren = fxMatching(tokens, i, "(", ")")
+  if close_paren < 0: return "could not locate closing `)` of call"
+  close_tok = tokens.list.get(close_paren) ?: return "closing `)` token out of range"
+  FcaPlaced(offset: fxSpanOf(bytes, starts, close_tok).end, insert: ".await")
+
+// Scans owned non-gpu function bodies for plain calls to `waiting` callees
+// that are not yet marked with `<=` or `await`. Refuses to rewrite any call
+// whose callee returns a `Task`-holding type (rewriting `x = makeTasks()` to
+// `x <= makeTasks()` would join the tasks instead of returning handles), any
+// optional method call (`?.`), or any call with a trailing block.
+// Rewrites direct binding RHS calls (`x = f()`, `x = w.flush()`, `x = f()!`)
+// to `<=`, and all other call positions (statements, conditions, loop
+// receivers, `return`, nested calls, operators, multiline, capability lists)
+// to postfix `.await`. A direct `now` at statement/tail/return head takes
+// prefix `await`; expression-position `now` calls take `(now call()).await`.
+// `waiting` is the checker-call set (`fwWaitingSet(..., call_sites: true)`),
+// not the signature-only migration's conservative stop set.
+fn fwCallSitesScanWith(
+  program: Program
+  typed: Typed
+  waiting: Map<str, bool>
+  files: List<FlFile>
+  loaded: Loaded | null
+  owned: List<(int, int)>
+) -> FcaScanResult:
+  nodes = program.nodes
+  count = nodes.length()
+  mut bind_cands: List<FcaCandidate> = []
+  mut call_await_cands: List<FcaCandidate> = []
+  mut method_await_cands: List<FcaCandidate> = []
+  mut now_await_cands: List<FcaCandidate> = []
+  mut now_wrappers = Map<int, int>()
+  call_sites = waitSites(program)
+  mut unplaced_raw: List<FcaUnplaced> = []
+  mut task_memo = Map<int, bool>()
+  for fid in checkedFunctions(program):
+    if not fcaOwnedNode(owned, fid): continue
+    f = nodes.get(fid) ?: continue
+    if f.kind != "fn" or fnIsGpu(f.value): continue
+    if fcaSyntheticName(f.text): continue
+    body = f.kids.get(f.kids.length().sub(1, saturate)) ?: -1
+    if body < 0 or body >= count: continue
+    // Walk tracking `(id, is_waited, is_bind_rhs, now_id)`:
+    // - `is_waited`: direct entry call of `task`, or waited call of
+    //   `wait` / `wait-bind` / `await` / waiting `walrus` / `within`,
+    //   looking through `capabilities`, `bubble`, and `now`.
+    // - `is_bind_rhs`: direct RHS expression of `decl` / `assign` /
+    //   `tuple-bind`, looking through `capabilities`, `bubble`, and `now`.
+    // - `now_id`: direct mutation wrapper; reset for receivers/arguments.
+    mut stack: List<(int, bool, bool, int)> = [(body, false, false, -1)]
+    while stack.length() > 0:
+      (id, is_waited, is_bind_rhs, now_id) = now stack.pop() ?: break
+      if id < 0 or id >= count: continue
+      node = nodes[id]
+      nk = node.kind
+      callee = if is_waited: "" else: fwWaitingCallee(typed, waiting, id, node, f.text)
+      if callee != "":
+        let returns_task = false
+        if sig := typed.sigs.get(callee):
+          now returns_task = resultHoldsTaskMemo(typed.env, sig.ret.ty, mut task_memo)
+        if returns_task:
+          (fidx, local_line) = fcaPlaceOf(loaded, node.line)
+          now unplaced_raw.push(
+            FcaUnplaced(
+              node: id
+              name: callee
+              file: fidx
+              line: local_line
+              col: node.col
+              why: "callee returns a `Task`; cannot rewrite plain call to `<=` without joining it"
+            )
+          )
+        elif is_bind_rhs:
+          now bind_cands.push(
+            FcaCandidate(node: id, name: callee, kind: "callsite-bind", what: "<=")
+          )
+        elif nk == "optional-method-call":
+          (fidx, local_line) = fcaPlaceOf(loaded, node.line)
+          now unplaced_raw.push(
+            FcaUnplaced(
+              node: id
+              name: callee
+              file: fidx
+              line: local_line
+              col: node.col
+              why: "cannot safely place `.await` on optional method call `?.`"
+            )
+          )
+        elif fwHasTrailingBlock(program, node):
+          (fidx, local_line) = fcaPlaceOf(loaded, node.line)
+          now unplaced_raw.push(
+            FcaUnplaced(
+              node: id
+              name: callee
+              file: fidx
+              line: local_line
+              col: node.col
+              why: "cannot safely place `.await` on call with trailing block"
+            )
+          )
+        elif now_id >= 0:
+          now now_wrappers[id] = now_id
+          now now_await_cands.push(
+            FcaCandidate(node: id, name: callee, kind: "callsite-await", what: "await")
+          )
+        elif nk == "method":
+          now method_await_cands.push(
+            FcaCandidate(node: id, name: callee, kind: "callsite-await", what: ".await")
+          )
+        elif nk == "call":
+          now call_await_cands.push(
+            FcaCandidate(node: id, name: callee, kind: "callsite-await", what: ".await")
+          )
+        else:
+          (fidx, local_line) = fcaPlaceOf(loaded, node.line)
+          now unplaced_raw.push(
+            FcaUnplaced(
+              node: id
+              name: callee
+              file: fidx
+              line: local_line
+              col: node.col
+              why: f'cannot rewrite plain call of kind `${nk}`; bind with `<=` first'
+            )
+          )
+      let i = node.kids.length()
+      last_kid = i.sub(1, saturate)
+      while i > 0:
+        now i = i.sub(1, saturate)
+        if kid := node.kids.get(i):
+          let kid_waited = false
+          if nk == "task" and i == 0:
+            now kid_waited = true
+          // Grouped bindings keep names separately; every child is waited.
+          elif nk == "wait-bind":
+            now kid_waited = true
+          elif (nk == "wait" or nk == "await") and i == last_kid:
+            now kid_waited = true
+          elif nk == "walrus" and node.value == 1 and i == 0:
+            now kid_waited = true
+          elif nk == "call" and node.text == "$within" and i == 1:
+            now kid_waited = true
+          elif is_waited and (nk == "capabilities" or nk == "bubble" or nk == "now") and i == 0:
+            now kid_waited = true
+          let kid_bind_rhs = false
+          if (nk == "decl" or nk == "assign" or nk == "tuple-bind") and i == last_kid:
+            now kid_bind_rhs = true
+          elif is_bind_rhs and (nk == "capabilities" or nk == "bubble" or nk == "now") and i == 0:
+            now kid_bind_rhs = true
+          let kid_now = -1
+          if i == 0:
+            if nk == "now":
+              now kid_now = id
+            elif nk == "capabilities" or nk == "bubble":
+              now kid_now = now_id
+          now stack.push((kid, kid_waited, kid_bind_rhs, kid_now))
+  binds = fcaPlaceAndSort(program, bind_cands, files, loaded): (t, b, s, l, c, _) =>
+    fwPlaceCallBind(t, b, s, l, c)
+  call_awaits = fcaPlaceAndSort(program, call_await_cands, files, loaded): (t, b, s, l, c, _) =>
+    fwPlaceCallPostfixAwait(t, b, s, l, c, false)
+  method_awaits = fcaPlaceAndSort(program, method_await_cands, files, loaded): (t, b, s, l, c, _) =>
+    fwPlaceCallPostfixAwait(t, b, s, l, c, true)
+  now_awaits = fcaPlaceAndSort(program, now_await_cands, files, loaded): (t, b, s, l, c, cand) =>
+    wrapper = nodes.get(now_wrappers.get(cand.node) ?: -1) ?: noNode()
+    call = nodes.get(cand.node) ?: noNode()
+    (_, now_line) = fcaPlaceOf(loaded, wrapper.line)
+    fwPlaceCallNowAwait(
+      t
+      b
+      s
+      l
+      c
+      call.kind == "method"
+      now_line
+      wrapper.col
+      call_sites.get(cand.node) ?: ""
+      false
+    )
+  now_ends = fcaPlaceAndSort(program, now_await_cands, files, loaded): (t, b, s, l, c, cand) =>
+    wrapper = nodes.get(now_wrappers.get(cand.node) ?: -1) ?: noNode()
+    call = nodes.get(cand.node) ?: noNode()
+    (_, now_line) = fcaPlaceOf(loaded, wrapper.line)
+    fwPlaceCallNowAwait(
+      t
+      b
+      s
+      l
+      c
+      call.kind == "method"
+      now_line
+      wrapper.col
+      call_sites.get(cand.node) ?: ""
+      true
+    )
+  mut sites: List<FcaSite> = []
+  for s in now_awaits.sites:
+    now sites.push(s)
+  for s in now_ends.sites:
+    now sites.push(s)
+  for s in binds.sites:
+    now sites.push(s)
+  for s in call_awaits.sites:
+    now sites.push(s)
+  for s in method_awaits.sites:
+    now sites.push(s)
+  mut unplaced: List<FcaUnplaced> = []
+  for u in unplaced_raw:
+    now unplaced.push(u)
+  for u in now_awaits.unplaced:
+    now unplaced.push(u)
+  for u in now_ends.unplaced:
+    now unplaced.push(u)
+  for u in binds.unplaced:
+    now unplaced.push(u)
+  for u in call_awaits.unplaced:
+    now unplaced.push(u)
+  for u in method_awaits.unplaced:
+    now unplaced.push(u)
+  FcaScanResult(sites: sites, unplaced: unplaced)
+
+// `lsc fix --waits`, for `fixTool` (fix.lsc): `given` is the command's words,
+// `paths` its sources, `deps` its `--dep` folders, `target` the target the
+// program is checked for, and `tests` whether `--tests` includes colocated
+// `*.test.lsc` files.
+fn waitsSigTool[args, clock, env, fs.read, fs.write, log, task](
+  given: List<str>
+  paths: List<str>
+  deps: List<(str, str)>
+  target: str
+  tests: bool
+  check: bool
+  exit_changed: bool
+  mut notes: DiagNotes
+  include_calls: bool = false
+) waits -> int in 0..255:
+  resolved_target <= fwResolveTarget(paths, target)
+  if tests and resolved_target == "dom": return noted(mut notes, domTargetTests(), false)
+  owned_check <= flLoadOwned(
+    paths
+    deps
+    resolved_target
+    "lsc fix --waits: the program does not check, so it adds no `waits`: fix the error below, then run it again"
+    mut notes
+    tests: tests
+    waits_mode: "off"
+  )
+  if owned_check is int: return owned_check
+  found = owned_check.found
+  // Use the same precise set for declarations and calls in combined mode:
+  // annotating a stop-alias-only callee would itself force a needless call
+  // wait on the next run, breaking both checker parity and idempotence.
+  waiting <= fwWaitingSet(found.program, found.typed, call_sites: include_calls)
+  if waiting is Diagnostic:
+    return noted(
+      mut notes
+      f'lsc fix --waits: ${waiting.line}:${waiting.col}: ${waiting.message}'
+      false
+    )
+  sig_scan = fwScanWith(found.program, waiting, owned_check.files, found.loaded, owned_check.owned)
+  call_scan = if include_calls:
+    fwCallSitesScanWith(
+      found.program
+      found.typed
+      waiting
+      owned_check.files
+      found.loaded
+      owned_check.owned
+    )
+  else:
+    FcaScanResult(sites: [], unplaced: [])
+  mut all_sites: List<FcaSite> = []
+  for s in sig_scan.sites:
+    now all_sites.push(s)
+  for s in call_scan.sites:
+    now all_sites.push(s)
+  mut all_unplaced: List<FcaUnplaced> = []
+  for u in sig_scan.unplaced:
+    now all_unplaced.push(u)
+  for u in call_scan.unplaced:
+    now all_unplaced.push(u)
+  combined = FcaScanResult(sites: all_sites, unplaced: all_unplaced)
+  verb = if check:
+    "would be added"
+  elif all_unplaced.length() > 0:
+    "planned (none written)"
+  else:
+    "added"
+  extra = if include_calls:
+    [
+      f'lsc fix --waits: ${sig_scan.sites.length()} signature annotation(s), ${call_scan.sites.length()} call-site edit(s) ${verb}'
+    ]
+  else:
+    [f'lsc fix --waits: ${sig_scan.sites.length()} signature annotation(s) ${verb}']
+  await fcaRunTool(
+    fwToolSpec()
+    given
+    deps
+    owned_check.files
+    found.linked
+    combined
+    check
+    exit_changed
+    extra_notes: extra
+    transactional: true
+  )
+
+// One function of a runtime unit that waits or declares `waits`
+// (`fwRuntimeSites`): its `fn` keyword's place, its name, whether its body
+// waits directly and whether its header declares `waits`.
+struct FwRuntimeSite:
+  line: int
+  col: int
+  name: str
+  direct: bool
+  declared: bool
+
+// Each `fn` of the parsed (unchecked) `program`, in source order, whose body
+// waits directly, as `waitingScanBatch` (typer_sites.lsc) finds it for the
+// check's waiting set (a `<=`, an `await`, a `.await`, a `<:=`, a list wait or
+// a `tasks.all:` / `tasks.settle:` block), or whose header declares `waits`.
+// A runtime unit's functions call only other runtime functions and `rt.*`, so
+// with no direct wait in any of them none waits by a call either.
+fn fwRuntimeSites(program: Program) -> List<FwRuntimeSite>:
+  mut out: List<FwRuntimeSite> = []
+  let id = 0
+  while id < program.nodes.length():
+    node = program.nodes.get(id) ?: break
+    if node.kind == "fn":
+      direct = waitingScanBatch(program, [id]).direct.length() > 0
+      declared = fnWaits(node.value)
+      if direct or declared:
+        now out.push(
+          FwRuntimeSite(
+            line: node.line
+            col: node.col
+            name: node.text
+            direct: direct
+            declared: declared
+          )
+        )
+    now id = id.add(1, saturate)
+  out
+
+// What `site` does, as `lsc fix --waits --runtime` says it.
+fn fwRuntimeSaid(site: FwRuntimeSite) -> str:
+  if site.direct and site.declared: return "declares `waits` and waits"
+  if site.declared: return "declares `waits`"
+  "waits"
+
+// `lsc fix --waits --runtime --check <file>...`: the runtime's own units
+// (`runtime/*.lsc`) hold `rt.*` and `@extern`, which a program refuses, so
+// `lsc fix --waits` can't check them. This parses each file as `lsc --ast`
+// does, with no check, and names each function that waits or declares
+// `waits` (`fwRuntimeSites`), since the runtime's units keep none. It writes
+// nothing: 0 where every file reads and parses and none has one, 1 where
+// one does or a file can't be read or parsed.
+fn waitsRuntimeTool[fs.read, log](paths: List<str>) waits -> int in 0..255:
+  let found = 0
+  let failed = false
+  for path in paths:
+    shown = shownPath(path)
+    read <= readSource(path)
+    if read is CompileError:
+      log.error(f'lsc fix --waits --runtime: ${read.message}')
+      now failed = true
+      continue
+    if read is IoError:
+      log.error(f'lsc fix --waits --runtime: cannot read ${shown}: ${read.message}')
+      now failed = true
+      continue
+    program = syntax(read)
+    if program is Diagnostic:
+      log.error(f'${shown}:${program.line}:${program.col}: error: ${program.message}')
+      now failed = true
+      continue
+    for site in fwRuntimeSites(program):
+      log.error(
+        f'${shown}:${site.line}:${site.col}: error: `${site.name}` ${fwRuntimeSaid(site)}: a runtime unit keeps no waiting function'
+      )
+      now found = found.add(1, saturate)
+  log.error(
+    f'lsc fix --waits --runtime: ${fxPlural(found, "waiting function")} in ${fxPlural(paths.length(), "file")}'
+  )
+  if failed or found > 0: return 1
+  0

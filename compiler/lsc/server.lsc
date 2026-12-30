@@ -13,7 +13,7 @@
 // - the request: `lsc-server 1\n`, then the build's words, each ended by a
 //   NUL byte (no word holds one), then `\n`;
 // - the reply: `<status> <out from> <out to> <err from> <err to>\n`, or
-//   `busy\n` when a build is running, or `refused <why>\n`.
+//   `refused <why>\n`.
 //
 // Limits, each with the harm it prevents and what happens when it is hit:
 // - 10 minutes with no request: a server held idle keeps gigabytes
@@ -42,10 +42,26 @@
 //   about 1 GB more resident, as the blocks it forgets that share a page with a
 //   live block can't go back (a bench host, Nov 26: 4.2, 5.3, 6.1, 7.0 GB
 //   after builds 1 to 4). Unbounded, a server would grow until the
-//   budget made it exit, holding gigabytes it never uses. It exits after
-//   its reply and reset; a build during the reset finds it busy and
-//   builds in a child, and the next one starts a new server, which
-//   serves it cold (`serverRecycleWhy`).
+//   budget made it exit, holding gigabytes it never uses. On a recycling
+//   build it skips the post-reply drop and `mem.freshStart()` and exits right
+//   after its reply (leaving memory reclamation to the OS), so the next build
+//   starts a fresh server without waiting on a reset (`serverRecycleWhy`).
+//   Between non-exiting builds it transitions `.busy` -> `.resetting`, drops
+//   the nine single-shot `KeptBuild` fields (`serverRetainedKept`), and runs
+//   `mem.freshStart()` while arriving clients wait cleanly on `.resetting`
+//   (up to `LSC_SERVER_RESET_WAIT_MS`) instead of falling back to a cold child.
+//   Under `LSC_SERVER_FORK=on` (on by default), only builds this process runs
+//   itself count: the primes (the first, a request whose words differ from
+//   the kept build's, a reprime) and a warm build whose fork was refused. A
+//   warm build, the kept build's words, runs in a disposable `proc.fork()`
+//   child that inherits the kept build by copy-on-write, replies and exits,
+//   so it leaves this process's heap as it was and needs neither a reset
+//   nor a recycle.
+//   Where the fork is refused (macOS, or a refusal the runtime names), the
+//   build runs in this process as before, and the server log says why. Once
+//   `serverForkReprimeModules()` modules have changed since the prime, the
+//   next warm build primes again in this process (`serverForkDrift`), so
+//   drift from the prime stays bounded; it counts toward the recycle too.
 
 // The wire's first line.
 fn serverWireHead() -> str:
@@ -107,6 +123,15 @@ struct ServerPaths:
   // Present while a build runs, so a client builds its own instead of
   // waiting: one build at a time.
   busy: str
+  // Present while the server drops dead post-build state and resets its heap
+  // after replying, so one arriving client waits cleanly for the warm server
+  // instead of falling back to a cold child build.
+  resetting: str
+  // Exclusive client claim lock (`fs.tryLock`): at most one client waits on
+  // `.resetting` or uses the server at a time, so concurrent arrivals fall
+  // back to parallel child builds at once instead of queuing behind one
+  // another in the socket backlog.
+  claim: str
   // The largest peak resident bytes a server of this name has reached,
   // which the server writes as it grows and a client reads before it
   // starts the next one, so the budget and admission know it across
@@ -124,6 +149,8 @@ fn serverPathsOf(dir: str, name: str) -> ServerPaths:
     err: f'${dir}/${name}.err'
     state: f'${dir}/${name}.state'
     busy: f'${dir}/${name}.busy'
+    resetting: f'${dir}/${name}.resetting'
+    claim: f'${dir}/${name}.claim'
     peak: f'${dir}/${name}.peak'
     shadows: f'${dir}/${name}.shadows'
   )
@@ -200,7 +227,7 @@ fn serverReplyOf(text: str) -> ServerReply | null:
 // The user's server folder, as both sides find it (server_name.lsc,
 // `serverDirOf`), made 0700 where missing, or why neither side may use
 // it (`serverDirRefusedOf`).
-fn serverDir[env, fs.read, fs.write, proc]() -> str | IoError:
+fn serverDir[env, fs.read, fs.write, proc]() waits -> str | IoError:
   ids = proc.selfIds()
   dir = serverDirOf(
     env.getRaw("XDG_RUNTIME_DIR")?.textLossy() ?: ""
@@ -218,7 +245,7 @@ fn serverDir[env, fs.read, fs.write, proc]() -> str | IoError:
   dir
 
 // The size of the file at `path`, or 0 where it can't be read.
-fn serverFileSize[fs.read](path: str) -> int:
+fn serverFileSize[fs.read](path: str) waits -> int:
   info <= fs.info(path)
   if info is IoError: return 0
   info.size
@@ -238,6 +265,68 @@ fn serverStatusOf[log](result: int in 0..255 | null | Usage | IoError | LayoutEr
     return 1
   log.error(f'error: ${result.message}')
   1
+
+// `words` run as `main` runs them, in this process, with the client's
+// terminal told as `wrappedRun` tells its child: a served build's and a
+// served check's (server_check.lsc) one way of running a client's words.
+fn serverMainCommand[
+  args
+  clock
+  env
+  fs.read
+  fs.write
+  listen
+  log
+  mem
+  net
+  proc
+  random
+  signals
+  stdio
+  task
+](
+  words: List<str>
+  terminal: bool
+  mut building: List<KeptBuild>
+  mut left: List<LeftAside>
+  compile_root: str
+  fork_child: bool = false
+) waits -> int in 0..255 | null | Usage | IoError | LayoutError:
+  if terminal:
+    ran <= mainCommand[
+      args
+      clock
+      env.with(["LSC_STDERR_TERMINAL=1", f'LSC_SERVER_FORK_CHILD=${if fork_child: "1" else: "0"}'])
+      fs.read
+      fs.write
+      listen
+      log
+      mem
+      net
+      proc
+      random
+      signals
+      stdio
+      task
+    ](null, mut building, mut left, compile_root, words)
+    return ran
+  ran <= mainCommand[
+    args
+    clock
+    env.with(["LSC_STDERR_TERMINAL=", f'LSC_SERVER_FORK_CHILD=${if fork_child: "1" else: "0"}'])
+    fs.read
+    fs.write
+    listen
+    log
+    mem
+    net
+    proc
+    random
+    signals
+    stdio
+    task
+  ](null, mut building, mut left, compile_root, words)
+  ran
 
 // `lsc server run <name>`: serves builds until it has been idle
 // `serverIdleLimitMs` (checked each `serverTickMs`), its output passes
@@ -259,7 +348,7 @@ fn serverRun[
   signals
   stdio
   task
-](name: str, compile_root: str) -> int in 0..255:
+](mut exit_kept: List<KeptBuild>, name: str, compile_root: str) waits -> int in 0..255:
   found <= serverDir()
   if found is IoError:
     log.error(f'lsc server: ${found.message}')
@@ -274,19 +363,17 @@ fn serverRun[
     return 0
   _ <= fs.remove(paths.socket)
   _ <= fs.remove(paths.busy)
-  // SIGHUP, SIGINT and SIGTERM end the server at once, by their default
-  // actions. `main` holds `signals`, so lsc takes them as events from its
-  // start, and `mainCommand` gives them back only after this dispatch
-  // (main.lsc): a server that had served no build yet took a unit's stop
-  // signal as an event nobody read, and outlived its systemd unit until the
-  // stop timeout, which failed the step (a CI step on Nov 26). A signal mid-build ends the build with the server: its
-  // client then builds in a child, as for any server that stops. No
-  // cleanup runs on the signal: lsc's `main` holds `signals`, so the
-  // runtime's exit list runs only when `main` returns. The socket, state
-  // and busy mark stay, and the kernel drops the lock with the process, so
-  // `lsc server status` (which goes by the lock) shows none, the next client
-  // drops the busy mark, and the next server removes the socket before it
-  // binds.
+  _ <= fs.remove(paths.resetting)
+  // SIGHUP, SIGINT and SIGTERM end the server at once, by their default actions. `main` holds
+  // `signals`, so lsc takes them as events from its start, and `mainCommand` gives them back only
+  // after this dispatch (main.lsc): a server that had served no build yet took a unit's stop signal
+  // as an event nobody read, and outlived its systemd unit until the stop timeout, which failed the
+  // step (a CI step on Nov 26). A signal mid-build ends the build with the server: its client then
+  // builds in a child, as for any server that stops. No cleanup runs on the signal: lsc's `main`
+  // holds `signals`, so the runtime's exit list runs only when `main` returns. The socket, state
+  // and busy mark stay, and the kernel drops the lock with the process, so `lsc server status`
+  // (which goes by the lock) shows none, the next client drops the busy mark, and the next server
+  // removes the socket before it binds.
   signals.stop()
   // The lsc file this server runs, by its identity (cache.lsc,
   // `identityOf`: path, inode, size, mtime), for the churn note and to see
@@ -323,12 +410,42 @@ fn serverRun[
   // server (`serverClient`).
   shadow_got = serverShadowEveryOf(env.getRaw("LSC_SERVER_SHADOW_EVERY")?.textLossy() ?: "")
   shadow_every = if shadow_got is int: shadow_got else: serverShadowEvery()
+  // The daemon planner's shadow (server_daemon.lsc), while
+  // `LSC_SERVER_DAEMON_SHADOW_EVERY=<n>` is set: a workspace kept current
+  // on every successful served build, and every nth plan, counted across
+  // the name's servers, checked against a cold rebuild. Unset, never. Its
+  // workspace lives as long as the server.
+  daemon_got = serverDaemonEveryOf(env.getRaw("LSC_SERVER_DAEMON_SHADOW_EVERY")?.textLossy() ?: "")
+  daemon_every = if daemon_got is int: daemon_got else: 0
+  let mut daemon = ServerDaemon()
+  // Its file watcher (daemon_watch.lsc): opened with the workspace's
+  // first step and closed on every way out below; while the shadow is off,
+  // no watch opens.
+  let mut daemon_watch = DaemonWatcher()
+  // The warm check (server_check.lsc), under `LSC_CHECK_DAEMON=on` or
+  // `verify`: its workspace and watch live as long as the server, and the
+  // watch is closed on every way out below.
+  check_mode = serverCheckMode()
+  check_auto = serverCheckAuto()
+  let mut check_daemon = ServerCheckState()
+  let mut check_watch = DaemonWatcher()
   // The client refused malformed settings before it started this server
   // (`serverClient`), so these read.
   recycle_got = serverRecycle()
   recycle = if recycle_got is ServerRecycle: recycle_got else: serverRecycleDefault()
   let accept_errors = 0
   verify_all = lscSwitchMode("LSC_SERVER") == "verify"
+  // `LSC_SERVER_FORK=on` (on by default): a warm build is served
+  // in a disposable `proc.fork()` child (`serverForkDue`), so this process
+  // keeps its primed build and its memory flat.
+  fork_on = onOffSwitchWanted("LSC_SERVER_FORK")
+  fork_test = env.getRaw("LSC_SERVER_TEST_FORK")?.textLossy() ?: ""
+  // The forks this server has made, for `LSC_SERVER_TEST_FORK=hold:<ms>`,
+  // which holds only the first.
+  let forks = 0
+  // The prime's files, each with its module and its stamp when the prime
+  // was built (`serverForkPrime`), for the drift bound.
+  let mut prime: List<ServerPrimeFile> = []
   tick = serverTickMs()
   idle_limit = serverIdleLimitMs()
   let last_ms = clock.monoMs()
@@ -417,6 +534,213 @@ fn serverRun[
     // wait.
     hold = int.parse(env.getRaw("LSC_SERVER_TEST_HOLD_MS")?.textLossy() ?: "")
     if hold is int and hold > 0 and hold <= 60000: await clock.sleepMs(hold)
+    // `lsc check` under `LSC_CHECK_DAEMON=on` or `verify`
+    // (server_check.lsc): apart from the kept build, which a check neither
+    // reads nor changes. Its cold check runs in a forked child under
+    // `LSC_SERVER_FORK` (`serverCheckColdRun`); the child returns its
+    // status from here at once, so it neither replies nor logs: the parent
+    // does, once it has waited on it. It replies at once, then, still busy,
+    // primes the warm check where a cold check passed. A warm answer
+    // counts toward no recycle and needs no reset: it read only the changed
+    // files. After a cold one in this process the server resets (its
+    // garbage) and counts it toward the recycle, as a build does; after a
+    // forked one it does neither: the child's garbage went with it, and a
+    // reset would leave the prime's freed blocks resident (below). The
+    // memory budget applies after each.
+    if check_mode != "off" and (words.get(0) ?: "") == "check":
+      check_out_from <= serverFileSize(paths.out)
+      check_err_from <= serverFileSize(paths.err)
+      served_check <= serverCheckServe(
+        mut check_daemon
+        mut check_watch
+        words
+        request.terminal
+        compile_root
+        check_mode
+        found + "/" + name + ".check-stamp"
+        paths.out
+        paths.err
+        fork_on
+        found + "/" + name + ".check-loaded"
+        fork_test
+      )
+      if served_check.child:
+        now listening.close()
+        return scExitStatus(served_check.status)
+      check_out_to <= serverFileSize(paths.out)
+      check_err_to <= serverFileSize(paths.err)
+      _ <= conn.write(
+        serverReplyText(
+          ServerReply(
+            status: served_check.status
+            out_from: check_out_from
+            out_to: check_out_to
+            err_from: check_err_from
+            err_to: check_err_to
+          )
+        ).bytes()
+      )
+      now conn.close()
+      // After the reply, past `check_err_to`, so it is in no client's
+      // output. Under `auto` a refused fork primes nothing and the server
+      // exits below (server_check.lsc, `serverCheckAuto`).
+      auto_refused = check_auto and served_check.fork_refused != ""
+      if served_check.fork_refused != "":
+        log.error(
+          f'lsc check daemon: the cold check runs in the server\'s own process: proc.fork: ${served_check.fork_refused}'
+        )
+      let check_note = ""
+      if auto_refused:
+        now check_note = serverCheckAutoRefusedNote()
+        serverCheckInvalidate(mut check_daemon, mut check_watch, check_note)
+      else:
+        after_note <= serverCheckAfter(mut check_daemon, mut check_watch, words, served_check)
+        now check_note = after_note
+      check_held <= mem.resident()
+      check_rss = if check_held is IoError: 0 else: check_held.bytes
+      await serverCheckLog(
+        found
+        name,
+        [
+          serverCheckLogLine(
+            served_check
+            check_out_to.sub(check_out_from, saturate)
+            check_err_to.sub(check_err_from, saturate)
+            check_rss / 1048576
+            check_note
+          )
+        ]
+      )
+      if check_held is ResidentMemory:
+        check_recorded <= fs.readTextStrict(paths.peak)
+        check_grown = serverPeakToRecord(
+          if check_recorded is str: check_recorded else: ""
+          check_held.peakBytes
+        )
+        if check_grown != "": _ <= fs.writeText(paths.peak, check_grown)
+      if auto_refused:
+        log.error(
+          f'lsc server: ${name} exits: LSC_CHECK_DAEMON=auto and the cold check\'s fork was refused'
+        )
+        break
+      if serverOutputPassed(check_out_to, check_err_to): break
+      if served_check.cold and not served_check.forked:
+        // A cold check in this process leaves its garbage to give back,
+        // and counts toward the recycle.
+        now builds = builds.add(1, saturate)
+        check_recycle = serverRecycleWhy(builds, recycle)
+        if check_recycle != "":
+          log.error(f'lsc server: ${name} exits to recycle: ${check_recycle}')
+          break
+        _ <= fs.writeText(paths.resetting, "")
+        _ <= fs.remove(paths.busy)
+        _ = mem.freshStart()
+        _ <= fs.remove(paths.resetting)
+      else:
+        // A forked cold check left nothing here but the prime, whose
+        // workspace took the place of the one before: the old one's freed
+        // blocks are what the next prime's come from. `mem.freshStart()`
+        // would forget them, and every one not given back as a whole page
+        // would stay resident for the server's life (docs/upgrading/next/
+        // mem-fresh-start.md, item 3): ~45 MiB a re-prime on compiler/lsc.
+        _ <= fs.remove(paths.busy)
+      await serverWriteState(paths.state, false)
+      check_now <= mem.resident()
+      check_own = if check_now is IoError: 0 else: check_now.bytes
+      check_room <= serverMakeRoom(found, check_own, name)
+      if not check_room:
+        log.error(f'lsc server: ${name} exits: the user\'s servers pass the budget')
+        break
+      continue
+    // A warm build (the kept build's words) is served in a forked child,
+    // which inherits the kept build by copy-on-write, builds, replies on
+    // `conn` itself and exits: this process never builds it, so it needs
+    // no `mem.freshStart()` and no recycle, and holds what its last
+    // in-process build (the prime) left. A build with other words, or the
+    // first, primes in this process as before. Only the child ever writes a
+    // reply: this process closes its copy of `conn` at once, so a child
+    // that dies before its reply leaves the client an end of stream, and
+    // the client builds in a child of its own (`serverWaitReply`), never a
+    // second reply. The fork comes before the output ranges are read, so a
+    // refusal's line below is this server's, never the client's.
+    let forked_child = false
+    let fork_due = serverForkDue(
+      fork_on
+      daemon_every
+      words == kept_words
+      kept.length()
+      prime.length() > 0
+    )
+    // The drift bound (`serverForkReprimeModules`): each forked build
+    // patches against the prime, so once `serverForkReprimeModules()`
+    // modules have changed since it, this build primes again in this
+    // process instead, and the builds after it fork from the new prime.
+    if fork_due:
+      drift <= serverForkDrift(prime)
+      if drift >= serverForkReprimeModules():
+        now fork_due = false
+        log.error(
+          f'lsc server: ${name} primes again in its own process: ${drift} modules changed since its prime'
+        )
+    if fork_due:
+      now forks = forks.add(1, saturate)
+      forked <= serverFork(fork_test)
+      if forked is IoError:
+        // Not this build's error: it is built here instead, as with
+        // `LSC_SERVER_FORK=off`.
+        log.error(f'lsc server: ${name} builds in its own process: proc.fork: ${forked.message}')
+      elif forked is null:
+        now forked_child = true
+        // The child never accepts; this closes its own copy alone, and the
+        // socket's path stays the parent's (runtime/streams.lsc,
+        // `unlinkClosed`).
+        now listening.close()
+        await serverForkTestHold(fork_test, forks)
+      else:
+        began_ms = clock.monoMs()
+        now conn.close()
+        ended <= serverForkWait(forked, fork_test)
+        took_ms = clock.monoMs().sub(began_ms, saturate)
+        // A wait that failed leaves a child that may still build and write
+        // `-o`, and the next fork would be refused while it is unreaped: the
+        // server serves no more. It kills the child with SIGKILL and waits up
+        // to 5 s to reap it before it leaves the loop, so a reaped child is
+        // gone before the exit's cleanup clears `.busy` and the other marks;
+        // one it cannot reap in that time is logged. `PR_SET_PDEATHSIG` ends
+        // the child with the server besides.
+        if ended is IoError:
+          log.error(
+            f'lsc server: ${name} exits: its wait on child ${forked.pid} failed after ${took_ms} ms: ${ended.message}'
+          )
+          now forked.kill(force: true)
+          reaped <= forked.wait(timeout_ms: 5000)
+          if reaped is int:
+            log.error(f'lsc server: ${name} killed and reaped child ${forked.pid}')
+          else:
+            log.error(f'lsc server: ${name} killed child ${forked.pid} but could not reap it')
+          break
+        log.error(
+          f'lsc server: ${name} served a build in child ${forked.pid}, which ended ${ended} in ${took_ms} ms'
+        )
+        if ended == serverForkStaleStatus():
+          log.error(f'lsc server: ${name} exits: its forked build\'s shadow found a difference')
+          break
+        out_now <= serverFileSize(paths.out)
+        err_now <= serverFileSize(paths.err)
+        if serverOutputPassed(out_now, err_now): break
+        _ <= fs.remove(paths.busy)
+        _ <= fs.remove(paths.resetting)
+        await serverWriteState(paths.state, false)
+        forked_held <= mem.resident()
+        forked_own = if forked_held is IoError: 0 else: forked_held.bytes
+        forked_room <= serverMakeRoom(found, forked_own, name)
+        if not forked_room:
+          log.error(f'lsc server: ${name} exits: the user\'s servers pass the budget')
+          break
+        continue
+    // When this build began, on the wall clock, for the prime's stamps
+    // (`serverForkPrime`).
+    prime_began_ms = clock.nowMs()
     out_from <= serverFileSize(paths.out)
     err_from <= serverFileSize(paths.err)
     // The build's list: the kept one for the same words, whose last is the
@@ -428,47 +752,23 @@ fn serverRun[
     // after its status (driver.lsc, `asideLeftForAfter`), and the server is
     // none.
     let mut left: List<LeftAside> = []
-    if words == kept_words: now building = kept
+    if words == kept_words:
+      now building = kept
+      // The build holds what is kept alone, so it can move the kept check
+      // out without a copy (driver.lsc, `keep_resident`); the server takes
+      // back its last build after it.
+      now kept = []
     now kept_words = words
     // The client's terminal, for the build's summary line, which
     // `wrappedRun` tells its child the same way.
-    let result: int in 0..255 | null | Usage | IoError | LayoutError = null
-    if request.terminal:
-      ran <= mainCommand[
-        args
-        clock
-        env.with(["LSC_STDERR_TERMINAL=1"])
-        fs.read
-        fs.write
-        listen
-        log
-        mem
-        net
-        proc
-        random
-        signals
-        stdio
-        task
-      ](null, mut building, mut left, compile_root, words)
-      now result = ran
-    else:
-      ran <= mainCommand[
-        args
-        clock
-        env.with(["LSC_STDERR_TERMINAL="])
-        fs.read
-        fs.write
-        listen
-        log
-        mem
-        net
-        proc
-        random
-        signals
-        stdio
-        task
-      ](null, mut building, mut left, compile_root, words)
-      now result = ran
+    result <= serverMainCommand(
+      words
+      request.terminal
+      mut building
+      mut left
+      compile_root
+      forked_child
+    )
     got_status = serverStatusOf(result)
     let status = got_status
     // The shadow: each build under `verify`, before the reply, so the
@@ -515,43 +815,116 @@ fn serverRun[
       why <= serverShadow(words, found, name, served_program)
       now shadow_why = why
       await serverShadowLog(found, name, why)
-    // The last build is all the next one reads (its link and kept
-    // state), so the ones before it are dropped, after the reply: freeing
-    // a build's state (gigabytes for a large program) takes seconds, which a client
-    // must not wait on (a bench host, Nov 26: dropping it before the build
-    // made each served build about 2 s slower than a fresh child's).
-    last = building.last()
-    now kept = []
-    now building = []
-    if l := last: now kept.push(l)
-    // Then the dropped builds' freed blocks are forgotten, so the next
-    // build's blocks come from new memory, side by side, as a fresh
-    // child's do, not from theirs, scattered over gigabytes: served
-    // builds took 11% more cycles for the same instructions, with 1.78
-    // times a child's dTLB misses (heap.lsc, `freshStartOps`). Still busy, after the reply, so no client waits on
-    // it: 4 to 8.5 s for a large tool (a bench host, Nov 26).
-    _ = mem.freshStart()
+    // The daemon planner's shadow, after the reply and still busy: a build
+    // that arrives while it runs builds in a child, as during the build
+    // shadow. It reads the build's modules, which the build kept. Its plans
+    // are counted in `<name>.daemon-plans` across recycled servers, as the
+    // build shadow's builds are in `<name>.shadows`, so a sparse rate is
+    // reached; one server holds the name's lock at a time.
+    if daemon_every > 0 and got_status == 0:
+      plans_path = serverDaemonPlansPath(found, name)
+      plans_read <= fs.readTextStrict(plans_path)
+      plans = serverShadowCountNext(if plans_read is str: plans_read else: "").sub(1, saturate)
+      daemon_modules = serverDaemonModulesKept(building)
+      // The watch's batch since the last step, and the edits it makes, read
+      // before the step reads every file (`daemon-watch.log`).
+      watched <= daemonWatchBeforeStep(mut daemon_watch, daemon.ws, daemon.texts, daemon_modules)
+      waits_mode = waitsDeclaredOnlyMode()
+      stepped <= serverDaemonStep(mut daemon, daemon_modules, plans, daemon_every, waits_mode)
+      if stepped.planned: _ <= fs.writeText(plans_path, f'${plans.add(1, saturate)}\n')
+      await serverDaemonLog(found, name, stepped.lines)
+      reported <= daemonWatchAfterStep(
+        mut daemon_watch
+        watched
+        daemon.texts
+        daemon.ws is DaemonWorkspace
+        serverDaemonShadowDue(plans.add(1, saturate), daemon_every)
+      )
+      await daemonWatchLog(found, name, reported)
     now builds = builds.add(1, saturate)
     // The largest peak this server's name has reached, for the budget and
-    // admission: a server serves every program built from its folder, so
-    // a later build may peak above its first (`serverPeakToRecord`).
-    after_reset <= mem.resident()
-    if after_reset is ResidentMemory:
+    // admission: recorded before any reset or exit so exiting builds update
+    // `<name>.peak` too (`serverPeakToRecord`).
+    after_build <= mem.resident()
+    if after_build is ResidentMemory:
       recorded <= fs.readTextStrict(paths.peak)
-      grown = serverPeakToRecord(if recorded is str: recorded else: "", after_reset.peakBytes)
+      grown = serverPeakToRecord(if recorded is str: recorded else: "", after_build.peakBytes)
       if grown != "": _ <= fs.writeText(paths.peak, grown)
+    // A forked child is done once it has replied: it leaves its builds to
+    // the process's end (`main`'s `kept`, never freed) and exits at once,
+    // with its status for the parent alone. It never resets, recycles or
+    // removes the server's socket, state or lock: they are the parent's,
+    // which goes on serving. Its one step on the marks is the in-process
+    // build's own after its reply: `.resetting` first, then `.busy` gone,
+    // so a client that comes while the child's exit is torn down (its
+    // written pages go back to the kernel then) waits on `.resetting` for
+    // the warm server instead of building in a child of its own; the
+    // parent removes `.resetting` once it has reaped the child, and `.busy`
+    // too where a child died before this.
+    if forked_child:
+      // The child's own peak, for the memory a forked build costs, the
+      // server's and the child's together: VmHWM since the fork, which
+      // counts the pages it still shares with the server too. After the
+      // reply, so it is outside the client's range of the log.
+      if after_build is ResidentMemory:
+        log.error(
+          f'lsc server: ${name}\'s forked build peaked at ${after_build.peakBytes / 1024} KiB resident, its pages shared with the server included'
+        )
+      _ <= fs.writeText(paths.resetting, "")
+      _ <= fs.remove(paths.busy)
+      for b in building:
+        now exit_kept.push(b)
+      now building = []
+      if shadow_why != "": return serverForkStaleStatus()
+      return 0
+    // This build is the prime the next forked ones patch against: its
+    // modules' files and folders, for `serverForkDrift`, a file saved since
+    // the build began already counting as changed. Read before
+    // `serverRetainedLast` drops the build's sources.
+    if fork_on and daemon_every == 0:
+      primed <= serverForkPrime(building, prime_began_ms)
+      now prime = primed
     recycle_why = serverRecycleWhy(builds, recycle)
+    output_passed = serverOutputPassed(out_to, err_to)
+    // When this server is exiting (shadow mismatch, output limit, or recycle),
+    // skip dropping kept/building and skip `mem.freshStart()`: hand the builds
+    // to `exit_kept` so `main` leaves them to OS exit (`releaseAtExit`) and
+    // releases the lock right away instead of stalling for seconds while leaving.
+    if shadow_why != "" or output_passed or recycle_why != "":
+      if shadow_why != "":
+        log.error(f'lsc server: ${name} exits: its shadow found ${shadow_why}')
+      elif not output_passed and recycle_why != "":
+        log.error(f'lsc server: ${name} exits to recycle: ${recycle_why}')
+      for k in kept:
+        now exit_kept.push(k)
+      for b in building:
+        now exit_kept.push(b)
+      now kept = []
+      now building = []
+      break
+    // Transition `.busy` -> `.resetting` with no unguarded gap: write
+    // `.resetting` first, then remove `.busy`, so clients arriving during
+    // cleanup wait cleanly for the warm server instead of falling back to a
+    // cold child build.
+    _ <= fs.writeText(paths.resetting, "")
     _ <= fs.remove(paths.busy)
+    // Keep only the fields the next served build actually reads
+    // (`link_prior`, `resident_check`, `resident_trees`, `lowered_by_key`,
+    // plus link-patch metadata), dropping the nine single-shot `KeptBuild`
+    // fields right after replying so they do not inflate the next build's
+    // peak or pin partial pages across `freshStart`.
+    retained = serverRetainedLast(building)
+    now kept = []
+    now building = []
+    if r := retained: now kept.push(r)
+    _ = mem.freshStart()
+    // `LSC_SERVER_TEST_RESET_HOLD_MS=<n>`: a test of a client waiting on
+    // `.resetting` holds the resetting mark n ms, so a fast host cannot clear
+    // it before the test's second client arrives. Unset, no wait.
+    reset_hold = int.parse(env.getRaw("LSC_SERVER_TEST_RESET_HOLD_MS")?.textLossy() ?: "")
+    if reset_hold is int and reset_hold > 0 and reset_hold <= 60000: await clock.sleepMs(reset_hold)
+    _ <= fs.remove(paths.resetting)
     await serverWriteState(paths.state, false)
-    // A difference drops what the server holds: it exits, and the next
-    // build starts from disk, today's path.
-    if shadow_why != "":
-      log.error(f'lsc server: ${name} exits: its shadow found ${shadow_why}')
-      break
-    if serverOutputPassed(out_to, err_to): break
-    if recycle_why != "":
-      log.error(f'lsc server: ${name} exits to recycle: ${recycle_why}')
-      break
     // Over the budget, the others idle longest exit first, unless the
     // busy ones alone leave too little room; if that is not enough, this
     // server drops its build and exits.
@@ -561,14 +934,206 @@ fn serverRun[
     if not room:
       log.error(f'lsc server: ${name} exits: the user\'s servers pass the budget')
       break
+  for k in kept:
+    now exit_kept.push(k)
+  now kept = []
+  // The warm check's cold-start stamp (server_check.lsc, `scColdBegan`),
+  // before the socket, so a client that finds no server finds no stamp.
+  _ <= fs.remove(found + "/" + name + ".check-stamp")
+  _ <= fs.remove(paths.busy)
+  _ <= fs.remove(paths.resetting)
   _ <= fs.remove(paths.socket)
   _ <= fs.remove(paths.state)
+  daemonWatcherClose(mut daemon_watch)
+  serverCheckClose(mut check_watch)
   now listening.close()
+  now held.close()
   0
+
+// Only the `KeptBuild` fields a server's next build reads (driver.lsc:
+// `link_prior`, `resident_check`, `resident_trees`, `lowered_by_key`, plus link-patch metadata).
+// Dropping the other nine fields (`front`, `generic`, `bound`, `planned`,
+// `code`, `sources`, `lowering`, `lowered`, `root`) before `mem.freshStart()`
+// keeps them off the next build's peak and prevents them from pinning partial
+// heap pages across resets.
+fn serverRetainedKept(last: KeptBuild) -> KeptBuild:
+  KeptBuild(
+    lowered_by_key: last.lowered_by_key
+    resident_check: last.resident_check
+    resident_trees: last.resident_trees
+    link_prior: last.link_prior
+    link_patched: last.link_patched
+    link_patch_why: last.link_patch_why
+  )
+
+// The retained state of the last build in `building`, or null where none was
+// kept. Taking `building.last()` inside a helper releases the full `KeptBuild`
+// reference before the caller clears `building`.
+fn serverRetainedLast(building: List<KeptBuild>) -> KeptBuild | null:
+  l = building.last() ?: return null
+  serverRetainedKept(l)
+
+// Whether a request is served in a forked child (`serverRun`): with
+// `LSC_SERVER_FORK` on (`fork_on`), for the kept build's words (`same`)
+// with a kept build to fork from (`kept` of them) whose prime was recorded
+// (`primed`). A kept build with no prime (no files of its modules) never
+// forks: no drift would ever be counted against it, so it would never be
+// replaced. The build after it runs in this process instead and becomes
+// the prime. (A served build never takes a whole executable from the build
+// cache, since it keeps its link for the next, so a restart over an
+// unchanged tree still keeps its sources and primes.) Never under the daemon
+// planner's shadow (`daemon_every` over 0): its workspace lives in the
+// server across builds, and a child's step of it would be lost with the
+// child, so those builds run in this process as before.
+fn serverForkDue(fork_on: bool, daemon_every: int, same: bool, kept: int, primed: bool) -> bool:
+  fork_on and daemon_every == 0 and same and kept > 0 and primed
+
+// The exit status a forked child gives its parent when its build's shadow
+// found a difference, so the parent exits as an in-process build's would
+// (`serverRun`). The reply carries the build's own status; this one is
+// between the two processes alone, a value nothing else the child does
+// exits with (a returned error exits 1, a stop by signal over 128).
+fn serverForkStaleStatus() -> int in 0..255:
+  117
+
+// How many modules may change since the prime before a warm build primes
+// again in the server's process (`serverRun`), within the 8 to 12 the
+// fork's design chose. The harm it prevents: each forked build patches
+// against the prime, never the last build, so with no bound a long-lived
+// server would redo everything changed since its first build, and a child
+// that touches most of the parent's pages moves toward twice the memory.
+fn serverForkReprimeModules() -> int:
+  10
+
+// One entry of the prime: a file of a module (`serverDaemonModuleName`),
+// or, with `folder`, a folder that holds the module's files, with its stamp
+// then (`serverForkStamp`, `serverForkFolderStamp`).
+struct ServerPrimeFile:
+  module: str
+  path: str
+  stamp: str
+  folder: bool = false
+
+// A file's stamp for the drift bound: its device, inode, size and
+// modification time in ns, "" where it cannot be read, so a file written,
+// replaced or removed since reads as changed. A stat, not a read: the
+// server takes it of every file the prime loaded at each warm request.
+// A file modified at or after `since_ms` (the prime build's start, on the
+// wall clock; 0 for none) stamps "" too, so an edit saved while the prime
+// built, which the prime may not have read, already reads as changed: a
+// file's modification time comes from a clock that lags the wall clock,
+// never one that leads it, so no edit saved before the build counts.
+fn serverForkStamp[fs.read](path: str, since_ms: int) waits -> str:
+  info <= fs.info(path)
+  if info is IoError: return ""
+  if since_ms > 0 and info.modifiedNs / 1000000 >= since_ms: return ""
+  f'${info.device} ${info.inode} ${info.size} ${info.modifiedNs}'
+
+// A module folder's stamp for the drift bound: the names of its `.lsc`
+// files and of its folders, sorted, "" where it cannot be listed. A file
+// or module added or removed changes it, as no file stamp of the prime
+// can; a build's own output, a cache or an editor's swap file beside the
+// sources does not, as a folder's modification time would. Names that
+// start with `.` are left out.
+fn serverForkFolderStamp[fs.read](path: str) waits -> str:
+  listed <= fs.listInfo(if path == "": "." else: path)
+  if listed is IoError: return ""
+  mut names: List<str> = []
+  for entry in listed:
+    if entry.name.startsWith("."): continue
+    if entry.name.endsWith(".lsc") or entry.info.kind == "dir": now names.push(entry.name)
+  "/" + names.sorted().join("/")
+
+// The files of the last build in `building` that kept its sources, each
+// with its module and its stamp (`since_ms`, the build's start), and each
+// module's folders with theirs; none where it kept none (a cache hit's
+// build), which leaves the drift at 0. A module the loader made in memory
+// has no files on disk and is left out.
+fn serverForkPrime[fs.read](
+  building: List<KeptBuild>
+  since_ms: int
+) waits -> List<ServerPrimeFile>:
+  last = building.last() ?: return []
+  sources = last.sources ?: return []
+  mut out: List<ServerPrimeFile> = []
+  for u in sources.loaded.units:
+    if u.logical: continue
+    module = serverDaemonModuleName(u.package, u.path)
+    mut folders = Set<str>()
+    for f in u.files:
+      stamp <= serverForkStamp(f, since_ms)
+      now out.push(ServerPrimeFile(module: module, path: f, stamp: stamp))
+      now folders.add(parentDir(f))
+    for d in folders:
+      listed <= serverForkFolderStamp(d)
+      now out.push(ServerPrimeFile(module: module, path: d, stamp: listed, folder: true))
+  out
+
+// How many modules of `prime` have a file whose stamp is not the one in
+// `now_stamps` (each file's stamp now, in `prime`'s order): the modules
+// changed since the prime, each counted once however many of its files or
+// builds changed it.
+fn serverForkDriftOf(prime: List<ServerPrimeFile>, now_stamps: List<str>) -> int:
+  mut changed = Set<str>()
+  let at = 0
+  for p in prime:
+    if (now_stamps.get(at) ?: "") != p.stamp: now changed.add(p.module)
+    now at = at.add(1, saturate)
+  changed.length()
+
+// The modules changed since the prime (`serverForkDriftOf`), from each of
+// its files' and folders' stamps now.
+fn serverForkDrift[fs.read](prime: List<ServerPrimeFile>) waits -> int:
+  mut stamps: List<str> = []
+  for p in prime:
+    if p.folder:
+      listed <= serverForkFolderStamp(p.path)
+      now stamps.push(listed)
+    else:
+      stamp <= serverForkStamp(p.path, 0)
+      now stamps.push(stamp)
+  serverForkDriftOf(prime, stamps)
+
+// `proc.fork()` for a warm build. `LSC_SERVER_TEST_FORK=refuse`
+// (`test_mode`), for lsc's own test of the fallback
+// (tests/compiler_lsc_server.rs), gives the refusal a fork can give,
+// with no fork made. Harm it prevents: the fallback had no test, as no
+// real refusal can be caused from outside.
+fn serverFork[proc](test_mode: str) waits -> Process | null | IoError:
+  if test_mode == "refuse":
+    return InvalidError(message: "refused, as LSC_SERVER_TEST_FORK=refuse asks")
+  forked <= proc.fork()
+  forked
+
+// `LSC_SERVER_TEST_FORK=hold:<ms>` (`test_mode`), 1 to 60000 ms: the first
+// forked child of a server (`forks` 1) waits that long before its build,
+// so a test can find it, kill it, or send a second client while it
+// builds (tests/compiler_lsc_server.rs). Else no wait.
+//
+// `LSC_SERVER_TEST_FORK=wait_error` holds the first child 60000 ms too, so
+// it still runs when its parent's wait fails (`serverForkWait`).
+fn serverForkTestHold[clock](test_mode: str, forks: int) waits -> null:
+  held = if test_mode == "wait_error": "hold:60000" else: test_mode
+  given = held.stripPrefix("hold:") ?: return null
+  ms = int.parse(given)
+  if forks == 1 and ms is int and ms > 0 and ms <= 60000: await clock.sleepMs(ms)
+  null
+
+// The parent's wait on its forked child `forked`: its exit status, or an
+// IoError where the wait failed. `LSC_SERVER_TEST_FORK=wait_error`
+// (`test_mode`) gives the failure without waiting, for lsc's own test that
+// the server then exits and leaves no child building
+// (tests/compiler_lsc_server.rs). Harm it prevents: that path had no
+// test, as no real wait failure can be caused from outside.
+fn serverForkWait(forked: Process, test_mode: str) waits -> int | IoError:
+  if test_mode == "wait_error":
+    return InvalidError(message: "failed, as LSC_SERVER_TEST_FORK=wait_error asks")
+  ended <= forked.wait()
+  ended
 
 // A request off `conn`, up to `serverRequestLimit` bytes and its closing
 // newline, or an IoError.
-fn serverReadRequest(conn: Stream) -> Bytes | IoError:
+fn serverReadRequest(conn: Stream) waits -> Bytes | IoError:
   let mut got = Bytes()
   while got.length() < serverRequestLimit():
     piece <= conn.read(max: 65536, timeout_ms: 10000)
@@ -578,21 +1143,70 @@ fn serverReadRequest(conn: Stream) -> Bytes | IoError:
     if got.endsWith("\n".bytes()): return got
   InvalidDataError(message: "the request passes its limit")
 
-// The commands a server serves: `lsc build`. The others run as they do
-// today.
-fn serverServes(all: List<str>) -> bool:
-  (
-    // `lsc check` keeps no state until a later stage, so serving it would cost a
-    // server's memory for no gain (a decision of Nov 26).
-    (all.get(0) ?: "")
-    == "build"
-  )
+// The commands a server serves: `lsc build`, and `lsc check` where
+// `check_mode` (`LSC_CHECK_DAEMON`, server_check.lsc) is `on` or `verify`
+// and its words are a check the server may answer warm
+// (`serverCheckEligible`). The others run as they do today. Under `off`
+// (the kill switch, and what the default `auto` is where no cold check can
+// fork: macOS, or `LSC_SERVER_FORK=off`), a check is never served: it would
+// keep a cold check's heap in the server's memory (a decision of Nov 26).
+fn serverServes(all: List<str>, check_mode: str = "off") -> bool:
+  first = all.get(0) ?: ""
+  if first == "build": return true
+  first == "check" and check_mode != "off" and serverCheckEligible(all)
 
-// How long a client waits for a server it started to bind, in ms. Harm:
-// a server that never comes up would hold the build. When hit, the client
-// builds today's way.
+// How long a client waits for a server it started to bind, or for a leaving
+// server to release its lock, in ms. Harm: a server that never comes up or
+// never exits would hold the build. When hit, the client builds today's way.
 fn serverStartWaitMs() -> int:
   5000
+
+// Default time a client waits for a server's `.resetting` mark to clear, in
+// milliseconds: long enough to outlast a large post-build reset while still
+// bounding the wait.
+fn serverResetWaitDefaultMs() -> int:
+  10000
+
+// `LSC_SERVER_RESET_WAIT_MS`: a whole number from 0 to 60000 ms (0 disables
+// waiting on `.resetting`), else `serverResetWaitDefaultMs` where unset, else
+// why it does not read.
+fn serverResetWaitMsOf(given: str) -> int | str:
+  if given == "": return serverResetWaitDefaultMs()
+  parsed = int.parse(given)
+  if parsed is int and parsed >= 0 and parsed <= 60000: return parsed
+  f'LSC_SERVER_RESET_WAIT_MS=${given} is not a whole number from 0 to 60000'
+
+// Outcome of waiting on a server's `.resetting` mark (`serverWaitResetting`).
+struct ServerResetWait:
+  kind: str
+  signal: str = ""
+
+// Waits up to `limit_ms` for a live server's `.resetting` mark to clear.
+// Returns `ready` if the mark is absent, clears, or belonged to a dead server
+// (removed); `busy` if an active build claimed the server meanwhile; `signal`
+// if the client received a stop signal; or `timeout` if `limit_ms` elapsed.
+fn serverWaitResetting[clock, fs.read, fs.write, signals](
+  paths: ServerPaths
+  limit_ms: int
+) waits -> ServerResetWait:
+  began = clock.monoMs()
+  while true:
+    resetting <= fs.exists(paths.resetting)
+    if resetting is not bool or not resetting: return ServerResetWait(kind: "ready")
+    live <= serverLockHeld(paths.lock)
+    if not live:
+      _ <= fs.remove(paths.resetting)
+      return ServerResetWait(kind: "ready")
+    sig <= signals.next(timeout_ms: 0)
+    if name := sig:
+      if name is str: return ServerResetWait(kind: "signal", signal: name)
+    if clock.monoMs().sub(began, saturate) >= limit_ms: return ServerResetWait(kind: "timeout")
+    await clock.sleepMs(20)
+    busy_now <= fs.exists(paths.busy)
+    resetting_now <= fs.exists(paths.resetting)
+    if (busy_now is bool and busy_now) and not (resetting_now is bool and resetting_now):
+      return ServerResetWait(kind: "busy")
+  ServerResetWait(kind: "timeout")
 
 // `all` built by this user's server for this checkout, folder and
 // environment: the status to exit with, having printed what the server's
@@ -603,8 +1217,8 @@ fn serverStartWaitMs() -> int:
 // written: only its keyed digest names the server (server_name.lsc).
 fn serverClient[args, clock, env, fs.read, fs.write, log, net, proc, random, signals, stdio](
   all: List<str>
-) -> int in 0..255 | null:
-  if not serverServes(all): return null
+) waits -> int in 0..255 | null:
+  if not serverServes(all, serverCheckMode()): return null
   place <= serverPlace()
   refused = serverRefusedOf(place)
   if refused != "":
@@ -624,6 +1238,14 @@ fn serverClient[args, clock, env, fs.read, fs.write, log, net, proc, random, sig
   if shadow_set is str:
     log.error(f'lsc: no build server: ${shadow_set}')
     return null
+  daemon_set = serverDaemonEveryOf(env.getRaw("LSC_SERVER_DAEMON_SHADOW_EVERY")?.textLossy() ?: "")
+  if daemon_set is str:
+    log.error(f'lsc: no build server: ${daemon_set}')
+    return null
+  reset_wait_set = serverResetWaitMsOf(env.getRaw("LSC_SERVER_RESET_WAIT_MS")?.textLossy() ?: "")
+  if reset_wait_set is str:
+    log.error(f'lsc: no build server: ${reset_wait_set}')
+    return null
   found <= serverDir()
   if found is IoError:
     // The folder is another user's, a link, or open to others: no server,
@@ -639,6 +1261,37 @@ fn serverClient[args, clock, env, fs.read, fs.write, log, net, proc, random, sig
   if cwd is not str: return serverNotServed("the working folder does not read")
   name = serverNameOf(key, place.checkout, identity, cwd, env.list())
   paths = serverPathsOf(found, name)
+  // Exclusive client claim: only one client waits on `.resetting` or drives a
+  // served build for `name` at a time. Any concurrent arrival sees the claim
+  // held and falls back to a parallel child build at once instead of queuing
+  // behind another build in the socket backlog.
+  claim <= fs.tryLock(paths.claim)
+  if claim is IoError: return serverNotServed(f'the server claim does not lock: ${claim.message}')
+  if claim is null:
+    return serverNotServed("its server is busy, building or still resetting from its last build")
+  served <= serverClientClaimed(all, found, key, name, paths, place, reset_wait_set)
+  now claim.close()
+  served
+
+// The claimed client path (`serverClient` holds `paths.claim` for its duration):
+// waits out `.resetting` if present, connects or starts the server, sends the
+// request, and relays the reply.
+fn serverClientClaimed[args, clock, env, fs.read, fs.write, log, net, proc, signals, stdio](
+  all: List<str>
+  found: str
+  key: Bytes
+  name: str
+  paths: ServerPaths
+  place: ServerPlace
+  reset_wait_set: int
+) waits -> int in 0..255 | null:
+  // Check `.resetting` before `.busy` so a client arriving during post-reply
+  // cleanup (or the brief `.busy` -> `.resetting` handoff) waits cleanly for
+  // the warm server instead of falling back to a cold child build.
+  waited_reset <= serverWaitResetting(paths, reset_wait_set)
+  if waited_reset.kind == "signal": return signalStatus(waited_reset.signal)
+  if waited_reset.kind == "busy" or waited_reset.kind == "timeout":
+    return serverNotServed("its server is busy, building or still resetting from its last build")
   // A busy mark counts only while its server lives (holds its lock): a
   // server killed or dead mid-build leaves the mark, which the next
   // client removes, so the checkout gets a server again.
@@ -684,6 +1337,7 @@ fn serverClient[args, clock, env, fs.read, fs.write, log, net, proc, random, sig
     if not admitted:
       return serverNotServed(f'the host has no room for a server; ${serverLogPath(found)} says why')
     started <= serverStart(paths, name)
+    if started is ServerWaitStopped: return signalStatus(started.signal)
     if started is Stream:
       now conn = started
       await serverChurn(found, name, key)
@@ -734,15 +1388,42 @@ fn serverNotServed[env, log, stdio](why: str) -> null:
 fn serverNoticeShown(terminal: bool, log_set: str) -> bool:
   terminal or (log_set != "" and log_set != "0")
 
-// Starts server `name` where no one holds its lock (a held lock is a live
-// server, perhaps still binding, so the client builds its own), then
-// waits for its socket: the connection, or null.
-fn serverStart[args, clock, env, fs.read, fs.write, net, proc](
+// Waits up to `limit_ms` while `paths.lock` is held by a tearing-down or
+// peer-starting server. Returns `"free"` once the lock is released, a `Stream`
+// if a peer finishes binding `paths.socket`, a `ServerWaitStopped` on a stop
+// signal, `"busy"` if an active build claims `.busy`, or `"timeout"` past
+// `limit_ms`.
+fn serverStartWaitLock[clock, fs.read, fs.write, net, signals](
+  paths: ServerPaths
+  limit_ms: int
+) waits -> Stream | ServerWaitStopped | str:
+  wait_began = clock.monoMs()
+  while serverLockHeld(paths.lock).await:
+    sig <= signals.next(timeout_ms: 0)
+    if got := sig:
+      if got is str: return ServerWaitStopped(signal: got)
+    busy_now <= fs.exists(paths.busy)
+    resetting_now <= fs.exists(paths.resetting)
+    if (busy_now is bool and busy_now) and not (resetting_now is bool and resetting_now):
+      return "busy"
+    peer <= net.unix(paths.socket, timeout_ms: 200)
+    if peer is Stream: return peer
+    if clock.monoMs().sub(wait_began, saturate) >= limit_ms: return "timeout"
+    await clock.sleepMs(20)
+  "free"
+
+// Starts server `name` once its lock is free, or connects to a peer server
+// that finishes binding while we wait (e.g. concurrent cold starts, or a
+// recycling server tearing down its lock): returns the connection, a signal
+// stop, or null.
+fn serverStart[args, clock, env, fs.read, fs.write, net, proc, signals](
   paths: ServerPaths
   name: str
-) -> Stream | null:
-  live <= serverLockHeld(paths.lock)
-  if live: return null
+) waits -> Stream | ServerWaitStopped | null:
+  waited_lock <= serverStartWaitLock(paths, serverStartWaitMs())
+  if waited_lock is ServerWaitStopped: return waited_lock
+  if waited_lock is Stream: return waited_lock
+  if waited_lock != "free": return null
   self = args.executable() ?: return null
   cwd = env.cwd()
   if cwd is not str: return null
@@ -750,12 +1431,11 @@ fn serverStart[args, clock, env, fs.read, fs.write, net, proc](
     self
     args: ["server", "run", name]
     inherit: true
-    // `LSC_SERVER_BUILD` tells its builds to keep and patch the link
-    // (driver.lsc). `LSC_HEAP_TRIM=0`: a server reuses its heap build
-    // after build, and a trim gives back the pages the next build faults
-    // in again. Patched saves of a large tool, a bench host, Nov 26: with trims, a served build took about 1.9 M page faults
-    // against a child's 0.77 M and was 1.5 s slower; without, 0.35 to
-    // 0.46 M, and 0.70 s faster. The server holds its peak meanwhile,
+    // `LSC_SERVER_BUILD` tells its builds to keep and patch the link (driver.lsc).
+    // `LSC_HEAP_TRIM=0`: a server reuses its heap build after build, and a trim gives back the
+    // pages the next build faults in again. Patched saves of a large tool, a bench host, Nov 26:
+    // with trims, a served build took about 1.9 M page faults against a child's 0.77 M and was 1.5
+    // s slower; without, 0.35 to 0.46 M, and 0.70 s faster. The server holds its peak meanwhile,
     // which the budget counts (its resident size, untrimmed).
     env: [frontDoorOffEnv(), "LSC_SERVER_BUILD=1", "LSC_HEAP_TRIM=0"]
     cwd: cwd
@@ -769,6 +1449,9 @@ fn serverStart[args, clock, env, fs.read, fs.write, net, proc](
   if started is IoError: return null
   began = clock.monoMs()
   while clock.monoMs().sub(began, saturate) < serverStartWaitMs():
+    sig <= signals.next(timeout_ms: 0)
+    if got := sig:
+      if got is str: return ServerWaitStopped(signal: got)
     connected <= net.unix(paths.socket, timeout_ms: 200)
     if connected is Stream: return connected
     await clock.sleepMs(20)
@@ -791,7 +1474,7 @@ struct ServerWaitStopped:
 fn serverWaitReply[clock, signals](
   stream: Stream
   limit_ms: int
-) -> ServerReply | ServerWaitStopped | null:
+) waits -> ServerReply | ServerWaitStopped | null:
   began = clock.monoMs()
   let mut got = Bytes()
   while got.length() < 4096:
@@ -812,7 +1495,7 @@ fn serverWaitReply[clock, signals](
 
 // The reply off `stream` within `limit_ms`, for a short answer (stop,
 // vars); null where none came.
-fn serverReadReply(stream: Stream, limit_ms: int = 10000) -> ServerReply | null:
+fn serverReadReply(stream: Stream, limit_ms: int = 10000) waits -> ServerReply | null:
   let mut got = Bytes()
   while got.length() < 1048576:
     piece <= stream.read(max: 65536, timeout_ms: limit_ms)
@@ -825,7 +1508,7 @@ fn serverReadReply(stream: Stream, limit_ms: int = 10000) -> ServerReply | null:
   null
 
 // Bytes `from` to `to` of the server's output file `path`, as text.
-fn serverRange[fs.read](path: str, from: int, to: int) -> str:
+fn serverRange[fs.read](path: str, from: int, to: int) waits -> str:
   if to <= from: return ""
   read <= fs.readBytes(path)
   if read is IoError: return ""
@@ -879,7 +1562,7 @@ fn serverStateOf(name: str, text: str) -> ServerState | null:
     identity: lines.get(6) ?: ""
   )
 
-fn serverWriteState[clock, env, fs.write, mem, proc](path: str, busy: bool) -> null:
+fn serverWriteState[clock, env, fs.write, mem, proc](path: str, busy: bool) waits -> null:
   cwd = env.cwd()
   resident <= mem.resident()
   rss = if resident is IoError: 0 else: resident.bytes
@@ -891,7 +1574,12 @@ fn serverWriteState[clock, env, fs.write, mem, proc](path: str, busy: bool) -> n
   own <= proc.attach(pid, identity: null)
   if own is proc.Handle:
     let mut h = own
-    now identity = h.identity
+    // Null only from a stream peer's attach on Linux 6.5 to 6.8; never
+    // for the pid form, which needs pidfs (Linux 6.9) and always gives
+    // one. Typed so that a seed
+    // whose `identity` is still a plain `str` takes it too.
+    named: str | null = h.identity
+    now identity = named ?: ""
     now h.close()
   text = serverStateText(pid, clock.nowMs(), if cwd is str: cwd else: "", rss, peak, busy, identity)
   // Written beside it, then renamed over it, so `lsc server status` and a
@@ -904,7 +1592,7 @@ fn serverWriteState[clock, env, fs.write, mem, proc](path: str, busy: bool) -> n
   null
 
 // The user's live servers: each whose lock is held, with its state.
-fn serverList[env, fs.read, fs.write, proc]() -> List<ServerState>:
+fn serverList[env, fs.read, fs.write, proc]() waits -> List<ServerState>:
   mut out: List<ServerState> = []
   found <= serverDir()
   if found is IoError: return out
@@ -924,7 +1612,9 @@ fn serverList[env, fs.read, fs.write, proc]() -> List<ServerState>:
 // pid, idle seconds, resident and peak bytes, busy or idle, and working
 // folder, then, where a build here would not be served, why; or `lsc server stop [--all]`:
 // asks this folder's servers, or with `--all` every one, to exit.
-fn serverCommand[clock, env, fs.read, fs.write, log, net, proc](all: List<str>) -> int in 0..255:
+fn serverCommand[clock, env, fs.read, fs.write, log, net, proc](
+  all: List<str>
+) waits -> int in 0..255:
   verb = all.get(1) ?: ""
   servers <= serverList()
   if verb == "status":
@@ -971,7 +1661,7 @@ fn serverCommand[clock, env, fs.read, fs.write, log, net, proc](all: List<str>) 
 // idle longest exit until it fits, unless the busy ones alone leave too
 // little room; where it still does not fit, this one drops its build and
 // exits; a client that can't fit starts none, and builds today's way.
-fn serverBudget[env]() -> int | str:
+fn serverBudget[env]() waits -> int | str:
   given = env.getRaw("LSC_SERVER_MEMORY")?.textLossy() ?: ""
   if given != "":
     // A value it can't read is refused by name, never replaced by the
@@ -1204,7 +1894,7 @@ fn serverAdmitBeforeAsks[clock, env, fs.read, fs.write, proc](
   name: str
   mode: str
   expected: int
-) -> bool:
+) waits -> bool:
   if mode != "": return true
   host <= env.memory()
   available: int | str = if host is IoError: host.message else: host.availableBytes
@@ -1246,7 +1936,7 @@ struct ServerAdmitRead:
 // MemAvailable read for admission (`serverAdmitWhyOf`) every 50 ms until
 // it shows room or `wait_ms` passes; with `wait_ms` 0, once. Memory that
 // does not read ends the wait: it refuses at once.
-fn serverAdmitRead[clock, env](mode: str, text: str, wait_ms: int) -> ServerAdmitRead:
+fn serverAdmitRead[clock, env](mode: str, text: str, wait_ms: int) waits -> ServerAdmitRead:
   let waited = 0
   while true:
     host <= env.memory()
@@ -1276,7 +1966,7 @@ fn serverAdmit[clock, env, fs.read, fs.write, net, proc](
   name: str
   mode: str
   budget_stopped: bool
-) -> bool:
+) waits -> bool:
   recorded <= fs.readTextStrict(paths.peak)
   text = if recorded is str: recorded else: ""
   first <= serverAdmitRead(mode, text, if budget_stopped: serverAdmitWaitMs() else: 0)
@@ -1332,7 +2022,7 @@ fn serverAdmit[clock, env, fs.read, fs.write, net, proc](
 // for the instant the client holds the lock, a new server of that name
 // starting then finds it held and tries again (`serverTakeOwnLock`); the
 // read first keeps the take to the moment the lock already looks free.
-fn serverAwaitExit[clock, fs.read, fs.write](dir: str, name: str) -> bool:
+fn serverAwaitExit[clock, fs.read, fs.write](dir: str, name: str) waits -> bool:
   lock = serverPathsOf(dir, name).lock
   let waited = 0
   while waited < serverAdmitWaitMs():
@@ -1348,7 +2038,7 @@ fn serverAwaitExit[clock, fs.read, fs.write](dir: str, name: str) -> bool:
 // dropped at once. True where the take succeeds or no lock file is left;
 // false where another open holds it, or the take fails (`serverAwaitExit`,
 // `serverLockHeldOf`).
-fn serverLockFree[fs.write](lock: str) -> bool:
+fn serverLockFree[fs.write](lock: str) waits -> bool:
   taken <= fs.tryLock(lock)
   if taken is IoError: return false
   if held := taken:
@@ -1366,7 +2056,7 @@ fn serverLockFree[fs.write](lock: str) -> bool:
 // in a child (Nov 27). When a real server holds the
 // name, this one gives up after the last try, about 200 ms later than it
 // did, and binds nothing, as before.
-fn serverTakeOwnLock[clock, fs.write](lock: str) -> FileLock | null | IoError:
+fn serverTakeOwnLock[clock, fs.write](lock: str) waits -> FileLock | null | IoError:
   taken <= serverTakeOwnLockIn(lock, serverOwnLockTries(), serverOwnLockStepMs())
   taken
 
@@ -1378,7 +2068,7 @@ fn serverTakeOwnLockIn[clock, fs.write](
   lock: str
   most: int
   step_ms: int
-) -> FileLock | null | IoError:
+) waits -> FileLock | null | IoError:
   let tries = 0
   while true:
     taken <= fs.tryLock(lock)
@@ -1407,7 +2097,7 @@ fn serverOwnLockStepMs() -> int:
 // a live server left out of the budget and `lsc server status`
 // (`serverList`, which runs on every build, so it takes on every build
 // that finds a stale lock).
-fn serverLockHeld[fs.read, fs.write](lock: str) -> bool:
+fn serverLockHeld[fs.read, fs.write](lock: str) waits -> bool:
   read <= fs.lockHeld(lock)
   held <= serverLockHeldOf(read, lock)
   held
@@ -1419,7 +2109,7 @@ fn serverLockHeld[fs.read, fs.write](lock: str) -> bool:
 // For the instant the lock is held here, a new server of that name
 // starting then finds it held and tries again (`serverTakeOwnLock`); the
 // read first keeps the take to the moment the lock already looks free.
-fn serverLockHeldOf[fs.write](read: bool | IoError, lock: str) -> bool:
+fn serverLockHeldOf[fs.write](read: bool | IoError, lock: str) waits -> bool:
   if read is bool and read: return true
   free <= serverLockFree(lock)
   not free
@@ -1501,7 +2191,7 @@ fn serverIdlest(servers: List<ServerState>, except: str) -> ServerState | null:
   found
 
 // Asks server `name` in `dir` to exit, and waits for its answer.
-fn serverAskStop[net](dir: str, name: str) -> bool:
+fn serverAskStop[net](dir: str, name: str) waits -> bool:
   paths = serverPathsOf(dir, name)
   conn <= net.unix(paths.socket, timeout_ms: 1000)
   if conn is IoError: return false
@@ -1520,7 +2210,7 @@ fn serverMakeRoom[clock, env, fs.read, fs.write, net, proc](
   dir: str
   need: int
   except: str
-) -> bool:
+) waits -> bool:
   room <= serverMakeRoomAsking(dir, need, except)
   room.fits
 
@@ -1536,7 +2226,7 @@ fn serverMakeRoomAsking[clock, env, fs.read, fs.write, net, proc](
   dir: str
   need: int
   except: str
-) -> ServerRoom:
+) waits -> ServerRoom:
   got <= serverBudget()
   if got is str:
     await serverBudgetLog(dir, got)
@@ -1639,7 +2329,7 @@ fn serverMovedOf(started_on: bool, now_on: bool) -> bool:
 // names now. An lsc outside an update root, or a `current` or folder that
 // does not resolve, is not on it. A server that was on it at its start
 // and is not now was replaced by an update.
-fn serverOnCurrent[fs.read](exe: str) -> bool:
+fn serverOnCurrent[fs.read](exe: str) waits -> bool:
   place = serverVersionPlaceOf(exe) ?: return false
   current <= fs.realPath(place.root + "/current")
   if current is IoError: return false
@@ -1688,7 +2378,7 @@ fn serverChurn[args, clock, env, fs.read, fs.write, net, proc](
   dir: str
   name: str
   key: Bytes
-) -> null:
+) waits -> null:
   cwd = env.cwd()
   here = if cwd is str: cwd else: ""
   own_lsc <= identityOf(args.executable() ?: "")
@@ -1745,12 +2435,10 @@ fn serverShadowLimitMs[env]() -> int:
   if given is int and given >= 1 and given <= serverShadowMs(): return given
   serverShadowMs()
 
-// `words` with its output, `-o <out>`, put at `to`, and its warnings
-// file, `--warnings-to <file>`, beside it at `<to>.warnings`, so the
-// shadow writes nothing of the user's: the served build wrote both
-// already, and a shadow that wrote them again would replace them after
-// the reply, under any build the user started meanwhile. Null for a build with no `-o`, which the shadow
-// leaves alone.
+// `words` with its output, `-o <out>`, put at `to`, and its warnings file, `--warnings-to <file>`,
+// beside it at `<to>.warnings`, so the shadow writes nothing of the user's: the served build wrote
+// both already, and a shadow that wrote them again would replace them after the reply, under any
+// build the user started meanwhile. Null for a build with no `-o`, which the shadow leaves alone.
 fn serverShadowWords(words: List<str>, to: str) -> List<str> | null:
   mut out: List<str> = []
   let found = false
@@ -1791,7 +2479,7 @@ fn serverShadow[args, env, fs.read, fs.write, proc](
   dir: str
   name: str
   served: Bytes
-) -> str:
+) waits -> str:
   to = f'${dir}/${name}.shadow'
   shadow_words = serverShadowWords(words, to) ?: return ""
   // `LSC_SERVER_SHADOW_TEST=differ`: a test of what a mismatch does
@@ -1844,7 +2532,7 @@ fn serverShadow[args, env, fs.read, fs.write, proc](
 // with the time, the server and its working folder, never its
 // environment. The count of lines that are not `ok` is the number to
 // watch: it must be 0 (Nov 25).
-fn serverShadowLog[clock, env, fs.write](dir: str, name: str, why: str) -> null:
+fn serverShadowLog[clock, env, fs.write](dir: str, name: str, why: str) waits -> null:
   cwd = env.cwd()
   here = if cwd is str: cwd else: ""
   _ <= fs.appendText(
@@ -1854,7 +2542,7 @@ fn serverShadowLog[clock, env, fs.write](dir: str, name: str, why: str) -> null:
   null
 
 // Answers `conn` with `text` (a reply that built nothing) and closes it.
-fn serverAnswer(conn: Stream, text: str) -> null:
+fn serverAnswer(conn: Stream, text: str) waits -> null:
   _ <= conn.write((text + "\n").bytes())
   now conn.close()
   null
@@ -1867,7 +2555,7 @@ fn serverAnswer(conn: Stream, text: str) -> null:
 // the same pid, which can hit a reused pid if the
 // server died moments before. A state file with no identity (the server
 // could not read its own) is attached by pid alone, with the same gap.
-fn serverKill[fs.read, proc](dir: str, name: str) -> null:
+fn serverKill[fs.read, proc](dir: str, name: str) waits -> null:
   paths = serverPathsOf(dir, name)
   text <= fs.readTextStrict(paths.state)
   if text is IoError: return null
@@ -1896,14 +2584,14 @@ fn serverAddedNames() -> List<str>:
 // A line in the user's `budget.log` where the budget keeps a server from
 // starting or makes one exit, so a host where no server ever fits says
 // so; and false.
-fn serverBudgetRefused[clock, fs.write](dir: str, held: int, need: int, budget: int) -> bool:
+fn serverBudgetRefused[clock, fs.write](dir: str, held: int, need: int, budget: int) waits -> bool:
   await serverBudgetLog(
     dir
     f'no room: the servers hold ${held / 1048576} MiB, ${need / 1048576} MiB more is needed, the budget is ${budget / 1048576} MiB'
   )
   false
 
-fn serverBudgetLog[clock, fs.write](dir: str, line: str) -> null:
+fn serverBudgetLog[clock, fs.write](dir: str, line: str) waits -> null:
   _ <= fs.appendText(serverLogPath(dir), f'${clock.nowMs()} ${line}\n')
   null
 

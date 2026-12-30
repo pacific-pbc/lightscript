@@ -341,7 +341,10 @@ The bot makes the manifest with the release tool:
    7. `--semver <x.y.z>` writes the `semver` line before `tag` (item 1.10);
       a value that is not three plain-digit parts is refused before
       anything is written.
-   8. Each staged binary must hold its commit (lsc's stage 2 carries
+   8. `--s3-bucket <name>` writes the `s3_bucket` line after `semver` and
+      before `tag` (item 1.11); a value that is not an S3 bucket name is
+      refused before anything is written.
+   9. Each staged binary must hold its commit (lsc's stage 2 carries
       lsc's files for its commit, so its `--version` prints `lsc
       <commit>`), and each `manifest-<target>.json`'s `version` must be
       its commit, so every `available` asset passes items 7 and 11 of "The
@@ -825,7 +828,7 @@ order. The first failure stops the command, and `current` does not move.
    line on standard error must be `ok`. This is lsc-update's smoke program:
    ```
    fn main[log]():
-     _ <= log.err("ok")
+     log.error("ok")
    ```
    It needs the downloaded compiler's own dependencies. Current
    self-hosted releases run no clang (compiler/lsc/run.lsc,
@@ -928,6 +931,10 @@ order. The first failure stops the command, and `current` does not move.
    an install, a rollback and `--auto`.
 2. `lsc update --status` reads the nearest `lightscript.pin`, from the
    working folder up, and says whether it names the system lsc's commit.
+   It reads the commit as `lsc pin path` does ("Finding the pinned lsc",
+   item 6): the top-level `commit = "<hex>"` line, or a bare commit
+   line, above the first table. A `commit` key or a bare line under a
+   table names nothing.
 3. Pins today take three shapes, and the reader takes all three:
    1. one bare commit line (two downstream projects, the sqlite repositories);
    2. `commit = "<hex>"` and `lsc_sha256 = "<hex>"`, with `#` comments
@@ -1104,6 +1111,17 @@ compiler/lsc/pin.lsc imports lib/pin. The package's functions are in docs/refere
    its explicit override: its bytes must be the row's, but a pin that is
    `"commit-only"` for this host, or has no row for it, leaves the
    override to that app's own version check.
+8. `lsc/pin` is the one reader of what a pin names. `lsc update
+   --status` and `lsc migrate` take the commit from its `commit`, so they
+   see what `lsc pin path` sees, even in a pin `lsc pin upgrade` refuses.
+   `lsc pin upgrade` also rewrites the pin, so it finds the bytes of each
+   value itself and holds its commit to the one `lsc/pin` reads. It
+   refuses what it must not rewrite, where `lsc/pin` takes the first
+   match: a key given twice, a second bare commit line, a bare commit line
+   beside keys, two `[lsc_sha256]` rows for one target (such as
+   `x86_64-linux` and `x86_64-unknown-linux-gnu`) and a line it cannot
+   read. Those refusals sit on top of `lsc/pin`'s reading and change none
+   of it.
 
 ## One compiler per build
 

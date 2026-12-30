@@ -1,0 +1,607 @@
+// `within(ms:)` and `h.cancel()` bound `fs.appendText`, `fs.appendBytes`,
+// and `fs.writeText` / `fs.writeBytes` with `mode:` to a stalled FIFO:
+//   - Case A: a FIFO with no reader ever opening it (`ENXIO` retry loop on the
+//     event loop's timer, stopped on cancellation; replacing the FIFO with a
+//     regular file while waiting fails without touching the regular file).
+//   - Case B: a FIFO held open by a silent reader that never reads, with a
+//     payload larger than the pipe buffer (nonblocking write on the event loop,
+//     stopped on cancellation).
+//   - I/O pool non-starvation: concurrent parked FIFO writes (> 4 blocking I/O
+//     pool threads) in both Case A and Case B leave blocking I/O (`fs.readBytes`)
+//     unblocked.
+// Also checks non-FIFO nonblocking `EAGAIN` retries (PTY), `/dev/fd/1` pipe
+// writes (`isNonBlockingFifo`), and Linux regular-file lease retries.
+// Native only: these tests use `fs.makeFifo` and the native event loop.
+// targets: native
+import lsc/testing.{expect}
+
+fn fwwAppendText[fs](path: str, text: str) waits -> null | IoError:
+  await fs.appendText(path, text)
+
+fn fwwAppendBytes[fs](path: str, data: Bytes) waits -> null | IoError:
+  await fs.appendBytes(path, data)
+
+fn fwwAppendTextMode[fs](path: str, text: str) waits -> null | IoError:
+  await fs.appendText(path, text, mode: 0o600)
+
+fn fwwWriteTextMode[fs](path: str, text: str) waits -> null | IoError:
+  await fs.writeText(path, text, mode: 0o600)
+
+fn fwwWriteBytesMode[fs](path: str, data: Bytes) waits -> null | IoError:
+  await fs.writeBytes(path, data, mode: 0o600)
+
+fn fwwReadAll[fs](path: str) waits -> str | IoError:
+  await fs.readTextStrict(path)
+
+fn fwwAwaitIo(h: Task<null | IoError>) waits -> null | IoError | CancelledError:
+  await h
+
+fn fwwWaitFile[fs, clock](path: str, limit_ms: int) waits -> bool:
+  started = clock.monoMs()
+  while clock.monoMs().sub(started, saturate) < limit_ms:
+    found <= fs.exists(path)
+    if found is bool and found: return true
+    await clock.sleepMs(10)
+  false
+
+fn fwwFindPython[fs]() waits -> str | null:
+  for p in ["/usr/bin/python3", "/usr/local/bin/python3", "/opt/homebrew/bin/python3"]:
+    found <= fs.exists(p)
+    if found is bool and found: return p
+  null
+
+fn fwwIsLinux[fs]() waits -> bool:
+  found <= fs.exists("/proc/version")
+  found is bool and found
+
+fn fwwProbeReadBytes[fs](path: str, out: Channel<str>) waits -> null:
+  got <= fs.readBytes(path)
+  _ <= out.send(if got is Bytes: got.textLossy() else: "err")
+  null
+
+fn fwwStartedAppendText[fs](path: str, text: str, started: Channel<int>) waits -> null | IoError:
+  _ <= started.send(1)
+  await fs.appendText(path, text)
+
+fn fwwStartedAppendBytes[fs](path: str, data: Bytes, started: Channel<int>) waits -> null | IoError:
+  _ <= started.send(1)
+  await fs.appendBytes(path, data)
+
+fn fwwStartedWriteTextMode[fs](path: str, text: str, started: Channel<int>) waits -> null | IoError:
+  _ <= started.send(1)
+  await fs.writeText(path, text, mode: 0o600)
+
+it "within(ms:) bounds fs.appendText, fs.appendBytes and mode writes on a FIFO with no reader" [
+  fs
+  task
+  clock
+]:
+  dir <= fs.makeTempDir("lsc-fww-noreader-")
+  root = dir!
+  fifo = root + "/fifo"
+  await fs.makeFifo(fifo)!
+  t0 = clock.monoMs()
+  r1 <= within(ms: 150, fwwAppendText(fifo, "x\n"))
+  d1 = clock.monoMs().sub(t0, saturate)
+  t1 = clock.monoMs()
+  r2 <= within(ms: 150, fwwAppendBytes(fifo, "x\n".bytes()))
+  d2 = clock.monoMs().sub(t1, saturate)
+  t2 = clock.monoMs()
+  r3 <= within(ms: 150, fwwAppendTextMode(fifo, "x\n"))
+  d3 = clock.monoMs().sub(t2, saturate)
+  t3 = clock.monoMs()
+  r4 <= within(ms: 150, fwwWriteTextMode(fifo, "x\n"))
+  d4 = clock.monoMs().sub(t3, saturate)
+  t4 = clock.monoMs()
+  r5 <= within(ms: 150, fwwWriteBytesMode(fifo, "x\n".bytes()))
+  d5 = clock.monoMs().sub(t4, saturate)
+  // `createNew: true` fails immediately with ExistsError on an existing FIFO.
+  r6 <= fs.writeText(fifo, "x\n", createNew: true)
+  _ <= fs.removeTree(root)
+  expect(r1 is TimedOutError, "appendText on no-reader FIFO should time out")!
+  expect(d1 < 3000, f'appendText no-reader took ${d1} ms')!
+  expect(r2 is TimedOutError, "appendBytes on no-reader FIFO should time out")!
+  expect(d2 < 3000, f'appendBytes no-reader took ${d2} ms')!
+  expect(r3 is TimedOutError, "appendText(mode:) on no-reader FIFO should time out")!
+  expect(d3 < 3000, f'appendText(mode:) no-reader took ${d3} ms')!
+  expect(r4 is TimedOutError, "writeText(mode:) on no-reader FIFO should time out")!
+  expect(d4 < 3000, f'writeText(mode:) no-reader took ${d4} ms')!
+  expect(r5 is TimedOutError, "writeBytes(mode:) on no-reader FIFO should time out")!
+  expect(d5 < 3000, f'writeBytes(mode:) no-reader took ${d5} ms')!
+  expect(r6 is ExistsError, "writeText(createNew: true) on existing FIFO should fail ExistsError")!
+
+it "h.cancel() bounds fs.appendText and writeText(mode:) on a no-reader FIFO and a full FIFO" [
+  fs
+  proc
+  task
+  clock
+]:
+  dir <= fs.makeTempDir("lsc-fww-cancel-")
+  root = dir!
+  fifo_a = root + "/fifo_a"
+  await fs.makeFifo(fifo_a)!
+  // Case A: cancel while waiting for a reader.
+  h1 = task fwwAppendText(fifo_a, "x\n")
+  await clock.sleepMs(80)
+  t1 = clock.monoMs()
+  r1 <= h1.cancel()
+  d1 = clock.monoMs().sub(t1, saturate)
+  h2 = task fwwWriteTextMode(fifo_a, "x\n")
+  await clock.sleepMs(80)
+  t2 = clock.monoMs()
+  r2 <= h2.cancel()
+  d2 = clock.monoMs().sub(t2, saturate)
+  // Case B: cancel while blocked writing to a full FIFO with a silent reader.
+  fifo_b = root + "/fifo_b"
+  ready = root + "/ready"
+  await fs.makeFifo(fifo_b)!
+  holder <= proc.start(
+    "/bin/sh"
+    args: ["-c", "exec 3<>\"$1\"; : > \"$2\"; sleep 10", "sh", fifo_b, ready]
+    stdout: "/dev/null"
+    stderr: "/dev/null"
+  )!
+  ready_ok <= fwwWaitFile(ready, 5000)
+  expect(ready_ok, "silent reader did not open FIFO in time")!
+  big = "z".repeat(200000) + "\n"
+  h3 = task fwwAppendText(fifo_b, big)
+  await clock.sleepMs(80)
+  t3 = clock.monoMs()
+  r3 <= h3.cancel()
+  d3 = clock.monoMs().sub(t3, saturate)
+  now holder.kill(force: true)
+  _ <= holder.wait()
+  _ <= fs.removeTree(root)
+  expect(r1 is CancelledError, "h.cancel() on no-reader appendText should give CancelledError")!
+  expect(d1 < 3000, f'h.cancel() on no-reader appendText took ${d1} ms')!
+  expect(
+    r2 is CancelledError
+    "h.cancel() on no-reader writeText(mode:) should give CancelledError"
+  )!
+  expect(d2 < 3000, f'h.cancel() on no-reader writeText(mode:) took ${d2} ms')!
+  expect(r3 is CancelledError, "h.cancel() on full-FIFO appendText should give CancelledError")!
+  expect(d3 < 3000, f'h.cancel() on full-FIFO appendText took ${d3} ms')!
+
+it "within(ms:) bounds fs.appendText, fs.appendBytes and writeText(mode:) on a full FIFO with a silent reader" [
+  fs
+  proc
+  task
+  clock
+]:
+  dir <= fs.makeTempDir("lsc-fww-full-")
+  root = dir!
+  fifo = root + "/fifo"
+  ready = root + "/ready"
+  await fs.makeFifo(fifo)!
+  // Open read-write so a reader end is held open immediately without blocking
+  // open, signal readiness, then hold the FIFO open without reading.
+  holder <= proc.start(
+    "/bin/sh"
+    args: ["-c", "exec 3<>\"$1\"; : > \"$2\"; sleep 10", "sh", fifo, ready]
+    stdout: "/dev/null"
+    stderr: "/dev/null"
+  )!
+  ready_ok <= fwwWaitFile(ready, 5000)
+  expect(ready_ok, "silent reader did not open FIFO in time")!
+  big = "y".repeat(200000) + "\n"
+  started = clock.monoMs()
+  r1 <= within(ms: 250, fwwAppendText(fifo, big))
+  took1 = clock.monoMs().sub(started, saturate)
+  t2 = clock.monoMs()
+  r2 <= within(ms: 200, fwwAppendBytes(fifo, big.bytes()))
+  took2 = clock.monoMs().sub(t2, saturate)
+  t3 = clock.monoMs()
+  r3 <= within(ms: 200, fwwWriteTextMode(fifo, big))
+  took3 = clock.monoMs().sub(t3, saturate)
+  now holder.kill(force: true)
+  _ <= holder.wait()
+  _ <= fs.removeTree(root)
+  expect(r1 is TimedOutError, "appendText on full FIFO should time out")!
+  expect(took1 < 3000, f'appendText on full FIFO took ${took1} ms (expected near 250 ms)')!
+  expect(r2 is TimedOutError, "appendBytes on full FIFO should time out")!
+  expect(took2 < 3000, f'appendBytes on full FIFO took ${took2} ms (expected near 200 ms)')!
+  expect(r3 is TimedOutError, "writeText(mode:) on full FIFO should time out")!
+  expect(took3 < 3000, f'writeText(mode:) on full FIFO took ${took3} ms (expected near 200 ms)')!
+
+it "parked full-FIFO writes do not pin the blocking I/O worker pool" [fs, proc, task, clock]:
+  // The native runtime caps the blocking I/O pool at 4 threads
+  // (`runtime/tasks.lsc`, `startWanted`). Spawning 5 writers per form (15 > 4)
+  // saturates all 4 I/O threads if any form blocks in `write(2)`, starving a
+  // concurrent `fs.readBytes` (`lsc_fs_read_bytes` -> `systemCall`).
+  dir <= fs.makeTempDir("lsc-fww-pool-full-")
+  root = dir!
+  probe = root + "/probe.txt"
+  await fs.writeText(probe, "ok")!
+  fifo = root + "/fifo"
+  ready = root + "/ready"
+  await fs.makeFifo(fifo)!
+  // Hold the FIFO open read-write without reading while stdin stays open; on a
+  // regression where `probe_got` times out, closing stdin drains the FIFO so
+  // stuck writers finish cleanly instead of hanging teardown.
+  holder <= proc.start(
+    "/bin/sh"
+    args: [
+      "-c"
+      "exec 3<>\"$1\"; : > \"$2\"; IFS= read -r _ || true; exec cat <&3 >/dev/null"
+      "sh"
+      fifo
+      ready
+    ]
+    stdout: "/dev/null"
+    stderr: "/dev/null"
+  )!
+  ready_ok <= fwwWaitFile(ready, 5000)
+  expect(ready_ok, "silent reader did not open FIFO in time")!
+  big = "y".repeat(200000) + "\n"
+  big_bytes = big.bytes()
+  started = Channel<int>(capacity: 15)
+  mut writers: List<Task<null | IoError>> = []
+  for _ in 0.until(5):
+    now writers.push(task fwwStartedAppendText(fifo, big, started))
+    now writers.push(task fwwStartedAppendBytes(fifo, big_bytes, started))
+    now writers.push(task fwwStartedWriteTextMode(fifo, big, started))
+  for _ in 0.until(15):
+    _ <= started.receive()
+  await clock.sleepMs(100)
+  probe_out = Channel<str>(capacity: 1)
+  probe_task = task fwwProbeReadBytes(probe, probe_out)
+  probe_got <= probe_out.receive(timeout_ms: 1000)
+  if not (probe_got is str): now holder.stdin.close()
+  let cancelled = 0
+  for h in writers:
+    r <= h.cancel()
+    if r is CancelledError: now cancelled = cancelled.add(1, saturate)
+  if probe_got is str: await probe_task else: _ <= probe_task.cancel()
+  now holder.kill(force: true)
+  _ <= holder.wait()
+  _ <= fs.removeTree(root)
+  expect(
+    probe_got is str and probe_got == "ok"
+    "full-FIFO writes starved the blocking I/O worker pool"
+  )!
+  expect(cancelled == 15, f'expected 15 cancelled full-FIFO writers, got ${cancelled}')!
+
+it "parked no-reader FIFO writes do not pin the blocking I/O worker pool" [fs, proc, task, clock]:
+  // Same 4-thread blocking I/O pool check for Case A (no reader): 5 writers per
+  // form (15 > 4) saturate all 4 I/O threads if any form blocks in `openat(2)`.
+  dir <= fs.makeTempDir("lsc-fww-pool-noreader-")
+  root = dir!
+  probe = root + "/probe.txt"
+  await fs.writeText(probe, "ok")!
+  fifo = root + "/fifo"
+  ready = root + "/ready"
+  await fs.makeFifo(fifo)!
+  // Stay off `fifo` while stdin stays open; on a regression where `probe_got`
+  // times out, closing stdin opens `fifo` read-write so stuck `openat` calls
+  // unblock cleanly instead of hanging teardown.
+  unblocker <= proc.start(
+    "/bin/sh"
+    args: [
+      "-c"
+      ": > \"$2\"; IFS= read -r _ || true; exec 3<>\"$1\"; exec sleep 5"
+      "sh"
+      fifo
+      ready
+    ]
+    stdout: "/dev/null"
+    stderr: "/dev/null"
+  )!
+  ready_ok <= fwwWaitFile(ready, 5000)
+  expect(ready_ok, "no-reader unblocker did not start in time")!
+  started = Channel<int>(capacity: 15)
+  mut writers: List<Task<null | IoError>> = []
+  for _ in 0.until(5):
+    now writers.push(task fwwStartedAppendText(fifo, "x\n", started))
+    now writers.push(task fwwStartedAppendBytes(fifo, "x\n".bytes(), started))
+    now writers.push(task fwwStartedWriteTextMode(fifo, "x\n", started))
+  for _ in 0.until(15):
+    _ <= started.receive()
+  await clock.sleepMs(100)
+  probe_out = Channel<str>(capacity: 1)
+  probe_task = task fwwProbeReadBytes(probe, probe_out)
+  probe_got <= probe_out.receive(timeout_ms: 1000)
+  if not (probe_got is str): now unblocker.stdin.close()
+  let cancelled = 0
+  for h in writers:
+    r <= h.cancel()
+    if r is CancelledError: now cancelled = cancelled.add(1, saturate)
+  if probe_got is str: await probe_task else: _ <= probe_task.cancel()
+  now unblocker.kill(force: true)
+  _ <= unblocker.wait()
+  _ <= fs.removeTree(root)
+  expect(
+    probe_got is str and probe_got == "ok"
+    "no-reader FIFO writes starved the blocking I/O worker pool"
+  )!
+  expect(cancelled == 15, f'expected 15 cancelled no-reader FIFO writers, got ${cancelled}')!
+
+it "replacing a FIFO with a regular file while waiting fails without touching the regular file" [
+  fs
+  task
+  clock
+]:
+  dir <= fs.makeTempDir("lsc-fww-swap-")
+  root = dir!
+  // Check both appendText and writeText(mode:) (ensuring O_TRUNC is not used on retry).
+  p1 = root + "/target1"
+  p2 = root + "/target2"
+  tmp1 = root + "/reg1"
+  tmp2 = root + "/reg2"
+  await fs.makeFifo(p1)!
+  await fs.makeFifo(p2)!
+  await fs.writeText(tmp1, "keep-append")!
+  await fs.writeText(tmp2, "keep-write-mode")!
+  h1 = task fwwAppendText(p1, "must-not-append")
+  h2 = task fwwWriteTextMode(p2, "must-not-truncate")
+  await clock.sleepMs(80)
+  mv1 <= fs.rename(tmp1, p1)
+  mv2 <= fs.rename(tmp2, p2)
+  r1 <= within(ms: 5000, fwwAwaitIo(h1))
+  r2 <= within(ms: 5000, fwwAwaitIo(h2))
+  after1 <= fs.readTextStrict(p1)
+  after2 <= fs.readTextStrict(p2)
+  _ <= fs.removeTree(root)
+  expect(mv1 is null, "rename over FIFO 1 failed")!
+  expect(mv2 is null, "rename over FIFO 2 failed")!
+  expect(r1 is IoError, "appendText should fail when FIFO is replaced by regular file")!
+  expect(r2 is IoError, "writeText(mode:) should fail when FIFO is replaced by regular file")!
+  expect(after1 is str and after1 == "keep-append", "regular file after append swap was modified")!
+  expect(
+    after2 is str and after2 == "keep-write-mode"
+    "regular file after writeText(mode:) swap was modified or truncated"
+  )!
+
+it "fs.appendText delivers a large payload to a FIFO reader and reports EPIPE on closed reader" [
+  fs
+  proc
+  task
+  clock
+]:
+  dir <= fs.makeTempDir("lsc-fww-deliver-")
+  root = dir!
+  fifo = root + "/fifo"
+  await fs.makeFifo(fifo)!
+  payload = "abcdef0123".repeat(20000)
+  reader = task fwwReadAll(fifo)
+  wrote <= within(ms: 5000, fwwAppendText(fifo, payload))
+  got <= reader
+  // Now test EPIPE: a reader opens the FIFO and closes it after 100 ms (so
+  // the writer fills the pipe buffer and parks in the event loop before close,
+  // exercising both epoll hang-up on Linux and `fifoWriteEndAttempt` on macOS).
+  fifo2 = root + "/fifo2"
+  await fs.makeFifo(fifo2)!
+  closer <= proc.start(
+    "/bin/sh"
+    args: ["-c", "exec 3<\"$1\"; sleep 0.1; exec 3<&-", "sh", fifo2]
+    stdout: "/dev/null"
+    stderr: "/dev/null"
+  )!
+  broken <= within(ms: 5000, fwwAppendText(fifo2, payload))
+  _ <= closer.wait()
+  // Regular file append and mode still work after FIFO cancellations.
+  reg = root + "/regular.txt"
+  await fs.appendText(reg, "one-", mode: 0o600)!
+  await fs.appendBytes(reg, "two".bytes())!
+  reg_text <= fs.readTextStrict(reg)
+  _ <= fs.removeTree(root)
+  expect(wrote is null, "appendText to active FIFO reader should succeed")!
+  expect(got is str and got == payload, "FIFO reader should receive exact 200000-byte payload")!
+  expect(
+    broken is ClosedError and broken.message.contains("EPIPE")
+    "appendText to closed FIFO reader should return ClosedError (EPIPE)"
+  )!
+  expect(reg_text is str and reg_text == "one-two", "regular file appendText/appendBytes failed")!
+
+it "fs.appendText and fs.writeText(mode:) retry EAGAIN on a full non-FIFO PTY" [fs, proc, clock]:
+  py_bin <= fwwFindPython()
+  if py_bin is null:
+    is_linux <= fwwIsLinux()
+    expect(not is_linux, "no python3 found on Linux for PTY EAGAIN test")!
+    return null
+  dir <= fs.makeTempDir("lsc-fww-pty-")
+  root = dir!
+  slave_file = root + "/slave"
+  done_file = root + "/done"
+  // Open a raw PTY, pre-fill the slave buffer with nonblocking writes until
+  // the kernel actually returns EAGAIN (640 KiB on Linux, ~1-4 KiB on macOS),
+  // report the slave path, pause 150 ms so fs.appendText hits EAGAIN and polls
+  // POLLOUT, then drain prefill + both payloads and verify exact tail bytes.
+  py = (
+    "import fcntl, os, pty, select, sys, time, tty\n"
+    + "slave_out, done_out, plen = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+    + "try:\n"
+    + "  m, s = pty.openpty()\n"
+    + "  try:\n"
+    + "    sname = os.ttyname(s)\n"
+    + "  except OSError:\n"
+    + "    if sys.platform != 'darwin':\n"
+    + "      raise\n"
+    + "    b = bytearray(128)\n"
+    + "    fcntl.ioctl(m, 0x40807453, b)\n"
+    + "    sname = b.split(b'\\x00', 1)[0].decode()\n"
+    + "except OSError as e:\n"
+    + "  if sys.platform.startswith('linux'):\n"
+    + "    raise\n"
+    + "  open(slave_out + '.tmp', 'w').write('skip:' + str(e))\n"
+    + "  os.replace(slave_out + '.tmp', slave_out)\n"
+    + "  sys.exit(0)\n"
+    + "tty.setraw(s)\n"
+    + "os.set_blocking(m, False)\n"
+    + "os.set_blocking(s, False)\n"
+    + "prefill = 0\n"
+    + "hit_eagain = False\n"
+    + "for chunk in (b'f' * 4096, b'f'):\n"
+    + "  while prefill < 4 * 1024 * 1024:\n"
+    + "    try:\n"
+    + "      n = os.write(s, chunk)\n"
+    + "      if n <= 0:\n"
+    + "        break\n"
+    + "      prefill += n\n"
+    + "    except BlockingIOError:\n"
+    + "      hit_eagain = True\n"
+    + "      break\n"
+    + "if not hit_eagain:\n"
+    + "  os.close(s)\n"
+    + "  os.close(m)\n"
+    + "  open(slave_out + '.tmp', 'w').write('err:no_eagain:' + str(prefill))\n"
+    + "  os.replace(slave_out + '.tmp', slave_out)\n"
+    + "  sys.exit(0)\n"
+    + "open(slave_out + '.tmp', 'w').write(sname)\n"
+    + "os.replace(slave_out + '.tmp', slave_out)\n"
+    + "time.sleep(0.15)\n"
+    + "expected_total = prefill + 2 * plen\n"
+    + "buf = bytearray()\n"
+    + "deadline = time.monotonic() + 10.0\n"
+    + "while len(buf) < expected_total and time.monotonic() < deadline:\n"
+    + "  r, _, _ = select.select([m], [], [], 0.2)\n"
+    + "  if r:\n"
+    + "    try:\n"
+    + "      chunk = os.read(m, 65536)\n"
+    + "      if not chunk:\n"
+    + "        break\n"
+    + "      buf.extend(chunk)\n"
+    + "    except BlockingIOError:\n"
+    + "      pass\n"
+    + "os.close(s)\n"
+    + "os.close(m)\n"
+    + "tail = buf[prefill:]\n"
+    + "ok = len(buf) == expected_total and tail == (b'p' * (2 * plen))\n"
+    + "msg = f'ok:{prefill}:{len(tail)}' if ok else f'bad:{prefill}:{len(buf)}:{len(tail)}'\n"
+    + "open(done_out + '.tmp', 'w').write(msg)\n"
+    + "os.replace(done_out + '.tmp', done_out)\n"
+  )
+  payload = "p".repeat(12288)
+  helper <= proc.start(
+    py_bin
+    args: ["-c", py, slave_file, done_file, "12288"]
+    stdout: "/dev/null"
+    stderr: "/dev/null"
+  )!
+  ready_ok <= fwwWaitFile(slave_file, 5000)
+  expect(ready_ok, "PTY helper did not write slave path in time")!
+  slave_path <= fs.readTextStrict(slave_file)!
+  if slave_path.startsWith("skip:"):
+    // Only permissible where a host sandbox blocks openpty itself.
+    _ <= helper.wait()
+    _ <= fs.removeTree(root)
+    return null
+  expect(not slave_path.startsWith("err:"), f'PTY pre-fill did not reach EAGAIN: ${slave_path}')!
+  r1 <= fs.appendText(slave_path, payload)
+  r2 <= fs.writeText(slave_path, payload, mode: 0o600)
+  done_ok <= fwwWaitFile(done_file, 10000)
+  got_status <= fs.readTextStrict(done_file)
+  _ <= helper.wait()
+  _ <= fs.removeTree(root)
+  expect(r1 is null, "appendText to full PTY should retry EAGAIN and succeed")!
+  expect(r2 is null, "writeText(mode:) to full PTY should retry EAGAIN and succeed")!
+  expect(done_ok, "PTY reader did not finish draining in time")!
+  expect(
+    got_status is str and got_status.startsWith("ok:")
+    if got_status is str: f'PTY reader mismatch: ${got_status}' else: "PTY reader result unreadable"
+  )!
+
+it "fs.writeText writes a large payload through /dev/fd/1 attached to a pipe" [args, env, fs, proc]:
+  role = env.getRaw("LSC_FWW_DEVFD")?.textLossy()
+  if role is str and role == "child":
+    payload = "FWW_BEGIN:" + "d".repeat(200000) + ":FWW_END\n"
+    await fs.writeText("/dev/fd/1", payload)!
+    return null
+  own = args.executable()
+  expect(own is str, "args.executable() gave null")!
+  exe = own ?: ""
+  got <= proc.output(
+    exe
+    args: ["--name", "fs.writeText writes a large payload through /dev/fd/1 attached to a pipe"]
+    inherit: true
+    env: ["LSC_FWW_DEVFD=child"]
+    timeout_ms: 15000
+  )!
+  expect(got.status == 0, f'/dev/fd/1 child exited with ${got.status}: ${got.stderr.textLossy()}')!
+  expected = "FWW_BEGIN:" + "d".repeat(200000) + ":FWW_END\n"
+  expect(
+    got.stdout.textLossy().contains(expected)
+    "expected exact 200000-byte payload through /dev/fd/1 pipe"
+  )!
+
+it "fs.appendText and fs.writeText(mode:) wait out a Linux regular-file lease instead of failing EAGAIN" [
+  fs
+  proc
+  clock
+]:
+  is_linux <= fwwIsLinux()
+  if not is_linux: return null
+  py_bin <= fwwFindPython()
+  expect(py_bin is str, "no python3 found on Linux for lease test")!
+  python = py_bin ?: ""
+  dir <= fs.makeTempDir("lsc-fww-lease-")
+  root = dir!
+  target = root + "/leased.txt"
+  ready_file = root + "/ready"
+  done_file = root + "/done"
+  await fs.writeText(target, "start:")!
+  py = (
+    "import fcntl, os, signal, sys, time\n"
+    + "target, ready, done = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+    + "if not sys.platform.startswith('linux'):\n"
+    + "  open(ready, 'w').write('skip:non-linux')\n"
+    + "  sys.exit(0)\n"
+    + "F_SETLEASE, F_RDLCK, F_UNLCK = 1024, 0, 2\n"
+    + "fd = os.open(target, os.O_RDONLY)\n"
+    + "broke = [False]\n"
+    + "def on_io(sig, frame):\n"
+    + "  time.sleep(0.05)\n"
+    + "  fcntl.fcntl(fd, F_SETLEASE, F_UNLCK)\n"
+    + "  broke[0] = True\n"
+    + "signal.signal(signal.SIGIO, on_io)\n"
+    + "fcntl.fcntl(fd, F_SETLEASE, F_RDLCK)\n"
+    + "open(ready + '.tmp', 'w').write('ready')\n"
+    + "os.replace(ready + '.tmp', ready)\n"
+    + "deadline = time.monotonic() + 5.0\n"
+    + "while not broke[0] and time.monotonic() < deadline:\n"
+    + "  time.sleep(0.01)\n"
+    + "os.close(fd)\n"
+    + "open(done + '.tmp', 'w').write('broke' if broke[0] else 'timeout')\n"
+    + "os.replace(done + '.tmp', done)\n"
+  )
+  helper1 <= proc.start(
+    python
+    args: ["-c", py, target, ready_file, done_file]
+    stdout: "/dev/null"
+    stderr: "/dev/null"
+  )!
+  ready1 <= fwwWaitFile(ready_file, 5000)
+  expect(ready1, "lease helper did not signal ready")!
+  status1 <= fs.readTextStrict(ready_file)!
+  if status1.startsWith("skip:"):
+    _ <= helper1.wait()
+    _ <= fs.removeTree(root)
+    return null
+  r1 <= fs.appendText(target, "appended")
+  done1 <= fwwWaitFile(done_file, 5000)
+  broke1 <= fs.readTextStrict(done_file)
+  _ <= helper1.wait()
+  // Second lease for the `mode:` open path (`flags & 4 != 0`).
+  _ <= fs.remove(ready_file)
+  _ <= fs.remove(done_file)
+  helper2 <= proc.start(
+    python
+    args: ["-c", py, target, ready_file, done_file]
+    stdout: "/dev/null"
+    stderr: "/dev/null"
+  )!
+  ready2 <= fwwWaitFile(ready_file, 5000)
+  expect(ready2, "second lease helper did not signal ready")!
+  r2 <= fs.writeText(target, "mode-rewritten", mode: 0o600)
+  done2 <= fwwWaitFile(done_file, 5000)
+  broke2 <= fs.readTextStrict(done_file)
+  _ <= helper2.wait()
+  final_text <= fs.readTextStrict(target)
+  _ <= fs.removeTree(root)
+  expect(r1 is null, "appendText should wait out a Linux lease instead of failing EAGAIN")!
+  expect(done1 and broke1 is str and broke1 == "broke", "first lease was not broken by appendText")!
+  expect(r2 is null, "writeText(mode:) should wait out a Linux lease instead of failing EAGAIN")!
+  expect(
+    done2 and broke2 is str and broke2 == "broke"
+    "second lease was not broken by writeText(mode:)"
+  )!
+  expect(final_text is str and final_text == "mode-rewritten", "final leased file text mismatch")!

@@ -22,10 +22,10 @@ parsing (three copies in one downstream project).
 
 ## Parsing and writing
 
-1. `parse(text: String) -> Url | ParseError`. `Url` has the fields
-   `scheme`, `username`, `password`, `host: String | null`,
-   `port: Port | null`, `path`, `query: String | null` and
-   `fragment: String | null`, each percent-encoded as the URL holds it.
+1. `parse(text: str) -> Url | ParseError`. `Url` has the fields
+   `scheme`, `username`, `password`, `host: str | null`,
+   `port: Port | null`, `path`, `query: str | null` and
+   `fragment: str | null`, each percent-encoded as the URL holds it.
    The parser lowercases the scheme and host, resolves `.` and `..`
    segments, percent-encodes what a part cannot hold, drops a default
    port, and turns an international domain into its `xn--` form.
@@ -73,14 +73,14 @@ starts.
 
 ## Percent-encoding
 
-1. `encodeComponent(text) -> String` encodes every byte of the UTF-8 but
+1. `encodeComponent(text) -> str` encodes every byte of the UTF-8 but
    RFC 3986's unreserved characters, `A-Z a-z 0-9 - . _ ~`. It also
    encodes `! ' ( ) *`, which JavaScript's `encodeURIComponent` leaves
    alone, as OAuth 1.0 and AWS SigV4 need; every decoder reads both the
    same. `encodeBytes(b)` does it for bytes that need not be UTF-8.
 2. `encodePath(text)` keeps `/` and the sub-delimiters a path segment may
    hold, and encodes `%`, `?`, `#` and `\`.
-3. `decodeComponent(text) -> String | ParseError` is strict: a `%` without
+3. `decodeComponent(text) -> str | ParseError` is strict: a `%` without
    two hex digits, or escapes that are not UTF-8, are refused with the
    offset. A `+` stays a `+`.
 4. `decodeBytes(text) -> Bytes` is the URL Standard's lenient
@@ -88,7 +88,7 @@ starts.
 
 ## Queries and forms
 
-Pairs are `List<(String, String)>`: order and repeated names are kept.
+Pairs are `List<(str, str)>`: order and repeated names are kept.
 
 1. `parseForm(body)` is the URL Standard's
    `application/x-www-form-urlencoded` parser: split on `&`, empty pieces
@@ -102,8 +102,8 @@ Pairs are `List<(String, String)>`: order and repeated names are kept.
 4. `encodeQuery(pairs)` writes each name and value with
    `encodeComponent`: a space is `%20`. Use it for a URL's query, and
    `encodeForm` for a form body.
-5. `firstValue(pairs, name) -> String | null` and
-   `allValues(pairs, name) -> List<String>`.
+5. `firstValue(pairs, name) -> str | null` and
+   `allValues(pairs, name) -> List<str>`.
 
 ## Hosts
 
@@ -127,7 +127,7 @@ Pairs are `List<(String, String)>`: order and repeated names are kept.
 ## Not offered
 
 1. Encodings other than UTF-8 for a query (the URL Standard's encoding
-   override). A LightScript `String` is UTF-8.
+   override). A LightScript `str` is UTF-8.
 2. The URL Standard's setters with state override (`protocol`, `host`,
    `port` and the rest on a parsed URL). `withQuery`, `withFragment` and
    `withPath` cover the HTTP uses; for the others, build the text and

@@ -60,7 +60,7 @@ fn main[log, args]():
     mut waiting: List<int> = []
     for w in (parts.get(3) ?: "").split(","):
       now waiting.push(int.parse(w) catch 0)
-    await plan(room, shared, turn, waiting)
+    plan(room, shared, turn, waiting)
 "#;
 
 fn text(bytes: &[u8]) -> String {

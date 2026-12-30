@@ -1,0 +1,301 @@
+// The `.lsco` object of x86_64 Linux code, lsc's own object file: what the
+// code generator writes for each part of a program it encodes in parts,
+// and lsc's linker (lsc_link.lsc) links into one executable. Every native
+// x86_64 Linux build goes through it: one object for the program's start
+// (`lscoOfStart`: the preamble's code, the data, the thread-local image and
+// what the unwind tables need of the whole program), then one for each
+// part (`lscoOfPart`, a `codegen.X86Part`), in the program's order.
+//
+// Symbols are numbers, not names. A large program has about a million
+// labels and six million fixups; a name for each would cost more than the
+// code. A *global* symbol is one of the labels every part of the program
+// shares (`codegen.X86Start`'s: its functions' entries, the ops' labels,
+// the data's, the preamble's routines'), by that label's number, which
+// every object of one link knows (`globals`, the count of them, which the
+// objects of a link must agree on). An object may define a global, once
+// in the whole link, at an offset of its text or of the data. A *local*
+// symbol is one of the labels a part made for itself, by its number less
+// the first such one, seen only by its own object's relocations.
+//
+// A relocation is x86_64's PC32: the 4-byte field at `field` of the
+// object's text, patched with S + A - P, where S is the symbol's address,
+// P the field's and A the addend, `field - end`, for an instruction that
+// ends at `end`, where the CPU counts the displacement from: a `call`, a
+// `jmp`, a `jcc` or a rip-relative `lea`. The value must fit 32 signed
+// bits. The code generator's code reaches its data, its thread-local
+// block and every function only so: it holds no absolute address, and its
+// thread-locals' offsets from the thread pointer are final when it
+// encodes, so x86_64 Linux needs no other kind yet.
+//
+// An object's text is placed on an address `phase` past a multiple of
+// `align`, a power of two up to 64, never on a boundary of the text's
+// start: the code was encoded for those addresses (`alignCode` pads
+// from the address), and the text starts 240 bytes into the file without
+// thread-local storage and 352 with it (`elf.textOffset`), which differ
+// by 48 mod 64. The start object, which holds the entry, goes first, at
+// the text's start, so its pin must hold there.
+//
+// The file, every number an unsigned LEB128 in its one shortest form, at
+// most 2^31 - 1, unless it says otherwise:
+//
+//   "LSCO", u32 little-endian version 1, the arch "x86_64-linux" as a text
+//   globals
+//   root: 0, or 1 for the start object, which then holds:
+//     funcs (globals 0 to funcs - 1 are the functions' entries)
+//     the data, as bytes
+//     tls: 0, or 1 and the thread-local image, as bytes, and the global
+//       the linker defines as the main thread's pointer into its block
+//     the spans of the preamble's routines (`codegen.UnwindSpan`): a
+//       count, then each one's start, end, outermost (0 or 1) and rows,
+//       a count and then each row's at, reg, off and rbp_saved
+//     no_fde: a count, then each function's number
+//   align, phase
+//   the text, as bytes
+//   defs: a count, then each one's id, as its distance past the one
+//     before less 1 (ids ascend), its section (1 text, 2 data) and its
+//     offset there
+//   frame marks: a count, then each one's offset in the text
+//   pre-encoded FDEs: a count, then each one's entry, as its distance
+//     past the one before less 1 (entries ascend), and its size; then
+//     their bytes, in order
+//   locals: a count, then each one's offset in the text plus 1, or 0 for
+//     one the part did not place
+//   relocations: a count, then each one's field, as its distance past
+//     the end of the one before (fields ascend, and no two overlap), its
+//     `end - field - 4` (so A = field - end = -4 less it), and its
+//     symbol: 2n for local n, 2n + 1 for global n
+//
+// where bytes are a length, then that many bytes, and a text the bytes of
+// its UTF-8. The linker reads the file as it links (lsc_link.lsc,
+// `LscoReader`), and fails closed: it refuses a bad magic, version or arch,
+// a truncation anywhere, a number in a longer form than it needs, a flag
+// other than 0 or 1, a place or a symbol out of its bounds, and trailing
+// bytes.
+
+import codegen
+import elf
+import x86_64
+
+error struct LscoError:
+  message: str
+
+const lsco_magic = "LSCO"
+
+const lsco_version = 1
+
+const lsco_arch = "x86_64-linux"
+
+// A global's section tags in `defs`.
+fn lscoInText() -> int:
+  1
+
+fn lscoInData() -> int:
+  2
+
+// `n`, which a well-formed object holds at 0 or more, as a varint.
+fn lscoPush(mut out: Bytes, n: int):
+  now out.pushVarint(n.to(uint64, checked) ?: uint64(0))
+
+fn lscoPushBytes(mut out: Bytes, bytes: Bytes):
+  lscoPush(mut out, bytes.length())
+  now out.append(bytes)
+
+fn lscoPushFlag(mut out: Bytes, flag: bool):
+  lscoPush(mut out, if flag: 1 else: 0)
+
+// The header every x86_64 object starts with: the magic, the version, the
+// arch, and `globals`.
+fn lscoHeader(mut out: Bytes, globals: int):
+  lscoHeaderOf(mut out, lsco_arch, globals)
+
+// The header of an object for `arch` (`lsco_arch`, or lsco_arm64.lsc's
+// `lsco_arm64_arch`), with `globals`.
+fn lscoHeaderOf(mut out: Bytes, arch: str, globals: int):
+  now out.append(lsco_magic.bytes())
+  now out.pushU32Le(uint32(lsco_version))
+  lscoPushBytes(mut out, arch.bytes())
+  lscoPush(mut out, globals)
+
+// A global definition: label `id`, in section `tag`, at `offset`.
+struct LscoDef:
+  id: int
+  tag: int
+  offset: int
+
+// `defs`, sorted by id, as the file holds them.
+fn lscoPushDefs(mut out: Bytes, defs: List<LscoDef>):
+  sorted = defs.sortedBy(def => def.id)
+  lscoPush(mut out, sorted.length())
+  let last = -1
+  for def in sorted:
+    lscoPush(mut out, def.id.sub(last, saturate).sub(1, saturate))
+    lscoPush(mut out, def.tag)
+    lscoPush(mut out, def.offset)
+    now last = def.id
+
+// The frame marks and pre-encoded FDEs of an object's text.
+fn lscoPushUnwind(mut out: Bytes, marks: List<int>, pre: codegen.X86PreFdes):
+  lscoPush(mut out, marks.length())
+  for mark in marks:
+    lscoPush(mut out, mark)
+  n = pre.entries.length()
+  lscoPush(mut out, n)
+  let last = -1
+  let from = 0
+  let i = 0
+  while i < n:
+    entry = pre.entries.get(i) ?: 0
+    end = pre.ends.get(i) ?: from
+    lscoPush(mut out, entry.sub(last, saturate).sub(1, saturate))
+    lscoPush(mut out, end.sub(from, saturate))
+    now last = entry
+    now from = end
+    now i = i.add(1, saturate)
+  now out.append(pre.data.slice(0, from) ?: Bytes())
+
+// Each fixup of `labels` as a relocation, `labels` being the labels of an
+// object's text whose own labels start at `globals` (none, for the start
+// object's): the field, as its distance past the end of the one before,
+// the instruction's end past the field less 4, and the symbol. Fixups are
+// made as their instructions are emitted, so their fields ascend; one
+// that does not is the code generator's bug, refused here.
+fn lscoPushRelocs(mut out: Bytes, labels: x86_64.Labels, globals: int) -> null | LscoError:
+  fixups = labels.fixups
+  lscoPush(mut out, fixups.length())
+  let last_end = 0
+  for fixup in fixups:
+    if fixup.field < last_end:
+      return LscoError(
+        message: f'the fixup at ${fixup.field} comes before the end of the one before it, ${last_end}'
+      )
+    if fixup.end < fixup.field.add(4, saturate):
+      return LscoError(
+        message: f'the fixup at ${fixup.field} ends at ${fixup.end}, inside its field'
+      )
+    id = fixup.label.id
+    ref = if id < globals:
+      id.mul(2, saturate).add(1, saturate)
+    else:
+      id.sub(globals, saturate).mul(2, saturate)
+    lscoPush(mut out, fixup.field.sub(last_end, saturate))
+    lscoPush(mut out, fixup.end.sub(fixup.field, saturate).sub(4, saturate))
+    lscoPush(mut out, ref)
+    now last_end = fixup.field.add(4, saturate)
+  null
+
+// The start object of `start`: its preamble's code, which places and
+// names only global labels; the data, less the thread-local block, which
+// the linker lays out again from the image (`codegen.tlsMainBlockInto`);
+// each label the preamble placed and each the data holds, as a global
+// definition, but the thread pointer's, which the linker defines; and the
+// program's function count, its preamble's unwind spans and `no_fde`, the
+// functions whose code with no frame gets no FDE (`codegen.x86NoFde`).
+fn lscoOfStart(start: codegen.X86Start, no_fde: List<int>) -> Bytes | LscoError:
+  labels = start.labels
+  globals = x86_64.labelCount(labels)
+  mut out = Bytes.withCapacity(
+    start.code.length().add(
+      start.data.length()
+      saturate
+    ).add(labels.fixups.length().mul(4, saturate), saturate).add(256, saturate)
+  )
+  lscoHeader(mut out, globals)
+  lscoPushFlag(mut out, true)
+  lscoPush(mut out, start.g.entries.length())
+  let data = start.data
+  let tcb = -1
+  if tls := start.tls:
+    pointer = (
+      start.g.tcb
+      ?: return LscoError(message: "the start has thread-local storage and no thread pointer")
+    )
+    now tcb = pointer.id
+    now data = (
+      start.data.slice(0, tls.offset)
+      ?: return LscoError(message: "the thread-local image lies outside the data")
+    )
+  lscoPushBytes(mut out, data)
+  if tls := start.tls:
+    image = (
+      start.data.slice(tls.offset, tls.offset.add(tls.size, saturate))
+      ?: return LscoError(message: "the thread-local image lies outside the data")
+    )
+    lscoPushFlag(mut out, true)
+    lscoPushBytes(mut out, image)
+    lscoPush(mut out, tcb)
+  else:
+    lscoPushFlag(mut out, false)
+  lscoPush(mut out, start.spans.length())
+  for span in start.spans:
+    lscoPush(mut out, span.start)
+    lscoPush(mut out, span.end)
+    lscoPushFlag(mut out, span.outermost)
+    lscoPush(mut out, span.rows.length())
+    for row in span.rows:
+      lscoPush(mut out, row.at)
+      lscoPush(mut out, row.reg)
+      lscoPush(mut out, row.off)
+      lscoPushFlag(mut out, row.rbp_saved)
+  lscoPush(mut out, no_fde.length())
+  for index in no_fde:
+    lscoPush(mut out, index)
+  // The preamble starts the text, which starts `elf.textOffset` into the
+  // file: pinned there, on a 64-byte line, the widest boundary code goes
+  // on (`codegen.alignPhase`).
+  line = 64
+  lscoPush(mut out, line)
+  lscoPush(mut out, elf.textOffset(start.tls) % line)
+  lscoPushBytes(mut out, start.code)
+  mut defs: List<LscoDef> = []
+  let id = 0
+  while id < globals:
+    if at := labels.offset(x86_64.Label(id: id)):
+      now defs.push(LscoDef(id: id, tag: lscoInText(), offset: at))
+    now id = id.add(1, saturate)
+  for label, offset in start.placements:
+    if label.id != tcb: now defs.push(LscoDef(id: label.id, tag: lscoInData(), offset: offset))
+  lscoPushDefs(mut out, defs)
+  lscoPushUnwind(mut out, [], codegen.X86PreFdes())
+  // No locals: every label of the start's is global.
+  lscoPush(mut out, 0)
+  lscoPushRelocs(mut out, labels, globals)!
+  out
+
+// The object of `part`, encoded from a start whose labels number
+// `globals`: its code; each global label it placed (a function's entry,
+// an op's label), as a definition in its text; each label it made for
+// itself, as a local; its fixups, as relocations; and its frame marks and
+// pre-encoded FDEs, for the unwind tables.
+fn lscoOfPart(part: codegen.X86Part, globals: int) -> Bytes | LscoError:
+  labels = part.labels
+  if labels.from != globals:
+    return LscoError(
+      message: f'the part\'s own labels start at ${labels.from}, not after the ${globals} it shares'
+    )
+  locals = x86_64.labelCount(labels).sub(globals, saturate)
+  mut out = Bytes.withCapacity(
+    part.code.length().add(
+      labels.fixups.length().mul(5, saturate)
+      saturate
+    ).add(locals.mul(3, saturate), saturate).add(64, saturate)
+  )
+  lscoHeader(mut out, globals)
+  lscoPushFlag(mut out, false)
+  lscoPush(mut out, part.align)
+  lscoPush(mut out, part.phase)
+  lscoPushBytes(mut out, part.code)
+  mut defs: List<LscoDef> = []
+  if below := labels.below:
+    now defs.reserve(below.length())
+    for id, offset in below:
+      now defs.push(LscoDef(id: id, tag: lscoInText(), offset: offset))
+  lscoPushDefs(mut out, defs)
+  lscoPushUnwind(mut out, part.frame_marks, part.pre_fdes)
+  lscoPush(mut out, locals)
+  let n = 0
+  while n < locals:
+    at = labels.offset(x86_64.Label(id: globals.add(n, saturate))) ?: -1
+    lscoPush(mut out, at.add(1, saturate))
+    now n = n.add(1, saturate)
+  lscoPushRelocs(mut out, labels, globals)!
+  out

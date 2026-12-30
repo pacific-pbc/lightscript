@@ -18,7 +18,7 @@ In lib/ui/part.lsc, lib/ui/node.lsc and lib/ui/diff.lsc.
    `ids` (the next mount number and request id, both with defaults) and
    `ui.Diffed` gains `queue` and `focus` (what the render's instances
    asked for, in tree order, and the ids to focus, both with defaults).
-   `ui.check` refuses a placement with any attribute but `ui.key`, and
+   `ui.check` refuses a placement with any attribute but `ui.key`, `ui.provide` and `ui.formRef`, and
    leaves its view to the diff, which checks its instance's view where
    the placement sits; `ui.html` mounts a tree that holds one as the
    browser's first render does, writes each instance's view, and checks

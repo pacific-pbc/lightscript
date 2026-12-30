@@ -63,6 +63,14 @@
 //!     a running child's watch as fired (a hook adds one for each watch to
 //!     every pass), so its release keeps the watch until its reap, and a
 //!     waited child is still reaped at its exit.
+//! 11. Task cancellation with `stop_grace_ms:` keeps dropped child-to-parent
+//!     pipes (`stdout`, `stderr`, `pty`, and child-to-parent `pipes:` entries)
+//!     open and drained until EOF, exit, or grace end — including on early
+//!     handoff before `killStopping` runs and through `settleGraces` at program
+//!     end — so a `group: true` shell or any child that writes during its
+//!     SIGTERM handler finishes cleanly instead of dying by SIGPIPE or staying
+//!     blocked on a full pipe, and closes all adopted descriptors once the
+//!     child or its grace ends.
 //!
 //! Signals in these tests go only to processes the test's own programs
 //! started, by a pid they printed or wrote to a file; never by a pattern.
@@ -82,6 +90,9 @@
 mod lsc_test_compiler;
 #[path = "support/syscall_numbers.rs"]
 mod syscall_numbers;
+
+#[path = "support/key_value.rs"]
+mod key_value;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -138,9 +149,7 @@ fn checked(name: &str, source: &str, extra: &[&str]) -> Output {
 
 /// The value after `key=` in `out`'s lines.
 fn field(out: &str, key: &str) -> String {
-    let prefix = format!("{key}=");
-    out.lines()
-        .find_map(|l| l.strip_prefix(&prefix))
+    key_value::key_value(out.lines(), key)
         .unwrap_or_else(|| panic!("no {key}= in:\n{out}"))
         .trim()
         .to_string()
@@ -915,6 +924,7 @@ fn an_expired_feeder_stops_its_child() {
         "graceStop",
         "graceEscalate",
         "stop",
+        "containsTree",
         "treeKill",
         "remaining",
         "clockError",
@@ -2145,5 +2155,375 @@ fn main[fs, proc, clock, log]():
     assert!(
         (900..4000).contains(&waited),
         "a waited child under stale events was reaped at its exit, its wait() not hung:\n{stdout}"
+    );
+}
+
+/// 11. Cancelling a task that owns a `group: true, stop_grace_ms:` child with
+///     default pipes delivers SIGTERM cleanly without closing stderr under
+///     the shell. With `group: true`, SIGTERM ends `/bin/sh`'s foreground
+///     `sleep`, and dash writes `"Terminated\n"` to fd 2 before running its
+///     `trap ... TERM`: when `Process` drop closed the pipes at cancel, dash
+///     died by SIGPIPE before its trap ran.
+#[test]
+fn a_cancelled_group_child_traps_term_with_default_pipes() {
+    let source = r#"
+fn runChild[proc](ready: Channel<bool>, mark: str) -> null | IoError:
+  script = "trap 'echo ok > \"" + mark + "\"; exit 8' TERM; echo ready; while :; do sleep 0.05; done"
+  started <= proc.start("/bin/sh", args: ["-c", script], group: true, stop_grace_ms: 5000)
+  p = started!
+  _ <= p.stdout.read(max: 6)
+  _ <= ready.send(true)
+  _ <= p.wait()
+  null
+
+fn main[proc, fs, clock, task, log]():
+  let seen = 0
+  let i = 0
+  while i < 20:
+    mark = f'term_${i}'
+    ready = Channel<bool>(capacity: 1)
+    h = task runChild(ready, mark)
+    _ <= ready.receive()
+    r <= h.cancel()
+    if not (r is CancelledError):
+      log(f'round=${i} not_cancelled')
+    let waited = 0
+    let ok = false
+    while waited < 5000 and not ok:
+      exists <= fs.exists(mark)
+      if exists is bool and exists:
+        now ok = true
+      else:
+        await clock.sleepMs(20)
+        now waited = waited.add(20, saturate)
+    if ok: now seen = seen.add(1, saturate)
+    now i = i.add(1, saturate)
+  log(f'seen=${seen}')
+"#;
+    let (_, out) = ran("cancel-group-pipes", source, &[]);
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout}{}", text(&out.stderr));
+    assert_eq!(field(&stdout, "seen"), "20", "every cancelled group child saw SIGTERM:\n{stdout}");
+}
+
+/// 11. Dropped child-to-parent pipes (`stdout`, `stderr`, and extra
+///     child-to-parent `pipes:` beyond the three inline slots) stay open and
+///     drained through `stop_grace_ms:`, including when sibling capture tasks
+///     cancel alongside the starter task; once the child exits or its grace
+///     ends, every adopted descriptor closes cleanly with no leak.
+#[test]
+fn a_cancelled_child_drains_pipes_through_the_grace() {
+    let source = r#"
+fn openCount[fs]() -> int:
+  names <= fs.list("/dev/fd")
+  if names is IoError: -1 else: names.length()
+
+fn drain(s: Stream) -> int:
+  let total = 0
+  while true:
+    chunk <= s.read(max: 4096)
+    if chunk is not Bytes: break
+    now total = total.add(chunk.length(), saturate)
+  total
+
+fn runWithCaptures[proc, task](ready: Channel<bool>, mark: str) -> null | IoError:
+  script = "trap 'head -c 200000 /dev/zero || exit 9; head -c 200000 /dev/zero >&2 || exit 9; echo ok > \"" + mark + "\"; exit 8' TERM; echo ready; while :; do sleep 0.05; done"
+  started <= proc.start("/bin/sh", args: ["-c", script], group: true, stop_grace_ms: 5000)
+  p = started!
+  _ <= p.stdout.read(max: 6)
+  out_t = task drain(p.stdout)
+  err_t = task drain(p.stderr)
+  _ <= ready.send(true)
+  _ <= p.wait()
+  _ <= out_t
+  _ <= err_t
+  null
+
+fn runWithExtraPipes[proc](ready: Channel<bool>, mark: str) -> null | IoError:
+  script = "trap 'head -c 150000 /dev/zero || exit 9; head -c 150000 /dev/zero >&2 || exit 9; head -c 150000 /dev/zero >&3 || exit 9; head -c 150000 /dev/zero >&4 || exit 9; echo ok > \"" + mark + "\"; exit 8' TERM; echo ready; while :; do sleep 0.05; done"
+  started <= proc.start(
+    "/bin/sh"
+    args: ["-c", script]
+    group: true
+    stop_grace_ms: 5000
+    pipes: [proc.Pipe(fd: 3, direction: .write), proc.Pipe(fd: 4, direction: .write)]
+  )
+  p = started!
+  _ <= p.stdout.read(max: 6)
+  _ <= ready.send(true)
+  _ <= p.wait()
+  null
+
+fn runIgnoring[proc](ready: Channel<bool>) -> null | IoError:
+  script = "trap '' TERM; echo ready; while :; do sleep 0.05; done"
+  started <= proc.start("/bin/sh", args: ["-c", script], group: true, stop_grace_ms: 200)
+  p = started!
+  _ <= p.stdout.read(max: 6)
+  _ <= ready.send(true)
+  _ <= p.wait()
+  null
+
+fn waitMark[fs, clock](mark: str) -> bool:
+  let waited = 0
+  while waited < 5000:
+    exists <= fs.exists(mark)
+    if exists is bool and exists: return true
+    await clock.sleepMs(20)
+    now waited = waited.add(20, saturate)
+  false
+
+fn main[proc, fs, clock, task, log]():
+  warm <= proc.start("/bin/true", args: [], stdin: "/dev/null", stdout: "/dev/null", stderr: "/dev/null")
+  if warm is Process: _ <= warm.wait()
+  await clock.sleepMs(200)
+  before <= openCount()
+
+  r1 = Channel<bool>(capacity: 1)
+  h1 = task runWithCaptures(r1, "mark_cap")
+  _ <= r1.receive()
+  _ <= h1.cancel()
+  cap_ok <= waitMark("mark_cap")
+
+  r2 = Channel<bool>(capacity: 1)
+  h2 = task runWithExtraPipes(r2, "mark_extra")
+  _ <= r2.receive()
+  _ <= h2.cancel()
+  extra_ok <= waitMark("mark_extra")
+
+  r3 = Channel<bool>(capacity: 1)
+  h3 = task runIgnoring(r3)
+  _ <= r3.receive()
+  _ <= h3.cancel()
+  await clock.sleepMs(600)
+
+  after <= openCount()
+  log(f'cap_ok=${cap_ok}')
+  log(f'extra_ok=${extra_ok}')
+  log(f'before=${before}')
+  log(f'after=${after}')
+"#;
+    let (_, out) = ran("cancel-drains-pipes", source, &[]);
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout}{}", text(&out.stderr));
+    assert_eq!(
+        field(&stdout, "cap_ok"),
+        "true",
+        "capture tasks cancelled: trap wrote 400 KiB cleanly:\n{stdout}"
+    );
+    assert_eq!(
+        field(&stdout, "extra_ok"),
+        "true",
+        "extra child-to-parent pipes (overflow list) drained cleanly:\n{stdout}"
+    );
+    assert_eq!(
+        field(&stdout, "after"),
+        field(&stdout, "before"),
+        "all adopted grace pipes closed after exit and SIGKILL:\n{stdout}"
+    );
+}
+
+/// 11. Early handoff (`graceActiveLocked`'s state-0 branch): when a task
+///     parked on a channel cancels and drops its pipes before `killStopping`
+///     has moved the child into its grace (`LSC_TEST_STOP_PASS_OFF=1` keeps
+///     readiness passes from starting the stop), `graceAdoptLocked` still
+///     adopts the pipes while `state == 0`, and `settleGraces` at program end
+///     both starts the grace (sending SIGTERM) and drains more than 64 KiB
+///     from each pipe until the trap finishes. Linux only (`--test-clock-hook`).
+#[cfg(target_os = "linux")]
+#[test]
+fn an_early_cancel_handoff_drains_through_settle_graces() {
+    let source = r#"
+fn runChild[proc](ready: Channel<bool>, never: Channel<bool>) -> null | IoError:
+  script = "trap 'head -c 150000 /dev/zero || exit 9; head -c 150000 /dev/zero >&2 || exit 9; echo ok > mark; exit 8' TERM; echo ready; while :; do sleep 0.05; done"
+  started <= proc.start("/bin/sh", args: ["-c", script], group: true, stop_grace_ms: 1500)
+  p = started!
+  _ <= p.stdout.read(max: 6)
+  _ <= ready.send(true)
+  _ <= never.receive()
+  _ = p
+  null
+
+fn main[proc, task]():
+  ready = Channel<bool>(capacity: 1)
+  never = Channel<bool>(capacity: 1)
+  h = task runChild(ready, never)
+  _ <= ready.receive()
+  _ <= h.cancel()
+"#;
+    let dir = fresh("cancel-early-handoff");
+    let src = dir.join("main.lsc");
+    std::fs::write(&src, source).unwrap();
+    let exe = dir.join("main");
+    let build =
+        lsc(&["build", "--dev", "--test-clock-hook", src.to_str().unwrap(), "-o", exe.to_str().unwrap()]);
+    assert!(build.status.success(), "build failed:\n{}", text(&build.stderr));
+    let begun = std::time::Instant::now();
+    let out = Command::new(&exe).env("LSC_TEST_STOP_PASS_OFF", "1").current_dir(&dir).output().unwrap();
+    let ms = begun.elapsed().as_millis();
+    assert!(out.status.success(), "{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(
+        dir.join("mark").exists(),
+        "state-0 early handoff kept pipes open for settleGraces to send SIGTERM and drain >64 KiB ({ms} ms)"
+    );
+    assert!(ms < 4000, "settleGraces did not outrun its 1500 ms grace ({ms} ms)");
+}
+
+/// 11. Program end (`settleGraces`) drains dropped pipes of a graced child
+///     that writes more than 64 KiB after `main` has already returned, and a
+///     task parked on a channel releases every adopted descriptor back to
+///     baseline once its child exits.
+#[test]
+fn the_programs_end_drains_dropped_pipes_through_the_grace() {
+    let source = r#"
+fn openCount[fs]() -> int:
+  names <= fs.list("/dev/fd")
+  if names is IoError: -1 else: names.length()
+
+fn waitMark[fs, clock](mark: str) -> bool:
+  let waited = 0
+  while waited < 5000:
+    exists <= fs.exists(mark)
+    if exists is bool and exists: return true
+    await clock.sleepMs(20)
+    now waited = waited.add(20, saturate)
+  false
+
+fn runOnChannel[proc](ready: Channel<bool>, never: Channel<bool>, script: str) -> null | IoError:
+  started <= proc.start("/bin/sh", args: ["-c", script], stop_grace_ms: 5000)
+  p = started!
+  _ <= p.stdout.read(max: 6)
+  _ <= ready.send(true)
+  _ <= never.receive()
+  _ = p
+  null
+
+fn main[proc, fs, clock, task, log]():
+  warm <= proc.start("/bin/true", args: [], stdin: "/dev/null", stdout: "/dev/null", stderr: "/dev/null")
+  if warm is Process: _ <= warm.wait()
+  await clock.sleepMs(200)
+  before <= openCount()
+
+  live_script = "trap 'head -c 150000 /dev/zero || exit 9; head -c 150000 /dev/zero >&2 || exit 9; echo ok > mark_live; exit 8' TERM; echo ready; while :; do sleep 0.05; done"
+  r1 = Channel<bool>(capacity: 1)
+  n1 = Channel<bool>(capacity: 1)
+  h1 = task runOnChannel(r1, n1, live_script)
+  _ <= r1.receive()
+  _ <= h1.cancel()
+  live_ok <= waitMark("mark_live")
+  await clock.sleepMs(100)
+  after_live <= openCount()
+  log(f'live_ok=${live_ok}')
+  log(f'before=${before}')
+  log(f'after_live=${after_live}')
+
+  end_script = "trap 'sleep 0.15; head -c 150000 /dev/zero || exit 9; head -c 150000 /dev/zero >&2 || exit 9; echo ok > mark_end; exit 8' TERM; echo ready; while :; do sleep 0.05; done"
+  r2 = Channel<bool>(capacity: 1)
+  n2 = Channel<bool>(capacity: 1)
+  h2 = task runOnChannel(r2, n2, end_script)
+  _ <= r2.receive()
+  _ <= h2.cancel()
+"#;
+    let dir = fresh("cancel-program-end-pipes");
+    let exe = built(&dir, source);
+    let begun = std::time::Instant::now();
+    let out = Command::new(&exe).current_dir(&dir).output().unwrap();
+    let ms = begun.elapsed().as_millis();
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout}{}", text(&out.stderr));
+    assert_eq!(field(&stdout, "live_ok"), "true", "channel-parked task drained cleanly:\n{stdout}");
+    assert_eq!(
+        field(&stdout, "after_live"),
+        field(&stdout, "before"),
+        "adopted descriptors returned to baseline:\n{stdout}"
+    );
+    assert!(
+        dir.join("mark_end").exists(),
+        "settleGraces drained dropped pipes through the grace at program end ({ms} ms):\n{stdout}"
+    );
+    assert!(ms < 4500, "settleGraces finished well inside the 5000 ms grace ({ms} ms):\n{stdout}");
+}
+
+/// 11. A `pty:` child with `stop_grace_ms:` hands its master descriptor over
+///     on cancellation, drains more than 64 KiB written to the terminal during
+///     its SIGTERM trap, and closes the master cleanly (handling EIO/EOF once
+///     the slave closes, and closing on SIGKILL escalation) so `/dev/fd`
+///     returns to baseline.
+#[test]
+fn a_cancelled_pty_child_drains_through_the_grace() {
+    let source = r#"
+fn openCount[fs]() -> int:
+  names <= fs.list("/dev/fd")
+  if names is IoError: -1 else: names.length()
+
+fn waitMark[fs, clock](mark: str) -> bool:
+  let waited = 0
+  while waited < 5000:
+    exists <= fs.exists(mark)
+    if exists is bool and exists: return true
+    await clock.sleepMs(20)
+    now waited = waited.add(20, saturate)
+  false
+
+fn runPtyTrapping[proc](ready: Channel<bool>, mark: str) -> null | IoError:
+  script = "trap 'head -c 150000 /dev/zero || exit 9; echo ok > \"" + mark + "\"; exit 8' TERM; echo ready; while :; do sleep 0.05; done"
+  started <= proc.start("/bin/sh", args: ["-c", script], pty: proc.Pty(rows: 24, cols: 80), stop_grace_ms: 3000)
+  p = started!
+  _ <= p.pty.read(max: 6)
+  _ <= ready.send(true)
+  _ <= p.wait()
+  null
+
+fn runPtyIgnoring[proc](ready: Channel<bool>) -> null | IoError:
+  script = "trap '' TERM; echo ready; while :; do sleep 0.05; done"
+  started <= proc.start("/bin/sh", args: ["-c", script], pty: proc.Pty(rows: 24, cols: 80), stop_grace_ms: 200)
+  p = started!
+  _ <= p.pty.read(max: 6)
+  _ <= ready.send(true)
+  _ <= p.wait()
+  null
+
+fn main[proc, fs, clock, task, log]():
+  warm <= proc.start("/bin/true", args: [], stdin: "/dev/null", stdout: "/dev/null", stderr: "/dev/null")
+  if warm is Process: _ <= warm.wait()
+  await clock.sleepMs(200)
+  before <= openCount()
+
+  r1 = Channel<bool>(capacity: 1)
+  h1 = task runPtyTrapping(r1, "mark_pty")
+  _ <= r1.receive()
+  _ <= h1.cancel()
+  pty_ok <= waitMark("mark_pty")
+  await clock.sleepMs(150)
+  after_trap <= openCount()
+
+  r2 = Channel<bool>(capacity: 1)
+  h2 = task runPtyIgnoring(r2)
+  _ <= r2.receive()
+  _ <= h2.cancel()
+  await clock.sleepMs(600)
+  after_kill <= openCount()
+
+  log(f'pty_ok=${pty_ok}')
+  log(f'before=${before}')
+  log(f'after_trap=${after_trap}')
+  log(f'after_kill=${after_kill}')
+"#;
+    let (_, out) = ran("cancel-pty-grace", source, &[]);
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout}{}", text(&out.stderr));
+    assert_eq!(
+        field(&stdout, "pty_ok"),
+        "true",
+        "cancelled pty child wrote >64 KiB in its SIGTERM trap cleanly:\n{stdout}"
+    );
+    assert_eq!(
+        field(&stdout, "after_trap"),
+        field(&stdout, "before"),
+        "pty master fd closed on slave exit (EIO/EOF):\n{stdout}"
+    );
+    assert_eq!(
+        field(&stdout, "after_kill"),
+        field(&stdout, "before"),
+        "pty master fd closed on SIGKILL escalation:\n{stdout}"
     );
 }

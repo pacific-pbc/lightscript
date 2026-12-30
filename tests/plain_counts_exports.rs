@@ -325,8 +325,9 @@ const AUDITED_THREADS: &[(&str, &str, &str)] = &[
     ("tasks.lsc", "startWanted", "workerMain"),
     // The readiness thread.
     ("streams.lsc", "initialize", "readinessMain"),
-    // The signal thread.
-    ("signals.lsc", "signalsInit", "signalMain"),
+    // The signal thread, at `signalsInit` or again in a `proc.fork()`
+    // child (`forkSignalsChild`), both through `signalThreadStart`.
+    ("signals.lsc", "signalThreadStart", "signalMain"),
     // The cleanup thread, at a start with cleanups (`cleanupsInit`) or,
     // for scrub-on-write, before the first held byte (`catchStartLazy`).
     ("cleanups.lsc", "catchThreadStart", "catchMain"),
@@ -335,6 +336,11 @@ const AUDITED_THREADS: &[(&str, &str, &str)] = &[
     ("streams.lsc", "sleepWarn", "sleepWarnMain"),
     // macOS only, where every count stays atomic.
     ("keychain.lsc", "startThread", "keychainMain"),
+    // Darwin tracked containment's reaper owns retained containment
+    // handles and child records; registry/handle locks protect hand-offs.
+    // macOS only: the program's inline counts and shared runtime counts
+    // stay atomic.
+    ("processes.lsc", "macContainReaperStart", "macContainReaperMain"),
     // The tie thread of a `tied:` start (Linux): it runs `spawn`'s
     // raw system calls on addresses the starting call holds while that
     // call waits for its answer, and counts no buffer.

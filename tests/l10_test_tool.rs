@@ -6,9 +6,12 @@
 //! without `--tests` leaves its test files out; a test file named on the
 //! command line is still read.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -559,13 +562,6 @@ fn the_rerun_line_quotes_the_folder_and_an_empty_pick_is_an_error() {
     let out = lsc(&dir, "test", &["my app/b.test.lsc"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(text(&out.stderr).contains("`my app/b.test.lsc` has no `it` block"), "{}", text(&out.stderr));
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 #[test]

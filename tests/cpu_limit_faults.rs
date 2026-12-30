@@ -163,7 +163,13 @@ fn other_signals_are_no_crash() {
 /// they built, whose crash is no bug of ours. Each entry is the file, a
 /// piece of the first line of the run's statement, and why. Each must
 /// name exactly one run, so the list cannot go stale or cover a new run.
-const BARE_RUNS_ALLOWED: [(&str, &str, &str); 15] = [
+const BARE_RUNS_ALLOWED: [(&str, &str, &str); 17] = [
+    ("tests/compiler_lsc_checked_bounds.rs", "-print-prog-name=llvm-objdump", "clang names its llvm-objdump"),
+    (
+        "tests/compiler_lsc_checked_bounds.rs",
+        "let dump = Command::new(llvm_objdump())",
+        "llvm-objdump lists lsc's code (`function_code`)",
+    ),
     ("tests/compiler_lsc_code_shapes.rs", "-print-prog-name=llvm-objdump", "clang names its llvm-objdump"),
     (
         "tests/compiler_lsc_code_shapes.rs",
@@ -221,7 +227,7 @@ const BARE_RUNS_ALLOWED: [(&str, &str, &str); 15] = [
 /// lets pass: `.output()` (`checked_output`) and `.status()`
 /// (`checked_status`). A `.status()` the test maps, as a tool probe does
 /// (`.status().map(..)`), keeps no verdict a crash could hide in, and is
-/// not read.
+/// not counted as bare.
 const RUNS: [&str; 2] = [".output()", ".status()"];
 
 /// The bare runs in `text`, a test file's source: each line, numbered
@@ -313,8 +319,9 @@ fn a_bare_status_run_is_found_where_checked_status_was() {
 }
 
 /// A test file that runs lsc, lsc2 or a program they built runs each
-/// child through `checked_output` or a `cpu_limit` run, never a bare
-/// `.output().unwrap()`, which lets a crash by a fault signal pass as an
+/// child through `checked_output`, `checked_status` or a `cpu_limit` run,
+/// never a bare `.output().unwrap()` or `.status().unwrap()`, which lets a
+/// crash by a fault signal pass as an
 /// ordinary failure that a rerun clears. It
 /// reads tests/golden*.rs and tests/compiler_lsc_*.rs; the tools that
 /// are not ours are listed in `BARE_RUNS_ALLOWED`. A `.output()` whose

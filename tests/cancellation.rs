@@ -17,6 +17,12 @@ mod support;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+#[path = "support/kernel_release.rs"]
+mod kernel_release;
+
+#[path = "support/key_value.rs"]
+mod key_value;
+
 use std::process::Command;
 use support::*;
 
@@ -123,6 +129,29 @@ fn a_stopped_or_met_deadline_holds_nothing() {
 #[test]
 fn a_service_method_that_stops_stops_its_caller() {
     let (exe, expected) = build("services");
+    expect(&exe, &[], &expected);
+}
+
+/// A `parallelMap(f, limit: n)` worker whose call stops while the
+/// caller is not asked to stop asks the caller to stop, with the other
+/// workers, so the caller never goes on with the zeros the result list
+/// starts as; a closure that never waits runs each call to its end when
+/// the caller is asked to stop. Before the fix the caller gave "1, 0, 0"
+/// for a `List<int in 1..10>`, and waited 20 s for the other worker.
+#[test]
+fn a_parallel_map_worker_that_stops_stops_its_caller() {
+    let (exe, expected) = build("parallel_map_stop");
+    expect(&exe, &[], &expected);
+}
+
+/// A `parallelMap(f)` call, without `limit:`, whose caller is asked to
+/// stop before the call or during it: each range task fills its whole
+/// range, so the caller, which has no check for a stop after the call,
+/// never goes on with a place no call wrote in the list, which starts
+/// unwritten, of `int`s, `str`s or structs.
+#[test]
+fn a_parallel_map_whose_caller_stops_fills_its_list() {
+    let (exe, expected) = build("parallel_map_unrun");
     expect(&exe, &[], &expected);
 }
 
@@ -465,4 +494,121 @@ fn a_function_named_within_keeps_its_calls() {
     assert!(std::fs::read_to_string(&src).unwrap().contains("log(f'${myWithin(41)}')"));
     let out = lsc(&["run", src.to_str().unwrap()]);
     assert_eq!(text(&out.stdout), "42\n", "{}", text(&out.stderr));
+}
+
+#[cfg(target_os = "linux")]
+fn linux_has_pidfd() -> bool {
+    kernel_release::kernel_release() >= (5, 3) && std::path::Path::new("/proc/self/fd").exists()
+}
+
+#[cfg(target_os = "linux")]
+fn watch_close_race_run(hooked: bool) -> (std::process::ExitStatus, Vec<String>, String) {
+    let dir = fresh(if hooked { "watch-close-hook" } else { "watch-close-plain" });
+    let src = dir.join("main.lsc");
+    std::fs::write(
+        &src,
+        "fn openCount[fs]() -> int:\n\
+         \x20\x20listed <= fs.list(\"/proc/self/fd\")\n\
+         \x20\x20if listed is IoError: return -1\n\
+         \x20\x20listed.length()\n\
+         \n\
+         fn warmUp[fs, proc]():\n\
+         \x20\x20w <= proc.start(\"/bin/true\", args: [], stdin: \"/dev/null\", stdout: \"/dev/null\", stderr: \"/dev/null\", group: true)\n\
+         \x20\x20if w is Process: _ <= w.wait()\n\
+         \x20\x20_ <= fs.exists(\"/proc/self/stat\")\n\
+         \x20\x20_ <= openCount()\n\
+         \n\
+         fn hold[proc](ready: Channel<int>, park: Channel<int>) -> null | IoError:\n\
+         \x20\x20p <= proc.start(\"/bin/true\", args: [], stdin: \"/dev/null\", stdout: \"/dev/null\", stderr: \"/dev/null\")\n\
+         \x20\x20if p is IoError:\n\
+         \x20\x20\x20\x20_ <= ready.send(-1)\n\
+         \x20\x20\x20\x20return p\n\
+         \x20\x20_ <= ready.send(p.pid)\n\
+         \x20\x20_ <= park.receive()\n\
+         \x20\x20_ <= p.wait()\n\
+         \x20\x20null\n\
+         \n\
+         fn main[fs, proc, task, clock, log]():\n\
+         \x20\x20await warmUp()\n\
+         \x20\x20before <= openCount()\n\
+         \x20\x20ready = Channel<int>(capacity: 1)\n\
+         \x20\x20park = Channel<int>(capacity: 1)\n\
+         \x20\x20h = task hold(ready, park)\n\
+         \x20\x20got <= ready.receive()\n\
+         \x20\x20pid = got ?: -1\n\
+         \x20\x20let reaped = false\n\
+         \x20\x20let waited = 0\n\
+         \x20\x20while waited < 5000:\n\
+         \x20\x20\x20\x20there <= fs.exists(f'/proc/${pid}')\n\
+         \x20\x20\x20\x20if there is bool and not there:\n\
+         \x20\x20\x20\x20\x20\x20now reaped = true\n\
+         \x20\x20\x20\x20\x20\x20break\n\
+         \x20\x20\x20\x20t0 = clock.monoMs()\n\
+         \x20\x20\x20\x20while clock.monoMs().sub(t0, saturate) < 1: pass\n\
+         \x20\x20\x20\x20now waited = waited.add(1, saturate)\n\
+         \x20\x20t1 = clock.monoMs()\n\
+         \x20\x20while clock.monoMs().sub(t1, saturate) < 50: pass\n\
+         \x20\x20t_cancel = clock.monoMs()\n\
+         \x20\x20_ <= h.cancel()\n\
+         \x20\x20cancel_ms = clock.monoMs().sub(t_cancel, saturate)\n\
+         \x20\x20at_once <= openCount()\n\
+         \x20\x20log(f'reaped=${reaped}')\n\
+         \x20\x20log(f'exact=${at_once == before}')\n\
+         \x20\x20log(f'before=${before}')\n\
+         \x20\x20log(f'at_once=${at_once}')\n\
+         \x20\x20log(f'cancel_ms=${cancel_ms}')\n",
+    )
+    .unwrap();
+    let exe = dir.join("main");
+    let mut args = vec!["build", "--dev"];
+    if hooked {
+        args.push("--test-clock-hook");
+    }
+    args.extend([src.to_str().unwrap(), "-o", exe.to_str().unwrap()]);
+    let built = lsc(&args);
+    assert!(built.status.success(), "build: {}", text(&built.stderr));
+    let mut cmd = Command::new(&exe);
+    cmd.env("LSC_TEST_WATCH_CLOSE_PAUSE", "1");
+    let out = run(cmd, LIMIT);
+    let lines = text(&out.stdout).lines().map(str::to_string).collect();
+    (out.status, lines, text(&out.stderr))
+}
+
+/// Regression test for the `releaseWatch`/`closeWatch` race in
+/// `runtime/processes.lsc`: with `--test-clock-hook` and
+/// `LSC_TEST_WATCH_CLOSE_PAUSE=1`, `closeWatch` pauses 500 ms after clearing
+/// `child.offset(60)` to -1 and before `systemClose(fd)`. Because both
+/// functions close the pidfd while holding `guard()`, `h.cancel()` ->
+/// `processDrop` -> `releaseWatch` waits for `closeWatch`'s `close(2)` to
+/// finish before returning, so `/proc/self/fd` has the exact baseline count at
+/// once after `h.cancel()`. Without closing under `guard()`, `releaseWatch`
+/// observes -1 immediately and `h.cancel()` returns with the pidfd still open.
+#[cfg(target_os = "linux")]
+#[test]
+fn cancel_waits_for_a_reaped_childs_watch_close() {
+    if !linux_has_pidfd() {
+        return;
+    }
+    let (status, lines, stderr) = watch_close_race_run(true);
+    assert!(status.success(), "{status:?}: {lines:?} stderr={stderr}");
+    assert_eq!(key_value::field(&lines, "reaped"), "true", "{lines:?}");
+    assert_eq!(key_value::field(&lines, "exact"), "true", "{lines:?}");
+    let cancel_ms: u64 = key_value::field(&lines, "cancel_ms").parse().unwrap();
+    assert!(cancel_ms >= 200, "expected cancel() to wait for closeWatch pause: {lines:?}");
+}
+
+/// A plain build without `--test-clock-hook` ignores
+/// `LSC_TEST_WATCH_CLOSE_PAUSE`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_plain_build_ignores_the_watch_close_pause() {
+    if !linux_has_pidfd() {
+        return;
+    }
+    let (status, lines, stderr) = watch_close_race_run(false);
+    assert!(status.success(), "{status:?}: {lines:?} stderr={stderr}");
+    assert_eq!(key_value::field(&lines, "reaped"), "true", "{lines:?}");
+    assert_eq!(key_value::field(&lines, "exact"), "true", "{lines:?}");
+    let cancel_ms: u64 = key_value::field(&lines, "cancel_ms").parse().unwrap();
+    assert!(cancel_ms < 200, "plain build should not pause: {lines:?}");
 }

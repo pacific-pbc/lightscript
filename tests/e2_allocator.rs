@@ -7,6 +7,9 @@
 //! answer as its serial equivalent, and memory idle in one worker's cache is
 //! still recoverable by another allocation once the arena has no fresh room
 //! left.
+#[cfg(target_os = "linux")]
+#[path = "support/cpus.rs"]
+mod cpus;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
@@ -95,13 +98,13 @@ fn main[log]():
 /// that ran the tasks, out of the generic free list's sight (the lists'
 /// own buffers go to that list).
 ///
-/// Then one `Bytes.withCapacity`, past every cache-eligible size
+/// Then one `Bytes.withCapacity(700000)`, past every cache-eligible size
 /// class, takes `lsc.alloc_unlocked_reclaiming`: the search fails, and the
 /// arena's fresh room, the budget less the stash, is below 700,000 bytes.
 /// Only `lsc.cache_reclaim_all` lets it succeed, by merging the caches'
 /// blocks back into one free block of about 1 MB.
 ///
-/// The wait makes the stash's peak the same however the tasks interleave
+/// The wait makes the stash's peak the same however the tasks interleave.
 /// Before it, the peak was one task's stash on one worker
 /// and up to all eight on many, and a growing `List<int>` took the big
 /// allocation. With 2 workers it needed 1,300 KiB, as each doubling bumped
@@ -261,9 +264,7 @@ fn reclaim_threads_run(
     want: i64,
     limit_ms: u32,
 ) -> (std::process::Output, Option<i64>) {
-    let output = Command::new("taskset")
-        .args(["-c", cpus])
-        .arg(executable)
+    let output = cpus::pinned(Some(cpus), executable)
         .args([want.to_string(), limit_ms.to_string()])
         .env("LSC_CPU_WORKERS", workers)
         .env_remove("LSC_CPU_WORKERS_LOG")
@@ -284,29 +285,15 @@ fn a_large_allocation_reclaims_memory_idle_in_other_workers_caches() {
     assert_eq!(out, "16000\n0\n");
 }
 
-/// The first two CPUs this process may run on, as a `taskset -c` list,
-/// from /proc/self/status's `Cpus_allowed_list` (such as `0-63` or
-/// `0,2,4-7`); None where `taskset` is not on PATH or there are fewer.
+/// The first two CPUs this process may run on, as a `taskset -c` list
+/// (tests/support/cpus.rs); None where `taskset` is not on PATH or there
+/// are fewer.
 #[cfg(target_os = "linux")]
 fn two_cpus() -> Option<String> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    if !std::env::split_paths(&path).any(|dir| dir.join("taskset").is_file()) {
+    if !cpus::taskset_on_path() {
         return None;
     }
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let list = status.lines().find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?.trim();
-    let mut cpus = Vec::new();
-    for part in list.split(',') {
-        let (first, last) = match part.split_once('-') {
-            Some((first, last)) => (first.parse::<usize>().ok()?, last.parse::<usize>().ok()?),
-            None => (part.parse::<usize>().ok()?, part.parse::<usize>().ok()?),
-        };
-        cpus.extend((first..=last).take(2 - cpus.len().min(2)));
-        if cpus.len() >= 2 {
-            return Some(format!("{},{}", cpus[0], cpus[1]));
-        }
-    }
-    None
+    cpus::exactly_first_cpus(2)
 }
 
 /// The reclaim program 400 times with 64 workers on two CPUs, where

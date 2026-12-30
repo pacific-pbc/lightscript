@@ -9,10 +9,9 @@
 fn linkNames(program: Program) -> null | Diagnostic:
   root = ModuleUnit(package: "", path: [], deps: [], files: [], text: "", first_line: 1)
   linkItemNames([root], [program], false)!
-  // The str flag day's error (switch `lightscript/str-flag-day`) for a program of one file,
-  // as `linkUnitsReusing` gives it for a program of modules.
-  if strFlagDayOn():
-    oldStringTypes([root], [program])!
+  // Always refuse `String` types in a program of one file,
+  // as `linkUnitsReusing` does for a program of modules.
+  oldStringTypes([root], [program])!
   modes = ["nearest", "truncate", "round", "floor", "ceil", "wrap", "saturate", "checked"]
   for id in program.structs:
     s = program.nodes.get(id) ?: continue
@@ -451,33 +450,82 @@ fn declareLocal(mut scopes: List<Map<str, bool>>, name: str):
   now scope[name] = true
   if last >= 0 and last < scopes.length(): now scopes[last] = scope
 
+// One chunk's fused read-only scan for `withoutMeta` and `expandSpreadsIn`:
+// the nodes whose leading kids are docs or annotations (`meta_ids`), the
+// struct literals and 0-arg calls (`spread_ids`), and the max expression id
+// (+1) of closures and fields overall and per module (`next_expr`,
+// `next_exprs`).
+struct SpreadScanChunk:
+  meta_ids: List<int>
+  spread_ids: List<int>
+  next_expr: int
+  next_exprs: Map<int, int>
+
+fn spreadScanChunk(program: Program, nodes: List<Node>, from: int, to: int) -> SpreadScanChunk:
+  mut meta_ids: List<int> = []
+  mut spread_ids: List<int> = []
+  let next_expr = 0
+  mut next_exprs = Map<int, int>()
+  node_count = nodes.length()
+  bases = program.module_bases
+  base_count = bases.length()
+  linked_nodes = program.linked_nodes
+  end = if to < node_count: to else: node_count
+  let id = if from < 0: 0 else: from
+  let mod_idx = if id < linked_nodes: csModuleAt(bases, id) else: -1
+  while id < end and id < nodes.length():
+    first_is_meta = hasLeadingMeta(nodes, id)
+    if first_is_meta: now meta_ids.push(id)
+    kind = nodes[id].kind
+    if kind == "closure" or kind == "field":
+      next = nodes[id].value.add(1, saturate)
+      if next > next_expr: now next_expr = next
+      let module = -1
+      if id < linked_nodes:
+        while mod_idx.add(1, saturate) < base_count:
+          next_mod = mod_idx.add(1, saturate)
+          if (bases.get(next_mod) ?: 0) <= id: now mod_idx = next_mod else: break
+        now module = mod_idx
+      else:
+        now module = slotModuleOf(program, id)
+      had = next_exprs.get(module) ?: 0
+      if next > had: now next_exprs[module] = next
+    elif (
+      kind == "struct-lit"
+      or (kind == "call" and (nodes[id].kids.length() == 0 or first_is_meta))
+    ):
+      now spread_ids.push(id)
+    now id = id.add(1, saturate)
+  SpreadScanChunk(
+    meta_ids: meta_ids
+    spread_ids: spread_ids
+    next_expr: next_expr
+    next_exprs: next_exprs
+  )
+
+// Strips leading doc and annotation kids from each node in `meta_ids`.
+fn withoutMetaIds(mut nodes: List<Node>, meta_ids: List<int>):
+  count = nodes.length()
+  for at in meta_ids:
+    if at < 0 or at >= count: continue
+    node = nodes.get(at) ?: continue
+    mut kids: List<int> = []
+    for kid in node.kids:
+      k = (nodes.get(kid) ?: noNode()).kind
+      if not isMetaKind(k): now kids.push(kid)
+    now nodes[at] = Node(...node, kids: kids)
+
 // The program without its doc comments and annotations, once catalog.lsc
 // checked them: the checks after it read an item's kids by position.
 fn withoutMeta(program: Program) -> Program:
   let mut nodes = program.nodes
   count = nodes.length()
+  mut meta_ids: List<int> = []
   let id = 0
   while id < count:
-    if id >= nodes.length(): break
-    // A node and its first kid are read in place: only a node whose first
-    // kid is a doc or an annotation is copied (`get` would copy every node
-    // of the program, and its first kid).
-    first_id = nodes[id].kids.get(0) ?: -1
-    if first_id < 0 or first_id >= nodes.length():
-      now id = id.add(1, saturate)
-      continue
-    first_kind = nodes[first_id].kind
-    if first_kind != "doc" and first_kind != "annotation":
-      now id = id.add(1, saturate)
-      continue
-    node = nodes.get(id) ?: break
-    at = id
+    if hasLeadingMeta(nodes, id): now meta_ids.push(id)
     now id = id.add(1, saturate)
-    mut kids: List<int> = []
-    for kid in node.kids:
-      k = (nodes.get(kid) ?: noNode()).kind
-      if k != "doc" and k != "annotation": now kids.push(kid)
-    if at >= 0 and at < nodes.length(): now nodes[at] = Node(...node, kids: kids)
+  withoutMetaIds(mut nodes, meta_ids)
   Program(...program, nodes: nodes)
 
 // `S(...p, x: 1)` as `link` leaves it for the checker: a read of each
@@ -490,6 +538,34 @@ fn expandSpreads(program: Program) -> Program:
   let mut out = program
   mut nodes = out.nodes
   made = expandSpreadsIn(program, mut nodes)
+  now out.nodes = nodes
+  spreadsInto(mut out, made)
+  out
+
+// `expandSpreads`, with its read-only `spreadScanChunk` scan split across
+// parallel chunks via `nodeChunkRanges`, then expanding matched spreads
+// grouped by module, in ascending id order within each (`groupIdsByModule`).
+fn expandSpreadsTasked[task](program: Program) waits -> Program:
+  ranges = nodeChunkRanges(program.nodes.length())
+  if ranges.length() <= 1: return expandSpreads(program)
+  view = Program(...program, nodes: [])
+  mut handles: List<Task<SpreadScanChunk>> = []
+  for (from, to) in ranges:
+    now handles.push(task spreadScanChunk(view, program.nodes, from, to))
+  parts <= handles
+  mut spread_ids: List<int> = []
+  let next_expr = 0
+  mut next_exprs = Map<int, int>()
+  for part in parts:
+    for id in part.spread_ids:
+      now spread_ids.push(id)
+    if part.next_expr > next_expr: now next_expr = part.next_expr
+    for module, next in part.next_exprs:
+      had = next_exprs.get(module) ?: 0
+      if next > had: now next_exprs[module] = next
+  let mut out = view
+  mut nodes = program.nodes
+  made = expandSpreadsWith(view, mut nodes, next_expr, next_exprs, spread_ids)
   now out.nodes = nodes
   spreadsInto(mut out, made)
   out
@@ -520,41 +596,22 @@ fn spreadsInto(mut program: Program, made: SpreadsMade):
 // writes: it writes struct literals and calls in place and appends the
 // rest, so they read the same as in the program it was given.
 fn expandSpreadsIn(program: Program, mut nodes: List<Node>) -> SpreadsMade:
+  scanned = spreadScanChunk(program, nodes, 0, nodes.length())
+  expandSpreadsWith(program, mut nodes, scanned.next_expr, scanned.next_exprs, scanned.spread_ids)
+
+// Whole-program tables that `expandSpreadAt` reads from `program.structs`,
+// `program.defaults`, and `program.aliases`.
+struct SpreadExpandTables:
+  struct_fields: Map<str, List<str>>
+  struct_ids: Map<str, int>
+  defaulted: Map<str, List<int>>
+  alias_targets: Map<str, str>
+
+fn spreadExpandTablesOf(program: Program, nodes: List<Node>) -> SpreadExpandTables:
   mut struct_fields = Map<str, List<str>>()
   mut struct_ids = Map<str, int>()
   // Each struct's fields with defaults, as `field-decl` nodes.
   mut defaulted = Map<str, List<int>>()
-  // The next expression id, past every closure's and field's, and each
-  // module's, past its own (`slotModuleOf`). Each module numbers its own
-  // from 0 (`unitSyntax`), so a helper made for a module's spread takes
-  // ids after that module's alone, which move with no other module's
-  // count; one made for no
-  // module's code takes ids past every one given out.
-  let next_expr = 0
-  mut next_exprs = Map<int, int>()
-  // Each node is read in place: a loop over the list, or `get`, would
-  // copy every node of the program to read its kind.
-  node_count = nodes.length()
-  let at_node = 0
-  while at_node < node_count:
-    kind = nodes[at_node].kind
-    value = nodes[at_node].value
-    held = at_node
-    now at_node = at_node.add(1, saturate)
-    if kind != "closure" and kind != "field": continue
-    next = value.add(1, saturate)
-    if next > next_expr: now next_expr = next
-    module = slotModuleOf(program, held)
-    had = next_exprs.get(module) ?: 0
-    if next > had: now next_exprs[module] = next
-  mut added = SpreadAdded(
-    names: program.names
-    more: program.more
-    functions: program.functions
-    funcs: program.funcs
-    helpers: []
-    next_expr: next_expr
-  )
   for sid in program.structs:
     s = nodes.get(sid) ?: continue
     now struct_ids[s.text] = sid
@@ -574,113 +631,168 @@ fn expandSpreadsIn(program: Program, mut nodes: List<Node>) -> SpreadsMade:
     a = nodes.get(aid) ?: continue
     target = nodes.get(lastKid(nodes, aid)) ?: continue
     now alias_targets[a.text] = target.text
-  // Each module's copies in a section of their own (`appendedSection`).
-  mut sections = noNodeSections()
-  count = nodes.length()
-  let id = 0
-  while id < count:
-    if id >= nodes.length(): break
-    // Only a struct literal or a call with no arguments changes here: any
-    // other node is passed in place, with no copy.
-    kind = nodes[id].kind
-    if kind != "struct-lit" and (kind != "call" or nodes[id].kids.length() != 0):
-      now id = id.add(1, saturate)
-      continue
-    node = nodes.get(id) ?: break
-    at = id
-    now id = id.add(1, saturate)
-    // `S(x: 1)` and `S()` of a struct with defaults: each field
-    // the literal leaves out takes a copy of its default. A
-    // `...` copies every field it leaves out instead.
-    if node.kind == "struct-lit" or (node.kind == "call" and node.kids.length() == 0):
-      let target = node.text
-      let hops = 0
-      while hops <= alias_targets.length():
-        now target = alias_targets.get(target) ?: break
-        now hops = hops.add(1, saturate)
-      if fields := defaulted.get(target):
-        spread = nodes.get(node.kids.get(0) ?: -1) ?: noNode()
-        if spread.kind != "field-init" or spread.text != "$spread":
-          enterNodesSection(mut nodes, mut sections, slotModuleOf(program, at))
-          mut given: List<str> = []
-          for g in node.kids:
-            n = nodes.get(g) ?: continue
-            now given.push(n.text)
-          mut kids = node.kids
-          for fd in fields:
-            field = nodes.get(fd) ?: continue
-            if given.contains(field.text): continue
-            value = copyAt(mut nodes, program.defaults.get(fd) ?: -1, node.line, node.col)
-            now nodes.push(
-              Node(
-                kind: "field-init"
-                line: node.line
-                col: node.col
-                text: field.text
-                value: 0
-                data: noBytes()
-                kids: [value]
-              )
-            )
-            now kids.push(nodes.length().sub(1, saturate))
-          if at >= 0 and at < nodes.length():
-            now nodes[at] = Node(...node, kind: "struct-lit", kids: kids)
-          continue
-    if node.kind != "struct-lit": continue
-    first = nodes.get(node.kids.get(0) ?: -1) ?: continue
-    if first.kind != "field-init" or first.text != "$spread": continue
+  SpreadExpandTables(
+    struct_fields: struct_fields
+    struct_ids: struct_ids
+    defaulted: defaulted
+    alias_targets: alias_targets
+  )
+
+// Expands one candidate spread/defaulted-struct-literal node `at`, mutating
+// `nodes`, `sections`, `added` and `next_exprs` in place. Returns the updated
+// `next_expr` and whether `nodes[at]` was mutated.
+fn expandSpreadAt(
+  program: Program
+  tables: SpreadExpandTables
+  mut nodes: List<Node>
+  mut sections: NodeSections
+  mut added: SpreadAdded
+  next_expr_in: int
+  mut next_exprs: Map<int, int>
+  at: int
+) -> (int, bool):
+  let next_expr = next_expr_in
+  if at < 0 or at >= nodes.length(): return (next_expr, false)
+  kind = nodes[at].kind
+  if kind != "struct-lit" and (kind != "call" or nodes[at].kids.length() != 0):
+    return (next_expr, false)
+  node = nodes.get(at) ?: return (next_expr, false)
+  // `S(x: 1)` and `S()` of a struct with defaults: each field
+  // the literal leaves out takes a copy of its default. A
+  // `...` copies every field it leaves out instead.
+  if node.kind == "struct-lit" or (node.kind == "call" and node.kids.length() == 0):
     let target = node.text
     let hops = 0
-    while hops <= alias_targets.length():
-      now target = alias_targets.get(target) ?: break
+    while hops <= tables.alias_targets.length():
+      now target = tables.alias_targets.get(target) ?: break
       now hops = hops.add(1, saturate)
-    names = struct_fields.get(target) ?: continue
+    if fields := tables.defaulted.get(target):
+      spread = nodes.get(node.kids.get(0) ?: -1) ?: noNode()
+      if spread.kind != "field-init" or spread.text != "$spread":
+        mut given: List<str> = []
+        for g in node.kids:
+          n = nodes.get(g) ?: continue
+          now given.push(n.text)
+        mut kids = node.kids
+        for fd in fields:
+          field = nodes.get(fd) ?: continue
+          if given.contains(field.text): continue
+          enterNodesSection(mut nodes, mut sections, slotModuleOf(program, at))
+          value = copyAt(mut nodes, program.defaults.get(fd) ?: -1, node.line, node.col)
+          now nodes.push(
+            Node(
+              kind: "field-init"
+              line: node.line
+              col: node.col
+              text: field.text
+              value: 0
+              data: noBytes()
+              kids: [value]
+            )
+          )
+          now kids.push(nodes.length().sub(1, saturate))
+        if at >= 0 and at < nodes.length():
+          now nodes[at] = Node(...node, kind: "struct-lit", kids: kids)
+          return (next_expr, true)
+        return (next_expr, false)
+  if node.kind != "struct-lit": return (next_expr, false)
+  first = nodes.get(node.kids.get(0) ?: -1) ?: return (next_expr, false)
+  if first.kind != "field-init" or first.text != "$spread": return (next_expr, false)
+  let target = node.text
+  let hops = 0
+  while hops <= tables.alias_targets.length():
+    now target = tables.alias_targets.get(target) ?: break
+    now hops = hops.add(1, saturate)
+  names = tables.struct_fields.get(target) ?: return (next_expr, false)
+  // A source that is not a path is read once, by a helper.
+  if not isPathIn(nodes, first.kids.get(0) ?: -1):
+    sid = tables.struct_ids.get(target) ?: return (next_expr, false)
+    module = slotModuleOf(program, at)
+    enterNodesSection(mut nodes, mut sections, module)
+    now added.next_expr = if module >= 0: next_exprs.get(module) ?: 0 else: next_expr
+    spreadHelperCall(program, mut nodes, mut added, sid, target, at)
+    if module >= 0: now next_exprs[module] = added.next_expr
+    if added.next_expr > next_expr: now next_expr = added.next_expr
+    return (next_expr, true)
+  named = node.kids.slice(1, node.kids.length()) ?: []
+  mut given: List<str> = []
+  for g in named:
+    n = nodes.get(g) ?: continue
+    now given.push(n.text)
+  mut kids: List<int> = []
+  for name in names:
+    if given.contains(name): continue
     enterNodesSection(mut nodes, mut sections, slotModuleOf(program, at))
-    // A source that is not a path is read once, by a helper.
-    if not isPathIn(nodes, first.kids.get(0) ?: -1):
-      sid = struct_ids.get(target) ?: continue
-      module = slotModuleOf(program, at)
-      now added.next_expr = if module >= 0: next_exprs.get(module) ?: 0 else: next_expr
-      spreadHelperCall(program, mut nodes, mut added, sid, target, at)
-      if module >= 0: now next_exprs[module] = added.next_expr
-      if added.next_expr > next_expr: now next_expr = added.next_expr
-      continue
-    named = node.kids.slice(1, node.kids.length()) ?: []
-    mut given: List<str> = []
-    for g in named:
-      n = nodes.get(g) ?: continue
-      now given.push(n.text)
-    mut kids: List<int> = []
-    for name in names:
-      if given.contains(name): continue
-      base = copyPath(mut nodes, first.kids.get(0) ?: -1)
-      now nodes.push(
-        Node(
-          kind: "field"
-          line: first.line
-          col: first.col
-          text: name
-          value: 0
-          data: noBytes()
-          kids: [base]
-        )
+    base = copyPath(mut nodes, first.kids.get(0) ?: -1)
+    now nodes.push(
+      Node(
+        kind: "field"
+        line: first.line
+        col: first.col
+        text: name
+        value: 0
+        data: noBytes()
+        kids: [base]
       )
-      read = nodes.length().sub(1, saturate)
-      now nodes.push(
-        Node(
-          kind: "field-init"
-          line: first.line
-          col: first.col
-          text: name
-          value: 0
-          data: noBytes()
-          kids: [read]
-        )
+    )
+    read = nodes.length().sub(1, saturate)
+    now nodes.push(
+      Node(
+        kind: "field-init"
+        line: first.line
+        col: first.col
+        text: name
+        value: 0
+        data: noBytes()
+        kids: [read]
       )
-      now kids.push(nodes.length().sub(1, saturate))
-    for g in named:
-      now kids.push(g)
-    if at >= 0 and at < nodes.length(): now nodes[at] = Node(...node, kids: kids)
+    )
+    now kids.push(nodes.length().sub(1, saturate))
+  for g in named:
+    now kids.push(g)
+  if at >= 0 and at < nodes.length():
+    now nodes[at] = Node(...node, kids: kids)
+    return (next_expr, true)
+  (next_expr, false)
+
+fn expandSpreadsWith(
+  program: Program
+  mut nodes: List<Node>
+  initial_next_expr: int
+  initial_next_exprs: Map<int, int>
+  spread_ids: List<int>
+) -> SpreadsMade:
+  let next_expr = initial_next_expr
+  mut next_exprs = initial_next_exprs
+  mut added = SpreadAdded(
+    names: program.names
+    more: program.more
+    functions: program.functions
+    funcs: program.funcs
+    helpers: []
+    next_expr: next_expr
+  )
+  tables = spreadExpandTablesOf(program, nodes)
+  // Each module's copies in one section of their own (`appendedSection`),
+  // grouped by module so a module's slot and linker-appended sections never
+  // split or merge depending on other modules' slot order, and entered only
+  // when at least one node is actually appended.
+  mut sections = noNodeSections(section_pass: sectionPassSpreads())
+  for at in groupIdsByModule(program, spread_ids):
+    (
+      updated_next,
+      _,
+    ) = expandSpreadAt(
+      program
+      tables
+      mut nodes
+      mut sections
+      mut added
+      next_expr
+      mut next_exprs
+      at
+    )
+    now next_expr = updated_next
   closeNodesSection(mut nodes, mut sections)
   appended = sectionsAfter(program, sections)
   if added.helpers.length() == 0:
@@ -856,6 +968,8 @@ struct SpreadAdded:
   funcs: List<Func>
   helpers: List<SpreadHelper>
   next_expr: int
+  record_names: bool = false
+  recorded_names: List<(int, List<str>)> = []
 
 // Names node `id`'s parameters or bound names in `added`.
 fn spreadNames(mut added: SpreadAdded, id: int, names: List<str>):
@@ -863,6 +977,7 @@ fn spreadNames(mut added: SpreadAdded, id: int, names: List<str>):
   now added.names = Map<int, List<str>>()
   now table[id] = names
   now added.names = table
+  if added.record_names: now added.recorded_names.push((id, names))
 
 fn spreadNode(
   mut nodes: List<Node>
@@ -1211,21 +1326,76 @@ fn spreadFunction(
 // copied the whole list, and the program before it was freed: about 10 ms
 // each of a large program's edit build (Nov 24).
 fn checkExpanded(linked: Program) -> Expanded:
-  let mut spread = withoutMeta(linked)
-  view = Program(...spread, nodes: [])
-  mut meta_nodes = spread.nodes
-  spreads = expandSpreadsIn(view, mut meta_nodes)
+  let mut spread = spreadsExpanded(linked)
+  made = restListsMade(spread)
+  Expanded(program: restListsAppended(mut spread, made), rest_lists: made.lists)
+
+fn spreadsExpandedApply(
+  linked: Program
+  meta_ids: List<int>
+  spread_ids: List<int>
+  next_expr: int
+  next_exprs: Map<int, int>
+) -> Program:
+  view = Program(...linked, nodes: [])
+  let mut spread = view
+  mut meta_nodes = linked.nodes
+  withoutMetaIds(mut meta_nodes, meta_ids)
+  spreads = expandSpreadsWith(view, mut meta_nodes, next_expr, next_exprs, spread_ids)
   now spread.nodes = meta_nodes
   spreadsInto(mut spread, spreads)
-  made = restListsMade(spread)
+  spread
+
+// `checkExpanded`'s first step: `expandSpreads(withoutMeta(linked))`, in
+// place, using the shared fused scan (`spreadScanChunk`).
+fn spreadsExpanded(linked: Program) -> Program:
+  view = Program(...linked, nodes: [])
+  scanned = spreadScanChunk(view, linked.nodes, 0, linked.nodes.length())
+  spreadsExpandedApply(
+    linked
+    scanned.meta_ids
+    scanned.spread_ids
+    scanned.next_expr
+    scanned.next_exprs
+  )
+
+// `spreadsExpanded` with its fused read-only node scan (`spreadScanChunk`)
+// split across parallel chunks via `nodeChunkRanges`, then mutating only
+// the matched nodes: the meta nodes in ascending id order, the spreads
+// grouped by module and in ascending id order within each
+// (`groupIdsByModule`).
+fn spreadsExpandedTasked[task](linked: Program) waits -> Program:
+  ranges = nodeChunkRanges(linked.nodes.length())
+  if ranges.length() <= 1: return spreadsExpanded(linked)
+  view = Program(...linked, nodes: [])
+  mut handles: List<Task<SpreadScanChunk>> = []
+  for (from, to) in ranges:
+    now handles.push(task spreadScanChunk(view, linked.nodes, from, to))
+  parts <= handles
+  mut meta_ids: List<int> = []
+  mut spread_ids: List<int> = []
+  let next_expr = 0
+  mut next_exprs = Map<int, int>()
+  for part in parts:
+    for id in part.meta_ids:
+      now meta_ids.push(id)
+    for id in part.spread_ids:
+      now spread_ids.push(id)
+    if part.next_expr > next_expr: now next_expr = part.next_expr
+    for module, next in part.next_exprs:
+      had = next_exprs.get(module) ?: 0
+      if next > had: now next_exprs[module] = next
+  spreadsExpandedApply(linked, meta_ids, spread_ids, next_expr, next_exprs)
+
+// `checkExpanded`'s last step: the rest lists `made` appended to `spread`,
+// in place, with their sections.
+fn restListsAppended(mut spread: Program, made: RestListsMade) -> Program:
   mut spread_nodes = spread.nodes
+  now spread.nodes = []
   for list in made.nodes:
     now spread_nodes.push(list)
   now spread.nodes = spread_nodes
-  Expanded(
-    program: Program(...spread, appended_sections: sectionsAfter(spread, made.sections))
-    rest_lists: made.lists
-  )
+  Program(...spread, appended_sections: sectionsAfter(spread, made.sections))
 
 // `checkExpanded`, with the rest lists of the modules whose key `rest`
 // kept lists under read from it (rest_reuse.lsc, `restListsReusing`), and
@@ -1233,29 +1403,69 @@ fn checkExpanded(linked: Program) -> Expanded:
 // "verify" every list is gathered too, and the gathered ones are used: a
 // difference is in `rest_differs`, which fails the check (typer.lsc,
 // `checkStartAs`). With no kept lists to read, or where a kept id's region
-// is gone, every list is gathered, as `checkExpanded` does.
-fn checkExpandedReusing(linked: Program, rest: RestReuse) -> Expanded:
-  if rest.mode == "off" or rest.keys.length() == 0: return checkExpanded(linked)
-  let mut spread = withoutMeta(linked)
-  view = Program(...spread, nodes: [])
-  mut meta_nodes = spread.nodes
-  spreads = expandSpreadsIn(view, mut meta_nodes)
-  now spread.nodes = meta_nodes
-  spreadsInto(mut spread, spreads)
+// is gone, every list is gathered, as `checkExpanded` does. Where `marks`
+// is given, the start's parts go there as they end (`startMark`):
+// "spreads", "rest lists" and, under "verify" where the kept lists were
+// walked (even with none kept), "rest verify".
+fn checkExpandedReusing[task](
+  linked: Program
+  rest: RestReuse
+  marks: Channel<str> | null = null
+  spread_reuse: SpreadReuse = noSpreadReuse()
+) waits -> Expanded:
+  let mut spread = linked
+  let spread_fresh = Map<str, Bytes>()
+  let spread_kept = 0
+  let spread_differs = ""
+  if spread_reuse.mode == "off" or spread_reuse.keys.length() == 0:
+    now spread <= spreadsExpandedTasked(linked)
+  else:
+    reused <= spreadsExpandedReusing(linked, spread_reuse)
+    if r := reused:
+      now spread = r.program
+      now spread_fresh = r.fresh
+      now spread_kept = r.kept
+      if spread_reuse.mode == "verify":
+        fresh_spread <= spreadsExpandedTasked(linked)
+        now spread_differs = spreadProgramDiffers(fresh_spread, spread)
+        now spread = fresh_spread
+    else:
+      // A kept record failed to resolve; re-expand afresh with empty `prior` so
+      // `spread_fresh` replaces the stale pack on disk instead of falling back
+      // on every subsequent build.
+      rebuilt <= spreadsExpandedReusing(
+        linked
+        SpreadReuse(...spread_reuse, prior: Map<str, Bytes>())
+      )
+      if rb := rebuilt:
+        now spread = rb.program
+        now spread_fresh = rb.fresh
+        now spread_kept = 0
+      else:
+        now spread <= spreadsExpandedTasked(linked)
+  await startMark(marks, "spreads")
+  if rest.mode == "off" or rest.keys.length() == 0:
+    gathered_all = restListsMade(spread)
+    await startMark(marks, "rest lists")
+    return Expanded(
+      program: restListsAppended(mut spread, gathered_all)
+      rest_lists: gathered_all.lists
+      spread_fresh: spread_fresh
+      spread_kept: spread_kept
+      spread_differs: spread_differs
+    )
   kept = restKeptOf(rest)
   reused = restListsReusing(spread, kept)
   let made = RestListsMade(nodes: [], sections: nodeSectionsFrom(0), lists: Map<int, int>())
   let fresh = Map<str, Bytes>()
   let kept_count = 0
   let differs = ""
+  let walked_kept = false
   if r := reused:
     now made = r.made
     now fresh = restFreshByKey(rest, r.fresh)
     now kept_count = r.kept
-    if rest.mode == "verify":
-      gathered = restListsMade(spread)
-      now differs = restMadeDiffers(spread, gathered, r.made)
-      now made = gathered
+    now walked_kept = true
   else:
     walked = restListsReusing(spread, Map<int, List<RestCall>>())
     if w := walked:
@@ -1263,16 +1473,21 @@ fn checkExpandedReusing(linked: Program, rest: RestReuse) -> Expanded:
       now fresh = restFreshByKey(rest, w.fresh)
     else:
       now made = restListsMade(spread)
-  mut spread_nodes = spread.nodes
-  for list in made.nodes:
-    now spread_nodes.push(list)
-  now spread.nodes = spread_nodes
+  await startMark(marks, "rest lists")
+  if walked_kept and rest.mode == "verify":
+    gathered = restListsMade(spread)
+    now differs = restMadeDiffers(spread, gathered, made)
+    now made = gathered
+    await startMark(marks, "rest verify")
   Expanded(
-    program: Program(...spread, appended_sections: sectionsAfter(spread, made.sections))
+    program: restListsAppended(mut spread, made)
     rest_lists: made.lists
     rest_fresh: fresh
     rest_kept: kept_count
     rest_differs: differs
+    spread_fresh: spread_fresh
+    spread_kept: spread_kept
+    spread_differs: spread_differs
   )
 
 // A linked program, and the list `link` gathers each call's arguments
@@ -1292,6 +1507,12 @@ struct Expanded:
   rest_fresh: Map<str, Bytes> = Map<str, Bytes>()
   rest_kept: int = 0
   rest_differs: str = ""
+  // Under `LSC_SPREAD_REUSE` (`checkExpandedReusing`): the spread records
+  // each walked module built, by key; how many modules were kept; and, under
+  // "verify", how the reused program differs from expanding afresh, or "".
+  spread_fresh: Map<str, Bytes> = Map<str, Bytes>()
+  spread_kept: int = 0
+  spread_differs: str = ""
 
 fn restLists(program: Program) -> Expanded:
   made = restListsMade(program)
@@ -1327,37 +1548,38 @@ fn restListsMade(program: Program) -> RestListsMade:
   mut made: List<Node> = []
   mut lists = Map<int, int>()
   count = nodes.length()
-  mut sections = nodeSectionsFrom(count)
+  mut sections = nodeSectionsFrom(count, section_pass: sectionPassRestLists())
   mut locals = RestLocals(made: false, receivers: Map<int, bool>())
-  let id = 0
-  while id < count:
-    if id >= nodes.length(): break
-    // Only a call gathers a list: any other node is passed in place, with
-    // no copy (`get` would copy each node of the program).
-    kind = nodes[id].kind
-    if kind != "call" and kind != "method" and kind != "optional-method-call":
+  for range in moduleNodeRanges(program, count):
+    (from, to) = range
+    let id = if from < 0: 0 else: from
+    while id < to and id < nodes.length():
+      // Only a call gathers a list: any other node is passed in place, with
+      // no copy (`get` would copy each node of the program).
+      kind = nodes[id].kind
+      if kind != "call" and kind != "method" and kind != "optional-method-call":
+        now id = id.add(1, saturate)
+        continue
+      at = id
       now id = id.add(1, saturate)
-      continue
-    at = id
-    now id = id.add(1, saturate)
-    items = restCallItems(program, g, at, mut locals) ?: continue
-    node = nodes.get(at) ?: break
-    first = nodes.get(items.get(0) ?: -1) ?: node
-    // Each module's lists in a section of their own (`appendedSection`),
-    // as `restListNodes` lays them out again.
-    enterNodesSection(mut made, mut sections, slotModuleOf(program, at))
-    now made.push(
-      Node(
-        kind: "list"
-        line: first.line
-        col: first.col
-        text: ""
-        value: 0
-        data: noBytes()
-        kids: items
+      items = restCallItems(program, g, at, mut locals) ?: continue
+      node = nodes.get(at) ?: break
+      first = nodes.get(items.get(0) ?: -1) ?: node
+      // Each module's lists in one section of their own (`appendedSection`),
+      // as `restListNodes` lays them out again.
+      enterNodesSection(mut made, mut sections, slotModuleOf(program, at))
+      now made.push(
+        Node(
+          kind: "list"
+          line: first.line
+          col: first.col
+          text: ""
+          value: 0
+          data: noBytes()
+          kids: items
+        )
       )
-    )
-    now lists[at] = count.add(made.length().sub(1, saturate), saturate)
+      now lists[at] = count.add(made.length().sub(1, saturate), saturate)
   closeNodesSection(mut made, mut sections)
   RestListsMade(nodes: made, sections: sections, lists: lists)
 
@@ -1533,7 +1755,7 @@ fn restListParts(program: Program, lists: Map<int, int>) -> RestListParts | null
   for place in calls.keys():
     if place > last_place: now last_place = place
   mut made: List<Node> = []
-  mut sections = nodeSectionsFrom(count)
+  mut sections = nodeSectionsFrom(count, section_pass: sectionPassRestLists())
   let at = 0
   while at <= last_place:
     place = at
@@ -1577,8 +1799,10 @@ fn restListParts(program: Program, lists: Map<int, int>) -> RestListParts | null
 // hides such a function keeps its arguments. Each list is a new node after
 // the program's, at the id the checker gave it.
 // The lists are gathered on the program as the checker read it, before
-// `builtinNamed` renames: `restLists` numbers its lists in node order, so
-// a renamed call that gained or lost a list would shift every later id.
+// `builtinNamed` renames: `restLists` numbers its lists by module, in node
+// order within each module, so a renamed call that gained or lost a list
+// would shift every later id in that module's section, and every later
+// section's where that section's padded size changes.
 fn gatherRestArguments(program: Program, typed: Typed) -> Program:
   expanded = restListsOf(program, typed.rest_lists) ?: restLists(program)
   wireRestLists(expanded.program, expanded.rest_lists, typed)
@@ -1618,16 +1842,93 @@ fn wireListNodes(mut nodes: List<Node>, lists: Map<int, int>, typed: Typed):
 // again, as the checker read it (`Typer.builtin_names`), so lowering
 // reaches the built-in.
 fn builtinNamed(program: Program, typed: Typed) -> Program:
-  if typed.builtin_names.length() == 0: return program
+  dropped = foreignFills(program.nodes, typed)
+  if typed.builtin_names.length() == 0 and dropped.length() == 0: return program
   mut nodes = program.nodes
   builtinNamedNodes(mut nodes, typed)
   Program(...program, nodes: nodes)
 
-// `builtinNamed`'s change of `nodes`.
+// `builtinNamed`'s change of `nodes`, with each method call the checker read
+// without another method's defaults made so (`foreignFills`).
 fn builtinNamedNodes(mut nodes: List<Node>, typed: Typed):
   for id, short in typed.builtin_names:
     node = nodes.get(id) ?: continue
     if id >= 0 and id < nodes.length(): now nodes[id] = Node(...node, text: short)
+  dropped = foreignFills(nodes, typed)
+  withKids(mut nodes, dropped)
+
+// Each call `id` of `changes` with its new `kids`.
+fn withKids(mut nodes: List<Node>, changes: List<(int, List<int>)>):
+  for (id, kids) in changes:
+    node = nodes.get(id) ?: continue
+    if id >= 0 and id < nodes.length(): now nodes[id] = Node(...node, kids: kids)
+
+// `typed` with each call of its program that the checker read without
+// another method's defaults made so (`foreignFills`): the program the
+// inliner copies from and the node target builds.
+fn withoutForeignFills(typed: Typed) -> Typed:
+  mut owned = typed
+  withoutForeignFillsMut(mut owned)
+  owned
+
+fn withoutForeignFillsMut(mut typed: Typed):
+  dropped = foreignFills(typed.env.program.nodes, typed)
+  applyForeignFillsMut(mut typed, dropped)
+
+fn applyForeignFillsMut(mut typed: Typed, dropped: List<(int, List<int>)>):
+  if dropped.length() == 0: return
+  mut env = typed.env
+  mut program = env.program
+  mut nodes = program.nodes
+  now program.nodes = []
+  now env.program = program
+  now typed.env = env
+  withKids(mut nodes, dropped)
+  now program.nodes = nodes
+  now env.program = program
+  now typed.env = env
+
+// L1: each method call of `nodes` that the linker filled by its method's
+// name for methods other than the one the checker found, with its
+// arguments as the checker read them, the filled ones left out again
+// (typer_calls.lsc, `fillsDropped`). A call that holds fewer arguments
+// than the filled one's parameters has them left out already, so the
+// check's end (typer.lsc, `checkEnd`) and the programs the code generators
+// build may each make the change. It reads the nodes and writes none, so
+// a caller copies a program's nodes only where a call changes.
+fn foreignFills(nodes: List<Node>, typed: Typed) -> List<(int, List<int>)>:
+  program = typed.env.program
+  mut changes: List<(int, List<int>)> = []
+  if program.filled_owners.length() == 0: return changes
+  for id, _ in program.filled_owners:
+    node = nodes.get(id) ?: continue
+    if node.kind != "method" and node.kind != "optional-method-call": continue
+    resolved = typed.methods.get(id) ?: continue
+    // The JS function an interface's field holds is no method: it takes
+    // the call as written (typer_methods.lsc, `ForeignField`).
+    places = (
+      if resolved.startsWith("ForeignField|"):
+        filledPlaces(program, typed.sigs, id)
+      else:
+        fillsDropped(program, typed.sigs, id, resolvedCallee(resolved))
+    )
+    if places.length() == 0: continue
+    names = filledNames(program, typed.sigs, id) ?: continue
+    if node.kids.length() != names.length().add(1, saturate): continue
+    now changes.push((id, withoutPlaces(node.kids, 1, places)))
+  changes
+
+// The function a method call resolved to (`Typed.methods`), as the
+// checker's `arguments` took it: `S.f` of `Function|S.f`,
+// `MutFunction|S.f` and `Service|S.f`, and `I.f` of `Interface|I|f`; ""
+// for any other.
+fn resolvedCallee(resolved: str) -> str:
+  for prefix in ["Function|", "MutFunction|", "Service|"]:
+    if rest := resolved.stripPrefix(prefix): return rest
+  if rest := resolved.stripPrefix("Interface|"):
+    parts = rest.split("|")
+    return (parts.get(0) ?: "") + "." + (parts.get(1) ?: "")
+  ""
 
 // A fresh copy of the path `id` (a name, or fields of one), at the end
 // of `nodes`: its new id.

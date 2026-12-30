@@ -762,20 +762,20 @@ fn an_elif_chain_with_and_does_not_multiply_must_use_states() {
     );
 }
 
-// A struct constructor with many fallback fields, as in a reported case: 46 fields, 27
-// of them `values.get(key) ?: ""`, took 31 s and 19.8 GB to check. Both sides
-// of a `?:` with no task in it leave the same must-use state, and the check
-// kept both copies. Each field doubled them: 2^27 copies of one state. Call
-// arguments, a grouped wait's values, fields of `a and b`, and pipe cases
-// multiplied the copies the same way: with 25 to 30 of each, a check reached
-// 9 to 16 GB before a 30 s timeout stopped it. The paths out of each
+// A struct constructor with many fallback fields, as in a reported case: 46
+// fields, 27 of them `values.get(key) ?: ""`, took 31 s and 19.8 GB to check.
+// Both sides of a `?:` with no task in it leave the same must-use state, and
+// the check kept both copies. Each field doubled them: 2^27 copies of one
+// state. Call arguments, a grouped wait's values, fields of `a and b`, and pipe
+// cases multiplied the copies the same way: with 25 to 30 of each, a check
+// reached 9 to 16 GB before a 30 s timeout stopped it. The paths out of each
 // expression are now deduplicated.
 //
 // `fallback_constructor` gives `fallbacks` such fields, a `number(...)!`
 // field after every fourth, and a field `x: {x}` first. With `prebound`, each
 // field is bound to a local first, in the same order (the workaround in
-// that case), and the constructor reads the locals. Each field is on the same line
-// in both forms, so a diagnostic outside the fields has the same position.
+// that case), and the constructor reads the locals. Each field is on the same
+// line in both forms, so a diagnostic outside the fields has the same position.
 fn fallback_constructor(fallbacks: usize, prebound: bool, before: &str, x: &str, after: &str) -> String {
     let mut fields = vec![("x".to_string(), "str", x.to_string())];
     for i in 0..fallbacks {

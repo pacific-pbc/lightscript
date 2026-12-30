@@ -45,6 +45,8 @@
 //! copy of the tasks unit registers each task stack with Valgrind
 //! (`TASKS_CTGRIND`), so a task switch never reads as a new frame.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/patched_runtime.rs"]
 mod patched_runtime;
 #[path = "ed25519/reference.rs"]
@@ -1429,14 +1431,12 @@ fn valgrind(program: &Path) -> Output {
 }
 
 /// Whether a host without Valgrind fails the constant-time check instead of
-/// skipping it: with `LSC_REQUIRE_VALGRIND=1`, or on CI: `CI` set, or a
-/// CI runner, whose env file sets `LSC_CI_HOME`, as
+/// skipping it: with `LSC_REQUIRE_VALGRIND=1`, or on CI (`CI` or `LSC_CI_HOME`
+/// set and non-empty), as
 /// tests/browser_host_v2.rs checked for Chrome (it moved out with the browser host on Nov 28 2026). Every CI runner and
 /// every build host has Valgrind 3.22 since Nov 8 2026.
 fn valgrind_required() -> bool {
-    std::env::var_os("LSC_REQUIRE_VALGRIND").is_some_and(|v| v == "1")
-        || std::env::var_os("CI").is_some()
-        || std::env::var_os("LSC_CI_HOME").is_some()
+    std::env::var_os("LSC_REQUIRE_VALGRIND").is_some_and(|v| v == "1") || ci::on_ci()
 }
 
 /// `program`, built by lsc with `patches` and `TASKS_CTGRIND` made to its

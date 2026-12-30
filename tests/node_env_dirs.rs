@@ -6,6 +6,8 @@
 //!
 //! The whole file skips cleanly when `node` is not on PATH, except on CI.
 
+#[path = "support/ci.rs"]
+mod ci;
 mod env_dirs_common;
 
 #[path = "support/lsc_test_compiler.rs"]
@@ -29,7 +31,7 @@ fn node() -> Option<PathBuf> {
         .and_then(|path| std::env::split_paths(&path).map(|dir| dir.join("node")).find(|p| p.is_file()))
         .filter(|p| Command::new(p).arg("--version").output().is_ok_and(|o| o.status.success()));
     // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found.is_some() || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
+    assert!(found.is_some() || !ci::on_ci(), "`node` is not on PATH, and `CI` or `LSC_CI_HOME` is set");
     if found.is_none() {
         eprintln!("skipping: node is not installed");
     }

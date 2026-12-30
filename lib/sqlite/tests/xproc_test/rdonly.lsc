@@ -1,0 +1,332 @@
+// A backup that can't write the -shm. notedb serve holds its store open
+// with shared_index, and its backup runs sqlite3 -readonly as another
+// user, who can read every file and write none. C SQLite then opens the
+// -shm read-only and uses its read-only -shm mode (os_unix.c
+// unixOpenSharedMemory, isReadonly; wal.c WAL_SHM_RDONLY): it writes no
+// read mark and runs no recovery, so it reads only through what the
+// writer left in the -shm. Here the same user stands in for the other
+// one: the database, the -wal and the -shm go to 0444 after the writer
+// opened them (its handles stay read-write), so sqlite3's open of the -shm
+// read-write is refused. Where it isn't (root, or a process that may
+// override file modes), each group is skipped and says so; on CI (`CI` or
+// `LSC_CI_HOME` set; our CI sets `CI=1` for every test part) it fails
+// instead, so a runner that lost the lock-out can't pass by skipping.
+//
+// What failed on the store's host (Dec 15, 2026) was not the -shm: the
+// backup's open of the -wal read-write was refused (EACCES), and SQLite's
+// unixOpen then asks access(F_OK) whether the -wal exists before it falls
+// back to read-only. access() checks with the real uid and no
+// capabilities, so in serve's 0700 folder it said no to the backup's
+// dynamic user, whose cap_dac_read_search lets it open the file but not
+// pass that check, and SQLite answered SQLITE_READONLY_DIRECTORY (1544)
+// as if the -wal were new. One user can't stand in for that; these cases
+// cover the read-only -shm path the backup takes once it can see the
+// -wal.
+import sqlite/api
+import sqlite/os
+import check
+import disk
+import registry
+import xpeer
+
+// `on_ci`: whether this is CI, where a group whose lock-out doesn't take
+// fails rather than skips (notLockedOut).
+pub fn readOnlyShmCases[log, fs, proc, task, random, clock](
+  start: check.Counts
+  dir: str
+  on_ci: bool
+) waits -> check.Counts:
+  let counts = start
+  now counts <= sqliteWriterReadOnlyShm(counts, dir + "/rshm-c.db", on_ci)
+  now counts <= engineWriterReadOnlyShm(counts, dir + "/rshm.db", on_ci)
+  now counts <= serveReadOnlyShm(counts, dir + "/rshm-serve.db", on_ci)
+  counts
+
+// A group whose lock-out didn't take (lockOut's "writable"): skipped, and
+// says so, counting nothing; on CI one failure, so a runner as root, or one
+// that may override file modes, doesn't stay green with only a skip line.
+fn notLockedOut[log](counts: check.Counts, group: str, on_ci: bool) -> check.Counts:
+  if on_ci:
+    return same(
+      counts
+      f'rshm ${group}: the -shm stays writable at 0444 (root?), and this is CI (CI or LSC_CI_HOME set), so it fails rather than skips'
+      "writable"
+      "locked out"
+    )
+  log(f'xproc rshm ${group}: skipped: the -shm stays writable at 0444 (root?)')
+  counts
+
+// One serve start over `path`, as notedb serve opens its store: a fresh
+// registry and sleeper, `PRAGMA journal_mode=WAL`, busy_timeout and
+// synchronous=FULL, then `k` commits. The database, -wal and -shm then go
+// to 0444 and a sqlite3 -readonly backs it up; the files go back and the
+// connection closes (serve stopping). The parts joined by "; ", or
+// "writable" where the -shm stays writable at 0444 (lockOut).
+fn serveStart[log, fs, proc, task, random, clock](path: str, k: int) waits -> str:
+  r = registry.newRegistry()
+  z = xpeer.sleep()
+  sl = task registry.sleepLoop(z.req, z.reply)
+  opened <= openWriter(path, r, z)
+  if opened is str:
+    slept <= sl
+    return opened
+  mut db = opened
+  mode = xpeer.rowsText((now db.query("PRAGMA journal_mode=WAL", [])).await)
+  busy = execText((now db.exec("PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL")).await)
+  wrote <= engineCommits(mut db, k)
+  shut <= lockOut(path)
+  let seen = ""
+  if shut == "": now seen <= roBackup(path, path + ".copy" + k.text())
+  back <= unlock(path)
+  fin <= xpeer.pair(mut db)
+  await now db.close()
+  slept <= sl
+  if shut == "writable": return shut
+  if shut != "": return "lockOut " + shut
+  f'${mode}; ${busy}; ${wrote}; ${seen}; ${back}; ${fin}'
+
+// notedb serve's own history: a store first written in rollback-journal
+// mode by an earlier serve (its -journal left empty), then served in WAL
+// mode with frames in the -wal, then served again after a restart. A
+// sqlite3 -readonly that can't write the -shm checks and copies it each
+// time.
+fn serveReadOnlyShm[log, fs, proc, task, random, clock](
+  start: check.Counts
+  path: str
+  on_ci: bool
+) waits -> check.Counts:
+  let counts = start
+  r = registry.newRegistry()
+  z = xpeer.sleep()
+  sl = task registry.sleepLoop(z.req, z.reply)
+  opened <= openWriter(path, r, z)
+  if opened is str:
+    slept <= sl
+    return same(counts, "rshm serve: open", opened, "open")
+  mut db = opened
+  made = execText(
+    (
+      now db.exec(
+        "CREATE TABLE c(id INTEGER PRIMARY KEY, n INTEGER, pad BLOB); INSERT INTO c VALUES(1, 0, zeroblob(3000)); INSERT INTO c VALUES(2, 0, zeroblob(3000))"
+      )
+    ).await
+  )
+  old <= engineCommits(mut db, 5)
+  legacy = xpeer.rowsText((now db.query("PRAGMA journal_mode", [])).await)
+  await now db.close()
+  slept <= sl
+  first <= serveStart(path, 20)
+  if first == "writable": return notLockedOut(counts, "serve", on_ci)
+  now counts = same(
+    counts
+    "rshm serve: a rollback-mode store served in WAL, 20 commits in the -wal: sqlite3 -readonly with a read-only -shm checks and copies"
+    f'${made}; ${old}; ${legacy}; ${first}'
+    "ok; ; truncate; wal; ok; ; ok; copy ok 2 25,25; ; 25,25"
+  )
+  second <= serveStart(path, 10)
+  same(
+    counts
+    "rshm serve: served again after a restart, 10 commits in the -wal: sqlite3 -readonly with a read-only -shm checks and copies"
+    second
+    "wal; ok; ; ok; copy ok 2 35,35; ; 35,35"
+  )
+
+// The control: a real sqlite3 writer, its frames in the -wal. A sqlite3
+// -readonly that can't write the -shm checks and copies the database.
+fn sqliteWriterReadOnlyShm[log, fs, proc](
+  start: check.Counts
+  path: str
+  on_ci: bool
+) waits -> check.Counts:
+  let counts = start
+  started <= startWriter(path)
+  if started is str: return same(counts, "rshm control: sqlite3", started, "started")
+  mut w = started
+  made <= xpeer.say(mut w, xpeer.schema() + xpeer.commits(20))
+  shut <= lockOut(path)
+  if shut != "":
+    back <= unlock(path)
+    gone <= xpeer.stopWriter(mut w, true)
+    if shut == "writable": return notLockedOut(counts, "control", on_ci)
+    return same(counts, "rshm control: chmod", shut, "")
+  got <= roBackup(path, path + ".copy")
+  back <= unlock(path)
+  gone <= xpeer.stopWriter(mut w, true)
+  same(
+    counts
+    "rshm control: sqlite3 writer, frames in the -wal; sqlite3 -readonly with a read-only -shm checks and copies"
+    f'${made.replace("\n", " ")}; ${got}; ${back}'
+    "wal 0; ok; copy ok 2 20,20; "
+  )
+
+// notedb serve's open: the engine writes with shared_index, and a sqlite3
+// -readonly that can't write the -shm checks and copies the database with
+// frames in the -wal, after a checkpoint copied them all, after the next
+// commit started the log over, and after a TRUNCATE checkpoint and more
+// commits.
+fn engineWriterReadOnlyShm[log, fs, proc, task, random, clock](
+  start: check.Counts
+  path: str
+  on_ci: bool
+) waits -> check.Counts:
+  let counts = start
+  r = registry.newRegistry()
+  z = xpeer.sleep()
+  sl = task registry.sleepLoop(z.req, z.reply)
+  opened <= openWriter(path, r, z)
+  if opened is str:
+    slept <= sl
+    return same(counts, "rshm engine: open", opened, "open")
+  mut db = opened
+  made <= engineSchema(mut db)
+  wrote <= engineCommits(mut db, 20)
+  shut <= lockOut(path)
+  if shut != "":
+    back <= unlock(path)
+    await now db.close()
+    slept <= sl
+    if shut == "writable": return notLockedOut(counts, "engine", on_ci)
+    return same(counts, "rshm engine: chmod", shut, "")
+  in_log <= roBackup(path, path + ".copy1")
+  now counts = same(
+    counts
+    "rshm engine writer, 20 commits in the -wal: sqlite3 -readonly with a read-only -shm checks and copies"
+    f'${made}; ${wrote}; ${in_log}'
+    "ok; ; ok; copy ok 2 20,20"
+  )
+  before <= shmInfo(path)
+  passive = ckptWhole(xpeer.rowsText((now db.query("PRAGMA wal_checkpoint(PASSIVE)", [])).await))
+  copied <= roBackup(path, path + ".copy2")
+  now counts = same(
+    counts
+    "rshm engine writer, after a PASSIVE checkpoint copied every frame: sqlite3 -readonly checks and copies"
+    f'${passive}; ${copied}'
+    "whole; ok; copy ok 2 20,20"
+  )
+  more <= engineCommits(mut db, 5)
+  after <= shmInfo(path)
+  restarted <= roBackup(path, path + ".copy3")
+  now counts = same(
+    counts
+    "rshm engine writer, after the next commits started the log over: sqlite3 -readonly checks and copies"
+    f'${more}; ${startedOver(before, after)}; ${restarted}'
+    "; started over; ok; copy ok 2 25,25"
+  )
+  truncate = ckptWhole(xpeer.rowsText((now db.query("PRAGMA wal_checkpoint(TRUNCATE)", [])).await))
+  empty <= roBackup(path, path + ".copy4")
+  more2 <= engineCommits(mut db, 3)
+  truncated <= roBackup(path, path + ".copy5")
+  back <= unlock(path)
+  fin <= xpeer.pair(mut db)
+  await now db.close()
+  slept <= sl
+  same(
+    counts
+    "rshm engine writer, after a TRUNCATE checkpoint and after 3 more commits: sqlite3 -readonly checks and copies"
+    f'${truncate}; ${empty}; ${more2}; ${truncated}; ${back}; ${fin}'
+    "whole; ok; copy ok 2 25,25; ; ok; copy ok 2 28,28; ; 28,28"
+  )
+
+// The database, its -wal and its -shm made 0444: "" once sqlite3 can't
+// open the -shm read-write, "writable" where this process still can (so
+// sqlite3 could too), else what failed.
+fn lockOut[fs](path: str) waits -> str:
+  for f in [path, path + "-wal", path + "-shm"]:
+    m <= fs.chmod(f, mode: 0o444)
+    if m is IoError: return f + ": " + m.message
+  probe <= fs.open(path + "-shm", write: true, create: false, noFollow: true)
+  if probe is IoError: return ""
+  let h = probe
+  now h.close()
+  "writable"
+
+// The three files back at 0644: "" or what failed.
+fn unlock[fs](path: str) waits -> str:
+  for f in [path, path + "-wal", path + "-shm"]:
+    m <= fs.chmod(f, mode: 0o644)
+    if m is IoError: return f + ": " + m.message
+  ""
+
+// A checkpoint's row "busy,log,done": "whole" when it was not busy and
+// copied every frame, else the row.
+fn ckptWhole(row: str) -> str:
+  parts = row.split(",")
+  if parts.length() == 3 and parts.get(0) == "0" and parts.get(1) == parts.get(2): return "whole"
+  row
+
+// What the -shm holds: its size, mxFrame, the salts, nBackfill and the five
+// read marks (wal.c WalIndexHdr and WalCkptInfo), as text, and the salts
+// alone, which a log started over changes.
+struct ShmInfo:
+  text: str
+  salts: str
+
+fn shmInfo[fs](path: str) waits -> ShmInfo:
+  got <= fs.readBytes(path + "-shm")
+  if got is IoError: return ShmInfo(text: "-shm: " + got.message, salts: "")
+  if got.length() < 136: return ShmInfo(text: f'-shm: ${got.length()} bytes', salts: "")
+  let marks = ""
+  let i = 0
+  while i < 5:
+    m = got.u32Le(i.mul(4, saturate).add(100, saturate)) ?: uint32(0)
+    t = if m == uint32(0xffffffff): "unused" else: m.text()
+    now marks = if i == 0: t else: marks + "," + t
+    now i = i.add(1, saturate)
+  mx = got.u32Le(16) ?: uint32(0)
+  backfill = got.u32Le(96) ?: uint32(0)
+  salts = (got.slice(32, 40) ?: Bytes.withCapacity(0)).hex()
+  ShmInfo(
+    text: f'-shm ${got.length()} bytes, mxFrame ${mx}, nBackfill ${backfill}, aReadMark ${marks}'
+    salts: salts
+  )
+
+// "started over" when the salts changed between the two reads, else both.
+fn startedOver(before: ShmInfo, after: ShmInfo) -> str:
+  if before.salts != "" and after.salts != "" and before.salts != after.salts: return "started over"
+  f'not started over: ${before.text}; ${after.text}'
+
+// notedb's backup of `src`: `sqlite3 -readonly` over a
+// read-only URI, `PRAGMA quick_check`, then `VACUUM INTO 'to'`; then the
+// copy's integrity_check, row count and counters. "ok; copy ok 2 a,b", or
+// what went wrong, with the -shm's state and sqlite3's error log (`.log
+// stderr`, which gives each error's extended code).
+fn roBackup[log, fs, proc](src: str, to: str) waits -> str:
+  ran <= proc.output(
+    xpeer.sqlite3Path()
+    args: [
+      "-init"
+      "/dev/null"
+      "-bail"
+      "-batch"
+      "-readonly"
+      "-cmd"
+      ".log stderr"
+      "-cmd"
+      ".timeout 10000"
+      "file:" + src + "?mode=ro"
+      "PRAGMA quick_check;"
+      "VACUUM INTO '" + to + "';"
+    ]
+    timeout_ms: 60000
+  )
+  if ran is IoError: return "sqlite3: " + ran.message
+  said = (ran.stdout.textLossy()).trim().replace("\n", " ")
+  if ran.status != 0:
+    state <= shmInfo(src)
+    why = (ran.stderr.textLossy()).trim().replace("\n", " | ")
+    log(f'xproc rshm: sqlite3 -readonly failed on ${src}: ${why}; ${state.text}')
+    return f'sqlite3 ${ran.status}: ${said}: ${why}'
+  chk <= proc.output(
+    xpeer.sqlite3Path()
+    args: [
+      "-init"
+      "/dev/null"
+      "-batch"
+      "-readonly"
+      to
+      "PRAGMA integrity_check; SELECT count(*) FROM c; SELECT (SELECT n FROM c WHERE id=1) || ',' || (SELECT n FROM c WHERE id=2);"
+    ]
+    timeout_ms: 60000
+  )
+  if chk is IoError: return said + "; copy: " + chk.message
+  f'${said}; copy ${(chk.stdout.textLossy()).trim().replace("\n", " ")}'

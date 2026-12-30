@@ -5,11 +5,14 @@
 //! several files, in an imported module and in a `--dep` package, natively
 //! and on node, and `lsc fix`, which adds each import a file is missing.
 
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use ci::node_available;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
 /// A project of its own: its `.git` makes it the root `lsc fix` logs in
 /// (`.lightscript/fix.log`), not the checkout that holds the test's folder.
@@ -42,14 +45,6 @@ fn text(bytes: &[u8]) -> String {
 
 fn read(dir: &Path, path: &str) -> String {
     std::fs::read_to_string(dir.join(path)).unwrap()
-}
-
-fn node_available() -> bool {
-    let found =
-        Command::new("node").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok();
-    // On CI the node runs must run: a missing `node` fails rather than skips.
-    assert!(found || std::env::var_os("CI").is_none(), "`node` is not on PATH, and `CI` is set");
-    found
 }
 
 /// `lsc run --dev` with `args` in a workspace of `files`, natively and,

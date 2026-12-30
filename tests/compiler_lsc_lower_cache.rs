@@ -42,6 +42,13 @@
 //!     that look inside one for it, and a run's methods part is the same
 //!     where its module sits elsewhere.
 
+#[path = "support/base64.rs"]
+mod base64;
+#[path = "support/sha256.rs"]
+mod sha256;
+
+#[path = "support/cache_seal.rs"]
+mod cache_seal;
 #[path = "support/comments.rs"]
 mod comments;
 #[path = "support/docstrings.rs"]
@@ -224,7 +231,7 @@ fn build_in(directory: &Path, cache: &Path, args: &[&str], vars: &[(&str, &str)]
         // The keys' memo takes its default too (on, or verify in
         // LightScript's CI); a test that needs a mode sets it.
         .env_remove("LSC_LOWER_KEY_MEMO")
-        // The module keys too (off when unset everywhere while their containment lasts).
+        // The module keys too (unset: verify in CI and on our runners, on elsewhere).
         .env_remove("LSC_MODULE_KEYS")
         // The check cache too, so a developer's `LSC_CHECK_CACHE` doesn't
         // change what these builds exercise: it takes its default.
@@ -605,6 +612,114 @@ fn lower_free_on_and_off_build_the_same_bytes() {
     );
 }
 
+/// `LSC_LOWER_KEEP_EARLY` changes only when the fresh runs are kept (in a
+/// task before the inlining, or after the lowering with `off`), never the
+/// code or what the cache keeps: for each target, a build that lowers two
+/// modules afresh gives the bytes and the lines a build with no cache gives,
+/// with the switch on and with it off, and the next build, which edits one of
+/// them, finds the other kept. A value it does not take stops lsc before any
+/// work.
+#[test]
+fn lower_keep_early_on_and_off_build_the_same_bytes_and_keep_the_runs() {
+    for target in TARGETS {
+        let directory = scratch(&format!("lower-keep-early-{target}"));
+        program(&directory);
+        let args = ["build", "--target", target, "main.lsc", "-o", "out"];
+        let (_, _, cold) = outcome(&directory, &args, &[]);
+        assert_eq!(modules_said(&cold), ["miss (root)", "miss shapes", "miss util"]);
+        let mut util_was = "\"hello\"".to_string();
+        let mut shapes_was = "${p.x},${p.y}".to_string();
+        for mode in ["on", "off"] {
+            let util_now = format!("\"hello, {mode}\"");
+            edit(&directory, "util/util.lsc", &util_was, &util_now);
+            util_was = util_now;
+            let shapes_now = format!("${{p.x}}-{mode}-${{p.y}}");
+            edit(&directory, "shapes/shapes.lsc", &shapes_was, &shapes_now);
+            shapes_was = shapes_now;
+            let (bytes, printed, built) = outcome(&directory, &args, &[("LSC_LOWER_KEEP_EARLY", mode)]);
+            assert_eq!(modules_said(&built), ["hit (root)", "miss shapes", "miss util"], "{target} {mode}");
+            // The early keep runs with `on` and not with `off`.
+            let early = text(&built.stderr).contains("fresh runs kept before the inlining");
+            assert_eq!(early, mode == "on", "{target} {mode}: the early keep's log line");
+            let (fresh, fresh_printed, _) = outcome(&directory, &args, &[("LSC_BUILD_CACHE", "off")]);
+            assert!(
+                bytes == fresh,
+                "{target}: LSC_LOWER_KEEP_EARLY={mode} gave other bytes than a build with no cache"
+            );
+            assert_eq!(printed, fresh_printed, "{target} {mode}");
+            // What that build kept: shapes' fresh run, which an edit to util
+            // alone finds.
+            let util_next = format!("\"hello again, {mode}\"");
+            edit(&directory, "util/util.lsc", &util_was, &util_next);
+            util_was = util_next;
+            let (_, _, next) = outcome(&directory, &args, &[]);
+            assert_eq!(
+                modules_said(&next),
+                ["hit (root)", "hit shapes", "miss util"],
+                "{target} {mode}: kept"
+            );
+        }
+    }
+    let directory = scratch("lower-keep-early-refused");
+    program(&directory);
+    let refused =
+        build_with(&directory, &["build", "main.lsc", "-o", "out"], &[("LSC_LOWER_KEEP_EARLY", "yes")]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(
+        text(&refused.stderr),
+        "error: LSC_LOWER_KEEP_EARLY=yes is not a mode of lsc's lowering: write on or off, or leave it unset for on\n"
+    );
+}
+
+/// The fresh runs' bytes are made in tasks of 64 runs (lower_cache.lsc,
+/// `keptRunBytesIn`) and joined back by index: a cold build of a program of
+/// more modules than one task holds keeps each module's lowering under its
+/// own key, which a warm build under `LSC_LOWER_CACHE=verify` confirms by
+/// comparing every kept run with that module lowered again; with the early
+/// keep on and off.
+#[test]
+fn runs_kept_in_tasks_hold_each_modules_own_lowering() {
+    let count = 70;
+    for mode in ["on", "off"] {
+        let directory = scratch(&format!("many-runs-{mode}"));
+        let mut main = String::new();
+        for n in 0..count {
+            main.push_str(&format!("import m{n}\n"));
+            std::fs::create_dir_all(directory.join(format!("m{n}"))).unwrap();
+            std::fs::write(
+                directory.join(format!("m{n}/m{n}.lsc")),
+                format!("pub fn value() -> str:\n  \"module {n}\"\n"),
+            )
+            .unwrap();
+        }
+        main.push_str("\nfn main[log]():\n");
+        for n in 0..count {
+            main.push_str(&format!("  log(m{n}.value())\n"));
+        }
+        std::fs::write(directory.join("main.lsc"), &main).unwrap();
+        let args = ["build", "main.lsc", "-o", "out"];
+        let cold = build_with(&directory, &args, &[("LSC_LOWER_KEEP_EARLY", mode)]);
+        assert!(cold.status.success(), "{mode}: the cold build failed: {}", text(&cold.stderr));
+        // An edit to one module: each other module's kept run is read back,
+        // and verify lowers it again and compares the two.
+        edit(&directory, "m0/m0.lsc", "\"module 0\"", "\"module 0, again\"");
+        let verify = build_with(&directory, &args, &[("LSC_LOWER_CACHE", "verify")]);
+        let err = text(&verify.stderr);
+        assert!(verify.status.success(), "{mode}: verify found a kept run that differs: {err}");
+        let matched: usize = err
+            .lines()
+            .find_map(|line| {
+                line.split("lowering cache verify: ").nth(1)?.strip_suffix(" kept runs match")?.parse().ok()
+            })
+            .unwrap_or_else(|| panic!("{mode}: no `kept runs match` line in: {err}"));
+        assert!(
+            matched >= count - 1,
+            "{mode}: verify compared {matched} kept runs, fewer than {}: {err}",
+            count - 1
+        );
+    }
+}
+
 #[test]
 fn an_edit_keeps_the_other_modules_lowering() {
     for target in TARGETS {
@@ -799,10 +914,8 @@ fn a_reached_only_edit_to_what_the_cut_drops_keeps_the_other_modules() {
     for target in TARGETS {
         let directory = scratch(&format!("reached-keeps-{target}"));
         program(&directory);
-        // `other` stays unreached throughout: a cut that skips no body at
-        // all takes the checker's whole `looks_inside`, which may differ
-        // from a cut's (typer.lsc, `Typed.looks_inside`), and that flag is
-        // rightly every run's (G).
+        // `other` stays unreached throughout so the cut skips a body on both
+        // builds.
         edit(
             &directory,
             "util/util.lsc",
@@ -1048,12 +1161,16 @@ fn edits() -> [Edit; 22] {
             "pub fn twice(n: int in 0..1000) -> str:\n  (n * 2).text()",
             &["shapes"],
         ),
+        // Under `LSC_MODULE_KEYS=on` (unset outside CI and our runners), each run
+        // keys only the methods its own module reaches, so adding a method on
+        // `Point` in `shapes` misses only `shapes`; `(root)` and `util` hit.
+        // Under `verify` (unset in CI) every module misses (`each_edit_of_shard`).
         (
             "method",
             "shapes/shapes.lsc",
             "  fn sum",
             "  fn diff(self) -> int:\n    self.x.sub(self.y, saturate)\n\n  fn sum",
-            &[],
+            &["(root)", "util"],
         ),
         ("warning", "util/util.lsc", "  n * 2\n", "  unused = 1\n  n * 2\n", &["(root)", "shapes"]),
         // An edit to a generic's body moves only its own module's key: G
@@ -1150,7 +1267,10 @@ fn each_edit_of_shard(shard: usize) {
     let mut wrong: Vec<String> = Vec::new();
     for (target, at) in shard_runs(shard) {
         let (name, file, old, new, hits) = edits[at];
-        let args = ["build", "--target", target, "main.lsc", "-o", "out"];
+        // Whole (`--all-functions`): the edits' lists name what a build that
+        // lowers every function keeps, an edit to a function nothing calls
+        // among them, which a plain build, cut to what it reaches, never lowers.
+        let args = ["build", "--all-functions", "--target", target, "main.lsc", "-o", "out"];
         // A cache of its own: an earlier edit that moved the same ids
         // would have stored the other modules under this edit's keys.
         let directory = scratch(&format!("edits-{target}-{at}"));
@@ -1158,6 +1278,10 @@ fn each_edit_of_shard(shard: usize) {
         outcome(&directory, &args, &[]);
         edit(&directory, file, old, new);
         let (kept, kept_printed, said) = outcome(&directory, &args, &[]);
+        // Under CI and our runners, unset `LSC_MODULE_KEYS` defaults to `verify`
+        // (today's G decides reuse, so adding a method misses all modules);
+        // outside CI, unset defaults to `on` (`(root)` and `util` hit).
+        let hits: &[&str] = if name == "method" && module_keys_said(&said).is_some() { &[] } else { hits };
         let expected: Vec<String> = ["(root)", "shapes", "util"]
             .iter()
             .map(|module| format!("{} {module}", if hits.contains(module) { "hit" } else { "miss" }))
@@ -1274,17 +1398,19 @@ fn an_unknown_mode_is_refused() {
 }
 
 /// `bytes` as the entry at `path`, with its meta file naming the new file
-/// (cache.lsc, `programIdentity`: its size, inode and time), so the cache
+/// (cache.lsc, `programIdentity`: its size, inode, modification time and
+/// status change time) and sealed again (`cacheSealedWrite`), so the cache
 /// reads it as whole and only its decoding or verify can tell.
 fn rewrite_entry(path: &Path, bytes: &[u8]) {
     use std::os::unix::fs::MetadataExt;
     std::fs::write(path, bytes).unwrap();
     let info = std::fs::metadata(path).unwrap();
     let identity = format!(
-        "{} {} {}",
+        "{} {} {} {}",
         info.len(),
         info.ino(),
-        info.mtime() as i128 * 1_000_000_000 + info.mtime_nsec() as i128
+        info.mtime() as i128 * 1_000_000_000 + info.mtime_nsec() as i128,
+        info.ctime() as i128 * 1_000_000_000 + info.ctime_nsec() as i128
     );
     let meta = path.with_extension("meta");
     let was = std::fs::read_to_string(&meta).unwrap();
@@ -1292,6 +1418,7 @@ fn rewrite_entry(path: &Path, bytes: &[u8]) {
     assert!(lines.len() == 3, "a meta file of three parts: {was:?}");
     lines[1] = &identity;
     std::fs::write(&meta, lines.join("\n")).unwrap();
+    cache_seal::reseal_meta(&meta);
 }
 
 #[test]
@@ -1645,7 +1772,7 @@ fn same_as_fresh(directory: &Path, args: &[&str], name: &str) -> Output {
     said
 }
 
-/// The fields of `ACCESSORS_STRUCT`, and so its accessors' names.
+/// The fields of the struct `P` that `accessors_module` writes, and so its accessors' names.
 const ACCESSOR_FIELDS: usize = 10;
 
 /// How many accessors `accessors_module` writes: two over each field.
@@ -2697,7 +2824,8 @@ fn a_rewritten_call_keeps_the_types_its_slot_nodes_name() {
     std::fs::create_dir_all(directory.join("m")).unwrap();
     std::fs::write(directory.join("m/a.lsc"), FK_REWRITE_A).unwrap();
     std::fs::write(directory.join("m/b.lsc"), FK_REWRITE_B).unwrap();
-    let args = ["build", "--target", "x86_64-linux", "main.lsc", "-o", "out"];
+    // Whole (`--all-functions`), so every run of `m` is lowered and kept.
+    let args = ["build", "--all-functions", "--target", "x86_64-linux", "main.lsc", "-o", "out"];
     let (_, _, cold) = outcome(&directory, &args, &[]);
     let (_, total) = runs_kept(&cold);
     edit(&directory, "m/a.lsc", "pub fn other() -> int:\n  1\n", "pub fn other() -> int:\n  2\n");
@@ -4251,10 +4379,9 @@ fn the_module_keys_modes() {
     assert!(module_keys_said(&on).is_none());
     assert!(!lower_entries(&directory).is_empty(), "on kept no lowering");
 
-    // Unset: off everywhere, CI and our runners included, while the
-    // containment of verify's op difference on main stands (switches.jsonl,
-    // lightscript/module-keys); a user's build is off as before. Each
-    // build edits `c` first, so it lowers again rather than keep the build.
+    // Unset: `verify` in CI and on our runners (`fixInCi`) and `on` in a user's
+    // build (switches.jsonl, lightscript/module-keys). Each build edits `c`
+    // first, so it lowers again rather than keep the build.
     let directory = scratch("module-keys-default");
     waits_program(&directory);
     // Not a runner: none of the variables that make one (fix_on_build.lsc,
@@ -4270,12 +4397,12 @@ fn the_module_keys_modes() {
         ("TEAMCITY_VERSION", ""),
     ];
     let cases = [
-        ("LightScript's CI", [&[("CI", "1"), ("LSC_CI_RUN_KIND", "")][..], &user[..]].concat(), false),
-        ("a step's CI", [&[("CI", "1"), ("LSC_CI_RUN_KIND", "step")][..], &user[..]].concat(), false),
+        ("LightScript's CI", [&[("CI", "1"), ("LSC_CI_RUN_KIND", "")][..], &user[..]].concat(), true),
+        ("a step's CI", [&[("CI", "1"), ("LSC_CI_RUN_KIND", "step")][..], &user[..]].concat(), true),
         (
             "a runner",
             [&user[..], &[("CI", "false"), ("LSC_CI_RUN_KIND", ""), ("LSC_STRICT_RUNNER", "1")][..]].concat(),
-            false,
+            true,
         ),
         ("a user's build", [&[("CI", "false"), ("LSC_CI_RUN_KIND", "")][..], &user[..]].concat(), false),
     ];
@@ -4285,6 +4412,14 @@ fn the_module_keys_modes() {
         let (_, _, said) = outcome(&directory, &args, vars);
         assert_eq!(module_keys_said(&said).is_some(), *verify, "{name}: {}", text(&said.stderr));
     }
+    // Making `a` wait in a user's build (unset -> `on`) must keep `c` hitting.
+    edit(&directory, "a/a.lsc", AREA_WAITS.0, AREA_WAITS.1);
+    let (_, _, default_warm) = outcome(&directory, &args, &cases[3].1);
+    assert!(
+        modules_said(&default_warm).contains(&"hit c".to_string()),
+        "unset default outside CI did not use module keys: {}",
+        text(&default_warm.stderr)
+    );
 
     let refused = build_with(&directory, &args, &[("LSC_MODULE_KEYS", "maybe")]);
     let err = text(&refused.stderr);
@@ -4436,7 +4571,9 @@ fn missed(said: &[String]) -> Vec<String> {
 /// lowering.
 #[test]
 fn a_new_method_moves_only_its_own_modules_key() {
-    let args = ["build", "main.lsc", "-o", "out"];
+    // Whole (`--all-functions`): a plain build, cut to what it reaches,
+    // never lowers the new method, so no key moves there at all.
+    let args = ["build", "--all-functions", "main.lsc", "-o", "out"];
     let on = module_vars("on");
     let directory = scratch("module-keys-new-method-on");
     methods_program(&directory);
@@ -4648,4 +4785,196 @@ fn verify_logs_the_new_key_only_hits_a_one_job_lowering_left_uncompared() {
     assert!(err.contains(&format!("lowering module keys uncompared: {n} of {n} new-key-only hits")), "{err}");
     let (fresh, _, _) = outcome(&directory, &args, &[("LSC_BUILD_CACHE", "off")]);
     assert!(kept == fresh, "the one-job lowering gave other bytes");
+}
+
+/// The line a build says under `LSC_BUILD_CACHE_LOG=1` where the split
+/// lowering lsc picked failed and the program lowered again as one job
+/// (units_cache.lsc, `cachedLowerPlanned`).
+const SPLIT_RETRIED: &str =
+    "lsc build: lowering: the split lsc picked failed, so the program lowered again as one job";
+
+/// The start of the line a build says where a runtime unit's split
+/// lowering failed and the unit lowered again as one job; the units' names
+/// follow.
+const UNITS_SPLIT_RETRIED: &str = "lsc build: lowering: the split lsc picked failed for runtime units ";
+
+/// `build_with` with no cache home: no `XDG_CACHE_HOME` and no `HOME`, as
+/// a sandboxed build action runs it, its temporary folder `directory/tmp`.
+fn build_without_home(directory: &Path, args: &[&str], vars: &[(&str, &str)]) -> Output {
+    let tmp = directory.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mut command = Command::new(lsc_bound());
+    command
+        .current_dir(directory)
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("HOME")
+        .env("TMPDIR", &tmp)
+        .env("LSC_BUILD_CACHE_LOG", "1")
+        .env_remove("LSC_BUILD_CACHE")
+        .env_remove("LSC_LOWER_CACHE")
+        // The keys' memo and the module keys take their defaults, as in
+        // `build_in`.
+        .env_remove("LSC_LOWER_KEY_MEMO")
+        .env_remove("LSC_MODULE_KEYS")
+        .env_remove("LSC_CHECK_CACHE");
+    for (name, value) in vars {
+        command.env(name, value);
+    }
+    output_of(command.args(args))
+}
+
+/// A split lowering of the program that fails and lowers again as one job
+/// says so, with a store and without one (no cache home, or the build cache
+/// off), and gives the bytes a build whose split did not fail gives; that
+/// build says nothing of it. The split fails through the test-only
+/// `LSC_TEST_LOWER_SPLIT_FAIL=1` (lower.lsc, `lowerSplitTestFail`).
+#[test]
+fn a_split_lowering_that_lowers_again_as_one_job_says_so() {
+    let args = ["build", "main.lsc", "-o", "out"];
+    let directory = scratch("split-retried-line");
+    waits_program(&directory);
+    let forced = ("LSC_TEST_LOWER_SPLIT_FAIL", "1");
+    let (plain, _, unforced) = outcome(&directory, &args, &[]);
+    let err = text(&unforced.stderr);
+    assert!(!err.contains(SPLIT_RETRIED), "a split that did not fail was retried: {err}");
+    assert!(!err.contains(UNITS_SPLIT_RETRIED), "a unit's split that did not fail was retried: {err}");
+    let (cold, _, with_store) = outcome_in(&directory, &directory.join("cache-forced"), &args, &[forced]);
+    let (off, _, cache_off) = outcome(&directory, &args, &[forced, ("LSC_BUILD_CACHE", "off")]);
+    let no_home = build_without_home(&directory, &args, &[forced]);
+    let no_home_err = text(&no_home.stderr);
+    assert!(no_home.status.success(), "the build with no cache home failed: {no_home_err}");
+    let homeless = std::fs::read(directory.join("out")).unwrap();
+    for (way, output) in
+        [("a cold store", &with_store), ("the cache off", &cache_off), ("no cache home", &no_home)]
+    {
+        let err = text(&output.stderr);
+        assert!(err.contains(SPLIT_RETRIED), "with {way}, the retried split was not said: {err}");
+    }
+    assert!(cold == plain, "the one-job lowering with a store gave other bytes");
+    assert!(off == plain, "the one-job lowering with the cache off gave other bytes");
+    assert!(homeless == plain, "the one-job lowering with no cache home gave other bytes");
+}
+
+/// A runtime unit's split lowering that fails and lowers again as one job
+/// says so, naming the unit, apart from the program's line, with no cache
+/// home and with a cold store (a warm one reads the units back), and gives
+/// the same bytes. The units' splits alone fail through the test-only
+/// `LSC_TEST_LOWER_SPLIT_FAIL=units` (lower.lsc, `lowerUnitSplitTestFail`).
+#[test]
+fn a_runtime_units_split_lowering_that_lowers_again_as_one_job_says_so() {
+    let args = ["build", "main.lsc", "-o", "out"];
+    let directory = scratch("units-split-retried-line");
+    waits_program(&directory);
+    let forced = ("LSC_TEST_LOWER_SPLIT_FAIL", "units");
+    let (plain, _, _) = outcome(&directory, &args, &[]);
+    let (cold, _, with_store) = outcome_in(&directory, &directory.join("cache-units"), &args, &[forced]);
+    let no_home = build_without_home(&directory, &args, &[forced]);
+    let no_home_err = text(&no_home.stderr);
+    assert!(no_home.status.success(), "the build with no cache home failed: {no_home_err}");
+    let homeless = std::fs::read(directory.join("out")).unwrap();
+    for (way, output) in [("a cold store", &with_store), ("no cache home", &no_home)] {
+        let err = text(&output.stderr);
+        let line = err.lines().find(|l| l.starts_with(UNITS_SPLIT_RETRIED));
+        let line =
+            line.unwrap_or_else(|| panic!("with {way}, the units' retried splits were not said: {err}"));
+        let names = line[UNITS_SPLIT_RETRIED.len()..].split(", so each").next().unwrap();
+        assert!(!names.is_empty(), "with {way}, the line named no unit: {line}");
+        assert!(!err.contains(SPLIT_RETRIED), "with {way}, the program's split was said to fail: {err}");
+    }
+    assert!(cold == plain, "the units' one-job lowerings with a store gave other bytes");
+    assert!(homeless == plain, "the units' one-job lowerings with no cache home gave other bytes");
+}
+
+/// A module that calls a flow-narrowed closure (`Held<T>` `:=` and optional
+/// union `!= null`) hashes `ClosureCall|<ty>` by type name rather than raw
+/// type id (`lower_cache.lsc`, `lower_key_memo.lsc`):
+/// 1. Interning a new type in an earlier module shifts type ids without
+///    missing the untouched later module's lowering, matching an uncached
+///    build and passing both `LSC_LOWER_CACHE=verify` and
+///    `LSC_LOWER_KEY_MEMO=verify`.
+/// 2. Changing only the closure's body or signature in the later module
+///    misses its lowering and rebuilds an executable with the new behavior.
+#[test]
+fn a_narrowed_closure_call_lower_cache_hits_on_id_shift_and_misses_on_closure_edit() {
+    let args = ["build", "main.lsc", "-o", "out"];
+    let directory = scratch("narrowed-closure-call");
+    std::fs::create_dir_all(directory.join("early")).unwrap();
+    std::fs::create_dir_all(directory.join("late")).unwrap();
+    std::fs::write(directory.join("early/early.lsc"), "pub fn seed() -> int:\n  1\n").unwrap();
+    std::fs::write(
+        directory.join("late/late.lsc"),
+        "struct Held<T>:\n  value: T | null\n\npub fn run(x: int) -> str:\n  inc = n => n.add(1, saturate).text()\n  held = Held(value: inc)\n  let a = \"\"\n  if cb := held.value: now a = cb(x)\n  opt = if x > 0: inc else: null\n  let b = \"\"\n  if opt != null: now b = opt(x)\n  a + \" \" + b\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("main.lsc"),
+        "import early\nimport late\n\nfn main[log]():\n  log(f'${early.seed()} ${late.run(3)}')\n",
+    )
+    .unwrap();
+    let run_out = |dir: &Path| -> String {
+        let out = output_of(&mut Command::new(dir.join("out")));
+        assert!(out.status.success(), "out failed: {}", text(&out.stderr));
+        text(&out.stdout).trim().to_string()
+    };
+    let verify_same = |dir: &Path, step: &str, kept: &[u8], printed: &str| {
+        let (fresh, fresh_printed, _) = outcome(dir, &args, &[("LSC_BUILD_CACHE", "off")]);
+        assert!(kept == fresh, "{step}: lower cache gave other bytes than uncached build");
+        assert_eq!(printed, fresh_printed, "{step}: other warnings");
+        let (verified, _, vsaid) =
+            outcome(dir, &args, &[("LSC_LOWER_CACHE", "verify"), ("LSC_LOWER_KEY_MEMO", "verify")]);
+        assert!(verified == fresh, "{step}: verify gave other bytes: {}", text(&vsaid.stderr));
+    };
+
+    // Cold build.
+    let (cold, cold_printed, _) = outcome(&directory, &args, &[]);
+    assert_eq!(run_out(&directory), "1 4 4");
+    verify_same(&directory, "cold", &cold, &cold_printed);
+
+    // 1. Shift type ids in `early` without touching `late`: `late` must hit.
+    edit(&directory, "early/early.lsc", "  1\n", "  xs: List<bool> = [true]\n  xs.length()\n");
+    let (shifted, shifted_printed, shifted_said) = outcome(&directory, &args, &[]);
+    let log = text(&shifted_said.stderr);
+    assert_eq!(
+        modules_said(&shifted_said),
+        ["hit (root)", "miss early", "hit late"],
+        "id shift should keep late's lowering: {log}"
+    );
+    assert_eq!(run_out(&directory), "1 4 4");
+    verify_same(&directory, "id shift", &shifted, &shifted_printed);
+
+    // 2. Edit only the narrowed closure's body in `late`: `late` must miss and rebuild.
+    edit(
+        &directory,
+        "late/late.lsc",
+        "  inc = n => n.add(1, saturate).text()\n",
+        "  inc = n => n.add(10, saturate).text()\n",
+    );
+    let (body_edit, body_printed, body_said) = outcome(&directory, &args, &[]);
+    let log = text(&body_said.stderr);
+    assert_eq!(
+        modules_said(&body_said),
+        ["hit (root)", "hit early", "miss late"],
+        "closure body edit must miss late: {log}"
+    );
+    assert_eq!(run_out(&directory), "1 13 13");
+    verify_same(&directory, "closure body edit", &body_edit, &body_printed);
+
+    // 3. Edit the narrowed closure's signature (parameter type int -> str) in `late`.
+    edit(
+        &directory,
+        "late/late.lsc",
+        "  inc = n => n.add(10, saturate).text()\n",
+        "  inc = s => \"v\" + s\n",
+    );
+    edit(&directory, "late/late.lsc", "now a = cb(x)", "now a = cb(x.text())");
+    edit(&directory, "late/late.lsc", "now b = opt(x)", "now b = opt(x.text())");
+    let (sig_edit, sig_printed, sig_said) = outcome(&directory, &args, &[]);
+    let log = text(&sig_said.stderr);
+    assert_eq!(
+        modules_said(&sig_said),
+        ["hit (root)", "hit early", "miss late"],
+        "closure signature edit must miss late: {log}"
+    );
+    assert_eq!(run_out(&directory), "1 v3 v3");
+    verify_same(&directory, "closure signature edit", &sig_edit, &sig_printed);
 }

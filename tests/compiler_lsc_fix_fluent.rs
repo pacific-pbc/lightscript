@@ -386,11 +386,11 @@ fn fluent_keeps_let_mut_and_comments() {
     let _ = std::fs::remove_dir_all(&directory);
 }
 
-/// Each loop the rewrite leaves, and a `concat` under a test. Three that the rewrite would change: one that tests
-/// one key and stores another, one that logs before its test, and one
+/// Each loop the rewrite leaves, and a `concat` under a test. Three that the rewrite would change: one that
+/// tests one key and stores another, one that logs before its test, and one
 /// whose key starts at a value that logs; and a `concat` with a comment
-/// inside what it adds, which the rewrite would write twice. Also keys that call the program's own `length` and `add`, which never end
-/// for `n > 4`: the loop never calls the key of a list of one element,
+/// inside what it adds, which the rewrite would write twice. Also keys that call the program's own `length`
+/// and `add`, which never end for `n > 4`: the loop never calls the key of a list of one element,
 /// and `maxBy` would.
 const LEFT: &str = "error struct Bad:
   at: int
@@ -495,7 +495,7 @@ fn start[log]() -> int:
 
 fn started[log](items: List<Item>) -> Item | null:
   let best: Item | null = null
-  let best_n <= start()
+  let best_n = start()
   for x in items:
     if best == null or x.n > best_n:
       now best = x
@@ -558,9 +558,9 @@ fn main[log]():
   log(evens([[1], [2, 3]]).length())
   items = [Item(n: 5, m: 0, name: \"a\"), Item(n: 3, m: 0, name: \"b\")]
   log(pick(items)?.name ?: \"null\")
-  seen_best <= seen(items)
+  seen_best = seen(items)
   log(seen_best?.name ?: \"null\")
-  started_best <= started(items)
+  started_best = started(items)
   log(started_best?.name ?: \"null\")
   log(commented([1, 2]).length())
   log(longestSpinner([Spinner(n: 7, name: \"only\")])?.name ?: \"null\")
@@ -602,7 +602,7 @@ b.lsc:60: note: this loop could be `xs.maxBy(...)` but reads `best_len` after th
 b.lsc:69: note: this loop could be `xss.flatMap(xs => ...)` but adds to `out` under a test
 b.lsc:82: note: this loop could be `items.maxBy(...)` but keeps a key in `best_k` other than the one it tests
 b.lsc:92: note: this loop could be `items.maxBy(...)` but binds `_` before its test, and the rewrite would drop it: only a binding of `best` or of the key the test reads may come first
-b.lsc:105: note: this loop could be `items.maxBy(...)` but starts its key `best_n` at a value that waits, which the rule cannot prove ends and does nothing else
+b.lsc:105: note: this loop could be `items.maxBy(...)` but starts its key `best_n` at a value that calls `start`, which the rule cannot prove ends and does nothing else
 b.lsc:113: note: this loop could be `xs.map(x => ...)` but has a comment inside what it adds, which the rewrite would write twice
 b.lsc:132: note: this loop could be `items.maxBy(...)` but has a key that calls `.length()`, a method the program declares, which the rule cannot prove ends and does nothing else
 b.lsc:149: note: this loop could be `items.maxBy(...)` but has a key that calls `.add()`, a method the program declares, which the rule cannot prove ends and does nothing else
@@ -858,14 +858,14 @@ lsc fix --fluent: `lsc fix --fluent --check` names each place it left and why
 /// each element, in order, as the loop did.
 #[test]
 fn fluent_rewrites_an_element_that_waits() {
-    let waits = "fn twice[log](x: int) -> List<int>:\n  log(x)\n  [x, x]\n\nfn main[log]():\n  let out: List<int> = []\n  for x in [1, 2]:\n    now out = out.concat(twice(x).await)\n  log(out.length())\n";
+    let waits = "fn twice[log, fs](x: int) -> List<int>:\n  _ <= fs.exists(\".\")\n  log(x)\n  [x, x]\n\nfn main[log, fs]():\n  let out: List<int> = []\n  for x in [1, 2]:\n    now out = out.concat(twice(x).await)\n  log(out.length())\n";
     let directory = project("waits", &[("w.lsc", waits)]);
     let before = ran(&directory, "w.lsc");
     assert_eq!(before, "1\n2\n4\n");
     let check = printed(shipped(), &directory, &["fix", "--fluent", "--check", "w.lsc"]);
     assert_eq!(check.status, Some(3), "{}", check.stderr);
     assert!(
-        check.stderr.starts_with("w.lsc:7: note: this loop could be `[1, 2].flatMap(x => twice(x).await)`\n"),
+        check.stderr.starts_with("w.lsc:8: note: this loop could be `[1, 2].flatMap(x => twice(x).await)`\n"),
         "{}",
         check.stderr
     );
@@ -873,7 +873,7 @@ fn fluent_rewrites_an_element_that_waits() {
     assert_eq!(fixed.status, Some(0), "{}", fixed.stderr);
     assert_eq!(
         read(&directory, "w.lsc"),
-        "fn twice[log](x: int) -> List<int>:\n  log(x)\n  [x, x]\n\nfn main[log]():\n  out = [1, 2].flatMap(x => twice(x).await)\n  log(out.length())\n"
+        "fn twice[log, fs](x: int) -> List<int>:\n  _ <= fs.exists(\".\")\n  log(x)\n  [x, x]\n\nfn main[log, fs]():\n  out = [1, 2].flatMap(x => twice(x).await)\n  log(out.length())\n"
     );
     assert_eq!(ran(&directory, "w.lsc"), before);
     let _ = std::fs::remove_dir_all(&directory);

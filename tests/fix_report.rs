@@ -86,11 +86,12 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-const MAIN: &str = "import creds\n\nfn main[proc, log]():\n  _ <= log.out(creds.token() + helper())\n  _ <= log.out(selfId() > 0)\n";
+const MAIN: &str =
+    "import creds\n\nfn main[proc, log]():\n  log(creds.token() + helper())\n  log(selfId() > 0)\n";
 const OTHER: &str =
     "fn helper() -> int in 0..50:\n  creds.token()\n\nfn selfId[proc]() -> int:\n  proc.pid()\n";
 const CREDS: &str = "pub fn token() -> int in 0..50:\n  21\n";
-const PROGRAM: &str = "fn main[proc, log]():\n  _ <= log.out(proc.pid() > 0)\n";
+const PROGRAM: &str = "fn main[proc, log]():\n  log(proc.pid() > 0)\n";
 
 const IMPORTS: &str = "lsc fix: per-file-imports at 1 place: a file gets the imports it uses that another file of its module wrote\n";
 const PID: &str = "lsc fix: proc-self-pid at 1 place: `proc.pid()` is `proc.selfPid()`\n";
@@ -171,7 +172,7 @@ fn lsc_fix_logs_each_edit_and_prints_a_summary_with_and_without_check() {
 #[test]
 fn each_edit_names_its_own_rule_where_another_rule_put_lines_in_above() {
     let other = "fn helper() -> int in 0..50:\n  creds.token()\nfn later(): ...\nfn selfId[proc]() -> int:\n  proc.pid()\n";
-    let main = "import creds\n\nfn main[proc, log]():\n  later()\n  _ <= log.out(creds.token() + helper())\n  _ <= log.out(selfId() > 0)\n";
+    let main = "import creds\n\nfn main[proc, log]():\n  later()\n  log(creds.token() + helper())\n  log(selfId() > 0)\n";
     let workspace = Workspace::new(
         "own-rules",
         &[("app/main.lsc", main), ("app/other.lsc", other), ("app/creds/c.lsc", CREDS)],
@@ -231,7 +232,7 @@ fn exit_changed_exits_3_when_lsc_fix_changed_a_file() {
     assert_eq!(
         workspace.log("--exit-changed main.lsc"),
         format!(
-            "main.lsc: fixed\nmain.lsc:2: `_ <= log.out(proc.pid() > 0)` -> `_ <= log.out(proc.selfPid() > 0)`  [proc-self-pid]\n\
+            "main.lsc: fixed\nmain.lsc:2: `log(proc.pid() > 0)` -> `log(proc.selfPid() > 0)`  [proc-self-pid]\n\
              {PID}lsc fix: made 1 edit in 1 file\n"
         )
     );
@@ -255,7 +256,7 @@ fn each_edit_goes_to_the_terminal_when_the_log_cannot_be_written() {
     assert_eq!(
         stderr(&check),
         format!(
-            "app/main.lsc: would fix\napp/main.lsc:2: `_ <= log.out(proc.pid() > 0)` -> `_ <= log.out(proc.selfPid() > 0)`  [proc-self-pid]\n{PID}lsc fix: would make 1 edit in 1 file; check only, so no files or logs were written\n"
+            "app/main.lsc: would fix\napp/main.lsc:2: `log(proc.pid() > 0)` -> `log(proc.selfPid() > 0)`  [proc-self-pid]\n{PID}lsc fix: would make 1 edit in 1 file; check only, so no files or logs were written\n"
         )
     );
     assert_eq!(workspace.read("app/main.lsc"), PROGRAM);
@@ -266,7 +267,7 @@ fn each_edit_goes_to_the_terminal_when_the_log_cannot_be_written() {
     assert_eq!(
         format!("{said}\n"),
         format!(
-            "app/main.lsc: fixed\napp/main.lsc:2: `_ <= log.out(proc.pid() > 0)` -> `_ <= log.out(proc.selfPid() > 0)`  [proc-self-pid]\n{PID}lsc fix: made 1 edit in 1 file\n"
+            "app/main.lsc: fixed\napp/main.lsc:2: `log(proc.pid() > 0)` -> `log(proc.selfPid() > 0)`  [proc-self-pid]\n{PID}lsc fix: made 1 edit in 1 file\n"
         )
     );
     assert_eq!(workspace.read("app/main.lsc"), PROGRAM.replace("proc.pid()", "proc.selfPid()"));
@@ -277,8 +278,8 @@ fn each_edit_goes_to_the_terminal_when_the_log_cannot_be_written() {
 
 /// `LSC_FIX_LOG=off` writes no log. A fix of a file in a folder that is no
 /// project of its own, as a test's scratch folder in a checkout, then
-/// leaves the checkout's root, where the log would go, alone; the writing run still makes its source lock beside the file.
-/// Each edit goes to the terminal, as the log would have it, and the count
+/// leaves the checkout's root, where the log would go, alone; the writing run still makes its source lock
+/// beside the file. Each edit goes to the terminal, as the log would have it, and the count
 /// says why. Unset or empty, the log is at the root as
 /// before; any other value is an error before a source is read.
 #[test]
@@ -287,9 +288,7 @@ fn lsc_fix_log_off_writes_no_log_and_prints_each_edit() {
     // folder below it with none.
     let source = "scratch/case/main.lsc";
     let workspace = Workspace::new("off", &[(source, PROGRAM)]);
-    let edit = format!(
-        "{source}:2: `_ <= log.out(proc.pid() > 0)` -> `_ <= log.out(proc.selfPid() > 0)`  [proc-self-pid]\n"
-    );
+    let edit = format!("{source}:2: `log(proc.pid() > 0)` -> `log(proc.selfPid() > 0)`  [proc-self-pid]\n");
     let off = "LSC_FIX_LOG is off, so each edit is above";
     let check = workspace.lsc_log("off", &["fix", "--check", source]);
     assert_eq!(check.status.code(), Some(3), "{}", stderr(&check));
@@ -359,10 +358,7 @@ fn lsc_fix_log_off_writes_no_log_and_prints_each_edit() {
 #[test]
 fn lsc_fix_fmt_says_what_it_did_to_each_file() {
     let files = [
-        (
-            "main.lsc",
-            "fn main[proc, log]():\n  _ <= log.out( proc.pid() > 0 )\n  _ <= log.out(other())\n  _ <= log.out(third())\n",
-        ),
+        ("main.lsc", "fn main[proc, log]():\n  log( proc.pid() > 0 )\n  log(other())\n  log(third())\n"),
         ("other.lsc", "fn other() -> int:  1\n"),
         ("third.lsc", "fn third() -> int:\n  [1].map(x -> x).length()\n"),
     ];
@@ -371,7 +367,7 @@ fn lsc_fix_fmt_says_what_it_did_to_each_file() {
     let rules = format!("lsc fix: arrow-closures at 1 place: a closure's `x -> e` is `x => e`\n{PID}");
     let check = workspace.lsc(&["fix", "--check", "--fmt", "main.lsc", "other.lsc", "third.lsc"]);
     assert_eq!(check.status.code(), Some(3), "{}", stderr(&check));
-    let edits = "main.lsc:2: `_ <= log.out( proc.pid() > 0 )` -> `_ <= log.out(proc.selfPid() > 0)`  [proc-self-pid]\n";
+    let edits = "main.lsc:2: `log( proc.pid() > 0 )` -> `log(proc.selfPid() > 0)`  [proc-self-pid]\n";
     let block = "other.lsc:1:\n  - fn other() -> int:  1\n  + fn other() -> int:\n  +   1\n";
     let third = "third.lsc:2: `[1].map(x -> x).length()` -> `[1].map(x => x).length()`  [arrow-closures]\n";
     assert_eq!(

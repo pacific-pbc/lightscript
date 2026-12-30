@@ -13,9 +13,16 @@
 //!    keeps its last view and takes no more lists;
 //! 5. a page whose script grants `net` no path: `main` does not start,
 //!    and the console says why;
-//! 6. the composer's races: "hi", Enter, then "x" before the loop takes
-//!    any of them, with a `net.post`; two fast clicks on an unkeyed row's
-//!    button; and a radio pick the app refuses;
+//! 6. the composer's races: "hi", Enter, then "x" in one task, where
+//!    Enter's keydown has the loop take "hi" first and "x" waits through
+//!    the send's reset, with a `net.post`; two fast clicks on an unkeyed
+//!    row's button; a radio pick the app refuses; and ArrowDown then
+//!    Enter, then ArrowUp then Enter, each pair in one task, on a field
+//!    that binds Enter only while an option is active, and ArrowDown then
+//!    Enter again with a background task waiting, which takes no step in
+//!    the keys' dispatch; and the draft's input event's selection in
+//!    bytes, its direction and inputType, through `$pageTake` and
+//!    lsc/page's `recordOf`;
 //! 7. F27, status.dom.lsc:
 //!    the title set and clipped, the page's visibility, online and focus
 //!    state and their changes, and desktop notifications against a stand-in
@@ -53,7 +60,11 @@
 //!     post path, from a `page.send` post or from a failed post is
 //!     "sandbox", as is every post's on a page with no text-from-posts,
 //!     and a page whose text-from-posts path its `data-lsc-posts` does
-//!     not grant does not start;
+//!     not grant does not start; and a row's `ui.onKeyCopy` chord writes
+//!     inside the key press and takes the key, the nearest element whose
+//!     chord matches writing, and a same-chord `ui.onKey` still gets its
+//!     message, while a field, a selection, a held key and another chord
+//!     are left alone;
 //! 11. F23, leave.dom.lsc: full loads, which the driver
 //!     stops and records through the Navigation API's `navigate` event:
 //!     `dom.links.load` to a path `data-lsc-loads` names, its query
@@ -86,6 +97,15 @@
 //!     (acceptance 14); a list the membrane refuses drops the focus its
 //!     render asked for; and the app's quit ends the loop, which stops the
 //!     poller still running, and `main` returns (acceptance 13).
+//! 13. media.dom.lsc: `page.media`, subscriptions to CSS media queries
+//!     in lsc/page's loop. Each sends its message once as it starts, then
+//!     at each change of the browser's own MediaQueryList, which the driver
+//!     turns; two tasks on one query share one list, a `change` event that
+//!     changes nothing sends nothing, and another query's task sends
+//!     nothing for it; once the page unmounts the island, the list's
+//!     `change` listener is off and a change reads and sends nothing; in a
+//!     browser with no `matchMedia`, every query matches nothing and the
+//!     console says so once a query.
 //!
 //! No page records a CSP violation, and the server sees only the pages'
 //! own requests, the declared reads and the driver's. A step that waits
@@ -95,21 +115,26 @@
 //!
 //! lib/page/page.lsc's `put` copies each field of `Shown`.
 
+#[path = "support/cdp.rs"]
+mod cdp;
 #[path = "support/chrome.rs"]
 mod chrome;
+#[path = "support/ci.rs"]
+mod ci;
 #[path = "support/code_mask.rs"]
 mod code_mask;
+#[path = "support/dom_server.rs"]
+mod dom_server;
 
 #[path = "support/lsc_test_compiler.rs"]
 mod lsc_test_compiler;
 
+use dom_server::Reply;
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 fn scratch(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -173,84 +198,34 @@ globalThis.lscTestMode = "@MODE@";
 </html>
 "#;
 
-struct Answer {
-    status: &'static str,
-    content_type: &'static str,
-    body: Vec<u8>,
-    /// Milliseconds of the real clock before it answers.
-    delay: u64,
+fn answer(content_type: &'static str, body: &[u8]) -> Reply {
+    Reply::ok(content_type, body)
 }
 
-fn answer(content_type: &'static str, body: &[u8]) -> Answer {
-    Answer { status: "200 OK", content_type, body: body.to_vec(), delay: 0 }
-}
-
-/// Serves `routes` on a loopback port, one thread per connection, and logs
-/// each path asked for.
-fn serve(routes: HashMap<String, Answer>) -> (u16, Arc<Mutex<Vec<String>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
+/// Serves `routes` on a loopback port via `tests/support/dom_server.rs` and
+/// logs each path asked for.
+fn serve(routes: HashMap<String, Reply>) -> (u16, Arc<Mutex<Vec<String>>>) {
     let routes = Arc::new(routes);
     let log = Arc::new(Mutex::new(Vec::new()));
     let asked = Arc::clone(&log);
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { continue };
-            let routes = Arc::clone(&routes);
-            let asked = Arc::clone(&asked);
-            std::thread::spawn(move || respond(stream, &routes, &asked));
-        }
+    let missing = Reply::not_found();
+    let port = dom_server::listen(move |req, stream| {
+        asked.lock().unwrap().push(req.path.clone());
+        // F7's driver asks how many polls, and how many hello reads, the
+        // components page has made so far.
+        let counted = match req.path.as_str() {
+            "/api/c/polls" => Some("/api/c/poll"),
+            "/api/c/hellos" => Some("/api/c/hello"),
+            _ => None,
+        };
+        let count = counted.map(|of| {
+            let n = asked.lock().unwrap().iter().filter(|p| p.as_str() == of).count();
+            Reply::ok("text/plain", n.to_string().into_bytes())
+        });
+        let found = count.as_ref().unwrap_or_else(|| routes.get(&req.path).unwrap_or(&missing));
+        let _ = found.write_to(stream, CSP);
     });
     (port, log)
-}
-
-fn respond(mut stream: TcpStream, routes: &HashMap<String, Answer>, log: &Mutex<Vec<String>>) {
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    let mut head = Vec::new();
-    let mut chunk = [0u8; 4096];
-    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return,
-            Ok(n) => head.extend_from_slice(&chunk[..n]),
-        }
-        if head.len() > 1 << 16 {
-            return;
-        }
-    }
-    let head = String::from_utf8_lossy(&head);
-    let target = head.split(' ').nth(1).unwrap_or("");
-    let path = target.split('?').next().unwrap_or("").to_string();
-    log.lock().unwrap().push(path.clone());
-    let missing =
-        Answer { status: "404 Not Found", content_type: "text/plain", body: b"no".to_vec(), delay: 0 };
-    // F7's driver asks how many polls, and how many hello reads, the
-    // components page has made so far.
-    let counted = match path.as_str() {
-        "/api/c/polls" => Some("/api/c/poll"),
-        "/api/c/hellos" => Some("/api/c/hello"),
-        _ => None,
-    };
-    let count = counted.map(|of| {
-        let n = log.lock().unwrap().iter().filter(|p| p.as_str() == of).count();
-        answer("text/plain", n.to_string().as_bytes())
-    });
-    let found = count.as_ref().unwrap_or_else(|| routes.get(&path).unwrap_or(&missing));
-    if found.delay > 0 {
-        std::thread::sleep(Duration::from_millis(found.delay));
-    }
-    let mut out = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",
-        found.status,
-        found.content_type,
-        found.body.len()
-    );
-    if found.content_type.starts_with("text/html") {
-        out.push_str(&format!("Content-Security-Policy: {CSP}\r\n"));
-    }
-    out.push_str("\r\n");
-    let mut bytes = out.into_bytes();
-    bytes.extend_from_slice(&found.body);
-    stream.write_all(&bytes).ok();
 }
 
 fn element_text<'a>(dom: &'a str, start: &str) -> &'a str {
@@ -297,6 +272,18 @@ fn a_view_runs_through_lsc_page_s_loop_in_chrome() {
     std::fs::write(dir.join("components.dom.lsc"), include_str!("dom_app/components.dom.lsc")).unwrap();
     passes(&dir, &["build", "--target", "dom", "-o", "components.dom.mjs", "components.dom.lsc"]);
     let components = std::fs::read(dir.join("components.dom.mjs")).unwrap();
+    std::fs::write(dir.join("media.dom.lsc"), include_str!("dom_app/media.dom.lsc")).unwrap();
+    passes(&dir, &["build", "--target", "dom", "-o", "media.dom.mjs", "media.dom.lsc"]);
+    let media = std::fs::read(dir.join("media.dom.mjs")).unwrap();
+    std::fs::write(dir.join("rtc.dom.lsc"), include_str!("dom_app/rtc.dom.lsc")).unwrap();
+    passes(&dir, &["build", "--target", "dom", "-o", "rtc.dom.mjs", "rtc.dom.lsc"]);
+    let rtc = std::fs::read(dir.join("rtc.dom.mjs")).unwrap();
+    std::fs::write(dir.join("rtcnogrant.dom.lsc"), include_str!("dom_app/rtcnogrant.dom.lsc")).unwrap();
+    passes(&dir, &["build", "--target", "dom", "-o", "rtcnogrant.dom.mjs", "rtcnogrant.dom.lsc"]);
+    let rtcnogrant = std::fs::read(dir.join("rtcnogrant.dom.mjs")).unwrap();
+    std::fs::write(dir.join("rtcdomwhole.dom.lsc"), include_str!("dom_app/rtcdomwhole.dom.lsc")).unwrap();
+    passes(&dir, &["build", "--target", "dom", "-o", "rtcdomwhole.dom.mjs", "rtcdomwhole.dom.lsc"]);
+    let rtcdomwhole = std::fs::read(dir.join("rtcdomwhole.dom.mjs")).unwrap();
     let page = |mode: &str, grants: &str| {
         let module = match mode {
             "composer" => "composer",
@@ -308,6 +295,10 @@ fn a_view_runs_through_lsc_page_s_loop_in_chrome() {
             "copy" | "copyposts" | "copynogrant" | "copybare" | "copyunposted" | "textfromnogrant" => "copy",
             "loads" | "loadsbare" | "loadsstar" | "loadshalf" | "loadsstarto" | "loadsunposted" => "leave",
             "components" => "components",
+            "media" | "medianone" => "media",
+            "rtc" => "rtc",
+            "rtcnogrant" | "rtcbadgrant" | "rtcunposted" => "rtcnogrant",
+            "rtcdomwhole" => "rtcdomwhole",
             _ => "app",
         };
         PAGE.replace("@MODE@", mode)
@@ -340,8 +331,10 @@ fn a_view_runs_through_lsc_page_s_loop_in_chrome() {
     routes.insert("/status.mjs".to_string(), answer("text/javascript; charset=utf-8", &status));
     routes.insert("/notify.mjs".to_string(), answer("text/javascript; charset=utf-8", &notify));
     // F27b: the texts the status page's title and notifications may
-    // show, a sender's name and a text long enough to clip.
-    let texts = format!(r#"{{"sender":"Ada Lovelace","long":"{}"}}"#, "x".repeat(2000));
+    // show, a sender's name and a text long enough to clip, and one of
+    // 5,000 units, kept only for a copy, that the title refuses.
+    let texts =
+        format!(r#"{{"sender":"Ada Lovelace","long":"{}","huge":"{}"}}"#, "x".repeat(2000), "y".repeat(5000));
     routes.insert("/api/text".to_string(), answer("application/json", texts.as_bytes()));
     routes.insert(
         "/status".to_string(),
@@ -349,7 +342,7 @@ fn a_view_runs_through_lsc_page_s_loop_in_chrome() {
             "text/html; charset=utf-8",
             &page(
                 "status",
-                r#"data-lsc-links="/status /status/*" data-lsc-title="(#) status" data-lsc-notify="title #|body #" data-lsc-reads="/api/text" data-lsc-text-from="/api/text""#,
+                r#"data-lsc-links="/status /status/*" data-lsc-title="(#) status" data-lsc-notify="title #|body #" data-lsc-reads="/api/text" data-lsc-text-from="/api/text" data-lsc-clipboard="Code #""#,
             ),
         ),
     );
@@ -408,8 +401,17 @@ fn a_view_runs_through_lsc_page_s_loop_in_chrome() {
     // F19: Copy buttons, with and without the page's clipboard grant,
     // and in a browser with no async clipboard.
     routes.insert("/copy.mjs".to_string(), answer("text/javascript; charset=utf-8", &copy));
-    let address = br#"{"address":"fwd-7@in.readygo.test"}"#;
-    routes.insert("/api/copy".to_string(), answer("application/json", address));
+    // `old` comes first, then the two copied, then 30 fillers: 33 texts of over
+    // 4,096 units, one more than the membrane keeps for a copy, so `old` is gone.
+    let fillers: Vec<String> = (0..30).map(|i| format!("\"{i:02}{}\"", "f".repeat(4100))).collect();
+    let address = format!(
+        r#"{{"old":"{}","address":"fwd-7@in.readygo.test","long":"{}","max":"{}","fill":[{}]}}"#,
+        "o".repeat(4100),
+        "a".repeat(5000),
+        "c".repeat(65536),
+        fillers.join(",")
+    );
+    routes.insert("/api/copy".to_string(), answer("application/json", address.as_bytes()));
     // A claim link a post's reply
     // holds, from a path `data-lsc-text-from-posts` names, and one from a
     // post path it does not name, as a reply that echoes would be; a
@@ -423,12 +425,11 @@ fn a_view_runs_through_lsc_page_s_loop_in_chrome() {
     routes.insert("/api/sent".to_string(), answer("application/json", sent));
     routes.insert(
         "/api/failed".to_string(),
-        Answer {
-            status: "500 Internal Server Error",
-            content_type: "application/json",
-            body: br#"{"url":"https://rg.test/c/failed"}"#.to_vec(),
-            delay: 0,
-        },
+        Reply::status(
+            "500 Internal Server Error",
+            "application/json",
+            br#"{"url":"https://rg.test/c/failed"}"#.as_slice(),
+        ),
     );
     let posts = "/api/claim /api/echo /api/sent /api/failed";
     let copies = format!(
@@ -491,14 +492,61 @@ fn a_view_runs_through_lsc_page_s_loop_in_chrome() {
         answer("text/html; charset=utf-8", &page("components", r#"data-lsc-reads="/api/c/*""#)),
     );
     routes.insert("/api/c/hello".to_string(), answer("text/plain", b"hello"));
-    routes.insert("/api/c/slow".to_string(), Answer { delay: 400, ..answer("text/plain", b"slow") });
+    routes.insert("/api/c/slow".to_string(), answer("text/plain", b"slow").delay(Duration::from_millis(400)));
     routes.insert("/api/c/fast".to_string(), answer("text/plain", b"fast"));
     routes.insert("/api/c/poll".to_string(), answer("text/plain", b"p"));
-    routes.insert("/api/app/a".to_string(), Answer { delay: 400, ..answer("application/json", b"a1,a2,a3") });
+    routes.insert(
+        "/api/app/a".to_string(),
+        answer("application/json", b"a1,a2,a3").delay(Duration::from_millis(400)),
+    );
     routes.insert("/api/app/b".to_string(), answer("application/json", b"b1,b2"));
+    // page.media: a page that names no grant beyond its root.
+    routes.insert("/media.mjs".to_string(), answer("text/javascript; charset=utf-8", &media));
+    for mode in ["media", "medianone"] {
+        routes.insert(format!("/{mode}"), answer("text/html; charset=utf-8", &page(mode, "")));
+    }
+    // dom.rtc: WebRTC, mic and remote audio, gated on data-lsc-rtc (pinned to data-lsc-posts).
+    routes.insert("/rtc.mjs".to_string(), answer("text/javascript; charset=utf-8", &rtc));
+    routes.insert("/rtcnogrant.mjs".to_string(), answer("text/javascript; charset=utf-8", &rtcnogrant));
+    routes.insert("/rtcdomwhole.mjs".to_string(), answer("text/javascript; charset=utf-8", &rtcdomwhole));
+    routes.insert("/rtc/sdp".to_string(), answer("application/sdp", b"v=0\r\na=answer-ok\r\n"));
+    routes.insert(
+        "/rtc/sdp-json".to_string(),
+        answer("application/json", br#"{"sdp":"v=0\r\na=answer-json\r\n"}"#),
+    );
+    routes.insert("/rtc/other".to_string(), answer("application/sdp", b"v=0\r\na=unpinned\r\n"));
+    routes.insert(
+        "/rtc".to_string(),
+        answer(
+            "text/html; charset=utf-8",
+            &page(
+                "rtc",
+                r#"data-lsc-posts="/rtc/sdp /rtc/sdp-json /rtc/other" data-lsc-rtc="/rtc/sdp /rtc/sdp-json""#,
+            ),
+        ),
+    );
+    routes.insert(
+        "/rtcnogrant".to_string(),
+        answer("text/html; charset=utf-8", &page("rtcnogrant", r#"data-lsc-posts="/rtc/sdp""#)),
+    );
+    routes.insert(
+        "/rtcbadgrant".to_string(),
+        answer(
+            "text/html; charset=utf-8",
+            &page("rtcbadgrant", r#"data-lsc-posts="/rtc/sdp" data-lsc-rtc="""#),
+        ),
+    );
+    routes.insert(
+        "/rtcunposted".to_string(),
+        answer(
+            "text/html; charset=utf-8",
+            &page("rtcunposted", r#"data-lsc-posts="/rtc/sdp" data-lsc-rtc="/rtc/unposted""#),
+        ),
+    );
+    routes.insert("/rtcdomwhole".to_string(), answer("text/html; charset=utf-8", &page("rtcdomwhole", "")));
     // The driver's `pause`: 20 ms of the real clock, while the page's
     // clock stands still, for a step that waits for a reply's body.
-    routes.insert("/pause".to_string(), Answer { delay: 20, ..answer("text/plain", b"ok") });
+    routes.insert("/pause".to_string(), answer("text/plain", b"ok").delay(Duration::from_millis(20)));
     let (port, log) = serve(routes);
 
     let mut failures = Vec::new();
@@ -527,6 +575,13 @@ fn a_view_runs_through_lsc_page_s_loop_in_chrome() {
         ("loadsstarto", "/loadsstarto"),
         ("loadsunposted", "/loadsunposted"),
         ("components", "/components"),
+        ("media", "/media"),
+        ("medianone", "/medianone"),
+        ("rtc", "/rtc"),
+        ("rtcnogrant", "/rtcnogrant"),
+        ("rtcbadgrant", "/rtcbadgrant"),
+        ("rtcunposted", "/rtcunposted"),
+        ("rtcdomwhole", "/rtcdomwhole"),
     ] {
         let profile = dir.join(format!("chrome-{mode}"));
         std::fs::create_dir_all(&profile).unwrap();
@@ -555,17 +610,23 @@ fn a_view_runs_through_lsc_page_s_loop_in_chrome() {
         let want = match mode {
             "app" => 19,
             "nogrant" | "statusnogrant" => 3,
-            "status" => 25,
+            "status" => 26,
             "keys" => 10,
             "parts" => 2,
             "partsnohtml" | "partsnokeys" | "partsbad" | "textfromnogrant" => 3,
             "outbound" => 8,
-            "copy" | "copyposts" => 13,
-            "copynogrant" | "copyunposted" => 3,
-            "copybare" => 2,
+            "copy" | "copyposts" => 37,
+            "copynogrant" => 5,
+            "copyunposted" => 3,
+            "copybare" => 3,
             "loads" => 22,
             "loadsbare" | "loadsstar" | "loadshalf" | "loadsstarto" | "loadsunposted" => 3,
             "components" => 34,
+            "media" => 12,
+            "medianone" => 3,
+            "rtc" => 25,
+            "rtcnogrant" | "rtcbadgrant" | "rtcunposted" | "rtcdomwhole" => 3,
+            "composer" => 24,
             _ => 9,
         };
         if done && checks != want {
@@ -634,6 +695,20 @@ fn a_view_runs_through_lsc_page_s_loop_in_chrome() {
         "/api/c/poll",
         "/api/c/polls",
         "/api/c/hellos",
+        "/media",
+        "/medianone",
+        "/media.mjs",
+        "/rtc",
+        "/rtcnogrant",
+        "/rtcbadgrant",
+        "/rtcunposted",
+        "/rtcdomwhole",
+        "/rtc.mjs",
+        "/rtcnogrant.mjs",
+        "/rtcdomwhole.mjs",
+        "/rtc/sdp",
+        "/rtc/sdp-json",
+        "/rtc/other",
         "/pause",
         "/favicon.ico",
     ];
@@ -649,12 +724,209 @@ fn a_view_runs_through_lsc_page_s_loop_in_chrome() {
     reads.extend(["/api/claim", "/api/echo", "/api/sent", "/api/failed"]);
     // F7's, each a component's request that the app's loop ran.
     reads.extend(["/api/c/hello", "/api/c/slow", "/api/c/fast", "/api/c/poll"]);
+    // dom.rtc's pinned and unpinned SDP posts.
+    reads.extend(["/rtc/sdp", "/rtc/sdp-json", "/rtc/other"]);
     for path in reads {
         if !asked.iter().any(|p| p == path) {
             failures.push(format!("the app never read {path}"));
         }
     }
     assert!(failures.is_empty(), "{}\n\nrequests: {asked:?}", failures.join("\n"));
+}
+
+/// Real headless-Chrome WebRTC test with ZERO JS stand-ins or prototype
+/// overrides: exercises Chrome's native `RTCPeerConnection`, `getUserMedia`
+/// (with `--use-fake-device-for-media-stream` and `--use-fake-ui-for-media-stream`),
+/// real loopback ICE gathering, `data-lsc-rtc` `net.post` SDP pinning,
+/// `RTCTrackEvent` remote `<audio>` playback, and `RTCDataChannel` text + binary
+/// message delivery on the real clock over CDP.
+#[test]
+fn a_dom_rtc_page_connects_a_real_peer_connection_in_chrome() {
+    let Some(chrome) = chrome::chrome() else {
+        return;
+    };
+    let dir = scratch("rtc-real");
+    std::fs::write(dir.join("rtcreal.dom.lsc"), include_str!("dom_app/rtcreal.dom.lsc")).unwrap();
+    passes(&dir, &["build", "--target", "dom", "-o", "rtcreal.dom.mjs", "rtcreal.dom.lsc"]);
+    let module = Arc::new(std::fs::read(dir.join("rtcreal.dom.mjs")).unwrap());
+    let html = Arc::new(
+        PAGE.replace("@MODE@", "rtcreal")
+            .replace("@MODULE@", "rtcreal")
+            .replace("@DRIVER@", include_str!("dom_app/driver.js"))
+            .replace("@GRANTS@", r#"data-lsc-posts="/rtc/real-sdp" data-lsc-rtc="/rtc/real-sdp""#)
+            .into_bytes(),
+    );
+    #[derive(Default)]
+    struct SdpRelay {
+        offer: Option<Vec<u8>>,
+        answer: Option<Vec<u8>>,
+    }
+    let relay = Arc::new((Mutex::new(SdpRelay::default()), Condvar::new()));
+    let port = {
+        let module = Arc::clone(&module);
+        let html = Arc::clone(&html);
+        let relay = Arc::clone(&relay);
+        dom_server::listen(move |req, stream| {
+            let reply = match req.path.as_str() {
+                "/rtcreal" => Reply::ok("text/html; charset=utf-8", html.as_slice()),
+                "/rtcreal.mjs" => Reply::ok("text/javascript; charset=utf-8", module.as_slice()),
+                "/rtc/real-sdp" => {
+                    let (lock, cvar) = &*relay;
+                    let mut state = lock.lock().unwrap();
+                    state.offer = Some(req.body);
+                    cvar.notify_all();
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while state.answer.is_none() {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        let (next, _) = cvar.wait_timeout(state, left).unwrap();
+                        state = next;
+                    }
+                    match state.answer.clone() {
+                        Some(ans) => Reply::ok("application/sdp", ans),
+                        None => Reply::status("504 Gateway Timeout", "text/plain", b"no answer".to_vec()),
+                    }
+                }
+                "/rtc/real-offer" => {
+                    let (lock, cvar) = &*relay;
+                    let mut state = lock.lock().unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while state.offer.is_none() {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        let (next, _) = cvar.wait_timeout(state, left).unwrap();
+                        state = next;
+                    }
+                    match state.offer.clone() {
+                        Some(off) => Reply::ok("application/sdp", off),
+                        None => Reply::status("504 Gateway Timeout", "text/plain", b"no offer".to_vec()),
+                    }
+                }
+                "/rtc/real-answer" => {
+                    let (lock, cvar) = &*relay;
+                    let mut state = lock.lock().unwrap();
+                    state.answer = Some(req.body);
+                    cvar.notify_all();
+                    Reply::ok("text/plain", b"ok")
+                }
+                _ => Reply::not_found(),
+            };
+            let _ = reply.write_to(stream, CSP);
+        })
+    };
+    let url = format!("http://127.0.0.1:{port}/rtcreal");
+    let deadline = Instant::now() + Duration::from_secs(90);
+    // `--allow-loopback-in-peer-connection` adds 127.0.0.1 / ::1 to Chrome's
+    // ICE network list so two local RTCPeerConnections connect over loopback
+    // even on CI hosts whose egress guard (`ci_pr_guard`) rejects RFC1918 and
+    // tailnet destination IPs.
+    let extra = [
+        "--use-fake-device-for-media-stream",
+        "--use-fake-ui-for-media-stream",
+        "--autoplay-policy=no-user-gesture-required",
+        "--allow-loopback-in-peer-connection",
+    ];
+    let ((report, violations), stderr) = cdp::Cdp::run_with_args(&chrome, &dir, deadline, &extra, |cdp| {
+        let session = cdp.open(&url)?;
+        let done = cdp.call(
+            Some(&session),
+            "Runtime.evaluate",
+            r#"{"expression":"window.lscDone","awaitPromise":true,"returnByValue":true}"#,
+        )?;
+        let report = cdp::string_value(&done)?;
+        let viol = cdp.call(
+            Some(&session),
+            "Runtime.evaluate",
+            r#"{"expression":"document.getElementById('violations').textContent","returnByValue":true}"#,
+        )?;
+        let violations = cdp::string_value(&viol)?;
+        Ok((report, violations))
+    })
+    .unwrap_or_else(|why| panic!("rtcreal failed: {why}"));
+    let mut checks = 0;
+    let mut done = false;
+    let mut failures = Vec::new();
+    for line in report.lines() {
+        if line == "done" {
+            done = true;
+        } else if line.ends_with(": ok") {
+            checks += 1;
+        } else {
+            failures.push(line.to_string());
+        }
+    }
+    eprintln!("rtcreal: {checks} checks passed");
+    if done && checks != 8 {
+        failures.push(format!("rtcreal: {checks} checks passed, expected 8:\n{report}"));
+    }
+    if !done {
+        failures.push(format!("rtcreal: driver did not finish:\n{report}"));
+    }
+    if !violations.is_empty() {
+        failures.push(format!("rtcreal: CSP violations:\n{violations}"));
+    }
+    assert!(failures.is_empty(), "{}\n\nreport:\n{report}\n\nstderr:\n{stderr}", failures.join("\n"));
+}
+
+fn refuses(dir: &Path, args: &[&str], expected: &str) {
+    let out: Output = Command::new(lsc_test_compiler::path())
+        .current_dir(dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success(), "lsc {} passed, and should refuse:\n{text}", args.join(" "));
+    assert!(text.contains(expected), "lsc {}: no {expected:?} in:\n{text}", args.join(" "));
+}
+
+/// `page.media`'s query is a string literal, or a constant whose value is
+/// one, in each call, labeled or not: the checker refuses one built as the
+/// program runs, a helper's parameter passed on included, so a page asks
+/// only the media queries its source names (typer_operations.lsc,
+/// `mediaQueryCheck`). `dom.media` itself is lsc/page's alone.
+#[test]
+fn page_media_takes_only_a_literal_query() {
+    let dir = scratch("media-literal");
+    let program = |before: &str, call: &str| {
+        format!(
+            "import lsc/page\n\nstruct Wide:\n  n: int\n\nconst WIDE = \"(min-width: 64rem)\"\n{before}\nfn main[dom, task]():\n  s: page.Screen<Wide> = page.screen(8)\n  tasks.all:\n    task page.listen(s)\n    {call}\n"
+        )
+    };
+    let message = "`page.media`'s query is a string literal";
+    let helper =
+        "\nfn follow[dom](s: page.Screen<Wide>, query: str):\n  await page.media(s, query, Wide(n: 0))\n";
+    let cases = [
+        ("literal", program("", "task page.media(s, \"(min-width: 64rem)\", Wide(n: 0))"), None),
+        ("constant", program("", "task page.media(s, WIDE, Wide(n: 0))"), None),
+        ("labeled", program("", "task page.media(s, msg: Wide(n: 0), query: \"(min-width: 64rem)\")"), None),
+        ("computed", program("", "task page.media(s, f'${WIDE} and (hover)', Wide(n: 0))"), Some(message)),
+        (
+            "labeledcomputed",
+            program("", "task page.media(s, query: f'(min-width: ${64}rem)', msg: Wide(n: 0))"),
+            Some(message),
+        ),
+        ("helper", program(helper, "task follow(s, \"(min-width: 64rem)\")"), Some(message)),
+        (
+            "raw",
+            program("", "task page.media(s, WIDE, Wide(n: dom.media(WIDE, -1)))"),
+            Some("`dom.media` is lsc/page's, and `"),
+        ),
+    ];
+    for (name, source, refused) in &cases {
+        let file = format!("{name}.dom.lsc");
+        std::fs::write(dir.join(&file), source).unwrap();
+        match refused {
+            None => {
+                passes(&dir, &["check", &file]);
+            }
+            Some(expected) => refuses(&dir, &["check", &file], expected),
+        }
+    }
 }
 
 /// What only the browser calls:
@@ -672,8 +944,9 @@ fn a_view_runs_through_lsc_page_s_loop_in_chrome() {
 /// is held to the same.
 #[test]
 fn a_shaken_page_keeps_what_only_the_browser_calls() {
-    const BROWSER_CALLS: [&str; 19] = [
+    const BROWSER_CALLS: [&str; 20] = [
         "$linksPopped",
+        "$pageCatchUp",
         "$mPlaceAll",
         "$mHandle",
         "$mOnEscape",
